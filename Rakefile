@@ -581,6 +581,18 @@ def example_names_for(args)
   # channels (the shorthand invokes build:dev with it AND rake put it in
   # ARGV) — without the dedup the example compiled twice.
   names = ([args[:name]] + ARGV.select { |a| EXAMPLES.include?(a) }).compact.uniq
+  # A typo'd bare word (rake build:dev vido) is neither an example nor a
+  # defined task: the ARGV scan above silently drops it, names comes up
+  # empty and the fallback below builds EVERYTHING — rake's own "unknown
+  # task" fires only after that full build. Reject such words up front.
+  # Tokens with "[" (build:dev[vido]) are the bracket form — the check
+  # below reports those with a cleaner message; "=" and "-" are env
+  # assignments and rake's own flags.
+  stray = ARGV.reject do |a|
+    a.include?("=") || a.include?("[") || a.start_with?("-") ||
+      EXAMPLES.include?(a) || Rake::Task.task_defined?(a)
+  end
+  raise "unknown example(s): #{stray.sort.join(', ')}" unless stray.empty?
   names = EXAMPLES if names.empty?
   unknown = names - EXAMPLES
   raise "unknown example(s): #{unknown.sort.join(', ')}" unless unknown.empty?
