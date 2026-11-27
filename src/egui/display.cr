@@ -8,7 +8,10 @@
 # disk — and stay changeable at runtime: the runtime inspector's dock
 # menu (the ⚙ button) edits them globally (Inspector#render_dock_menu).
 # A forced mode drives the window through SystemPorts::Window and the
-# frame's pixels_per_point through the backend (see Sokol.dpi_scale).
+# frame's pixels_per_point through the backend (see Sokol.dpi_scale);
+# the footprint is fitted to the host screen — filled when the mode's
+# orientation matches the screen's, clamped when it exceeds it
+# (Display#fit_to_screen).
 
 module Egui
   # Window orientation. nil (AUTO) follows the mode's natural one —
@@ -207,14 +210,18 @@ module Egui
         Vec2.new(base.y, base.x) : base
     end
 
-    # The window footprint in PHYSICAL pixels for a host whose window
-    # units are `host_scale` points-per-pixel: logical × DPR ÷ host.
-    # The backend divides by sapp_dpi_scale, so the frame's
-    # pixels-per-point (forced to DPR) resolves the logical size back
-    # out exactly — on any host, retina or not.
+    # The window footprint in the host's window units (points on
+    # macOS, pixels on X11/Win32) for a host whose scale is
+    # `host_scale`: logical × DPR ÷ host. An UNSET DPR follows the
+    # host scale — the frame's pixels-per-point falls back to it too
+    # (see the backend), so the footprint lands at exactly the mode's
+    # logical size. A forced DPR grows/shrinks the footprint: the
+    # framebuffer (units × host) then carries logical × DPR pixels and
+    # the ppp-forced frame resolves the logical size back out — on any
+    # host, retina or not.
     def self.pixel_size(host_scale : Float64) : {Int32, Int32}
-      d = dpr || 1.0
       s = host_scale > 0.0 ? host_scale : 1.0
+      d = dpr || s
       v = size
       {(v.x * d / s).round.to_i, (v.y * d / s).round.to_i}
     end
@@ -288,7 +295,39 @@ module Egui
 
     private def self.resize_live : Nil
       w, h = pixel_size(SystemPorts::Screen.dpi_scale)
+      w, h = fit_to_screen(w, h)
       SystemPorts::Window.set_size(w, h)
+      # The platform resize keeps the window's top-left corner — a
+      # mode change that grew/shrunk the footprint must re-align, so
+      # the emulated window sits centered on the screen.
+      SystemPorts::Window.center
+    end
+
+    # Fit the emulated footprint to the host screen — same units as
+    # the window (points on macOS, pixels on X11/Win32, matching
+    # SystemPorts::Screen.size):
+    #
+    # * the mode's orientation MATCHES the screen's (landscape mode on
+    #   a landscape desktop, portrait on a portrait device) → fill the
+    #   whole screen — the window "maximizes" by size, no window-state
+    #   dance (a later mismatched pick just sizes it back);
+    # * orientation MISMATCHES (a portrait phone on a landscape
+    #   desktop) → the emulated footprint, proportionally clamped down
+    #   (aspect kept) when it exceeds the screen; never scaled up —
+    #   the true logical size is the point of the emulation.
+    #
+    # Headless (no screen port): unchanged.
+    private def self.fit_to_screen(w : Int32, h : Int32) : {Int32, Int32}
+      scr = SystemPorts::Screen.size
+      return {w, h} unless scr && scr.x > 0.0 && scr.y > 0.0
+      return {w, h} unless w > 0 && h > 0
+      landscape_mode = orientation.landscape?
+      screen_landscape = scr.x > scr.y
+      if landscape_mode == screen_landscape
+        return {scr.x.round.to_i, scr.y.round.to_i}
+      end
+      scale = {1.0, scr.x / w.to_f64, scr.y / h.to_f64}.min
+      {(w.to_f64 * scale).round.to_i, (h.to_f64 * scale).round.to_i}
     end
   end
 end

@@ -215,6 +215,7 @@ lib LibEguiCr
 
   # window management (shim: X11 / Win32)
   fun set_window_size = egui_cr_set_window_size(w : Int32, h : Int32)
+  fun window_center = egui_cr_window_center
   fun set_window_position = egui_cr_set_window_position(x : Int32, y : Int32)
   fun set_decorations = egui_cr_set_decorations(decorated : Int32)
   fun set_window_opacity = egui_cr_set_window_opacity(opacity : Float32)
@@ -992,6 +993,13 @@ module Egui
 
         def set_size(width : Int32, height : Int32) : Nil
           LibEguiCr.set_window_size(width, height)
+        end
+
+        # Center the window on its screen (keeps the size) — the shim's
+        # resize keeps the top-left corner, so a grown/shrunk window
+        # re-aligns instead of hanging off the edge it started at.
+        def center : Nil
+          LibEguiCr.window_center
         end
 
         def set_position(x : Int32, y : Int32) : Nil

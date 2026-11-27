@@ -1023,13 +1023,13 @@ static sapp_pixel_format sh_depth_resolve(int transparent) {
 }
 
 // Detached-render-loop routing (see the section at the end of this
-// file): on Linux and Win32, paint/texture/window entry points called
-// off the render thread are forwarded to the packet builder / command
-// mailbox. Everywhere else (and before egui_cr_start) everything runs
-// direct.
+// file): on Linux, Win32 and macOS, paint/texture/window entry points
+// called off the render thread are forwarded to the packet builder /
+// command mailbox. Everywhere else (and before egui_cr_start)
+// everything runs direct.
 // The detached-path entry points are declared unconditionally: the
 // routing prologues below call them on every platform, but on non-
-// detached ones (macOS) sh_run_direct() always succeeds so the stubs
+// detached ones sh_run_direct() always succeeds so the stubs
 // at the bottom of this block are never reached.
 typedef enum {
     SH_TEX_CREATE, SH_TEX_UPDATE, SH_TEX_DESTROY, SH_TEX_VIDEOFRAME,
@@ -1148,6 +1148,7 @@ static _Thread_local int sh_on_render_thread;
 // window-management forwarding (command mailbox wrappers, defined in the
 // detached section; called from the routing prologues below)
 static void sh_post_window_size(int w, int h);
+static void sh_post_window_center(void);
 static void sh_post_window_position(int x, int y);
 static void sh_post_decorations(int decorated);
 static void sh_post_window_opacity(float opacity);
@@ -7213,6 +7214,23 @@ void egui_cr_set_window_size(int w, int h) {
     XFlush(dpy);
 }
 
+// Center the window on the primary screen (keeps its size).
+void egui_cr_window_center(void) {
+    if (!sh_run_direct()) { sh_post_window_center(); return; }
+    Display* dpy = (Display*)sapp_x11_get_display();
+    Window win = (Window)sapp_x11_get_window();
+    if (!dpy || !win) return;
+    Window root;
+    int x, y;
+    unsigned int w, h, bw, depth;
+    if (!XGetGeometry(dpy, win, &root, &x, &y, &w, &h, &bw, &depth))
+        return;
+    int scr_w = XDisplayWidth(dpy, DefaultScreen(dpy));
+    int scr_h = XDisplayHeight(dpy, DefaultScreen(dpy));
+    XMoveWindow(dpy, win, (scr_w - (int)w) / 2, (scr_h - (int)h) / 2);
+    XFlush(dpy);
+}
+
 void egui_cr_set_window_position(int x, int y) {
     if (!sh_run_direct()) { sh_post_window_position(x, y); return; }
     Display* dpy = (Display*)sapp_x11_get_display();
@@ -7271,6 +7289,26 @@ void egui_cr_set_window_size(int w, int h) {
     SetWindowPos(hwnd, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
 }
 
+// Center the window in its monitor's work area (keeps its size).
+void egui_cr_window_center(void) {
+    if (!sh_run_direct()) { sh_post_window_center(); return; }
+    HWND hwnd = (HWND)sapp_win32_get_hwnd();
+    if (!hwnd) return;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    RECT wr;
+    if (!GetWindowRect(hwnd, &wr) || !GetMonitorInfo(mon, &mi)) return;
+    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    SetWindowPos(hwnd, NULL,
+                 mi.rcWork.left +
+                     (mi.rcWork.right - mi.rcWork.left - w) / 2,
+                 mi.rcWork.top +
+                     (mi.rcWork.bottom - mi.rcWork.top - h) / 2,
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+}
+
 void egui_cr_set_window_position(int x, int y) {
     if (!sh_run_direct()) { sh_post_window_position(x, y); return; }
     HWND hwnd = (HWND)sapp_win32_get_hwnd();
@@ -7303,6 +7341,11 @@ void egui_cr_screen_size(int* w, int* h) {
 // for maximize (it toggles between the user frame and a frame filling
 // the screen's visibleFrame), which matches the maximize/restore pair
 // the X11 backend expresses with _NET_WM_STATE.
+// Every entry point routes through the command mailbox when called off
+// the render thread (the detached inverted-threads loop: AppKit keeps
+// the main thread, Crystal logic runs on the worker) — NSWindow calls
+// are main-thread-only, AppKit's guard crashes the process otherwise
+// ("Must only be used from the main thread").
 
 static NSWindow* sh_mac_window(void) {
     return (NSWindow*)sapp_macos_get_window();
@@ -7320,6 +7363,24 @@ void egui_cr_set_window_size(int w, int h) {
     f.size.width = (CGFloat)w;
     f.size.height = (CGFloat)h;
     [win setFrame:f display:YES animate:NO];
+}
+
+// Center the window in its screen's visible frame (keeps its size) —
+// the resize keeps the top-left corner, so a mode that grew/shrunk
+// must re-align, not hang off the edge it started at.
+void egui_cr_window_center(void) {
+    if (!sh_run_direct()) { sh_post_window_center(); return; }
+    NSWindow* win = sh_mac_window();
+    if (!win) return;
+    NSScreen* scr = [win screen];
+    if (!scr) scr = [NSScreen mainScreen];
+    if (!scr) return;
+    NSRect vf = [scr visibleFrame];
+    NSRect f = [win frame];
+    NSPoint tl; // AppKit y is bottom-up
+    tl.x = vf.origin.x + (vf.size.width - f.size.width) / 2.0;
+    tl.y = vf.origin.y + (vf.size.height - f.size.height) / 2.0;
+    [win setFrameOrigin:tl];
 }
 
 void egui_cr_set_window_position(int x, int y) {
@@ -7355,6 +7416,7 @@ void egui_cr_window_restore(void) {
 }
 
 void egui_cr_screen_size(int* w, int* h) {
+    if (!sh_run_direct()) { sh_post_screen_size(w, h); return; }
     NSScreen* scr = [NSScreen mainScreen];
     if (!scr) { *w = 0; *h = 0; return; }
     NSRect f = [scr frame]; // points, like sokol on macOS (high_dpi)
@@ -7366,6 +7428,7 @@ void egui_cr_screen_size(int* w, int* h) {
 
 // Other backends: not wired yet. The calls are no-ops.
 void egui_cr_set_window_size(int w, int h) { (void)w; (void)h; }
+void egui_cr_window_center(void) {}
 void egui_cr_set_window_position(int x, int y) { (void)x; (void)y; }
 void egui_cr_window_minimize(void) {}
 void egui_cr_window_maximize(void) {}
@@ -7443,6 +7506,7 @@ void egui_cr_set_decorations(int decorated) {
 #elif defined(__APPLE__) && !defined(SH_IOS)
 
 void egui_cr_set_decorations(int decorated) {
+    if (!sh_run_direct()) { sh_post_decorations(decorated); return; }
     NSWindow* win = (NSWindow*)sapp_macos_get_window();
     if (!win) return;
     if (decorated) {
@@ -7579,6 +7643,7 @@ int egui_cr_window_position(int* x, int* y) {
 
 int egui_cr_window_position(int* x, int* y) {
     *x = 0; *y = 0;
+    if (!sh_run_direct()) return sh_post_window_position_get(x, y);
     NSWindow* win = (NSWindow*)sapp_macos_get_window();
     if (!win) return 0;
     NSScreen* scr = [win screen];
@@ -7698,6 +7763,7 @@ void egui_cr_window_resize_start(int direction) {
 @end
 
 void egui_cr_window_drag_start(void) {
+    if (!sh_run_direct()) { sh_post_drag_start(); return; }
     NSWindow* win = (NSWindow*)sapp_macos_get_window();
     if (!win) return;
     NSEvent* ev = [NSApp currentEvent];
@@ -7705,6 +7771,7 @@ void egui_cr_window_drag_start(void) {
 }
 
 void egui_cr_window_resize_start(int direction) {
+    if (!sh_run_direct()) { sh_post_resize_start(direction); return; }
     // The edge comes from the tracked event, not a direction code; the
     // borderless window keeps its resizable style bit.
     (void)direction;
@@ -8630,7 +8697,7 @@ typedef enum {
     SH_CMD_MINIMIZE, SH_CMD_MAXIMIZE, SH_CMD_RESTORE, SH_CMD_TOGGLE_FS,
     SH_CMD_DRAG, SH_CMD_RESIZE, SH_CMD_SHAPE, SH_CMD_CURSOR,
     SH_CMD_CURSOR_IMG, SH_CMD_TITLE, SH_CMD_CLIP_SET, SH_CMD_CLEAR_COLOR,
-    SH_CMD_QUIT,
+    SH_CMD_QUIT, SH_CMD_CENTER,
     // synchronous (condvar reply)
     SH_CMD_CLIP_GET, SH_CMD_WIN_POS_GET, SH_CMD_SCREEN_SIZE,
     SH_CMD_IS_FULLSCREEN,
@@ -8783,6 +8850,7 @@ static void sh_cmd_exec(sh_cmd_t* c) {
         break;
     }
     case SH_CMD_QUIT:         sapp_quit(); break;
+    case SH_CMD_CENTER:       egui_cr_window_center(); break;
     case SH_CMD_CLIP_GET: {
         const char* s = sapp_get_clipboard_string();
         if (getenv("EGUI_CLIP_DEBUG"))
@@ -11148,6 +11216,9 @@ static void* sh_copy(const void* p, size_t n) {
 
 void sh_post_window_size(int w, int h) {
     sh_cmd_post_async(SH_CMD_WINDOW_SIZE, w, h, 0, 0, 0.f, NULL, 0);
+}
+void sh_post_window_center(void) {
+    sh_cmd_post_async(SH_CMD_CENTER, 0, 0, 0, 0, 0.f, NULL, 0);
 }
 void sh_post_window_position(int x, int y) {
     sh_cmd_post_async(SH_CMD_WINDOW_POS, x, y, 0, 0, 0.f, NULL, 0);

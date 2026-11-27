@@ -190,7 +190,11 @@ describe "inspector panel rendering smoke" do
     end
     ctx.inspector.dock.should eq(:bottom)
     close.not_nil!.right.should be > SMOKE_SCREEN.width - 50.0
-    close.not_nil!.top.should be > SMOKE_SCREEN.height - 250.0
+    # ✕ sits in the header's first row — near the strip's top, but
+    # inside it (top = screen height − PANEL_H + the row's padding).
+    panel_h = Egui::Inspector::PANEL_H
+    close.not_nil!.top.should be > SMOKE_SCREEN.height - panel_h
+    close.not_nil!.top.should be < SMOKE_SCREEN.height - panel_h + 40.0
   end
 
   it "renders the export modal with the snippet and copies to clipboard" do

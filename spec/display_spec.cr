@@ -117,8 +117,70 @@ describe Egui::Display do
     Egui::Display.device_type = Egui::DeviceType::Tv
     Egui::Display.size.should eq(Egui::Vec2.new(1920.0, 1080.0))
     Egui::Display.dpr.should be_nil
+    # An unset DPR follows the HOST scale (the ppp fallback does too):
+    # the footprint is the mode's logical size, not half of it.
+    Egui::Display.pixel_size(2.0).should eq({1920, 1080})
+    Egui::Display.pixel_size(1.0).should eq({1920, 1080})
     Egui::Display.orientation = Egui::Orientation::Portrait
     Egui::Display.size.should eq(Egui::Vec2.new(1080.0, 1920.0))
     Egui::Display.orientation = nil
+  end
+
+  # The runtime resize is fitted to the host screen (the
+  # TV-preset-on-a-laptop case): fake Screen/Window ports record the
+  # set_size call, the previous implementations are restored after.
+  it "fits a runtime resize inside the host screen" do
+    screen = Egui::SystemPorts::Screen.implementation
+    window = Egui::SystemPorts::Window.implementation
+
+    fake_screen = FitSpecScreen.new(Egui::Vec2.new(1000.0, 900.0), 2.0)
+    fake_window = FitSpecWindow.new
+
+    Egui::SystemPorts::Screen.use(fake_screen)
+    Egui::SystemPorts::Window.use(fake_window)
+    begin
+      # Reset to a different type first — Display is a process
+      # singleton and the previous test left Tv active (a same-type
+      # pick is a no-change no-resize).
+      Egui::Display.device_type = Egui::DeviceType::Desktop
+      Egui::Display.orientation = nil # natural: desktop is landscape
+      # Landscape mode on a landscape screen (1000×900): fill it.
+      Egui::Display.device_type = Egui::DeviceType::Tv
+      fake_window.sizes.last.should eq({1000, 900})
+      # Portrait mode on a landscape screen: the emulated footprint,
+      # unchanged when it fits.
+      Egui::Display.device_type = Egui::DeviceType::Phone # 390×844
+      fake_window.sizes.last.should eq({390, 844})
+      # Portrait mode EXCEEDING the screen: clamped proportionally.
+      Egui::Display.device = Egui::Device.find("ipad-pro").not_nil!
+      # 1024×1366 (portrait, DPR 2) → scale = 900/1366 → 675×900.
+      fake_window.sizes.last.should eq({675, 900})
+    ensure
+      Egui::SystemPorts::Screen.use(screen)
+      Egui::SystemPorts::Window.use(window)
+    end
+  end
+end
+
+# Fakes for the fit-to-screen spec above: a screen reporting a fixed
+# geometry and a window port recording every set_size call.
+class FitSpecScreen < Egui::SystemPorts::Screen::Implementation
+  def initialize(@size : Egui::Vec2, @dpi_scale : Float64)
+  end
+
+  def size : Egui::Vec2?
+    @size
+  end
+
+  def dpi_scale : Float64
+    @dpi_scale
+  end
+end
+
+class FitSpecWindow < Egui::SystemPorts::Window::Implementation
+  getter sizes : Array({Int32, Int32}) = [] of {Int32, Int32}
+
+  def set_size(width : Int32, height : Int32) : Nil
+    @sizes << {width, height}
   end
 end

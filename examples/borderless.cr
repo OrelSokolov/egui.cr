@@ -16,7 +16,9 @@
 #     at the LEFT edge (close, minimize, zoom).
 #
 # Drag the caption to move, double-click it to maximize, drag any
-# window edge to resize — all handled by the frame. The decorations can
+# window edge to resize — all handled by the frame. The move-arrow
+# button below centers the window on the screen (Window#center).
+# The decorations can
 # be toggled back at runtime through the Window port (checkbox below) —
 # the client-side frame hides and reappears in step with the system
 # frame. `chrome: false` in #run would opt out for fully hand-rolled
@@ -79,6 +81,13 @@ class BorderlessApp < Egui::App
         Egui::SystemPorts::Window.set_decorations(@decorated)
       end
 
+      # The move glyph (Lucide "move" — four arrows from the center):
+      # centers the window on its screen through the Window port.
+      if ui.add(Egui::Button.new("", id: "center_btn")
+           .icon(Egui::Icon.from_file(:lucide, :move,
+             tint: ui.style.visuals.text_color))).clicked?
+        Egui::SystemPorts::Window.center
+      end
       if ui.button("Minimize").clicked?
         Egui::SystemPorts::Window.minimize
       end

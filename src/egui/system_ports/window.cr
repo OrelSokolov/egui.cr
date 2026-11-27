@@ -25,6 +25,15 @@ module Egui
         implementation.set_size(width, height)
       end
 
+      # Center the window on its screen, keeping the current size.
+      # Pairs with #set_size: the platform resize keeps the top-left
+      # corner, so a mode change that grew/shrunk the window re-aligns
+      # it on the screen. The default (headless) implementation is a
+      # no-op.
+      def self.center : Nil
+        implementation.center
+      end
+
       def self.set_position(x : Int32, y : Int32) : Nil
         implementation.set_position(x, y)
       end
@@ -163,6 +172,9 @@ module Egui
         end
 
         def set_size(width : Int32, height : Int32) : Nil
+        end
+
+        def center : Nil
         end
 
         def set_position(x : Int32, y : Int32) : Nil

@@ -99,7 +99,10 @@ module Egui
     COLOR_POP  = "inspector_color"
     EXPORT_POP = "inspector_export"
     DOCK_MENU  = "inspector_dock"
-    PANEL_H    = 190.0
+    # The bottom strip: the header's FOUR rows (actions / Type / Device
+    # / tabs) plus a usable slice of the tab body — the body scrolls,
+    # the rows stay pinned.
+    PANEL_H    = 270.0
     # Default width of the right column (the bottom strip is PANEL_H):
     # wide enough for the header's action cluster (tabs + Export + ⚙ +
     # ✕ + gaps) even after the panel padding and the scrollbar strip
@@ -126,6 +129,11 @@ module Egui
     # the override marker, the property name, then the editor cells.
     MARK_W     = 22.0
     ROW_H      = 20.0
+    # The device-emulation row between the actions and the tabs: the
+    # Type select fits "Desktop", the Device select fits
+    # "iphone-15-pro-max" plus the dropdown arrow.
+    TYPE_SEL_W   = 100.0
+    DEVICE_SEL_W = 160.0
     # The inspector panel rides its own layer ABOVE app windows (z=98
     # vs Middle/windows z=50) — a debug tool must never be covered —
     # but under its own popups (Foreground z=99: pick menu, color
@@ -473,7 +481,7 @@ module Egui
         end
       else
         # The bottom strip is a single-row layout — the tab body wraps
-        # in its own scroll_area so the header row stays pinned.
+        # in its own scroll_area so the header rows stay pinned.
         @ctx.bottom_panel("inspector", height: PANEL_H,
           layer: INSPECTOR_LAYER, fill: fill) do |ui|
           render_header(ui)
@@ -491,35 +499,19 @@ module Egui
       end
     end
 
-    # The DevTools-style header shared by both docks: tab cells on the
-    # left (equal width, active fill + accent underline), the actions
-    # pinned to the panel's RIGHT edge (with a live .ecss session also
-    # «Сохранить», then Export with the download icon, the settings
-    # dock menu, then ✕) through a spacer consuming the leftover width.
+    # The DevTools-style header shared by both docks — four rows: the
+    # action cluster first (with a live .ecss session also «Сохранить»,
+    # then Export with the download icon, the settings dock menu, ✕ —
+    # right-pinned through a spacer), then the Type and Device
+    # emulation rows (selects — egui/display.cr), then the tab cells.
     private def render_header(ui : Ui) : Nil
       session = @ctx.ecss
+      # Row 1 — the actions pinned to the panel's RIGHT edge: the
+      # spacer eats the leftover width so the cluster's LAST item (✕)
+      # ends flush at the panel's right edge. Each item_spacing gap
+      # after the spacer (spacer→save, save→export, export→cog, cog→✕)
+      # is part of the cluster's footprint.
       ui.horizontal do |row|
-        if render_tab(row, "Class", @tab == :class)
-          @tab = :class
-          # Element → Class linkage: jumping to the Class tab targets
-          # the LAST SELECTED element's class (also done right at pick
-          # time in #selected= — kept here for the manual tab switch).
-          if (sc = @last_selected_meta.try &.display_class)
-            @class_sel = sc
-          end
-        end
-        if render_tab(row, "Element", @tab == :element)
-          @tab = :element
-        end
-        # Store tab — only where an app attached an exml runtime
-        if @store && render_tab(row, "Store", @tab == :store)
-          @tab = :store
-        end
-        # Right-pinned cluster: the spacer eats the leftover width so
-        # the cluster's LAST item (✕) ends flush at the panel's right
-        # edge. Each item_spacing gap after the spacer (spacer→save,
-        # save→export, export→cog, cog→✕) is part of the cluster's
-        # footprint.
         s = row.style.spacing.item_spacing.x
         extra = session ? SAVE_W + s : 0.0
         cluster = EXPORT_W + MENU_W + CLOSE_W + 3 * s + extra
@@ -548,6 +540,54 @@ module Egui
           Button.new("", id: "inspector_close")
             .icon(Icon.from_file(:lucide, :x,
               tint: row.style.visuals.text_color))).clicked?
+      end
+      # Rows 2-3 — the device-emulation knobs (see egui/display.cr).
+      render_device_row(ui)
+      # Row 4 — the tab cells.
+      ui.horizontal do |row|
+        if render_tab(row, "Class", @tab == :class)
+          @tab = :class
+          # Element → Class linkage: jumping to the Class tab targets
+          # the LAST SELECTED element's class (also done right at pick
+          # time in #selected= — kept here for the manual tab switch).
+          if (sc = @last_selected_meta.try &.display_class)
+            @class_sel = sc
+          end
+        end
+        if render_tab(row, "Element", @tab == :element)
+          @tab = :element
+        end
+        # Store tab — only where an app attached an exml runtime
+        if @store && render_tab(row, "Store", @tab == :store)
+          @tab = :store
+        end
+      end
+    end
+
+    # Rows 2-3 of the header: the global device-emulation knobs of
+    # egui/display.cr as always-visible selects — the DeviceType row,
+    # then the concrete Device preset row ("(none)" = the type's base
+    # size). A preset pick implies its type; a type pick clears the
+    # preset (`Display#device_type=`). The DPR / orientation /
+    # dock-position knobs stay in the settings dropdown
+    # (render_dock_menu).
+    private def render_device_row(ui : Ui) : Nil
+      preset = Display.device
+      ui.horizontal do |row|
+        row.label("Type:")
+        current = preset ? preset.type.to_s : Display.device_type.to_s
+        row.select_box("insp_dev_type", current,
+          DeviceType.values.map(&.to_s), TYPE_SEL_W) do |opt|
+          Display.device_type = DeviceType.parse(opt).not_nil!
+        end
+      end
+      ui.horizontal do |row|
+        row.label("Device:")
+        selected = preset ? preset.name : "(none)"
+        row.select_box("insp_dev", selected,
+          ["(none)"] + Device::ALL.map(&.name), DEVICE_SEL_W) do |opt|
+          Display.device = opt == "(none)" ? nil : Device.find(opt)
+        end
       end
     end
 
@@ -620,10 +660,11 @@ module Egui
           Vec2.new(14.0, 14.0)))
     end
 
-    # The settings dropdown: where the panel lives — and the global
-    # device-emulation knobs (egui/display.cr). A check marks the
-    # current choice; picking re-docks the panel / re-fits the window
-    # on the next frame.
+    # The settings dropdown: where the panel lives — and the DPR /
+    # orientation device-emulation knobs (egui/display.cr; the Device /
+    # Type picks are the header's always-visible device row). A check
+    # marks the current choice; picking re-docks the panel / re-fits
+    # the window on the next frame.
     private def render_dock_menu : Nil
       return unless @ctx.popup_open?(DOCK_MENU)
       anchor = @ctx.dropdown_anchor(DOCK_MENU, @dock_rect)
@@ -635,27 +676,10 @@ module Egui
         ui.menu_item("Bottom", icon: @dock == :bottom ? :check : nil) do
           @dock = :bottom
         end
-        # Device emulation (see egui/display.cr): the EGUI_DEVICE /
-        # EGUI_DEVICE_TYPE / EGUI_DPR / EGUI_ORIENTATION knobs,
-        # editable at runtime — a pick stores the state and re-fits the
-        # live window (Window#set_size).
+        # Device emulation (see egui/display.cr): the EGUI_DPR /
+        # EGUI_ORIENTATION knobs, editable at runtime — a pick stores
+        # the state and re-fits the live window (Window#set_size).
         ui.separator
-        ui.label("Device:")
-        ui.menu_item("(none)", icon: Display.device ? nil : :check) do
-          Display.device = nil
-        end
-        Device::ALL.each do |d|
-          ui.menu_item(d.name, icon: Display.device == d ? :check : nil) do
-            Display.device = d
-          end
-        end
-        ui.label("Type:")
-        DeviceType.values.each do |t|
-          ui.menu_item(t.to_s,
-            icon: Display.device.nil? && Display.device_type == t ? :check : nil) do
-            Display.device_type = t
-          end
-        end
         ui.label("DPR:")
         ui.menu_item("Auto", icon: Display.dpr ? nil : :check) do
           Display.dpr = nil
