@@ -1,5 +1,5 @@
 # Device emulation — the app's default window size / aspect / density,
-# Chrome-DevTools style: a DeviceType (desktop/phone/tablet/tv base
+# Chrome-DevTools style: a DeviceType (desktop/phone/tablet/tv/car base
 # size), a concrete Device preset (iPhone/Pixel/iPad — size + DPR, like
 # the DevTools device toolbar) and a forced DPR ("retina mode"). At
 # startup the environment can force any of it (EGUI_DEVICE_TYPE,
@@ -33,6 +33,7 @@ module Egui
     Phone
     Tablet
     Tv
+    Car
 
     def base_size : Vec2
       case self
@@ -40,12 +41,14 @@ module Egui
       in .phone?   then Vec2.new(390.0, 844.0)
       in .tablet?  then Vec2.new(820.0, 1180.0)
       in .tv?      then Vec2.new(1920.0, 1080.0)
+      # car head-unit: широкий ландшафтный дисплей 16:9-ish
+      in .car?     then Vec2.new(1280.0, 720.0)
       end
     end
 
     # The orientation the base size is stored in.
     def natural_orientation : Orientation
-      desktop? || tv? ? Orientation::Landscape : Orientation::Portrait
+      desktop? || tv? || car? ? Orientation::Landscape : Orientation::Portrait
     end
 
     def self.parse(raw : String) : DeviceType?
@@ -54,6 +57,7 @@ module Egui
       when "phone", "mobile" then Phone
       when "tablet", "ipad"  then Tablet
       when "tv"              then Tv
+      when "car", "cartablet", "car-tablet" then Car
       end
     end
   end
@@ -101,6 +105,7 @@ module Egui
       Device.new("desktop", Vec2.new(1280.0, 800.0), 1.0,
         DeviceType::Desktop),
       Device.new("tv", Vec2.new(1920.0, 1080.0), 1.0, DeviceType::Tv),
+      Device.new("car-tablet", Vec2.new(1280.0, 720.0), 1.0, DeviceType::Car),
     ]
   end
 
@@ -162,7 +167,7 @@ module Egui
             @@forced = true
           else
             STDERR.puts "[egui] EGUI_DEVICE_TYPE: unknown value " \
-                        "#{raw.inspect} (known: desktop, phone, tablet, tv)"
+                        "#{raw.inspect} (known: desktop, phone, tablet, tv, car)"
           end
         end
       end

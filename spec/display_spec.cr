@@ -8,6 +8,8 @@ describe Egui::DeviceType do
     Egui::DeviceType.parse("mobile").should eq(Egui::DeviceType::Phone)
     Egui::DeviceType.parse("ipad").should eq(Egui::DeviceType::Tablet)
     Egui::DeviceType.parse("tv").should eq(Egui::DeviceType::Tv)
+    Egui::DeviceType.parse("car").should eq(Egui::DeviceType::Car)
+    Egui::DeviceType.parse("CarTablet").should eq(Egui::DeviceType::Car)
     Egui::DeviceType.parse("fridge").should be_nil
   end
 
@@ -16,9 +18,12 @@ describe Egui::DeviceType do
     Egui::DeviceType::Phone.base_size.should eq(Egui::Vec2.new(390.0, 844.0))
     Egui::DeviceType::Tablet.base_size.should eq(Egui::Vec2.new(820.0, 1180.0))
     Egui::DeviceType::Tv.base_size.should eq(Egui::Vec2.new(1920.0, 1080.0))
+    Egui::DeviceType::Car.base_size.should eq(Egui::Vec2.new(1280.0, 720.0))
     Egui::DeviceType::Phone.natural_orientation
       .should eq(Egui::Orientation::Portrait)
     Egui::DeviceType::Tv.natural_orientation
+      .should eq(Egui::Orientation::Landscape)
+    Egui::DeviceType::Car.natural_orientation
       .should eq(Egui::Orientation::Landscape)
   end
 end
@@ -39,6 +44,9 @@ describe Egui::Device do
     Egui::Device.find("pixel-7").try(&.size)
       .should eq(Egui::Vec2.new(412.0, 915.0))
     Egui::Device.find("pixel-7").try(&.dpr).should eq(2.625)
+    Egui::Device.find("car-tablet").try(&.size)
+      .should eq(Egui::Vec2.new(1280.0, 720.0))
+    Egui::Device.find("car-tablet").try(&.type).should eq(Egui::DeviceType::Car)
     Egui::Device.find("nokia-3310").should be_nil
   end
 end
