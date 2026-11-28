@@ -2666,7 +2666,9 @@ module Egui
             @@scroll_dbg_last = now
           end
           return if momentum && !gesture && ENV["EGUI_SCROLL_MOMENTUM"]? == "0"
-          @@events << Egui::Event.scroll(Egui::Vec2.new(sx, -sy), precise)
+          @@events << Egui::Event.scroll(Egui::Vec2.new(sx, -sy), precise,
+            gesture: gesture, momentum: momentum,
+            ended: (mods & 0x80) != 0, began: (mods & 0x800) != 0)
         when PINCH
           # The shim's touch pinch mapping: mx/my = the two-finger
           # centroid (fb px → points above), sx = the zoom factor.

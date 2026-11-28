@@ -32,21 +32,24 @@
 # card (Context#modal look). Back buttons pop the stack; fragments
 # land focus on widgets created with a matching `focus_id:`.
 #
-# History is browser-shaped: pages go into a back stack, #back moves
-# the top page into a forward stack and #forward brings it back;
-# #navigate to a page already in the back stack JUMPS there (the
-# pages above become forward history), a fresh page clears the
-# forward stack. MODALS ARE NOT HISTORY: showing a modal never
-# touches the stacks, #back with a modal on top just dismisses it,
-# #forward waits until the dialog is closed, and navigating to a
-# page closes the modals riding on top of the stack.
+# History is a JOURNAL (see Egui::NavHistory — global, mutex-guarded
+# app state): every page transition appends to a ring of the last
+# NavHistory::ROUTE_LIMIT routes; #back and #forward walk the
+# pointer; NOTHING is ever cleared (unlike a browser, forward
+# entries survive a fresh navigate — "a buffer of the last 10
+# transitions"). MODALS ARE NOT JOURNAL ENTRIES: showing a modal
+# never touches the journal, #back with a modal on top just dismisses
+# it, #forward waits until the dialog is closed, and navigating to a
+# page closes the overlays.
 #
 # Navigation EVENTS come from the platform, handled in #render:
-# the mouse X1/X2 ("back"/"forward") side buttons everywhere, the
-# browser keyboard pair Alt+←/→ and Cmd/Ctrl+←/→ (only while no text
-# widget holds focus), and on touch screens an edge-started pan
-# (left edge → back, right edge → forward — the iOS-style gesture;
-# see plans/todo/back_forward_events.md).
+# the mouse X1/X2 ("back"/"forward") side buttons everywhere, a
+# two-finger horizontal TRACKPAD swipe (precise scroll — back to the
+# left, forward to the right, with natural scrolling), the browser
+# keyboard pair Alt+←/→ and Cmd/Ctrl+←/→ (only while no text widget
+# holds focus), and on touch screens an edge-started pan (left edge
+# → back, right edge → forward — the iOS-style gesture; see
+# plans/todo/back_forward_events.md).
 #
 # Unknown addresses are a SOFT warning: one line on stderr plus a
 # "Page not found" page with a back button — never a crash.
@@ -139,10 +142,10 @@ module Egui
       end
     end
 
-    @stack : Array(Route)
-    # Pages popped by #back, ready for #forward. LIFO from the END:
-    # the last entry is the next #forward target.
-    @forward : Array(Route) = [] of Route
+    # The navigation journal lives in the global Egui::NavHistory (app
+    # state, mutex-guarded — the last ROUTE_LIMIT transitions plus the
+    # modal overlays). The router keeps only per-frame and
+    # gesture-local state here.
     # Page ids ever registered as modal (r.modal) — modals are
     # persistent knowledge, not per-frame: #navigate classifies its
     # target through this even before the first frame declared it.
@@ -150,6 +153,20 @@ module Egui
     # A touch pan started in a screen edge zone: (start pos, from the
     # LEFT edge?) — see #process_nav_input.
     @nav_pan : Tuple(Pos2, Bool)? = nil
+    # The trackpad back/forward gesture — a STATEFUL widget fed by the
+    # scroll phase bits (fingers-on-glass / momentum / lift-off). It
+    # holds the displacement through finger pauses (a resting finger
+    # emits no events), snaps back after a short release and commits
+    # past the travel/velocity thresholds. See Egui::NavGesture.
+    @nav_gesture : NavGesture = NavGesture.new
+    # The edge indicator this frame (see #draw_nav_hint): which edge,
+    # how far into the gesture (0..1, clamped) and at what height.
+    # Nil when no navigation gesture is in progress.
+    @nav_hint : NamedTuple(side: Symbol, progress: Float64, y: Float64)? = nil
+    # Apps with horizontally-scrollable routed content can turn the
+    # trackpad swipe off — until the scroll-consumption plumbing lets
+    # the router know a widget already took the deltas.
+    property? trackpad_swipe : Bool = true
     # The route whose #fragment still owes a focus (set by navigate,
     # cleared when a widget with a matching focus_id takes it).
     @pending : Route?
@@ -161,13 +178,16 @@ module Egui
     @locked : Bool = false
 
     def initialize(@ctx : Context)
-      @stack = [Route.root]
+      # A new Router is a new app boot: the global journal starts
+      # fresh at main/root (spec isolation rides the same rule).
+      NavHistory.reset
       @pending = nil
     end
 
-    # The address on top of the stack.
+    # The address on screen — the top modal when one is open, the
+    # journal page otherwise (see Egui::NavHistory).
     def current : Route
-      @stack.last
+      NavHistory.current
     end
 
     # The route the last routed frame was on (top of the stack, taken
@@ -206,38 +226,32 @@ module Egui
     end
 
     # Push an address ("main/settings#theme"). A MODAL target (a page
-    # registered through r.modal) rides on top of the stack without
-    # touching the history — modals are not navigation. A page target
-    # already in the stack JUMPS to it: the pages above move into the
-    # forward stack (nothing is lost); a fresh page clears the forward
-    # stack, browser-style. Opening a page closes the modals on top of
-    # the stack. The fragment (if any) is armed to focus a
-    # `focus_id:`-named widget on the page. Unparsable addresses are a
-    # soft warning, nothing changes.
+    # registered through r.modal) rides as an overlay without
+    # touching the journal — modals are not navigation. A page target
+    # already IN the journal JUMPS the pointer to it (dedup: every
+    # back/forward step must change the visible page; the entries
+    # above stay — nothing is ever erased); a NEW page appends to the
+    # journal, capped at NavHistory::ROUTE_LIMIT (the oldest entry
+    # shifts out). Idempotent for the page the pointer already sits
+    # on. Navigating to a page closes the open overlays. The fragment
+    # (if any) is armed to focus a `focus_id:`-named widget on the
+    # page. Unparsable addresses are a soft warning, nothing changes.
     def navigate(address : String) : Nil
       return lock_warn("navigate(#{address})") if @locked
       unless (route = Route.parse(address))
         warn_once("page not found: #{address}")
         return
       end
+      from = NavHistory.current
       if @known_modals.includes?(route.page_id)
-        # Idempotent: a page block re-navigating to its own open
-        # modal every frame must not stack duplicates.
-        @stack << route unless @stack.last.page_id == route.page_id
+        NavHistory.show_modal(route)
+        STDERR.puts "NAV #{from} → #{NavHistory.current} (modal)" \
+          if from != NavHistory.current
       else
-        # A dialog never lingers below a page: navigate closes the
-        # modals riding on top of the stack first.
-        while @stack.size > 1 && @known_modals.includes?(@stack.last.page_id)
-          @stack.pop
-        end
-        if (idx = @stack.rindex { |r| r.page_id == route.page_id })
-          # Jump: the tail becomes forward history (LIFO from the
-          # end — popped[0] is the next #forward).
-          @forward.concat(@stack[(idx + 1)..].reverse)
-          @stack = @stack[0..idx]
-        else
-          @forward.clear
-          @stack << route
+        NavHistory.go_to(route)
+        if from != NavHistory.current
+          STDERR.puts "NAV #{from} → #{NavHistory.current} " \
+                      "(journal #{NavHistory.pos + 1}/#{NavHistory.journal.size})"
         end
       end
       arm_fragment(route)
@@ -246,48 +260,62 @@ module Egui
 
     # Pop to the previous page (the Page back button, X1, the touch
     # edge gesture). A modal on top is dismissed — it never enters
-    # the history. Otherwise the page moves into the forward stack.
+    # the journal. Otherwise the journal pointer steps back one
+    # transition. A successful move logs
+    # BACK_TO <from> → <to> on stderr — the one-line trace every
+    # navigation source (button, key, gesture) funnels through.
     def back : Nil
       return lock_warn("back") if @locked
-      return unless @stack.size > 1
-      if @known_modals.includes?(@stack.last.page_id)
-        @stack.pop # a dismissed dialog leaves no history entry
-      else
-        @forward << @stack.pop
-      end
+      from = NavHistory.current
+      return unless NavHistory.back
       @pending = nil
+      STDERR.puts "BACK_TO #{from} → #{NavHistory.current} " \
+                  "(journal #{NavHistory.pos + 1}/#{NavHistory.journal.size})"
       @ctx.request_repaint
     end
 
-    # Bring back the page #back popped (the X2 side button, Alt+→,
+    # Step the journal pointer forward (the X2 side button, Alt+→,
     # the right-edge touch pan). While a modal is open it is a no-op —
-    # back out of the dialog first.
+    # back out of the dialog first. Logs FORWARD_TO <from> → <to>.
     def forward : Nil
       return lock_warn("forward") if @locked
-      return if @known_modals.includes?(@stack.last.page_id)
-      return if @forward.empty?
-      route = @forward.pop
-      @stack << route
+      from = NavHistory.current
+      return unless NavHistory.forward
+      route = NavHistory.current
       arm_fragment(route)
+      STDERR.puts "FORWARD_TO #{from} → #{route} " \
+                  "(journal #{NavHistory.pos + 1}/#{NavHistory.journal.size})"
       @ctx.request_repaint
     end
 
-    # Is there anywhere to go back to (a page below, or a modal to
-    # dismiss)?
+    # Is there anywhere to go back to (a journal entry below, or a
+    # modal to dismiss)?
     def can_back? : Bool
-      @stack.size > 1
+      NavHistory.can_back?
     end
 
-    # Is forward history available (and no modal in the way)?
+    # Is forward available (pointer not at the journal's end, no
+    # modal in the way)?
     def can_forward? : Bool
-      !@known_modals.includes?(@stack.last.page_id) && !@forward.empty?
+      NavHistory.can_forward?
     end
 
-    # Replace the top of the stack (no back entry left behind).
+    # Overwrite the journal entry under the pointer (no new
+    # transition left behind) and close the overlays.
     def replace(address : String) : Nil
       return lock_warn("replace(#{address})") if @locked
-      @stack.pop if @stack.size > 1
-      navigate(address)
+      unless (route = Route.parse(address))
+        warn_once("page not found: #{address}")
+        return
+      end
+      if @known_modals.includes?(route.page_id)
+        NavHistory.show_modal(route)
+        arm_fragment(route)
+      else
+        NavHistory.replace_page(route)
+        @pending = nil
+      end
+      @ctx.request_repaint
     end
 
     protected def arm_fragment(route : Route) : Nil
@@ -358,38 +386,31 @@ module Egui
     protected def render : Nil
       return if @decls.empty? # app declared no pages this frame
       process_nav_input
-      @@last_page = @stack.last.to_s
+      draw_nav_hint
 
-      top = @stack.last
-      if (decl = @decls[top.page_id]?)
-        if decl.modal?
-          render_stack_with_modal_base(top)
-        else
-          render_page(top, decl)
-        end
+      # Self-heal the pre-first-frame window: a modal addressed before
+      # the app declared its pages sits in the journal as a page
+      # (the modal registry was empty then) — move it to the overlays.
+      if @known_modals.includes?(NavHistory.page.page_id)
+        NavHistory.move_pointer_to_modals
+      end
+
+      @@last_page = NavHistory.current.to_s
+
+      base = NavHistory.page
+      if (decl = @decls[base.page_id]?) && !decl.modal?
+        render_page(base, decl)
       else
-        render_not_found(top)
+        render_not_found(base)
       end
-    end
 
-    # The top route is a modal: render the topmost full page below it,
-    # then every modal route above that base, in stack order.
-    private def render_stack_with_modal_base(top : Route) : Nil
-      base_idx = @stack.rindex { |r|
-        (d = @decls[r.page_id]?) && !d.modal?
-      }
-      if base_idx.nil?
-        render_not_found(top)
-        return
-      end
-      render_page(@stack[base_idx], @decls[@stack[base_idx].page_id].not_nil!)
-      # Snapshot: a modal's buttons may pop the stack (router.back)
-      # while this loop is still rendering the routes above the base.
-      @stack[(base_idx + 1)..].dup.each do |route|
+      # Snapshot: a modal's buttons may navigate (router.back) while
+      # this loop is still rendering the overlays above the base.
+      NavHistory.modals.each do |route|
         if (d = @decls[route.page_id]?) && d.modal?
           render_modal(route, d)
         else
-          # A non-modal or unregistered route above the base: nothing
+          # An unregistered or non-modal overlay route: nothing
           # sensible to draw for it — soft warn and skip.
           warn_once("page not found: #{route}")
         end
@@ -397,7 +418,7 @@ module Egui
     end
 
     private def render_page(route : Route, decl : PageDecl) : Nil
-      on_back = @stack.size > 1 ? -> { self.back; nil } : nil
+      on_back = NavHistory.can_back? ? -> { self.back; nil } : nil
       @active_fragment = @pending == route ? route.fragment : nil
       # mouse_back: false — the router fires the X1 side button itself
       # (#process_nav_input), so a routed page must not double-fire.
@@ -421,18 +442,18 @@ module Egui
     end
 
     # The soft "page not found" page — the back button pops, or goes
-    # home when there is nothing under the bad route.
+    # home when the journal is already at its start.
     private def render_not_found(route : Route) : Nil
       warn_once("page not found: #{route}")
-      on_back = @stack.size > 1 ? -> { self.back; nil } : nil
+      on_back = NavHistory.can_back? ? -> { self.back; nil } : nil
       @ctx.page("not_found", title: "Not found", on_back: on_back,
         mouse_back: false) do |ui|
         ui.label("Page not found: #{route}")
         if on_back.nil?
           if ui.button("Go to main/root").clicked?
             unless @locked
-              # Nothing under the bad route: reset the stack to home.
-              @stack = [Route.root]
+              # Nothing under the bad route: reset the journal home.
+              NavHistory.reset
               @pending = nil
               @ctx.request_repaint
             end
@@ -452,8 +473,37 @@ module Egui
     EDGE_W     = 24.0
     PAN_COMMIT = 48.0
 
+    # Trackpad swipe tuning: the backend delivers precise deltas as
+    # sapp units (points ×0.1 — sokol's hasPreciseScrollingDeltas
+    # scaling), so the router scales them back to points; ScrollArea
+    # does the same via PRECISE_SCALE. The commit thresholds live in
+    # NavGesture (THRESHOLD / FLICK / RELEASE).
+    SWIPE_SCALE = 10.0 # sapp units → points
+
+    # Apply a gesture commit direction to the journal (with the debug
+    # diagnostics when there is nowhere to go).
+    private def nav_apply(action : Symbol?) : Nil
+      case action
+      when :back
+        if can_back?
+          back
+        else
+          STDERR.puts "[nav] back swipe fired — nowhere to go " \
+                      "(already at the bottom of the stack)"
+        end
+      when :forward
+        if can_forward?
+          forward
+        else
+          STDERR.puts "[nav] forward swipe fired — the journal " \
+                      "pointer is already at its end (back first)"
+        end
+      end
+    end
+
     private def process_nav_input : Nil
       input = @ctx.input
+      @nav_hint = nil # gestures below re-arm it for THIS frame
 
       # Mouse side buttons — X1 back / X2 forward (routed pages only;
       # standalone Egui::Page keeps its own X1 → on_back).
@@ -473,6 +523,54 @@ module Egui
           elsif input.key_pressed?(KeyCode::Right)
             forward if input.consume_key(KeyCode::Right)
           end
+        end
+      end
+
+      # Trackpad: a two-finger horizontal swipe arrives as PRECISE
+      # scroll with a dominant x delta, classified by the backend
+      # phase bits (fingers-on-glass / momentum tail / lift-off —
+      # Event#scroll_gesture?). NavGesture keeps the state, so the
+      # edge indicator tracks the fingers DIRECTLY: it holds while
+      # they rest on the glass (a pause emits no events), vanishes
+      # the frame they lift short of a commit and commits past the
+      # travel/velocity/toss thresholds. The user's convention — "swipe
+      # left = back": with natural scrolling, fingers LEFT gives
+      # positive scroll.x → back; fingers RIGHT → forward.
+      # router.trackpad_swipe = false opts out (for routed pages that
+      # scroll horizontally). Notched wheels never qualify (imprecise).
+      if trackpad_swipe?
+        g = @nav_gesture
+        s = input.scroll
+        action : Symbol? = nil
+        if s != Vec2.zero && input.scroll_precise? && s.x.abs > s.y.abs
+          dx = (s.x * SWIPE_SCALE).to_f32
+          action = if input.scroll_gesture?
+                     g.drag(dx, fresh: input.scroll_began?)
+                   else
+                     g.momentum
+                   end
+        end
+        # The lift-off event may carry a zero delta (sokol sends the
+        # terminal NSEvent with empty scrollingDeltaX/Y) — evaluate
+        # the release OUTSIDE the delta gate. A drag that committed
+        # this same frame wins (the lift just exits :consumed).
+        if input.scroll_end?
+          lift_action = g.lift
+          action ||= lift_action
+        end
+        g.tick(input.dt.to_f32)
+        nav_apply(action)
+        if ENV["EGUI_NAV_DEBUG"]? && g.phase != :idle
+          STDERR.puts "[nav] %s x=%+.1f p=%.2f" %
+            {g.phase, g.displacement, g.hint_progress}
+        end
+        if g.hint?
+          @nav_hint = {
+            side: g.hint_side,
+            progress: g.hint_progress.to_f64,
+            y: input.pointer_pos.try(&.y) ||
+               (input.screen_rect.top + input.screen_rect.height / 2.0),
+          }
         end
       end
 
@@ -501,11 +599,68 @@ module Egui
               forward if dx < 0.0
             end
             @nav_pan = nil # fire once per gesture
+          elsif pan[1] && dx > 0.0
+            # Left-edge drag to the right — the back preview.
+            @nav_hint = {side: :left,
+                         progress: (dx / PAN_COMMIT).clamp(0.0, 1.0),
+                         y: pos.y}
+          elsif !pan[1] && dx < 0.0
+            @nav_hint = {side: :right,
+                         progress: (dx.abs / PAN_COMMIT).clamp(0.0, 1.0),
+                         y: pos.y}
           end
         else
           @nav_pan = nil # released / canceled — no navigation
         end
       end
+    end
+
+    # The navigation-gesture preview: a semicircle protruding from
+    # the screen edge the navigation would come FROM — left edge +
+    # ‹ chevron for back, right edge + › for forward — growing and
+    # fading in with the gesture's progress (the browser/Android
+    # predictive-back affordance). An accent (hyperlink) disc with a
+    # contrast-picked arrow so it reads on any page. Drawn in the
+    # Foreground layer so it rides above whatever page is showing;
+    # nothing when no gesture is in progress.
+    private def draw_nav_hint : Nil
+      hint = @nav_hint
+      return unless hint && hint[:progress] > 0.05
+
+      painter = @ctx.painter
+      visuals = @ctx.style.visuals
+      screen = @ctx.input.screen_rect
+
+      left = hint[:side] == :left
+      radius = 44.0 + 30.0 * hint[:progress]
+      cy = hint[:y].clamp(screen.top + radius + 2.0,
+                          screen.bottom - radius - 2.0)
+      center = Pos2.new(left ? screen.left : screen.right, cy)
+
+      # Fade in over the first half of the gesture, then solid.
+      ramp = ((hint[:progress] - 0.05) / 0.5).clamp(0.0, 1.0)
+      accent = visuals.hyperlink_color
+      disc = Color32.new(accent.r, accent.g, accent.b,
+        (accent.a.to_f64 * (0.55 + 0.45 * ramp)).round.to_u8)
+      # Contrast-pick the arrow: light disc → dark arrow, dark disc
+      # → light arrow (sRGB luma, good enough for a two-color pick).
+      luma = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b
+      arrow = luma > 150.0 ? Color32.rgb(30, 30, 30) : Color32.rgb(245, 245, 245)
+      arrow = Color32.new(arrow.r, arrow.g, arrow.b,
+        (arrow.a.to_f64 * (0.7 + 0.3 * ramp)).round.to_u8)
+
+      painter.layer = Order::Foreground
+      painter.clip = screen
+      painter.circle_filled(center, radius, disc)
+
+      # The chevron sits in the middle of the visible half-disc.
+      icon_d = radius * 0.7
+      icon = Rect.from_min_size(
+        Pos2.new(center.x + (left ? radius * 0.5 - icon_d / 2.0 :
+                                   -radius * 0.5 - icon_d / 2.0),
+                 cy - icon_d / 2.0),
+        Vec2.new(icon_d, icon_d))
+      Icons.draw(painter, left ? :left : :right, icon, arrow, 2.5)
     end
 
     private def lock_warn(what : String) : Nil

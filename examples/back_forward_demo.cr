@@ -21,11 +21,13 @@ class BackForwardApp < Egui::App
     ctx.routes do |r|
       r.page "main/root" do |ui|
         ui.heading("Back / Forward")
-        ui.label("Жмякай кнопки и ходи по страницам; история — как в " \
-                 "браузере: back уходит назад, forward возвращает.")
+        ui.label("Жмякай кнопки и ходи по страницам. Навигация — журнал " \
+                 "последних 10 переходов (ничего не стирается): back/forward " \
+                 "ходят по нему, новые переходы дописываются в конец.")
         ui.separator
         ui.label("Ввод платформы (роутер ловит сам):")
         ui.label("  • мышь: боковые кнопки X1 = назад, X2 = вперёд")
+        ui.label("  • тачпад: свайп двумя пальцами влево = назад, вправо = вперёд")
         ui.label("  • клавиатура: Alt+← / Alt+→ (Cmd/Ctrl тоже)")
         ui.label("  • тач: пан от левого края = назад, от правого = вперёд")
         ui.label("Модалка не попадает в историю: back её закрывает.")
@@ -97,7 +99,8 @@ class BackForwardApp < Egui::App
     ui.separator
     ui.label("current: #{router.current}   " \
              "back: #{router.can_back? ? "доступен" : "—"}   " \
-             "forward: #{router.can_forward? ? "доступен" : "—"}")
+             "forward: #{router.can_forward? ? "доступен" : "—"}   " \
+             "журнал: #{Egui::NavHistory.pos + 1}/#{Egui::NavHistory.journal.size}")
   end
 end
 

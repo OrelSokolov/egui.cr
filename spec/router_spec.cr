@@ -17,10 +17,14 @@ def router_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::
   ctx.end_frame
 end
 
-# A two-page + one-modal app used across the specs below.
+# A two-page + one-modal app used across the specs below. The frame
+# clock ADVANCES (0.016 per frame): the nav gesture's decay/hold are
+# time-based, so specs with a fixed raw.time (dt = 0) would freeze
+# them mid-animation.
 def routed_app(ctx : Egui::Context, ran : Hash(String, Bool),
                events : Array(Egui::Event) = [] of Egui::Event) : Nil
-  ctx.begin_frame(Egui::RawInput.new(ROUTER_SCREEN, events, 0.016))
+  ctx.begin_frame(Egui::RawInput.new(ROUTER_SCREEN, events,
+    ctx.input.time + 0.016))
   ctx.routes do |r|
     r.page "main/root" do |ui|
       ran["root"] = true
@@ -78,7 +82,7 @@ describe Egui::Route do
 end
 
 describe Egui::Router do
-  it "starts at main/root and the stack obeys navigate/back/replace" do
+  it "starts at main/root and the journal obeys navigate/back/replace" do
     ctx = Egui::Context.new
     r = ctx.router
     r.current.should eq(Egui::Route.root)
@@ -86,17 +90,27 @@ describe Egui::Router do
     r.navigate("main/settings")
     r.current.page_id.should eq("main/settings")
 
-    # Navigating to a page already in the stack goes back to it.
+    # Root is already in the journal — a JUMP home (no append): the
+    # settings entry stays ahead, reachable by forward.
     r.navigate("main/root")
     r.current.page_id.should eq("main/root")
-    r.back # nothing below home — stays
-    r.current.should eq(Egui::Route.root)
-
-    r.navigate("main/settings")
+    r.can_back?.should be_false
+    r.can_forward?.should be_true
+    r.forward
+    r.current.page_id.should eq("main/settings")
     r.back
     r.current.should eq(Egui::Route.root)
+    r.back # at the journal's start — stays
+    r.current.should eq(Egui::Route.root)
 
+    # Idempotent: re-navigating the page the pointer sits on is a
+    # no-op (immediate-mode pages navigate every frame); a page
+    # already in the journal is a JUMP, not an append.
     r.navigate("main/settings")
+    r.navigate("main/settings")
+    r.current.page_id.should eq("main/settings")
+    Egui::NavHistory.journal.size.should eq(2) # root + settings only
+
     r.replace("main/confirm")
     r.current.page_id.should eq("main/confirm")
   end
@@ -273,29 +287,54 @@ describe "router back/forward history" do
     r.can_forward?.should be_false
   end
 
-  it "a jump to a page already in the stack keeps the tail as forward" do
+  it "nothing is ever cleared: a fresh navigate keeps the walked-back entries" do
     ctx = Egui::Context.new
     r = ctx.router
     r.navigate("main/settings")
     r.navigate("main/help")
-    r.navigate("main/root") # jump home — nothing below, stays
-    r.current.should eq(Egui::Route.root)
-    r.can_back?.should be_false
+    r.back # → settings
+    r.back # → root
+    r.can_forward?.should be_true
 
-    r.forward # settings — the popped tail, in order
-    r.current.page_id.should eq("main/settings")
-    r.forward # help
+    # A page already in the journal: a JUMP, no duplicate append —
+    # every back/forward step changes the visible page.
+    r.navigate("main/help")
     r.current.page_id.should eq("main/help")
+    Egui::NavHistory.journal.size.should eq(3)
+    r.can_forward?.should be_false # pointer at the end again
+
+    # A NEW page appends — the earlier entries stay (no clearing).
+    r.navigate("main/extra")
+    Egui::NavHistory.journal.size.should eq(4)
+    r.back
+    r.current.page_id.should eq("main/help")
+    r.back
+    r.current.page_id.should eq("main/settings")
+    r.back
+    r.current.should eq(Egui::Route.root)
+    r.forward
+    r.forward
+    r.forward
+    r.current.page_id.should eq("main/extra")
   end
 
-  it "a fresh navigate clears the forward stack (browser semantics)" do
+  it "the journal is a ring of the last ROUTE_LIMIT distinct pages" do
     ctx = Egui::Context.new
     r = ctx.router
-    r.navigate("main/settings")
-    r.back
-    r.can_forward?.should be_true
-    r.navigate("main/help")
-    r.can_forward?.should be_false
+    12.times { |i| r.navigate("main/p#{i}") }
+    Egui::NavHistory.journal.size.should eq(Egui::NavHistory::ROUTE_LIMIT)
+    # The root shifted out — back walks exactly LIMIT-1 steps.
+    steps = 0
+    while r.can_back?
+      r.back
+      steps += 1
+    end
+    steps.should eq(Egui::NavHistory::ROUTE_LIMIT - 1)
+    # And forward walks them all back.
+    while r.can_forward?
+      r.forward
+    end
+    r.current.page_id.should eq("main/p11")
   end
 
   it "modals are not history: back dismisses, forward waits, navigate closes" do
@@ -359,6 +398,187 @@ describe "router back/forward history" do
     ctx.router.current.should eq(Egui::Route.root)
     routed_app(ctx, ran, [Egui::Event.key_pressed(Egui::KeyCode::Right, alt)])
     ctx.router.current.page_id.should eq("main/settings")
+  end
+
+  it "a trackpad horizontal swipe navigates; momentum tail never double-fires" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    # Natural scrolling: fingers LEFT (the user's "swipe left = back"
+    # convention) → positive scroll.x, GESTURE phase (fingers on the
+    # glass). 5 sapp units = 50 points — past the commit threshold.
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(5.0, 0.0), true, gesture: true)])
+    ctx.router.current.should eq(Egui::Route.root) # swipe back fired
+
+    # The OS momentum tail streams after lift-off — the gesture is in
+    # the consumed phase, an immediate reversed swipe (a forward
+    # intent, fingers still implied on the glass) must do nothing.
+    2.times do
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(-6.0, 0.0), true, momentum: true)])
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(-6.0, 0.0), true, gesture: true)])
+    end
+    ctx.router.current.should eq(Egui::Route.root)
+
+    # The fingers lift (the terminal event) — the gesture is over…
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.zero, true, ended: true)])
+    routed_app(ctx, ran)
+    # …and the fingers-right swipe (scroll.x < 0) → forward.
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(-5.0, 0.0), true, gesture: true)])
+    ctx.router.current.page_id.should eq("main/settings")
+  end
+
+  it "a fresh touch during the momentum tail restarts the gesture" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+    ctx.router.navigate("main/help")
+
+    # A back swipe commits…
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(5.0, 0.0), true, gesture: true)])
+    ctx.router.current.page_id.should eq("main/settings")
+    # …the momentum tail streams (fingers lifted — no began bit)…
+    2.times do
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(6.0, 0.0), true, momentum: true)])
+    end
+    # …leftover same-gesture motion is swallowed…
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(-5.0, 0.0), true, gesture: true)])
+    ctx.router.current.page_id.should eq("main/settings")
+    # …but a NEW touch (began) restarts even mid-tail: the reversed
+    # swipe navigates forward immediately.
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(-5.0, 0.0), true,
+        gesture: true, began: true)])
+    ctx.router.current.page_id.should eq("main/help")
+  end
+
+  it "vertical scroll, imprecise wheels and opt-out never swipe" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    # A precise but y-dominant stream (scrolling) — no navigation.
+    5.times do
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(-20.0, -100.0), true, gesture: true)])
+    end
+    ctx.router.current.page_id.should eq("main/settings")
+
+    # A notched horizontal wheel tilt is not a swipe either.
+    5.times do
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(-80.0, 0.0), false)])
+    end
+    ctx.router.current.page_id.should eq("main/settings")
+
+    # Opt-out: even a clean horizontal precise swipe does nothing.
+    ctx.router.trackpad_swipe = false
+    5.times do
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(-80.0, 0.0), true, gesture: true)])
+    end
+    ctx.router.current.page_id.should eq("main/settings")
+  end
+
+  it "the edge indicator tracks the fingers: holds through a pause, vanishes on lift" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    disc = ->do
+      ctx.painter.commands.select(Egui::CircleCmd)
+        .find { |c| c.center.x < 10.0 && c.radius > 18.0 }
+    end
+
+    # A small back-intent drag: +0.4 sapp units = 4 points (below the
+    # flick velocity, far from the 80-point commit) — no navigation
+    # yet, but the left-edge preview disc is on screen.
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(0.4, 0.0), true, gesture: true)])
+    ctx.router.current.page_id.should eq("main/settings")
+    disc.call.should_not be_nil
+
+    # THE point of the stateful gesture: the fingers rest on the glass
+    # (eventless frames — a pause emits NO scroll events) and the disc
+    # HOLDS instead of vanishing.
+    5.times { routed_app(ctx, ran) }
+    disc.call.should_not be_nil
+
+    # The fingers lift far short of the toss distance: the disc is
+    # gone on the very next frame — no snap-back animation.
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.zero, true, ended: true)])
+    routed_app(ctx, ran)
+    disc.call.should be_nil
+  end
+
+  it "a light toss released past half the threshold still commits" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    # 50 points of slow drag (below the 80-point commit), then the
+    # fingers lift — past the toss distance (40 pt) it navigates.
+    10.times do
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(0.5, 0.0), true, gesture: true)])
+    end
+    ctx.router.current.page_id.should eq("main/settings")
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.zero, true, ended: true)])
+    ctx.router.current.should eq(Egui::Route.root)
+  end
+
+  it "a light flick commits on velocity, not distance" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    # 15 points in ONE frame — above the flick velocity: commits
+    # immediately, though the accumulated distance is far below the
+    # commit threshold. This is the browser feel: a quick flick never
+    # has to travel the full distance.
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(1.5, 0.0), true, gesture: true)])
+    ctx.router.current.should eq(Egui::Route.root)
+  end
+
+  it "a diagonal blip mid-gesture does not wipe the swipe accumulator" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    # Eight 9-point frames (below the flick velocity — a deliberate
+    # slow drag) with a y-dominant blip between the first two: the
+    # gesture only has to stay MOSTLY horizontal — a wipe on every
+    # blip is why slightly-diagonal swipes never committed.
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(0.9, 0.0), true, gesture: true)])
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(0.1, -10.0), true, gesture: true)])
+    7.times do
+      routed_app(ctx, ran,
+        [Egui::Event.scroll(Egui::Vec2.new(0.9, 0.0), true, gesture: true)])
+    end
+    ctx.router.current.page_id.should eq("main/settings") # 72pt — not yet
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(0.9, 0.0), true, gesture: true)])
+    ctx.router.current.should eq(Egui::Route.root) # 81pt — committed
   end
 
   it "a touch edge pan navigates back; a vertical pan does not" do

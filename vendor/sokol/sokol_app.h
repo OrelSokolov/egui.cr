@@ -1620,6 +1620,17 @@ enum {
     // the driver drops a delta only when momentum is set AND the
     // gesture phase is empty.
     SAPP_MODIFIER_EGUI_PHASE_SCROLL = 0x40,
+    // egui-cr patch: the finger LEFT the glass on this event —
+    // NSEvent.phase is Ended or Cancelled (the gesture's terminal
+    // event). Together with the phase bit this lets a consumer hold
+    // gesture state while the finger pauses (a pause emits NO
+    // events) and release it exactly at lift-off.
+    SAPP_MODIFIER_EGUI_PHASE_END = 0x80,
+    // egui-cr patch: the FIRST event of a new touch (NSEvent.phase
+    // == Began). A consumer swallowing a consumed gesture uses it to
+    // tell "the fingers came back" (restart) from "leftover motion
+    // of the same gesture" (keep swallowing).
+    SAPP_MODIFIER_EGUI_PHASE_BEGAN = 0x800,
     SAPP_MODIFIER_LMB   = 0x100,    // left mouse button
     SAPP_MODIFIER_RMB   = 0x200,    // right mouse button
     SAPP_MODIFIER_MMB   = 0x400,    // middle mouse button
@@ -6780,6 +6791,20 @@ static void _sapp_gl_make_current(void) {
                 // egui-cr patch: finger-gesture phase — pairs with the
                 // momentum bit above (drop only momentum AND no-phase).
                 _sapp.event.modifiers |= SAPP_MODIFIER_EGUI_PHASE_SCROLL;
+            }
+            // egui-cr patch: the gesture's terminal event — the
+            // finger left the glass (Ended/Cancelled).
+            if (event.phase == NSEventPhaseEnded || event.phase == NSEventPhaseCancelled) {
+                _sapp.event.modifiers |= SAPP_MODIFIER_EGUI_PHASE_END;
+            }
+            // egui-cr patch: the FIRST event of a new touch. A gesture
+            // widget that swallowed a consumed gesture (a fired swipe)
+            // needs exactly this to tell "the fingers came back" from
+            // "leftover motion of the same gesture": a new touch
+            // cancels the old momentum, and only its first event
+            // carries NSEventPhaseBegan.
+            if (event.phase == NSEventPhaseBegan) {
+                _sapp.event.modifiers |= SAPP_MODIFIER_EGUI_PHASE_BEGAN;
             }
             _sapp.event.scroll_x = dx;
             _sapp.event.scroll_y = dy;

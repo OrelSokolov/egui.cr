@@ -172,6 +172,20 @@ module Egui
     # apply such deltas directly — no kinetic extrapolation between
     # events (see KineticScroller#direct).
     getter? scroll_precise : Bool
+    # Scroll-stream phase flags (macOS trackpad, the sokol modifier
+    # bits): a precise delta belongs to the finger GESTURE (the fingers
+    # are ON the glass — NSEvent.phase != 0), to the OS MOMENTUM tail
+    # (fingers already lifted, deltas keep streaming ~1 s), or carries
+    # the terminal ENDED/CANCELLED bit (the lift-off event itself).
+    # Together they let a gesture widget hold its state through pauses
+    # (a resting finger emits NO events) and release exactly on lift.
+    getter? scroll_gesture : Bool
+    getter? scroll_momentum : Bool
+    getter? scroll_end : Bool
+    # The FIRST gesture event of a new touch (NSEvent Began): a fresh
+    # finger contact — it cancels any OS momentum in flight. Gesture
+    # widgets use it to restart a consumed gesture (see NavGesture).
+    getter? scroll_began : Bool
 
     def initialize(@type : Type, @pos : Pos2? = nil,
                    @button : PointerButton = :primary,
@@ -182,7 +196,11 @@ module Egui
                    @paths : Array(String) = [] of String,
                    @zoom : Float64 = 1.0,
                    @from_touch : Bool = false,
-                   @scroll_precise : Bool = false)
+                   @scroll_precise : Bool = false,
+                   @scroll_gesture : Bool = false,
+                   @scroll_momentum : Bool = false,
+                   @scroll_end : Bool = false,
+                   @scroll_began : Bool = false)
     end
 
     def self.pointer_moved(pos : Pos2, from_touch : Bool = false) : Event
@@ -201,8 +219,12 @@ module Egui
         from_touch: from_touch)
     end
 
-    def self.scroll(delta : Vec2, precise : Bool = false) : Event
-      new(:scroll, scroll: delta, scroll_precise: precise)
+    def self.scroll(delta : Vec2, precise : Bool = false,
+                    gesture : Bool = false, momentum : Bool = false,
+                    ended : Bool = false, began : Bool = false) : Event
+      new(:scroll, scroll: delta, scroll_precise: precise,
+        scroll_gesture: gesture, scroll_momentum: momentum,
+        scroll_end: ended, scroll_began: began)
     end
 
     def self.key_pressed(key : KeyCode,
@@ -317,6 +339,15 @@ module Egui
     # sinks apply such deltas directly and must not extrapolate between
     # them (KineticScroller#direct vs #input/#glide).
     getter? scroll_precise : Bool
+    # Scroll-stream phase flags this frame (any SCROLL event carried the
+    # bit — see Event#scroll_gesture?): gesture = fingers on the glass,
+    # momentum = the OS tail after lift-off, end = the lift-off event.
+    getter? scroll_gesture : Bool
+    getter? scroll_momentum : Bool
+    getter? scroll_end : Bool
+    # The first gesture event of a NEW touch arrived this frame (see
+    # Event#scroll_began?) — a fresh finger contact.
+    getter? scroll_began : Bool
     # The idle counter: seconds elapsed since the last USER activity —
     # pointer move/press/release, key, wheel, pinch, text input (in
     # EITHER direction: a release counts, so does a key-up). Framework
@@ -348,7 +379,11 @@ module Egui
                    @zoom_pos : Pos2? = nil,
                    @touch_pointer : Bool = false,
                    @seconds_since_activity : Float64 = 0.0,
-                   @scroll_precise : Bool = false)
+                   @scroll_precise : Bool = false,
+                   @scroll_gesture : Bool = false,
+                   @scroll_momentum : Bool = false,
+                   @scroll_end : Bool = false,
+                   @scroll_began : Bool = false)
       @consumed_keys = Set(KeyCode).new
     end
 
@@ -430,6 +465,10 @@ module Egui
       zoom_pos : Pos2? = nil
       touch_pointer = prev.try(&.touch_pointer?) || false
       scroll_precise = false
+      scroll_gesture = false
+      scroll_momentum = false
+      scroll_end = false
+      scroll_began = false
       moved = false
 
       raw.events.each do |e|
@@ -466,6 +505,10 @@ module Egui
         in .scroll?
           scroll = scroll + e.scroll
           scroll_precise ||= e.scroll_precise?
+          scroll_gesture ||= e.scroll_gesture?
+          scroll_momentum ||= e.scroll_momentum?
+          scroll_end ||= e.scroll_end?
+          scroll_began ||= e.scroll_began?
         in .window_resized?
           # handled via screen_rect
         in .key_pressed?
@@ -518,7 +561,8 @@ module Egui
         secondary_pressed, secondary_pos, secondary_down, secondary_released,
         extra1_pressed, extra2_pressed,
         dropped_files, zoom_delta, zoom_pos, touch_pointer,
-        seconds_since_activity, scroll_precise)
+        seconds_since_activity, scroll_precise,
+        scroll_gesture, scroll_momentum, scroll_end, scroll_began)
     end
   end
 end
