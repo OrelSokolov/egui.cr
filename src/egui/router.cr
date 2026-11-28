@@ -300,7 +300,7 @@ module Egui
     private def warn_once(message : String) : Nil
       return if @warned.includes?(message)
       @warned << message
-      STDERR.puts "egui: warning: #{message}"
+      Log.warn message
     end
   end
 

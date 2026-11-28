@@ -11,6 +11,7 @@
 require "set"
 
 require "./egui/math"
+require "./egui/log"
 
 require "./egui/display"
 require "./egui/math3d"

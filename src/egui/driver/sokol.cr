@@ -1986,9 +1986,9 @@ module Egui
             # Over-budget frames print red (missed 60 Hz), near-budget
             # yellow, so bad stretches are visible while scrolling.
             if wheel_ms > 16.6
-              STDERR.puts "\e[31m[A-frame] %8.3f full: %.1fms\e[0m" % {dbg_now, wheel_ms}
+              Log.red "[A-frame] %8.3f full: %.1fms" % {dbg_now, wheel_ms}
             elsif wheel_ms > 8.0
-              STDERR.puts "\e[33m[A-frame] %8.3f full: %.1fms\e[0m" % {dbg_now, wheel_ms}
+              Log.yellow "[A-frame] %8.3f full: %.1fms" % {dbg_now, wheel_ms}
             else
               STDERR.puts "[A-frame] %8.3f full: %.1fms" % {dbg_now, wheel_ms}
             end
