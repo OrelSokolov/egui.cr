@@ -1157,6 +1157,7 @@ static void sh_post_window_maximize(void);
 static void sh_post_window_restore(void);
 static void sh_post_screen_size(int* w, int* h);
 static int sh_post_window_position_get(int* x, int* y);
+static int sh_post_window_size_get(int* w, int* h);
 static void sh_post_drag_start(void);
 static void sh_post_resize_start(int dir);
 static void sh_post_window_shape(const unsigned char* mask, int w, int h);
@@ -1240,6 +1241,7 @@ static uint32_t sh_tex_make_detached(int w, int h, const void* rgba8,
 // window management (defined in the section below)
 void egui_cr_set_decorations(int decorated);
 int egui_cr_window_position(int* x, int* y);
+int egui_cr_window_size(int* w, int* h);
 void egui_cr_set_transparent(void);
 
 // vendor/sokol GLX patch hook: 1 = restrict fbconfigs to depth-32 ARGB
@@ -7663,6 +7665,58 @@ int egui_cr_window_position(int* x, int* y) { (void)x; (void)y; return 0; }
 
 #endif
 
+// Current window size in the units egui_cr_set_window_size expects
+// (frame: X11 window size, Win32 GetWindowRect, macOS NSWindow frame —
+// NOT the sokol content area, which excludes the title bar). Returns 1
+// on success, 0 when the platform or window is unavailable.
+#if defined(_SAPP_LINUX)
+
+int egui_cr_window_size(int* w, int* h) {
+    if (!sh_run_direct()) return sh_post_window_size_get(w, h);
+    Display* dpy = (Display*)sapp_x11_get_display();
+    Window win = (Window)sapp_x11_get_window();
+    *w = 0; *h = 0;
+    if (!dpy || !win) return 0;
+    Window root;
+    int x, y;
+    unsigned int uw, uh, bw, depth;
+    if (!XGetGeometry(dpy, win, &root, &x, &y, &uw, &uh, &bw, &depth))
+        return 0;
+    *w = (int)uw; *h = (int)uh;
+    return 1;
+}
+
+#elif defined(_WIN32)
+
+int egui_cr_window_size(int* w, int* h) {
+    *w = 0; *h = 0;
+    if (!sh_run_direct()) return sh_post_window_size_get(w, h);
+    HWND hwnd = (HWND)sapp_win32_get_hwnd();
+    if (!hwnd) return 0;
+    RECT r;
+    if (!GetWindowRect(hwnd, &r)) return 0;
+    *w = r.right - r.left; *h = r.bottom - r.top;
+    return 1;
+}
+
+#elif defined(__APPLE__) && !defined(SH_IOS)
+
+int egui_cr_window_size(int* w, int* h) {
+    *w = 0; *h = 0;
+    if (!sh_run_direct()) return sh_post_window_size_get(w, h);
+    NSWindow* win = (NSWindow*)sapp_macos_get_window();
+    if (!win) return 0;
+    NSRect f = [win frame];
+    *w = (int)f.size.width; *h = (int)f.size.height;
+    return 1;
+}
+
+#else
+
+int egui_cr_window_size(int* w, int* h) { (void)w; (void)h; return 0; }
+
+#endif
+
 // --- native move/resize drag --------------------------------------------------
 //
 // Hand a title-bar/edge drag to the platform's own window-move loop.
@@ -8700,6 +8754,7 @@ typedef enum {
     SH_CMD_QUIT, SH_CMD_CENTER,
     // synchronous (condvar reply)
     SH_CMD_CLIP_GET, SH_CMD_WIN_POS_GET, SH_CMD_SCREEN_SIZE,
+    SH_CMD_WIN_SIZE_GET,
     SH_CMD_IS_FULLSCREEN,
 } sh_cmd_kind;
 
@@ -8863,6 +8918,13 @@ static void sh_cmd_exec(sh_cmd_t* c) {
         int x = 0, y = 0;
         c->r_int = egui_cr_window_position(&x, &y);
         c->r_a = x; c->r_b = y;
+        sh_cmd_reply(c);
+        return;
+    }
+    case SH_CMD_WIN_SIZE_GET: {
+        int w = 0, h = 0;
+        c->r_int = egui_cr_window_size(&w, &h);
+        c->r_a = w; c->r_b = h;
         sh_cmd_reply(c);
         return;
     }
@@ -11257,6 +11319,14 @@ int sh_post_window_position_get(int* x, int* y) {
     cmd.kind = SH_CMD_WIN_POS_GET;
     if (sh_cmd_roundtrip(&cmd) != 0) { *x = 0; *y = 0; return 0; }
     *x = cmd.r_a; *y = cmd.r_b;
+    return cmd.r_int;
+}
+int sh_post_window_size_get(int* w, int* h) {
+    sh_cmd_t cmd;
+    memset(&cmd, 0, sizeof cmd);
+    cmd.kind = SH_CMD_WIN_SIZE_GET;
+    if (sh_cmd_roundtrip(&cmd) != 0) { *w = 0; *h = 0; return 0; }
+    *w = cmd.r_a; *h = cmd.r_b;
     return cmd.r_int;
 }
 void sh_post_drag_start(void) {

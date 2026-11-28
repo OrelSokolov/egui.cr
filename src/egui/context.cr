@@ -1289,6 +1289,12 @@ module Egui
     def inspector_enabled=(flag : Bool) : Bool
       inspector # build the state object
       @inspector_enabled = flag
+      # Disabling stops the inspector's frame hooks, so its chrome
+      # footprint would go stale on a forced window — drop it here.
+      unless flag
+        Display.chrome_width = 0.0
+        Display.chrome_height = 0.0
+      end
       request_repaint
       flag
     end

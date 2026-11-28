@@ -220,6 +220,7 @@ lib LibEguiCr
   fun set_decorations = egui_cr_set_decorations(decorated : Int32)
   fun set_window_opacity = egui_cr_set_window_opacity(opacity : Float32)
   fun window_position = egui_cr_window_position(x : Int32*, y : Int32*) : Int32
+  fun window_size = egui_cr_window_size(w : Int32*, h : Int32*) : Int32
   fun window_drag_start = egui_cr_window_drag_start
   fun window_resize_start = egui_cr_window_resize_start(direction : Int32)
   fun image_alpha_mask = egui_cr_image_alpha_mask(path : UInt8*, w : Int32*,
@@ -1051,6 +1052,17 @@ module Egui
           y = uninitialized Int32
           return nil if LibEguiCr.window_position(pointerof(x), pointerof(y)) == 0
           Egui::Vec2.new(x.to_f64, y.to_f64)
+        end
+
+        # The window's FRAME size in the units #set_size expects (the
+        # X11 window size / Win32 window rect / NSWindow frame — title
+        # bar included, unlike the sokol content area).
+        def size : Egui::Vec2?
+          w = uninitialized Int32
+          h = uninitialized Int32
+          return nil if LibEguiCr.window_size(pointerof(w), pointerof(h)) == 0
+          return nil if w <= 0 || h <= 0
+          Egui::Vec2.new(w.to_f64, h.to_f64)
         end
 
         # Native move/resize: X11 _NET_WM_MOVERESIZE, Win32

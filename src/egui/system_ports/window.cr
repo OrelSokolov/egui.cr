@@ -121,6 +121,13 @@ module Egui
         implementation.position
       end
 
+      # Current window size in the units #set_size expects — the whole
+      # frame, title bar included (unlike the sokol content area). Nil
+      # when the platform (or headless default) cannot report it.
+      def self.size : Egui::Vec2?
+        implementation.size
+      end
+
       # Hand an in-progress title-bar drag to the platform's native
       # window-move loop (WM/compositor tracks the pointer — jitter-free,
       # unlike a client-side loop measured in window-local coordinates,
@@ -207,6 +214,10 @@ module Egui
         end
 
         def position : Egui::Vec2?
+          nil
+        end
+
+        def size : Egui::Vec2?
           nil
         end
 

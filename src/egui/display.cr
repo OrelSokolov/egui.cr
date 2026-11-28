@@ -11,7 +11,11 @@
 # frame's pixels_per_point through the backend (see Sokol.dpi_scale);
 # the footprint is fitted to the host screen — filled when the mode's
 # orientation matches the screen's, clamped when it exceeds it
-# (Display#fit_to_screen).
+# (Display#fit_to_screen). The runtime inspector's open right column /
+# bottom strip rides BESIDE the viewport in the footprint
+# (Display#chrome_width / #chrome_height) — the window grows by the
+# panel so the app area keeps the mode's true size instead of shrinking
+# under the panel.
 
 module Egui
   # Window orientation. nil (AUTO) follows the mode's natural one —
@@ -119,6 +123,15 @@ module Egui
     @@dpr : Float64? = nil
     @@forced : Bool = false
     @@window_applied : Bool = false
+    # Extra logical width / height the window carries BESIDE the emulated
+    # viewport — the runtime inspector's open right column (width) and
+    # bottom strip (height). Without them the panel bites the app's area
+    # and the "emulated" viewport shrinks by the panel's size; with them
+    # the app keeps the mode's true size. Synced every frame by the
+    # inspector (open + right dock → the panel's width, open + bottom
+    # dock → the panel's height, anything else → 0).
+    @@chrome_width : Float64 = 0.0
+    @@chrome_height : Float64 = 0.0
 
     class_getter device_type : DeviceType
     class_getter device : Device?
@@ -145,6 +158,28 @@ module Egui
     # at runtime) — a forced mode drives the window and the DPR.
     def self.forced? : Bool
       @@forced
+    end
+
+    # The extra logical width / height carried beside the emulated
+    # viewport (the inspector's right column / bottom strip). A real
+    # change re-fits a FORCED window's footprint; an unforced mode does
+    # not own its window, so it stays untouched (the inspector grows
+    # that window itself — Inspector#fit_free_window).
+    class_getter chrome_width : Float64
+    class_getter chrome_height : Float64
+
+    def self.chrome_width=(width : Float64) : Float64
+      changed = width != @@chrome_width
+      @@chrome_width = width
+      changed_resize(changed) if @@forced
+      width
+    end
+
+    def self.chrome_height=(height : Float64) : Float64
+      changed = height != @@chrome_height
+      @@chrome_height = height
+      changed_resize(changed) if @@forced
+      height
     end
 
     # Startup: read EGUI_DEVICE / EGUI_DEVICE_TYPE / EGUI_DPR /
@@ -212,18 +247,19 @@ module Egui
 
     # The window footprint in the host's window units (points on
     # macOS, pixels on X11/Win32) for a host whose scale is
-    # `host_scale`: logical × DPR ÷ host. An UNSET DPR follows the
-    # host scale — the frame's pixels-per-point falls back to it too
-    # (see the backend), so the footprint lands at exactly the mode's
-    # logical size. A forced DPR grows/shrinks the footprint: the
-    # framebuffer (units × host) then carries logical × DPR pixels and
-    # the ppp-forced frame resolves the logical size back out — on any
-    # host, retina or not.
+    # `host_scale`: logical (viewport + chrome) × DPR ÷ host. An
+    # UNSET DPR follows the host scale — the frame's pixels-per-point
+    # falls back to it too (see the backend), so the footprint lands at
+    # exactly the mode's logical size. A forced DPR grows/shrinks the
+    # footprint: the framebuffer (units × host) then carries logical ×
+    # DPR pixels and the ppp-forced frame resolves the logical size back
+    # out — on any host, retina or not.
     def self.pixel_size(host_scale : Float64) : {Int32, Int32}
       s = host_scale > 0.0 ? host_scale : 1.0
       d = dpr || s
       v = size
-      {(v.x * d / s).round.to_i, (v.y * d / s).round.to_i}
+      {(v.x * d / s + chrome_width * d / s).round.to_i,
+       (v.y * d / s + chrome_height * d / s).round.to_i}
     end
 
     # The backend's startup size: the mode's logical viewport when
@@ -233,7 +269,7 @@ module Egui
     def self.apply(width : Int32, height : Int32) : {Int32, Int32}
       return {width, height} unless @@forced
       v = size
-      {v.x.round.to_i, v.y.round.to_i}
+      {(v.x + chrome_width).round.to_i, (v.y + chrome_height).round.to_i}
     end
 
     # One-shot, called from the frame path on a forced mode: snap the

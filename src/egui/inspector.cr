@@ -184,6 +184,10 @@ module Egui
     @color_target : ColorTarget?
     @color_anchor : Pos2
     @dock_rect : Rect    # last frame's dock-menu button rect (popup anchor)
+    # Free-window fit state (see #fit_free_window): the last applied
+    # (open, dock) key and the window size to restore on close.
+    @win_key : {Bool, Symbol}? = nil
+    @win_restore : {Int32, Int32}? = nil
 
     def initialize(@ctx : Context)
       @open = true
@@ -217,11 +221,69 @@ module Egui
     # app's own panels take their share.
     def before_update : Nil
       self.open = !@open if @ctx.input.consume_key(KeyCode::F12)
+      # The open panel rides BESIDE the emulated viewport, not on top of
+      # it: a FORCED-mode window grows by the panel's footprint (the
+      # right column bites width, the bottom strip height —
+      # Display#chrome_width= / #chrome_height=) so the app area keeps
+      # the mode's true size. Synced EVERY frame — F12, the dock-position
+      # pick and a live .ecss session (wider header, PANEL_W_SAVE) all
+      # re-fit the window the moment they change.
+      Display.chrome_width = @open && @dock == :right ? panel_width : 0.0
+      Display.chrome_height = @open && @dock == :bottom ? PANEL_H : 0.0
+      # An UNFORCED window does not belong to the emulation, so the
+      # footprint does not cover it — grow the real window on the
+      # panel's axis instead (see #fit_free_window).
+      fit_free_window
       if @ctx.input.secondary_pressed? && (pos = @ctx.input.secondary_pos) &&
          !(hits = @ctx.memory.widgets_at(pos)).empty?
         @pending_pick = {hits, pos}
       end
       render_panel if @open
+    end
+
+    # The panel's column width: wider with a live .ecss session (the
+    # header's extra «Сохранить» button).
+    private def panel_width : Float64
+      @ctx.ecss ? PANEL_W_SAVE : PANEL_W
+    end
+
+    # Grow the real window for the panel when the mode is NOT forced
+    # (a forced one grows through the Display footprint above): on every
+    # (open, dock) TRANSITION — not every frame, so a manual resize
+    # sticks while the panel is open — the window gains the panel's size
+    # along the dock axis (right → width, bottom → height), clamped to
+    # the screen when there is no room. Closing or re-docking restores
+    # the size the window had before the panel first grew it.
+    private def fit_free_window : Nil
+      return if Display.forced?
+      key = {@open, @dock}
+      return if key == @win_key
+      @win_key = key
+      return if SystemPorts::Window.fullscreen?
+      # The window's FRAME size (title bar included) — the units
+      # set_size speaks; the content-sized screen_rect would shrink the
+      # window by the title bar on every write. Headless / no port: the
+      # content rect is the only approximation available.
+      size = SystemPorts::Window.size || @ctx.input.screen_rect.size
+      return if size.x <= 0.0 || size.y <= 0.0
+      # A re-dock grows from the user's own size; closing lands back
+      # on it — restore first, then apply the new delta.
+      if (base = @win_restore)
+        SystemPorts::Window.set_size(base[0], base[1])
+        size = Vec2.new(base[0].to_f64, base[1].to_f64)
+      end
+      if @open
+        @win_restore = {size.x.round.to_i, size.y.round.to_i}
+        w = (size.x + (@dock == :right ? panel_width : 0.0)).round.to_i
+        h = (size.y + (@dock == :bottom ? PANEL_H : 0.0)).round.to_i
+        if (scr = SystemPorts::Screen.size) && scr.x > 0.0 && scr.y > 0.0
+          w = {w, scr.x.round.to_i}.min
+          h = {h, scr.y.round.to_i}.min
+        end
+        SystemPorts::Window.set_size(w, h)
+      else
+        @win_restore = nil
+      end
     end
 
     # After app.update — called from Context#end_frame once ALL app
@@ -469,7 +531,7 @@ module Egui
       fill = v.fade_color(v.panel_fill, 0.055)
       # With a live .ecss session the header carries one more button
       # («Сохранить») — the column widens to fit it.
-      width = @ctx.ecss ? PANEL_W_SAVE : PANEL_W
+      width = panel_width
       if @dock == :right
         # The right column: a top-down panel gets its own auto-scroll
         # from Context#panel_ui, so the tab body needs no nested
