@@ -526,26 +526,34 @@ module Egui
         # signal loop never runs, the channel is never sent, and every
         # dialog worker fiber (AsyncDialogs → osascript here) sleeps
         # forever — the picker opens, the chosen path never arrives.
-        # Pump the reaper ourselves: #call is a public stdlib seam that
-        # waitpid(WNOHANG)-reaps exited children and delivers their exit
-        # codes; once the child is gone, #wait collects the already-
-        # delivered status. Harmless when the signal loop IS alive
-        # (legacy loop, EGUI_RENDER_THREAD=0): waitpid is thread-safe,
-        # one of the racing reapers wins, the map updates are
-        # mutex-guarded inside #call.
+        #
+        # Reap by POLLING waitpid(pid, WNOHANG) ourselves — same fix as
+        # NanoSVG::FontStore's fc_match — so nothing depends on stdlib
+        # internals: the pipes' copy fibers are caller-context evented
+        # IO and work anywhere; a live signal loop (legacy loop,
+        # EGUI_RENDER_THREAD=0) just wins the reap race and we see
+        # ECHILD, in which case the exit status was delivered into the
+        # stdlib's own channel and #wait collects it normally.
         private def self.run_tool(name : String, args : Array(String),
                                   output : IO) : Process::Status
           proc = Process.new(name, args, output: output,
             error: IO::Memory.new)
-          until proc.terminated?
-            begin
-              Crystal::System::SignalChildHandler.call
-            rescue
-              # raced a live signal loop's own reap — retry next tick
+          loop do
+            pid = LibC.waitpid(proc.pid, out exit_code, LibC::WNOHANG)
+            if pid == proc.pid
+              # reaped by us: the stdlib channel never got the code, so
+              # do NOT #wait (that receive would park forever on the
+              # inverted loop) — close the pipes and report directly
+              proc.close
+              return Process::Status.new(system_exit_status: exit_code)
             end
-            sleep 15.milliseconds unless proc.terminated?
+            if pid == -1 && Errno.value == Errno::ECHILD
+              # a live signal loop reaped it underneath us — its exit
+              # code is in the stdlib channel, #wait drains it fine
+              return proc.wait
+            end
+            sleep 15.milliseconds
           end
-          proc.wait
         end
       {% else %}
         # Non-darwin: the detached loops run the A side on the main
