@@ -15,7 +15,7 @@ describe Egui::DeviceType do
 
   it "maps every type to a base size in its natural orientation" do
     Egui::DeviceType::Desktop.base_size.should eq(Egui::Vec2.new(1280.0, 800.0))
-    Egui::DeviceType::Phone.base_size.should eq(Egui::Vec2.new(390.0, 844.0))
+    Egui::DeviceType::Phone.base_size.should eq(Egui::Vec2.new(360.0, 760.0))
     Egui::DeviceType::Tablet.base_size.should eq(Egui::Vec2.new(820.0, 1180.0))
     Egui::DeviceType::Tv.base_size.should eq(Egui::Vec2.new(1920.0, 1080.0))
     Egui::DeviceType::Car.base_size.should eq(Egui::Vec2.new(1280.0, 720.0))
@@ -63,6 +63,16 @@ describe Egui::Display do
     Egui::Display.dpr.should be_nil
   end
 
+  # The app-side startup default (Egui.run's device_type: param): the
+  # same forced state the env vars produce, minus the window resize.
+  it "sets the app default device_type (run's param)" do
+    Egui::Display.set_default(device_type: Egui::DeviceType::Phone)
+    Egui::Display.forced?.should be_true
+    Egui::Display.device.should be_nil
+    Egui::Display.size.should eq(Egui::Vec2.new(360.0, 760.0))
+    Egui::Display.apply(800, 600).should eq({360, 760})
+  end
+
   it "loads EGUI_DEVICE (preset) and forces size + DPR" do
     ENV["EGUI_DEVICE"] = "pixel-7"
     begin
@@ -92,11 +102,11 @@ describe Egui::Display do
       Egui::Display.device.should be_nil
       Egui::Display.device_type.should eq(Egui::DeviceType::Phone)
       # landscape swaps the phone's portrait base
-      Egui::Display.size.should eq(Egui::Vec2.new(844.0, 390.0))
+      Egui::Display.size.should eq(Egui::Vec2.new(760.0, 360.0))
       Egui::Display.dpr.should eq(2.0)
       # physical pixels = logical × DPR ÷ host scale
-      Egui::Display.pixel_size(1.0).should eq({1688, 780})
-      Egui::Display.pixel_size(2.0).should eq({844, 390})
+      Egui::Display.pixel_size(1.0).should eq({1520, 720})
+      Egui::Display.pixel_size(2.0).should eq({760, 360})
     ensure
       ENV.delete("EGUI_DEVICE_TYPE")
       ENV.delete("EGUI_RETINA")
@@ -149,8 +159,8 @@ describe Egui::Display do
       fake_window.sizes.last.should eq({1000, 900})
       # Portrait mode on a landscape screen: the emulated footprint,
       # unchanged when it fits.
-      Egui::Display.device_type = Egui::DeviceType::Phone # 390×844
-      fake_window.sizes.last.should eq({390, 844})
+      Egui::Display.device_type = Egui::DeviceType::Phone # 360×760
+      fake_window.sizes.last.should eq({360, 760})
       # Portrait mode EXCEEDING the screen: clamped proportionally.
       Egui::Display.device = Egui::Device.find("ipad-pro").not_nil!
       # 1024×1366 (portrait, DPR 2) → scale = 900/1366 → 675×900.

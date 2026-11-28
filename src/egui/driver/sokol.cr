@@ -1297,8 +1297,19 @@ module Egui
       # the start; `:hidden` enables it the same way but starts with
       # the panel closed (invoked via F12 or «Inspect»). Off by
       # default.
+      # * *device_type* / *device* — стартовый режим эмуляции устройств
+      #   (см. egui/display.cr): приложение объявляет свой дефолтный
+      #   device_type ("desktop" / "phone" / "tablet" / "tv" / "car") или
+      #   конкретный пресет (device: "pixel-7" — список в
+      #   Egui::Device::ALL), и окно стартует с базового размера типа /
+      #   пресета (Display#apply ниже) вместо голых width/height.
+      #   Перекрывается env-переменными EGUI_DEVICE / EGUI_DEVICE_TYPE —
+      #   они форсят режим сильнее; меняется в рантайме через меню
+      #   инспектора.
       def self.run(app : Egui::App, title : String = "egui-cr",
                    width : Int32 = 800, height : Int32 = 600,
+                   device : String? = nil,
+                   device_type : String | Symbol? = nil,
                    icon : NamedTuple(rgba: Bytes, width: Int32,
                      height: Int32)? = nil,
                    decorations : Bool = true,
@@ -1314,6 +1325,24 @@ module Egui
         # EGUI_RETINA / EGUI_ORIENTATION — see egui/display.cr): a mode
         # forced through the environment overrides the run size below.
         Egui::Display.load_env
+        # App-declared device mode (device_type: / device: params) — the
+        # app's DEFAULT: the window starts at the mode's base size
+        # (Display#apply below) instead of the raw width/height. The
+        # EGUI_* env vars win — a mode forced through the environment
+        # skips this.
+        unless Egui::Display.forced?
+          if (raw = device) && (preset = Egui::Device.find(raw))
+            Egui::Display.set_default(device: preset)
+          elsif (raw = device_type) &&
+                (t = Egui::DeviceType.parse(raw.to_s))
+            Egui::Display.set_default(device_type: t)
+          elsif device || device_type
+            STDERR.puts "[egui] run: unknown device/device_type " \
+                        "#{(device || device_type).inspect} — known types: " \
+                        "desktop, phone, tablet, tv, car; presets: " \
+                        "#{Egui::Device::ALL.map(&.name).join(", ")}"
+          end
+        end
         width, height = Egui::Display.apply(width, height)
         @@app = app
         @@icon = icon

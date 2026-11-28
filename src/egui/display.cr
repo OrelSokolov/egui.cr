@@ -45,7 +45,9 @@ module Egui
     def base_size : Vec2
       case self
       in .desktop? then Vec2.new(1280.0, 800.0)
-      in .phone?   then Vec2.new(390.0, 844.0)
+      # Типовой Android CSS-канвас (360 pt, 9:19) — портрет «телефона»
+      # без конкретного пресета.
+      in .phone?   then Vec2.new(360.0, 760.0)
       in .tablet?  then Vec2.new(820.0, 1180.0)
       in .tv?      then Vec2.new(1920.0, 1080.0)
       # car head-unit: широкий ландшафтный дисплей 16:9-ish
@@ -231,6 +233,27 @@ module Egui
                       "#{raw.inspect} (known: portrait, landscape)"
         end
       end
+    end
+
+    # Startup default from the app side (Egui.run's device_type: /
+    # device: params): the same state the EGUI_DEVICE_TYPE /
+    # EGUI_DEVICE env vars produce — minus the window resize, there is
+    # no live window yet (the frame path snaps the exact pixel
+    # footprint later, #apply_window_size). The env vars win: run()
+    # only calls this while NOT forced.
+    def self.set_default(device_type : DeviceType? = nil,
+                         device : Device? = nil) : Nil
+      if d = device
+        @@device = d
+        @@device_type = d.type
+      elsif t = device_type
+        @@device = nil
+        @@device_type = t
+      else
+        return
+      end
+      @@forced = true
+      @@window_applied = false
     end
 
     # The active mode's LOGICAL viewport in points (orientation
