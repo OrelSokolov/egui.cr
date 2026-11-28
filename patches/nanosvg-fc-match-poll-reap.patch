@@ -1,0 +1,55 @@
+--- a/src/nanosvg/font.cr	2026-11-29 01:40:27
++++ b/src/nanosvg/font.cr	2026-11-29 01:40:23
+@@ -1,15 +1,47 @@
+     # fc-match with fontconfig weight/slant values (REGULAR=80,
+     # BOLD=200, ROMAN=0, ITALIC=100) — the knobs Pango also sets.
++    #
++    # The child is spawned with pipes and reaped by POLLING
++    # waitpid(WNOHANG), never through Process#wait: that wait parks on
++    # a SIGCHLD-fed channel that only the DEFAULT execution context's
++    # signal-loop fiber ever fills, and inverted-loop hosts (egui.cr's
++    # macOS driver runs the default context's worker — the process
++    # main thread — inside AppKit's run loop for the whole app
++    # lifetime) never pump it: a plain Process.run there deadlocks
++    # whichever fiber parses the first `<text>` SVG. Reading the
++    # output pipe to EOF is caller-context evented IO and works
++    # anywhere; the poll also races safely with a live signal loop
++    # (it reaps first, we see ECHILD, and the path validation gates
++    # the result anyway).
+     private def self.fc_match(family : String, bold : Bool, italic : Bool) : String?
+       pattern = "#{family}:weight=#{bold ? 200 : 80}:slant=#{italic ? 100 : 0}"
+-      acc = IO::Memory.new
+-      status = Process.run("fc-match", ["-f", "%{file}", "--", pattern],
+-        output: acc, error: Process::Redirect::Inherit)
+-      return nil unless status.success?
+-      path = acc.to_s.strip
++      child = Process.new("fc-match", ["-f", "%{file}", "--", pattern],
++        output: Process::Redirect::Pipe,
++        error: Process::Redirect::Inherit)
++      path = child.output.gets_to_end
++      return nil unless reap(child)
++      path = path.strip
+       path.empty? || File.exists?(path) ? (path.empty? ? nil : path) : nil
+     rescue
+       nil
++    ensure
++      child.try(&.close) rescue nil
+     end
++
++    # Wait for a spawned child without Process#wait (see fc_match):
++    # poll waitpid(WNOHANG) on a fiber sleep. ECHILD means a live
++    # SIGCHLD loop reaped it underneath us — the child is gone and
++    # exited (the pipes hit EOF), so treat that as success and let the
++    # caller's output validation decide. ~10 s cap, then SIGKILL.
++    private def self.reap(child : Process) : Bool
++      2000.times do
++        pid = LibC.waitpid(child.pid, out exit_code, LibC::WNOHANG)
++        return Process::Status.new(system_exit_status: exit_code).success? if pid == child.pid
++        return true if pid == -1 && Errno.value == Errno::ECHILD
++        sleep 5.milliseconds
++      end
++      child.terminate(graceful: false)
++      false
++    end
+   end
+ end
