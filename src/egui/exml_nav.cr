@@ -66,7 +66,12 @@ module Egui
       def update(ctx : Context) : Nil
         page = @rt.string(@slot)
         page = @root if page.empty?
-        if page != @current
+        # The router's navigation lock guards the switch itself — the
+        # standard "page" slot is frozen store-side by the renderer,
+        # this covers custom slot names. A mid-flight transition keeps
+        # settling (the spring below still steps); no NEW one starts.
+        locked = ctx.router?.try(&.locked?) || false
+        if page != @current && !locked
           if @previous.nil?
             @previous = @current
             @direction = page == @root ? Direction::Pop : Direction::Push

@@ -546,6 +546,8 @@ app = NotepadExmlApp.new(files, theme)
 if (route = cli[:route])
   app.ctx.router.navigate(route)
 end
+# --lock: pin the opened page on screen (Egui::Router#lock).
+app.ctx.router.lock if cli[:lock]
 Egui.run(app,
   title: "egui-cr — notepad (exml)", width: 800, height: 600,
   icon: {rgba: ICON_64_RGBA, width: 64, height: 64},

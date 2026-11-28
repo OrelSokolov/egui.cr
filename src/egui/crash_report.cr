@@ -18,6 +18,29 @@
 # dies with the plain unhandled-exception exit, as before.
 
 module Egui
+  # Raised-ish by the driver's freeze watchdog (tier 1, Crystal fiber):
+  # a frame bracket never closed — app logic stuck inside
+  # update/layout/rasterize for longer than the threshold (5 s default,
+  # EGUI_WATCHDOG_ABORT). "Raised-ish" because the stuck thread cannot
+  # be interrupted (no thread interruption in Crystal, no unwinding
+  # across C frames): the watchdog CAPTURES the exception into
+  # CrashReport from its own thread, so the next frame that runs draws
+  # the standard crash window. If no frame ever runs again, the C-side
+  # watchdog (10 s) aborts the process — the OS crash dump then carries
+  # the stuck thread's stack. No backtrace on purpose: this stack is
+  # the watchdog's poll loop; the stuck stack lives in the crash dump.
+  # When the app is routed, `page` names the route the last frame was
+  # on (Router.last_page) — the page the hang happened on or under.
+  class FrameStuckError < Exception
+    def initialize(ms : Int32, page : String? = nil)
+      super("frame stuck for #{ms} ms — the frame thread never " \
+            "finished (an update/layout/rasterize hang)." \
+            "#{page ? " Last page: #{page}." : ""} " \
+            "If the app died with SIGABRT, the stuck thread's stack " \
+            "is in the OS crash dump (C watchdog, 10 s).")
+    end
+  end
+
   module CrashReport
     # The mid-frame capture; nil until an update raised.
     @@captured : Exception? = nil
@@ -32,6 +55,12 @@ module Egui
 
     def self.capture(ex : Exception) : Nil
       @@captured = ex
+    end
+
+    # Clear the mid-frame capture — the spec hook that lets each test
+    # case start from a clean slate.
+    def self.reset : Nil
+      @@captured = nil
     end
 
     # The full text report (class, message, backtrace, cause chain) —

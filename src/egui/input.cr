@@ -10,8 +10,9 @@ module Egui
     Secondary
     Middle
     # X1/X2 — the side buttons ("back"/"forward") on many mice. X1 is
-    # intercepted by pages (Egui::Page) as navigation-back, the browser
-    # hardware gesture.
+    # intercepted by pages (Egui::Page standalone, Egui::Router in
+    # routed apps) as navigation-back and X2 as forward — the browser
+    # hardware gesture pair.
     Extra1
     Extra2
   end
@@ -278,6 +279,8 @@ module Egui
     # X1 ("back") side button: a press this frame — enough for page
     # navigation, which fires on the press and holds no drag state.
     getter? extra1_pressed : Bool
+    # X2 ("forward") side button: same shape — a press this frame.
+    getter? extra2_pressed : Bool
     getter scroll : Vec2
     getter time : Float64
     getter dt : Float64
@@ -339,6 +342,7 @@ module Egui
                    @secondary_down : Bool = false,
                    @secondary_released : Bool = false,
                    @extra1_pressed : Bool = false,
+                   @extra2_pressed : Bool = false,
                    @dropped_files : Array(String) = [] of String,
                    @zoom_delta : Float64 = 1.0,
                    @zoom_pos : Pos2? = nil,
@@ -420,6 +424,7 @@ module Egui
       secondary_down = prev.try(&.secondary_down?) || false
       secondary_released = false
       extra1_pressed = false
+      extra2_pressed = false
       dropped_files = [] of String
       zoom_delta = 1.0
       zoom_pos : Pos2? = nil
@@ -445,6 +450,8 @@ module Egui
             secondary_pos = e.pos
           elsif e.button.extra1?
             extra1_pressed = true
+          elsif e.button.extra2?
+            extra2_pressed = true
           end
         in .pointer_button_released?
           touch_pointer = e.from_touch?
@@ -500,6 +507,7 @@ module Egui
       age = prev.try(&.seconds_since_activity) || 0.0
       active = moved || pressed || released ||
                secondary_pressed || secondary_released || extra1_pressed ||
+               extra2_pressed ||
                scroll != Vec2.zero || !keys_pressed.empty? ||
                !keys_released.empty? || !text.empty? || zoom_delta != 1.0
       seconds_since_activity = active ? 0.0 : age + dt
@@ -508,7 +516,7 @@ module Egui
         delta, velocity, keys_down, keys_pressed, keys_released,
         key_press_counts, text, modifiers,
         secondary_pressed, secondary_pos, secondary_down, secondary_released,
-        extra1_pressed,
+        extra1_pressed, extra2_pressed,
         dropped_files, zoom_delta, zoom_pos, touch_pointer,
         seconds_since_activity, scroll_precise)
     end

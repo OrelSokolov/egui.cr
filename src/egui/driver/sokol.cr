@@ -17,6 +17,7 @@ require "../../egui"
 require "./text"
 require "./crystalfonts"
 require "./camera"
+require "./headless" # --headless windowless selftest loop (no GL)
 require "../capybara/png" # --screenshot PNG encode
 # Win32 detached loop: the doorbell's A-side end is an overlapped socket
 # (see run_detached) — Socket comes from the stdlib, egui itself never
@@ -93,6 +94,14 @@ require "../capybara/png" # --screenshot PNG encode
   @[Link("pthread")]
   @[Link("m")]
 {% end %}
+# Immediate process termination for the --selftest failure verdict
+# (see Sokol.selftest_poll): stdlib's LibC is reopened because exit()
+# from the produce thread deadlocks the C atexit chain on the AppKit
+# main thread.
+lib LibC
+  fun _exit(status : Int32) : NoReturn
+end
+
 lib LibEguiCr
   alias InitCb = ->
   alias FrameCb = ->
@@ -111,6 +120,18 @@ lib LibEguiCr
   fun set_clear_color = egui_cr_set_clear_color(r : Float32, g : Float32,
                                                 b : Float32, a : Float32)
   fun present_clear = egui_cr_present_clear
+
+  # freeze watchdog, two tiers (backend/sokol_shim.c, EGUI_WATCHDOG /
+  # EGUI_WATCHDOG_ABORT): tier 1 is the Crystal fiber on its own thread
+  # (default 5 s, see #spawn_frame_watchdog in the driver) — it captures
+  # an Egui::FrameStuckError into the standard crash report, no kill.
+  # Tier 2 is the C pthread in the shim (default 10 s — the last resort
+  # for when tier 1 is dead too: fiber starvation, a wedged scheduler,
+  # a stuck GC): SIGABRT, so the OS crash dump carries the stuck
+  # thread's stack. These brackets mark the A-side produce_frame;
+  # no-ops where the C watchdog doesn't build.
+  fun watchdog_produce_begin = egui_cr_wd_produce_begin
+  fun watchdog_produce_end = egui_cr_wd_produce_end
 
   # Runtime frame pacing (floating_fps.md): the divisor divides the
   # monitor refresh (2 = half rate), applied live where the platform
@@ -651,6 +672,9 @@ module Egui
       # --screenshot <path>: parsed in #run before the loop starts,
       # consumed by the frame-loop poll (see egui_cr_screenshot_request).
       @@screenshot_path : String? = nil
+      # --selftest runner (egui/selftest.cr): non-nil while the
+      # built-in integration smoke test walks the app's pages.
+      @@selftest : Egui::Selftest? = nil
       # Framebuffer height of the frame being emitted — the per-instance
       # clip is Y-flipped into gl_FragCoord's bottom-up space.
       @@sdf_fb_h = 1.0
@@ -1383,6 +1407,34 @@ module Egui
         if (route = cli[:route])
           app.ctx.router.navigate(route)
         end
+        # --lock: freeze the route stack (with --page: right after the
+        # deep link) — the current page stays on screen forever,
+        # nothing navigates away (Egui::Router#lock).
+        app.ctx.router.lock if cli[:lock]
+        # --pages: print the app's registered page ids and quit — the
+        # windowless listing mode (see egui/driver/headless.cr).
+        # Branched before --headless and any window/port setup, like
+        # everything that never opens a window; the flag survives an
+        # app's own pre-parse like --selftest below.
+        return run_pages(app, width, height) if cli[:pages] || Egui::CLI.pages?
+        # --headless (driver/headless.cr): the windowless CI mode —
+        # the same --selftest walk driven on a pure-Crystal frame loop,
+        # no sokol window/GL/display. Implies --selftest (headless
+        # alone has nothing to render); `--shots <dir>` drops one
+        # CPU-rasterized PNG per walked page. The flag survives an
+        # app's own pre-parse like --selftest below. Must branch
+        # BEFORE any window/port setup.
+        headless = cli[:headless] || Egui::CLI.headless?
+        # --selftest: the built-in integration smoke test (see
+        # egui/selftest.cr) — the frame entries poll it each frame; a
+        # crash on the walk exits 1, a clean finish quits 0. The flag
+        # survives an app's own pre-parse (CLI.selftest? — notepad
+        # calls CLI.parse before Egui.run).
+        @@selftest = Egui::Selftest.new(app.ctx) if headless || cli[:selftest] || Egui::CLI.selftest?
+        if headless
+          return run_headless(app, width, height,
+            cli[:shots] || Egui::CLI.shots_path)
+        end
         # --screenshot <path> (or --screenshot=<path>): after ~1 s of
         # runtime the committed frame is read back (see
         # egui_cr_screenshot_request in the shim), written as a PNG and
@@ -1496,6 +1548,10 @@ module Egui
         # below): core fibers (Http, MVC transport, dialogs) get their
         # wake doorbell through Egui::Driver::Base.current.
         Egui::Driver::Base.current = Handle.new
+
+        # Freeze watchdog tier 1 (every loop flavor below brackets its
+        # frames — legacy #on_frame / detached #produce_frame).
+        spawn_frame_watchdog
 
         # Linux/Win32: the detached render loop (loop_redesign.md) —
         # sokol's window/GL/swap cycle runs on a C thread while THIS
@@ -1729,16 +1785,27 @@ module Egui
               # Unfocused gate: real input (any event) produces a frame
               # immediately — hover-wheel scroll must stay responsive;
               # background repaint runs (animations) wait out the 1 Hz
-              # fallback cadence instead of running at 60 Hz.
-              due = Egui::Driver::Sokol.window_focused? || events_n > 0 ||
+              # fallback cadence instead of running at 60 Hz. A running
+              # --selftest bypasses the gate: CI/headless windows are
+              # unfocused, the walk must not throttle to 1 Hz.
+              due = selftest_active? ||
+                    Egui::Driver::Sokol.window_focused? || events_n > 0 ||
                     tray_input ||
                     (Time.instant - last_produce) >= fallback.seconds
               if due
                 last_produce = Time.instant
+                # Watchdog bracket: a hang inside produce_frame (update,
+                # layout, rasterize — the logos-freeze class of bug) is
+                # invisible to Crystal — see #spawn_frame_watchdog.
+                wd_frame_begin
+                LibEguiCr.watchdog_produce_begin
                 begin
                   produce_frame
                 rescue ex : Exception
                   frame_crash(ex)
+                ensure
+                  LibEguiCr.watchdog_produce_end
+                  wd_frame_end
                 end
                 busy = app.ctx.needs_repaint?
               else
@@ -1866,6 +1933,10 @@ module Egui
           # right after the shot is stashed — never writing, never
           # quitting.
           return true if @@screenshot_path
+          # A running --selftest walks the app's pages on its own
+          # schedule: frames must flow with no input and no repaints
+          # (the walk's steps ARE the work), like a pending screenshot.
+          return true if selftest_active?
           return true unless @@events.empty?
           return true if app.ctx.needs_repaint?
           return true if app.ctx.textures.pending_destroys?
@@ -1919,6 +1990,7 @@ module Egui
         # of GL (see the shim's routing).
         private def self.produce_frame : Nil
           return if screenshot_delivery?
+          selftest_poll
           dbg_frame("full", "events=#{@@events.size} moves=#{@@dbg_moves}")
           frame_t0 = Time.instant if @@frame_debug
           bt0 = Time.instant # FrameBench "frame" span (see on_frame_inner)
@@ -2183,6 +2255,14 @@ module Egui
           app.ctx.fonts = Egui::NoopFonts.instance
         elsif (preselected = @@fonts)
           app.ctx.fonts = preselected
+          # A pre-run select_fonts picked variant/mono slots it could
+          # not install anywhere (no @@app existed yet): propagate
+          # them into the ctx now — the measure side (Context#fonts_for)
+          # reads them here, the draw side off the registry's own slots.
+          app.ctx.mono_fonts = @@mono_fonts
+          app.ctx.bold_fonts = @@bold_fonts
+          app.ctx.italic_fonts = @@italic_fonts
+          app.ctx.bold_italic_fonts = @@bold_italic_fonts
         else
           font_paths = Egui::SystemPorts::Fonts.search_paths
           if font = fonts_from_system(font_paths, shared_atlas)
@@ -2293,6 +2373,31 @@ module Egui
         app.ctx.bold_fonts = bold
         app.ctx.italic_fonts = italic
         app.ctx.bold_italic_fonts = bold_italic
+      end
+
+      # The repo-bundled faces (assets/fonts — Noto Sans, SIL OFL) as
+      # the app's primary stack with REAL variant faces: SemiBold
+      # serves every CSS font_weight >= 600, the oblique cuts the
+      # italic runs. The engine never emulates a weight — without an
+      # installed bold face the whole UI renders one cut (the plain
+      # system scan on macOS picks a lone SFNS.ttf). One line an app
+      # calls BEFORE #run (on_init and the headless shots both pick a
+      # pre-selected stack up first). A missing regular file keeps the
+      # driver's default system-scan stack; a missing variant degrades
+      # to the base face (see #select_fonts).
+      def self.install_bundled_fonts : Nil
+        dir = File.expand_path("../../../assets/fonts", __DIR__)
+        regular = fonts_from_system([File.join(dir, "NotoSans-Regular.ttf")])
+        unless regular
+          STDERR.puts "egui-cr: assets/fonts/NotoSans-Regular.ttf not found — keeping the system font"
+          return
+        end
+        bold = fonts_from_system([File.join(dir, "NotoSans-SemiBold.ttf")])
+        italic = fonts_from_system([File.join(dir, "NotoSans-Italic.ttf")])
+        bold_italic = fonts_from_system(
+          [File.join(dir, "NotoSans-SemiBoldItalic.ttf")])
+        select_fonts(regular, bold: bold, italic: italic,
+                     bold_italic: bold_italic)
       end
 
       # Register a NAMED font stack (`Context#font_families`): a widget
@@ -2714,6 +2819,7 @@ module Egui
           return if done && (Time.instant - done) < 1.second
         end
         @@in_frame = true
+        wd_frame_begin # watchdog tier 1 bracket — see #spawn_frame_watchdog
         begin
           # Texture bookkeeping first: the per-frame update set must be
           # empty before anything below can call TextureRegistry#update
@@ -2724,6 +2830,7 @@ module Egui
         rescue ex : Exception
           frame_crash(ex)
         ensure
+          wd_frame_end
           @@in_frame = false
         end
       end
@@ -2738,6 +2845,86 @@ module Egui
         ex.inspect_with_backtrace(STDERR)
         Egui::CrashReport.capture(ex)
         @@app.not_nil!.ctx.request_repaint
+      end
+
+      # --- freeze watchdog, tier 1 (Crystal fiber, default 5 s) --------
+      # A frame stuck > 5 s is reported through the STANDARD bug-report
+      # flow: a FrameStuckError captured into Egui::CrashReport (the
+      # crash window every following frame draws — same path as a raise
+      # inside update). The stuck thread itself can't be interrupted
+      # (Crystal has no thread interruption, and an unwind across C
+      # frames is UB), so the window appears on the first frame that
+      # DOES run after the hang — and if none ever runs, the C tier
+      # (egui_cr_wd_* in backend/sokol_shim.c, 10 s) aborts as the last
+      # resort, its OS crash dump carrying the stuck thread's stack.
+      # The watchdog fiber runs on a dedicated Isolated execution
+      # context (its own OS thread): it must not share a scheduler
+      # with the frame thread — cooperative fibers starve together
+      # with a spinning frame, which is why no other Crystal-side code
+      # ever notices the freeze.
+      # Frame brackets: #wd_frame_begin / #wd_frame_end around both
+      # frame entries (the legacy #on_frame and the detached
+      # #produce_frame). EGUI_WATCHDOG=0 disables both tiers;
+      # EGUI_WATCHDOG_ABORT=<secs> overrides both thresholds (0 = the
+      # report only, the C tier never aborts).
+      WD_EPOCH = Time.instant
+      # Monotonic ns since WD_EPOCH; 0 = no frame in flight. Atomic:
+      # written by the frame thread, polled by the watchdog thread.
+      @@wd_frame_ns = Atomic(Int64).new(0_i64)
+      @@wd_spawned = false
+
+      private def self.wd_frame_begin : Nil
+        @@wd_frame_ns.set((Time.instant - WD_EPOCH).total_nanoseconds.to_i64!)
+      end
+
+      private def self.wd_frame_end : Nil
+        @@wd_frame_ns.set(0_i64)
+      end
+
+      # EGUI_WATCHDOG_ABORT when well-formed (0 included: report only,
+      # the C tier never aborts), else the tier default — a typo must
+      # not silently kill the tier.
+      private def self.wd_threshold_ms(default_ms : Int32) : Int32
+        if (raw = ENV["EGUI_WATCHDOG_ABORT"]?) && !raw.empty?
+          raw.to_i? || default_ms
+        else
+          default_ms
+        end
+      end
+
+      # Spawned once from #run, before any loop flavor is entered.
+      private def self.spawn_frame_watchdog : Nil
+        return if @@wd_spawned || ENV["EGUI_WATCHDOG"]? == "0"
+        @@wd_spawned = true
+        threshold_ms = wd_threshold_ms(5000)
+        Fiber::ExecutionContext::Isolated.new("egui-wd") do
+          reported = false
+          stuck_reported = false
+          loop do
+            sleep 1.second
+            started = @@wd_frame_ns.get
+            next if started.zero?
+            elapsed_ms = ((Time.instant - WD_EPOCH).total_nanoseconds.to_i64! - started) // 1_000_000
+            if elapsed_ms > 3000 && !reported
+              reported = true
+              STDERR.puts "[watchdog:crystal] frame stuck for #{elapsed_ms} ms " \
+                          "(threshold #{threshold_ms}; EGUI_WATCHDOG_ABORT=0 disables the abort)" \
+                          "#{(page = Egui::Router.last_page) ? "; page: #{page}" : ""}"
+            end
+            if threshold_ms > 0 && elapsed_ms >= threshold_ms && !stuck_reported
+              stuck_reported = true
+              # Router.last_page — which route the app hung on/under
+              # (nil for page-less apps; the string is snapshot by the
+              # frame thread, see Router#render).
+              ex = Egui::FrameStuckError.new(elapsed_ms.to_i32,
+                Egui::Router.last_page)
+              STDERR.puts ex # the standard STDERR line; the window shows it too
+              # Don't clobber a genuine crash already captured — the
+              # stuck frame may itself be the crash window's draw.
+              Egui::CrashReport.capture(ex) unless Egui::CrashReport.captured?
+            end
+          end
+        end
       end
 
       # --screenshot delivery: the shim stashed the back buffer after a
@@ -2773,6 +2960,38 @@ module Egui
         false
       end
 
+      # True while the --selftest walk is still running — forces frame
+      # production (frame_pending?, the unfocused gate) regardless of
+      # focus, input or repaint flags: the walk's own steps are the
+      # work.
+      private def self.selftest_active? : Bool
+        (st = @@selftest) ? !st.finished? : false
+      end
+
+      # --selftest polling: one #step per frame entry (both loop
+      # flavors), before begin_frame — the page registry the previous
+      # frame declared is what the walk navigates by. Finish → quit
+      # (exit 0); fail → exit 1: the crash window's keep-running loop
+      # must not swallow the verdict, and run_update already put the
+      # backtrace on STDERR when it captured the crash.
+      private def self.selftest_poll : Nil
+        return unless selftest_active?
+        st = @@selftest.not_nil!
+        st.step
+        return unless st.finished?
+        if st.failed?
+          STDERR.puts "selftest: FAILED"
+          STDERR.flush
+          # _exit, not exit: plain exit() from the produce thread runs
+          # the C atexit chain, which deadlocks the AppKit main thread
+          # (observed: the process lingers for minutes on the crash
+          # window, then dies with the WRONG code). The verdict must
+          # be immediate and exact.
+          LibC._exit(1)
+        end
+        LibEguiCr.request_quit
+      end
+
       # App#update with the engine crash window (egui/crash_report.cr):
       # a raise mid-update is captured — STDERR keeps the classic
       # unhandled-exception report — and every following frame draws
@@ -2792,6 +3011,7 @@ module Egui
 
       protected def self.on_frame_inner : Nil
         return if screenshot_delivery?
+        selftest_poll
         # Driver::Base#run_on_main deliveries — the drawing thread, so
         # GPU/GL context work is legal here. Before every pump: a
         # queued block may itself enqueue repaints.

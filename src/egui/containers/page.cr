@@ -28,7 +28,10 @@
 # hover
 # fill) and an 18pt title; the content block runs in a child Ui below
 # the header. `title:`/`on_back:` are both optional — no header is
-# drawn when neither is given.
+# drawn when neither is given. `mouse_back: false` (set by the router
+# for routed pages) turns the X1 side-button handling off — the router
+# fires back/forward itself and a routed page must not double-fire;
+# standalone pages keep the default true.
 
 module Egui
   class Page
@@ -39,6 +42,7 @@ module Egui
 
     def self.show(ctx : Context, id : String, title : String? = nil,
                   on_back : (-> Nil)? = nil, fill : Color32? = nil,
+                  mouse_back : Bool = true,
                   &block : Ui ->) : Rect
       rect = ctx.available_rect.dup
       return rect if rect.width <= 0.0 || rect.height <= 0.0
@@ -84,7 +88,10 @@ module Egui
           # The mouse X1 ("back") side button fires on_back too — the
           # same hardware gesture browsers intercept. Only while the
           # page with a back button is open; fired on the press.
-          mouse_back = ctx.input.extra1_pressed?
+          # Routed pages pass mouse_back: false — the router owns the
+          # side buttons there (back works at the root page and closes
+          # modals, forward rides X2).
+          mouse_back = ctx.input.extra1_pressed? && mouse_back
           on_back.call if back.clicked? || mouse_back
           ctx.request_repaint if back.clicked? || mouse_back
         end
@@ -124,9 +131,9 @@ module Egui
     # page containing ctx-level panels behaves like a frame of its own.
     def page(id : String, title : String? = nil,
              on_back : (-> Nil)? = nil, fill : Color32? = nil,
-             &block : Ui ->) : Rect
+             mouse_back : Bool = true, &block : Ui ->) : Rect
       rect = Page.show(ctx: self, id: id, title: title, on_back: on_back,
-        fill: fill) { |ui| block.call(ui) }
+        fill: fill, mouse_back: mouse_back) { |ui| block.call(ui) }
       flush_central_panel
       @available_rect = Rect.new(
         Pos2.new(@available_rect.min.x, rect.bottom), @available_rect.max)

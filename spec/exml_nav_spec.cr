@@ -91,4 +91,31 @@ describe Egui::Exml::Nav do
     win.should be >= 0.0
     out.should be <= 0.0
   end
+
+  it "the router's navigation lock guards the switch (custom slot names)" do
+    rt = Egui::Exml::Runtime.new
+    rt.strings["page"] = "root"
+    ctx = Egui::Context.new
+    nav = Egui::Exml::Nav.new(rt, slot: "page")
+    nav_frame(ctx)
+    nav.update(ctx)
+    ctx.end_frame
+
+    # Lock the router (the store-side freeze covers the standard
+    # "page"; this guard catches a slot the app did NOT freeze).
+    ctx.router.lock
+    rt.strings["page"] = "wifi"
+    nav_frame(ctx)
+    nav.update(ctx)
+    ctx.end_frame
+    nav.current.should eq("root")
+    nav.transitioning?.should be_false
+
+    # Unlocking picks the change up — the deferred transition fires.
+    ctx.router.unlock
+    nav_frame(ctx)
+    nav.update(ctx)
+    ctx.end_frame
+    nav.current.should eq("wifi")
+  end
 end

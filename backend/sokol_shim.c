@@ -1331,24 +1331,60 @@ static void sh_init_cb(void) {
     g_init();
 }
 
-// ---- freeze watchdog (EGUI_WATCHDOG=1) -------------------------------
-// A detached thread watching frame callbacks while the app runs.
-// "stuck INSIDE"  = the frame callback never returned (blocked fiber,
-//                   blocking syscall on the frame path);
-// "stuck OUTSIDE" = the loop stopped calling frames at all — an
-//                   X11/GL/driver stall (e.g. the XWayland DRI3 Present
-//                   race worked around above). Logs the frame thread's
-//                   kernel wait channel, once per stall, then re-arms.
-#if defined(__linux__)
+// ---- freeze watchdog (EGUI_WATCHDOG / EGUI_WATCHDOG_ABORT) ---------
+// Tier 2 of the freeze ladder — the LAST resort. Tier 1 is the
+// Crystal-side watchdog in src/egui/driver/sokol.cr: at 5 s it
+// captures an Egui::FrameStuckError into the standard crash report
+// (no kill). This tier is a detached pthread observing two "phases" while the app runs:
+//   frame   — the C frame callback (the legacy loop's g_frame, or the
+//             render thread's replay tick on detached loops);
+//   produce — the Crystal A-side produce_frame (the app-logic half:
+//             update, layout, rasterization), bracketed from Crystal
+//             via egui_cr_wd_produce_begin/end.
+// "stuck INSIDE" = a phase began and never ended — an infinite loop or
+//   a blocking call on the frame path. Nothing on the Crystal side can
+//   see this: exceptions only fire on raise (an infinite loop raises
+//   nothing), and fibers are cooperative, so a spinning frame thread
+//   starves any Crystal-side observer. The watchdog is therefore a
+//   real OS thread; past the abort threshold it calls abort() — the
+//   process dies loudly (Crash Reporter / core dump / CI non-zero
+//   exit, with every thread's stack captured) instead of silently
+//   freezing with a dead-looking window.
+// "stuck OUTSIDE" (frame phase only) = the loop stopped calling frame
+//   callbacks at all — an X11/GL/driver stall. Logged once per stall,
+//   never aborts: on-demand repaint idles are legitimate no-callback
+//   periods. Logs the frame thread's kernel wait channel on Linux.
+// System sleep: a suspended process freezes this thread too, so naive
+//   wall-clock math would abort right after wake. Sleep is detected
+//   (Linux: CLOCK_BOOTTIME minus CLOCK_MONOTONIC; macOS:
+//   mach_continuous_time minus mach_absolute_time — both gaps grow by
+//   the suspend time) and the stall counters are re-armed instead.
+// EGUI_WATCHDOG=0 disables the whole thing (default: on for desktop
+//   builds; Android keeps the old opt-in — an aborting Play-store app
+//   is a support case, a logged freeze is a logcat line). iOS/Windows
+//   build the no-op stubs below. EGUI_WATCHDOG_ABORT=<secs> overrides
+//   the abort threshold of BOTH tiers (default here 10 s; 0 = log
+//   only, never abort).
+#if defined(__linux__) || (defined(__APPLE__) && !defined(SH_IOS))
 #include <stdatomic.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
 #include <sys/prctl.h>
+#else
+#include <mach/mach_time.h>
+#endif
+
+#define SH_WD_REPORT_NS 3000000000ll   /* first INSIDE/OUTSIDE log   */
+#define SH_WD_ABORT_DEFAULT_MS 10000ll /* EGUI_WATCHDOG_ABORT=0 → off */
 
 static atomic_llong g_wd_frame_start_ns = 0;
 static atomic_llong g_wd_frame_done_ns  = 0;
+static atomic_llong g_wd_produce_start_ns = 0;
 static int g_wd_enabled = -1;   /* -1 = unchecked, set on first frame */
+static long long g_wd_abort_ms = -1; /* -1 = unchecked */
 static int g_wd_frame_tid = 0;
 
 static long long egui_cr_wd_now_ns(void) {
@@ -1357,9 +1393,27 @@ static long long egui_cr_wd_now_ns(void) {
     return (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
 
-static void egui_cr_wd_report(const char* where, long long since_ns) {
+/* Accumulated suspend time (any unit — only deltas are compared): a
+ * jump since the last poll means the SYSTEM slept, so a "long" stall
+ * was the nap, not the app. */
+static long long egui_cr_wd_sleep_clock(void) {
+#if defined(__linux__)
+    struct timespec boot, mono;
+    clock_gettime(CLOCK_BOOTTIME, &boot);
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    return (boot.tv_sec - mono.tv_sec) * 1000000000ll +
+           (boot.tv_nsec - mono.tv_nsec);
+#else
+    /* Same tick rate for both clocks: the difference is sleep ticks. */
+    return (long long)(mach_continuous_time() - mach_absolute_time());
+#endif
+}
+
+static void egui_cr_wd_report(const char* where, long long since_ns,
+                              int want_wchan) {
     char wchan[64] = "?";
-    if (g_wd_frame_tid) {
+#if defined(__linux__)
+    if (want_wchan && g_wd_frame_tid) {
         char path[96];
         snprintf(path, sizeof path, "/proc/self/task/%d/wchan", g_wd_frame_tid);
         int fd = open(path, O_RDONLY);
@@ -1372,10 +1426,11 @@ static void egui_cr_wd_report(const char* where, long long since_ns) {
             close(fd);
         }
     }
+#endif
     char buf[256];
     long long ms = (egui_cr_wd_now_ns() - since_ns) / 1000000ll;
     int len = snprintf(buf, sizeof buf,
-        "[watchdog] UI stuck %s frame for %lld ms (frame thread wchan=%s)\n",
+        "[watchdog] UI stuck %s for %lld ms (frame thread wchan=%s)\n",
         where, ms, wchan);
     if (len > 0) {
         ssize_t n = write(STDERR_FILENO, buf, len);
@@ -1383,40 +1438,107 @@ static void egui_cr_wd_report(const char* where, long long since_ns) {
     }
 }
 
+/* The loud death: report, then SIGABRT. The OS crash dump carries every
+ * thread's stack — including the one stuck inside the frame — which is
+ * the whole point: a freeze you can post-mortem, not a silent hang. */
+static void egui_cr_wd_abort(const char* where, long long since_ns) {
+    char buf[256];
+    long long ms = (egui_cr_wd_now_ns() - since_ns) / 1000000ll;
+    int len = snprintf(buf, sizeof buf,
+        "[watchdog] abort: stuck %s for %lld ms (threshold %lld ms). "
+        "EGUI_WATCHDOG_ABORT=0 disables the abort.\n",
+        where, ms, g_wd_abort_ms);
+    if (len > 0) {
+        ssize_t n = write(STDERR_FILENO, buf, len);
+        (void)n;
+    }
+    abort();
+}
+
 static void* egui_cr_wd_thread(void* unused) {
     (void)unused;
-    long long reported_inside = 0, reported_outside = 0;
+    long long reported_inside = 0, reported_outside = 0, reported_produce = 0;
+    long long sleep_clock = egui_cr_wd_sleep_clock();
     for (;;) {
         struct timespec ts = {1, 0};
         nanosleep(&ts, 0);
         long long now = egui_cr_wd_now_ns();
+        long long sleep_now = egui_cr_wd_sleep_clock();
+        int slept = (sleep_now - sleep_clock) > 500000000ll;
+        sleep_clock = sleep_now;
+        if (slept) {
+            /* The box was suspended — re-arm, nothing stalled. */
+            reported_inside = atomic_load(&g_wd_frame_start_ns);
+            reported_outside = atomic_load(&g_wd_frame_done_ns);
+            reported_produce = atomic_load(&g_wd_produce_start_ns);
+            continue;
+        }
         long long start = atomic_load(&g_wd_frame_start_ns);
         long long done  = atomic_load(&g_wd_frame_done_ns);
-        if (start != 0 && now - start > 3000000000ll && reported_inside != start) {
+        if (start != 0 && now - start > SH_WD_REPORT_NS &&
+            reported_inside != start) {
             reported_inside = start;
-            egui_cr_wd_report("INSIDE", start);
+            egui_cr_wd_report("INSIDE the frame callback", start, 1);
         }
-        if (done != 0 && now - done > 3000000000ll && reported_outside != done) {
+        if (start != 0 && g_wd_abort_ms > 0 &&
+            now - start > g_wd_abort_ms * 1000000ll)
+            egui_cr_wd_abort("INSIDE the frame callback", start);
+        if (done != 0 && now - done > SH_WD_REPORT_NS &&
+            reported_outside != done) {
             reported_outside = done;
-            egui_cr_wd_report("OUTSIDE (no frame callbacks)", done);
+            egui_cr_wd_report("OUTSIDE (no frame callbacks)", done, 1);
         }
+        long long pstart = atomic_load(&g_wd_produce_start_ns);
+        if (pstart != 0 && now - pstart > SH_WD_REPORT_NS &&
+            reported_produce != pstart) {
+            reported_produce = pstart;
+            egui_cr_wd_report("INSIDE produce_frame (app update)", pstart, 0);
+        }
+        if (pstart != 0 && g_wd_abort_ms > 0 &&
+            now - pstart > g_wd_abort_ms * 1000000ll)
+            egui_cr_wd_abort("INSIDE produce_frame (app update)", pstart);
     }
     return 0;
 }
 
-static void egui_cr_wd_on_frame_begin(void) {
-    if (g_wd_enabled < 0) {
-        g_wd_enabled = getenv("EGUI_WATCHDOG") ? 1 : 0;
-        if (g_wd_enabled) {
-            g_wd_frame_tid = (int)syscall(SYS_gettid);
-            /* Debug runs want gdb -p to work when the UI is frozen;
-             * yama ptrace_scope=1 blocks attaching to a non-child. */
-            prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);
-            pthread_t t;
-            if (pthread_create(&t, 0, egui_cr_wd_thread, 0) == 0)
-                pthread_detach(t);
-        }
+/* One-shot setup on the first frame/produce begin (either thread may
+ * get there first — the CAS makes it run exactly once). Desktop
+ * defaults ON; Android keeps the EGUI_WATCHDOG opt-in (see the block
+ * comment). */
+static atomic_int g_wd_setup_done = 0;
+static void egui_cr_wd_setup(void) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_wd_setup_done, &expected, 1))
+        return;
+    const char* e = getenv("EGUI_WATCHDOG");
+#if defined(__ANDROID__)
+    g_wd_enabled = (e && strcmp(e, "0") != 0) ? 1 : 0;
+#else
+    g_wd_enabled = (e && strcmp(e, "0") == 0) ? 0 : 1;
+#endif
+    if (!g_wd_enabled) return;
+    const char* a = getenv("EGUI_WATCHDOG_ABORT");
+    g_wd_abort_ms = SH_WD_ABORT_DEFAULT_MS;
+    if (a && *a) {
+        char* end = 0;
+        long v = strtol(a, &end, 10);
+        /* well-formed values (incl. 0 = log only) apply; garbage keeps
+         * the default — a typo must not silently disable the abort */
+        if (end && *end == '\0' && v >= 0) g_wd_abort_ms = v * 1000;
     }
+#if defined(__linux__)
+    g_wd_frame_tid = (int)syscall(SYS_gettid);
+    /* Debug runs want gdb -p to work when the UI is frozen;
+     * yama ptrace_scope=1 blocks attaching to a non-child. */
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);
+#endif
+    pthread_t t;
+    if (pthread_create(&t, 0, egui_cr_wd_thread, 0) == 0)
+        pthread_detach(t);
+}
+
+static void egui_cr_wd_on_frame_begin(void) {
+    if (g_wd_enabled < 0) egui_cr_wd_setup();
     atomic_store(&g_wd_frame_start_ns, egui_cr_wd_now_ns());
 }
 
@@ -1424,12 +1546,73 @@ static void egui_cr_wd_on_frame_end(void) {
     atomic_store(&g_wd_frame_done_ns, egui_cr_wd_now_ns());
     atomic_store(&g_wd_frame_start_ns, 0);
 }
+
+/* Crystal-side brackets around produce_frame (the A loop's app-logic
+ * half — on detached loops this code runs on a different thread than
+ * the frame callbacks above, so it keeps its own start timestamp). */
+void egui_cr_wd_produce_begin(void) {
+    if (g_wd_enabled < 0) egui_cr_wd_setup();
+    atomic_store(&g_wd_produce_start_ns, egui_cr_wd_now_ns());
+}
+
+void egui_cr_wd_produce_end(void) {
+    atomic_store(&g_wd_produce_start_ns, 0);
+}
 #else
 static void egui_cr_wd_on_frame_begin(void) { }
 static void egui_cr_wd_on_frame_end(void)   { }
+void egui_cr_wd_produce_begin(void) { }
+void egui_cr_wd_produce_end(void)   { }
+#endif
+
+#if defined(SH_IOS)
+// ---- Interface rotation (sokol's UIKit backend is portrait-fixed) ---
+// sokol derives the window/framebuffer dims from UIScreen.bounds, which
+// NEVER rotates on iOS (native portrait on iPhone) — after a device
+// rotation the view (and its GLKView drawable) go landscape while _sapp
+// keeps reporting portrait, and everything renders sideways. The scene
+// rotation itself is requested from the device-orientation observer
+// (egui_cr_ios_orientation_watch below); this re-syncs the live dims
+// from the VIEW at the top of every frame, before any paint —
+// sapp_width/height then answer landscape, the viewport/projection
+// follow, and the driver relayouts. Touches need no transform:
+// locationInView: already reports in the view's rotated space.
+// _sapp_ios_update_dimensions runs BEFORE the frame cb and resets the
+// dims to the fixed screen bounds every frame — undo that here, then
+// react to actual changes against a shadow (comparing against _sapp
+// would fire every frame).
+static void sh_ios_sync_dims(void) {
+    if (nil == _sapp.ios.view) return;
+    const CGRect b = _sapp.ios.view.bounds;
+    const int w = _sapp_roundf_gzero(b.size.width);
+    const int h = _sapp_roundf_gzero(b.size.height);
+    if (w <= 0 || h <= 0) return;
+    _sapp.window_width = w;
+    _sapp.window_height = h;
+    int fw = _sapp.ios.view.drawableWidth;
+    int fh = _sapp.ios.view.drawableHeight;
+    if (fw <= 0 || fh <= 0) { // drawable not (re)bound yet — project it
+        fw = _sapp_roundf_gzero(w * _sapp.dpi_scale);
+        fh = _sapp_roundf_gzero(h * _sapp.dpi_scale);
+    }
+    _sapp.framebuffer_width = fw;
+    _sapp.framebuffer_height = fh;
+    static int last_w = 0, last_h = 0;
+    if (w == last_w && h == last_h) return;
+    NSLog(@"[egui] dims: %dx%d -> %dx%d", last_w, last_h, w, h);
+    last_w = w;
+    last_h = h;
+    // Mark the frame non-idle and surface :window_resized — the same
+    // tuple sh_event_cb emits for sokol's own RESIZED (the driver
+    // ignores the event's coordinate fields and reads the live dims).
+    if (g_event) g_event((int)SAPP_EVENTTYPE_RESIZED, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0);
+}
 #endif
 
 static void sh_frame_cb(void) {
+#if defined(SH_IOS)
+    sh_ios_sync_dims(); // before anything paints — see the comment there
+#endif
     egui_cr_wd_on_frame_begin();
     g_frame();
     egui_cr_wd_on_frame_end();
@@ -1930,6 +2113,19 @@ static void sh_event_cb(const sapp_event* ev) {
         ev->type <= SAPP_EVENTTYPE_TOUCHES_CANCELLED) {
         sh_ios_handle_touch(ev);
         return;
+    }
+    if (ev->type == SAPP_EVENTTYPE_RESIZED) {
+        // sokol's UIKit backend emits RESIZED every frame once its
+        // portrait-derived dims disagree with the rotated drawable
+        // (UIScreen.bounds never rotates — see sh_ios_sync_dims); the
+        // real change is emitted there, dedupe the rest.
+        static int seen_w = -1, seen_h = -1;
+        if ((int)ev->window_width == seen_w &&
+            (int)ev->window_height == seen_h) {
+            return;
+        }
+        seen_w = (int)ev->window_width;
+        seen_h = (int)ev->window_height;
     }
 #endif
 #if defined(__ANDROID__)
@@ -11509,6 +11705,10 @@ char* egui_cr_clipboard_get(void) {
 }
 void egui_cr_toggle_fullscreen(void) { sapp_toggle_fullscreen(); }
 int egui_cr_fullscreen_q(void) { return sapp_is_fullscreen(); }
+// The R-local variant the detached section defines for Linux/Win32 —
+// iOS/Android run everything on the ONE thread, so the same read is
+// both cheap and authoritative (sync_fullscreen polls it every frame).
+int egui_cr_fullscreen_q_rt(void) { return sapp_is_fullscreen(); }
 
 // On-screen keyboard (iOS/Android; no-op elsewhere): the backend calls
 // this when a text widget gains/loses focus (Focus#wants_text_input?).
@@ -11895,6 +12095,19 @@ int egui_cr_ios_msgbox_take(void) {
 // and the Crystal side turns it into SystemPorts::Events::RotationChanged.
 static volatile int sh_orientation_new = 0; // 0 none, 1 portrait, 2 landscape
 
+#include <dispatch/dispatch.h> // dispatch_async below (deferred request)
+
+// Legacy geometry-request signature (NSError** out-param) — declared so
+// the fallback send below compiles. The runtime pick below matters:
+// the iOS 26.5 simulator's UIKitCore implements ONLY the errorHandler:
+// (block) variant, and calling the legacy error: selector there throws
+// NSInvalidArgumentException ('unrecognized selector' — the crash from
+// the 2026-11-28 report); the check picks whichever variant answers.
+@interface UIWindowScene (ShLegacyGeometryRequest)
+- (void)requestGeometryUpdateWithPreferences:(UIWindowSceneGeometryPreferences*)preferences
+                                       error:(NSError**)error;
+@end
+
 void egui_cr_ios_orientation_watch(void) {
     UIDevice* device = [UIDevice currentDevice];
     [device beginGeneratingDeviceOrientationNotifications];
@@ -11903,7 +12116,12 @@ void egui_cr_ios_orientation_watch(void) {
                     object:nil queue:nil
         usingBlock:^(NSNotification* _unused) {
             (void)_unused;
-            switch (device.orientation) {
+            // The full device face (portrait / upside-down / landscape
+            // left/right) drives the geometry request below; the value
+            // recorded for Crystal stays 2-axis — UIKit rotates the
+            // surface, the layout only ever sees the new sizes.
+            const UIDeviceOrientation o = device.orientation;
+            switch (o) {
                 case UIDeviceOrientationPortrait:
                 case UIDeviceOrientationPortraitUpsideDown:
                     sh_orientation_new = 1;
@@ -11913,7 +12131,42 @@ void egui_cr_ios_orientation_watch(void) {
                     sh_orientation_new = 2;
                     break;
                 default:
-                    break; // FaceUp/Down/Unknown — keep the last value
+                    return; // FaceUp/Down/Unknown — keep the last value
+            }
+            NSLog(@"[egui] rot: device face %ld", (long)o);
+            // Ask the scene to follow the device. DEFERRED out of the
+            // callout: UIKit delivers this notification from INSIDE its
+            // animated scene-settings diff (-[UIDevice setOrientation:
+            // animated:] posts synchronously — a re-entrant request
+            // from there crashes). Skipping when the scene already
+            // shows the wanted face kills the echo (the applied
+            // rotation reposts the notification) and lets the automatic
+            // device-follow do the work unaided. The view/drawable
+            // resize the flip triggers is picked up by
+            // sh_ios_sync_dims on the next frame.
+            UIWindowScene* scene = _sapp.ios.window.windowScene;
+            if (scene) {
+                // UIDeviceOrientation and UIInterfaceOrientation enum
+                // values are deliberately aligned (LandscapeLeft == 3
+                // == LandscapeRight), so the cast yields the UPRIGHT
+                // interface for the device face.
+                const UIInterfaceOrientation want = (UIInterfaceOrientation)o;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (scene.interfaceOrientation == want) return;
+                    UIWindowSceneGeometryPreferencesIOS* prefs =
+                        [[UIWindowSceneGeometryPreferencesIOS alloc]
+                            initWithInterfaceOrientations:
+                                (UIInterfaceOrientationMask)(1 << (int)o)];
+                    if ([scene respondsToSelector:
+                             @selector(requestGeometryUpdateWithPreferences:
+                                       errorHandler:)]) {
+                        [scene requestGeometryUpdateWithPreferences:prefs
+                                                       errorHandler:nil];
+                    } else {
+                        [scene requestGeometryUpdateWithPreferences:prefs
+                                                              error:nil];
+                    }
+                });
             }
         }];
     (void)token; // app lifetime; never removed

@@ -6677,17 +6677,41 @@ static void _sapp_gl_make_current(void) {
 - (void)otherMouseDown:(NSEvent*)event {
     _sapp_gl_make_current();
     _sapp_macos_mouse_update_from_nsevent(event, false);
-    if (2 == event.buttonNumber) {
-        _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_DOWN, SAPP_MOUSEBUTTON_MIDDLE, _sapp_macos_mods(event));
-        _sapp.macos.mouse_buttons |= (1<<SAPP_MOUSEBUTTON_MIDDLE);
+    /* egui-cr patch: X1/X2 side buttons (buttonNumber 3/4, the
+       mouse "back"/"forward" hardware gesture browsers intercept)
+       are real events too, not just the middle button. */
+    switch (event.buttonNumber) {
+        case 2:
+            _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_DOWN, SAPP_MOUSEBUTTON_MIDDLE, _sapp_macos_mods(event));
+            _sapp.macos.mouse_buttons |= (1<<SAPP_MOUSEBUTTON_MIDDLE);
+            break;
+        case 3:
+            _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_DOWN, SAPP_MOUSEBUTTON_X1, _sapp_macos_mods(event));
+            _sapp.macos.mouse_buttons |= (1<<SAPP_MOUSEBUTTON_X1);
+            break;
+        case 4:
+            _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_DOWN, SAPP_MOUSEBUTTON_X2, _sapp_macos_mods(event));
+            _sapp.macos.mouse_buttons |= (1<<SAPP_MOUSEBUTTON_X2);
+            break;
     }
 }
 - (void)otherMouseUp:(NSEvent*)event {
     _sapp_gl_make_current();
     _sapp_macos_mouse_update_from_nsevent(event, false);
-    if (2 == event.buttonNumber) {
-        _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_UP, SAPP_MOUSEBUTTON_MIDDLE, _sapp_macos_mods(event));
-        _sapp.macos.mouse_buttons &= ~(1<<SAPP_MOUSEBUTTON_MIDDLE);
+    /* egui-cr patch: mirror otherMouseDown for the X1/X2 side buttons. */
+    switch (event.buttonNumber) {
+        case 2:
+            _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_UP, SAPP_MOUSEBUTTON_MIDDLE, _sapp_macos_mods(event));
+            _sapp.macos.mouse_buttons &= ~(1<<SAPP_MOUSEBUTTON_MIDDLE);
+            break;
+        case 3:
+            _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_UP, SAPP_MOUSEBUTTON_X1, _sapp_macos_mods(event));
+            _sapp.macos.mouse_buttons &= ~(1<<SAPP_MOUSEBUTTON_X1);
+            break;
+        case 4:
+            _sapp_macos_mouse_event(SAPP_EVENTTYPE_MOUSE_UP, SAPP_MOUSEBUTTON_X2, _sapp_macos_mods(event));
+            _sapp.macos.mouse_buttons &= ~(1<<SAPP_MOUSEBUTTON_X2);
+            break;
     }
 }
 - (void)otherMouseDragged:(NSEvent*)event {
@@ -10195,6 +10219,31 @@ _SOKOL_PRIVATE LRESULT CALLBACK _sapp_win32_wndproc(HWND hWnd, UINT uMsg, WPARAM
                 _sapp_win32_mouse_event(SAPP_EVENTTYPE_MOUSE_UP, SAPP_MOUSEBUTTON_MIDDLE);
                 _sapp_win32_release_mouse(1<<SAPP_MOUSEBUTTON_MIDDLE);
                 break;
+            /* egui-cr patch: the XBUTTON1/XBUTTON2 side buttons (mouse
+               "back"/"forward", the hardware gesture browsers intercept).
+               HIWORD(wParam): 1 = XBUTTON1, 2 = XBUTTON2; must return TRUE. */
+            case WM_XBUTTONDOWN:
+                _sapp_win32_mouse_update(lParam);
+                if (1 == HIWORD(wParam)) {
+                    _sapp_win32_mouse_event(SAPP_EVENTTYPE_MOUSE_DOWN, SAPP_MOUSEBUTTON_X1);
+                    _sapp_win32_capture_mouse(1<<SAPP_MOUSEBUTTON_X1);
+                }
+                else {
+                    _sapp_win32_mouse_event(SAPP_EVENTTYPE_MOUSE_DOWN, SAPP_MOUSEBUTTON_X2);
+                    _sapp_win32_capture_mouse(1<<SAPP_MOUSEBUTTON_X2);
+                }
+                return TRUE;
+            case WM_XBUTTONUP:
+                _sapp_win32_mouse_update(lParam);
+                if (1 == HIWORD(wParam)) {
+                    _sapp_win32_mouse_event(SAPP_EVENTTYPE_MOUSE_UP, SAPP_MOUSEBUTTON_X1);
+                    _sapp_win32_release_mouse(1<<SAPP_MOUSEBUTTON_X1);
+                }
+                else {
+                    _sapp_win32_mouse_event(SAPP_EVENTTYPE_MOUSE_UP, SAPP_MOUSEBUTTON_X2);
+                    _sapp_win32_release_mouse(1<<SAPP_MOUSEBUTTON_X2);
+                }
+                return TRUE;
             case WM_MOUSEMOVE:
                 if (!_sapp.mouse.locked) {
                     _sapp_win32_mouse_update(lParam);

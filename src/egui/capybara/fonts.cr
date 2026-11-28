@@ -23,20 +23,54 @@ module Egui
         ["#{dir}/NotoSans-Regular.ttf", "#{dir}/LiberationMono-Regular.ttf"]
       end
 
-      # Install primary (+ optional mono) stacks and the Raster text
-      # renderer. `paths` defaults to the bundled Noto Sans; pass
-      # `SystemPorts::Fonts.search_paths` to match a live app instead.
+      # Repo-bundled VARIANT faces of the bundled primary: SemiBold
+      # serves every CSS font_weight >= 600, the oblique files the
+      # italic runs (the engine never emulates a weight — see
+      # Context#fonts_for_weight). A file that fails to load leaves
+      # its slot nil and the runs degrade to the base face.
+      def self.bundled_variants : NamedTuple(bold: String, italic: String,
+                                             bold_italic: String)
+        dir = File.expand_path("../../../assets/fonts", __DIR__)
+        {bold: "#{dir}/NotoSans-SemiBold.ttf",
+         italic: "#{dir}/NotoSans-Italic.ttf",
+         bold_italic: "#{dir}/NotoSans-SemiBoldItalic.ttf"}
+      end
+
+      # Install primary (+ optional mono) stacks, the bundled primary's
+      # variant faces, and the Raster text renderer. `paths` defaults to
+      # the bundled Noto Sans; pass `SystemPorts::Fonts.search_paths` to
+      # match a live app instead (variants then stay off — a custom
+      # primary keeps its own family's faces, never a Noto bolt-on).
       def self.install!(ctx : Egui::Context,
                         paths : Array(String)? = nil,
                         mono_paths : Array(String)? = nil) : Nil
         paths ||= bundled_paths
         font = Egui::Driver::CrystalFonts.from_system(paths)
         ctx.fonts = font if font
+        if font && paths == bundled_paths
+          bundled_variants.each do |slot, path|
+            stack = Egui::Driver::CrystalFonts.from_system([path])
+            next unless stack
+            case slot
+            when :bold        then ctx.bold_fonts = stack
+            when :italic      then ctx.italic_fonts = stack
+            when :bold_italic then ctx.bold_italic_fonts = stack
+            end
+          end
+        end
         if mono_paths
           mono = Egui::Driver::CrystalFonts.from_system(mono_paths)
           ctx.mono_fonts = mono if mono
         end
 
+        install_renderer!(ctx)
+      end
+
+      # Hook Raster's text renderer onto this ctx (the draw_atlas_text
+      # closure). Split out of #install! so a pre-selected backend stack
+      # (driver/headless.cr's select_fonts branch) can hook the
+      # compositor without swapping the fonts themselves.
+      def self.install_renderer!(ctx : Egui::Context) : Nil
         Egui::Capybara::Raster.text_renderer = ->(cmd : TextCmd,
           raster : Egui::Capybara::Raster) do
           raster.draw_atlas_text(cmd, ctx)

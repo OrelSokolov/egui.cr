@@ -78,7 +78,8 @@
 #            numeric?, trim?, required?, pattern? — the HTML constraint
 #            attrs; an invalid field paints `text_edit:invalid` once
 #            touched or after a blocked submit (pattern compiles at
-#            parse time; a bad regex is a parse error)
+#            parse time; a bad regex is a parse error);
+#            password? — masked input (true/false or a {slot})
 #   textarea bind, hint?, rows, frame, editor_id? multi-line; editor_id
 #            interpolates and switches the child-Ui (per-tab editors),
 #            auto-focusing a CHANGED id (focus follows the tab)
@@ -139,7 +140,7 @@
 # Partials — plain parse-time composition, no parameters, no scopes:
 #
 #   <partial id="app_menu"><menubar>…</menubar></partial>
-#   <page id="root/root"><use partial="app_menu"/> … </page>
+#   <page id="main/root"><use partial="app_menu"/> … </page>
 #
 # `<use>` splices the partial's children in place while parsing; the
 # spliced subtree is re-pathed under the USE site, so two `<use>` of
@@ -320,9 +321,12 @@ module Egui
       getter flex_order : Int32
       getter flex_align_self : String?
       # input extras — v-model's .number/.trim (`numeric` writes the
-      # float slot, `trim` strips the write-back)
+      # float slot, `trim` strips the write-back); `password` is the
+      # raw attr (a literal true/false or a `{slot}`), resolved per
+      # frame at render time
       getter numeric : Bool
       getter trim : Bool
+      getter input_password : String?
       # hotkey — v-on key modifiers (`@keyup.enter`): the KEY spelling
       # plus the key event whose action it fires (window-global)
       getter hotkey_attr : String?
@@ -411,6 +415,7 @@ module Egui
         @flex_align_self = @attrs["align"]?
         @numeric = @attrs["numeric"]? == "true"
         @trim = @attrs["trim"]? == "true"
+        @input_password = @attrs["password"]?
         @input_required = @attrs["required"]? == "true"
         @input_pattern = @attrs["pattern"]?.try do |p|
           begin
@@ -1768,7 +1773,7 @@ module Egui
       Kind::Checkbox  => %w(bind text on_change),
       Kind::Separator => %w(),
       Kind::Progress  => %w(bind text),
-      Kind::Input     => %w(bind hint focus_id on_change numeric trim required pattern),
+      Kind::Input     => %w(bind hint focus_id on_change numeric trim required pattern password),
       Kind::Textarea  => %w(bind hint rows frame editor_id on_change),
       Kind::Combo     => %w(bind options delimiter on_change),
       Kind::Toggle    => %w(bind text on_change),
@@ -1903,6 +1908,13 @@ module Egui
             issues << "#{node.path}: #{a}=#{v.inspect} must be true/false"
           end
         end
+        # password: literal true/false or a `{slot}` (one shared
+        # markup where only some fields are secrets)
+        if (v = node.attrs["password"]?) &&
+           !%w(true false).includes?(v) && !v.starts_with?('{')
+          issues << "#{node.path}: password=#{v.inspect} must be true/false" \
+                    " or a {slot} reference"
+        end
       when .box?
         if (v = node.attrs["direction"]?) &&
            !%w(row column row-reverse column-reverse).includes?(v)
@@ -1916,6 +1928,19 @@ module Egui
         end
         if (v = node.attrs["flex"]?) && !%w(true false).includes?(v)
           issues << "#{node.path}: flex=#{v.inspect} must be true/false"
+        end
+        # `justify`/`align`/`gap` are flex-only: the plain-box branch
+        # renders through Ui#box, which takes no such parameters —
+        # without flex="true" they are silently dropped (the classic
+        # casualty: an align="center" that never centers anything).
+        # Static twin of the render-time warn-once in Renderer.
+        unless node.box_flex
+          %w(justify align gap).each do |a|
+            if (v = node.attrs[a]?)
+              issues << "#{node.path}: #{a}=#{v.inspect} is flex-only —" \
+                        " ignored without flex=\"true\""
+            end
+          end
         end
         %w(gap padding rounding).each do |a|
           if (v = node.attrs[a]?) && v.to_f?.nil?
@@ -2122,12 +2147,52 @@ module Egui
     # приложение может мутировать на месте (контракт «renderer only
     # reads»), глубокое сравнение стоило бы строк на каждую запись —
     # версия поднимается на каждую запись.
+    # The shared slot-freeze registry (see Runtime#freeze): frozen slot
+    # NAMES whose writes are soft no-ops — the navigation lock for the
+    # slot idiom. One registry object is shared by the whole runtime
+    # tree, so a write from any scope hits the same lock.
+    class SlotFreeze
+      getter names = Set(String).new
+      @warned = Set(String).new
+
+      def includes?(name : String) : Bool
+        names.includes?(name)
+      end
+
+      def add(name : String) : Nil
+        names << name
+        @warned.delete(name) # re-freeze re-warns
+      end
+
+      def delete(name : String) : Nil
+        names.delete(name)
+      end
+
+      def warn_once(name : String) : Nil
+        return if @warned.includes?(name)
+        @warned << name
+        Log.warn %(exml: slot "#{name}" is frozen — write ignored)
+      end
+    end
+
     class SlotHash(K, V) < Hash(K, V)
-      def initialize(@versions : Hash(K, UInt64), @always : Bool = false)
+      def initialize(@versions : Hash(K, UInt64), @always : Bool = false,
+                     @freeze : SlotFreeze? = nil)
         super()
       end
 
+      # The runtime-tree-shared registry (Runtime#initialize wires its
+      # own in; scopes re-point theirs at the root's).
+      def freeze_registry=(registry : SlotFreeze?) : Nil
+        @freeze = registry
+      end
+
       def []=(key : K, value : V) : V
+        if (registry = @freeze) && (name = key.as?(String)) &&
+           registry.includes?(name)
+          registry.warn_once(name)
+          return value
+        end
         if @always || (old = self[key]?).nil? || old != value
           @versions[key] = (@versions[key]? || 0u64) &+ 1
         end
@@ -2142,6 +2207,39 @@ module Egui
 
     class Runtime
       @slot_versions = {} of String => UInt64
+      # The slot-freeze registry (see #freeze): created here, SHARED by
+      # every scope of the tree (ScopedRuntime re-points its hashes at
+      # the root's).
+      @freeze = SlotFreeze.new
+
+      # ── navigation freeze (the slot idiom's lock) ─────────────────
+      #
+      # Freezing a slot NAME makes every write to it — strings, floats
+      # or bools, from any handler, scope or bind write-back — a soft
+      # no-op (one warning per freeze). The exml navigation idiom keeps
+      # the current page/tab in slots (`strings["page"]`, the Nav
+      # idiom; `floats["page"]`, bottom-nav's bind; `strings["tab"]`,
+      # the ios tab bar), so freezing those names pins the screen: no
+      # handler can navigate away, not even one that "auto-completes".
+      # The canonical switch is the ROUTER's lock — render_routes
+      # syncs the standard slots to it (CLI --lock); other slots are
+      # frozen by hand.
+      def freeze(slot : String) : Nil
+        @freeze.add(slot)
+      end
+
+      # Release a frozen slot (#freeze) — writes land again.
+      def unfreeze(slot : String) : Nil
+        @freeze.delete(slot)
+      end
+
+      def frozen?(slot : String) : Bool
+        @freeze.includes?(slot)
+      end
+
+      protected def freeze_registry : SlotFreeze
+        @freeze
+      end
 
       # Версия слота-имени: 0 = никогда не писался. Компонентный
       # скоуп смешивает свою и родительскую (мультипликативно — обе
@@ -2184,11 +2282,14 @@ module Egui
       property dicts = {} of String => Hash(String, String)
 
       def initialize
-        @strings = SlotHash(String, String).new(@slot_versions)
-        @floats = SlotHash(String, Float64).new(@slot_versions)
-        @bools = SlotHash(String, Bool).new(@slot_versions)
+        @strings = SlotHash(String, String).new(@slot_versions,
+          freeze: @freeze)
+        @floats = SlotHash(String, Float64).new(@slot_versions,
+          freeze: @freeze)
+        @bools = SlotHash(String, Bool).new(@slot_versions,
+          freeze: @freeze)
         @rows = SlotHash(String, Array(Hash(String, String))).new(
-          @slot_versions, always: true)
+          @slot_versions, always: true, freeze: @freeze)
       end
 
       # The rows of a list slot; nil = no such slot (a warn-once at
@@ -2220,7 +2321,10 @@ module Egui
           v
         elsif f = floats[key]?
           "%.2f" % f
-        elsif b = bools[key]?
+        # NOTE: `elsif b = bools[key]?` would drop a published `false`
+        # (falsy in Crystal) and report the slot as missing — the value
+        # must be present-checked explicitly, not truthiness-checked.
+        elsif (b = bools[key]?) != nil
           b.to_s
         end
       end
@@ -2432,6 +2536,14 @@ module Egui
     class ScopedRuntime < Runtime
       def initialize(@parent : Runtime)
         super()
+        # The freeze registry is the ROOT's: one lock must cover every
+        # scope — a repeat row or a component writing a frozen slot is
+        # a no-op too (reads still fall through to the parent).
+        @freeze = @parent.freeze_registry
+        @strings.freeze_registry = @freeze
+        @floats.freeze_registry = @freeze
+        @bools.freeze_registry = @freeze
+        @rows.freeze_registry = @freeze
       end
 
       # The `<repeat>` row this scope renders (nil outside a repeat):
@@ -2569,6 +2681,12 @@ module Egui
         strings_f.mirror = parent.strings
         floats_f.mirror = parent.floats
         bools_f.mirror = parent.bools
+        # Same shared freeze registry as the scope's own hashes: the
+        # handler half of a bind= must not write around the lock either
+        # (the mirrored parent write is guarded by the same registry).
+        strings_f.freeze_registry = @freeze
+        floats_f.freeze_registry = @freeze
+        bools_f.freeze_registry = @freeze
         strings_f.rename = {"value" => key} of String => String
         floats_f.rename = {"value" => key} of String => String
         bools_f.rename = {"value" => key} of String => String
@@ -2594,6 +2712,9 @@ module Egui
 
       @custom = {} of String => CustomHandler
       @warned_custom = Set(String).new
+      # flex-only attrs (align/justify/gap) on a plain <box> — one warn
+      # per node+attr, the render-time twin of the linter rule
+      @warned_box_flex_only = Set(String).new
       # Tag names registered through `#component` — their handlers
       # manage their own bind= contract (Component#bind_seed), so the
       # generic BoundRuntime wrap in #render_custom skips them.
@@ -2662,6 +2783,21 @@ module Egui
       private def render_routes_body(ctx : Context, doc : Document,
                                      rt : Runtime) : Nil
         @refs.clear # refs describe the frame being rendered
+        # The router's navigation lock covers the slot idiom too: while
+        # locked, the standard navigation slots are frozen — every
+        # write (ios-row nav=, sub-page back=, bottom-nav bind=, app
+        # actions) is a soft no-op, so the current screen stays on.
+        # "page"/"tab" are the idiom's names (Nav's default slot, the
+        # ios/mobile markup); a custom slot name is frozen by hand
+        # (Runtime#freeze) — and the Nav orchestrator guards the switch
+        # itself against the router lock.
+        if (router = ctx.router?) && router.locked?
+          rt.freeze("page")
+          rt.freeze("tab")
+        else
+          rt.unfreeze("page")
+          rt.unfreeze("tab")
+        end
         # Авто-repaint (velour-components.md, этап 3): записи в стор,
         # сделанные во время обхода (хендлеры, bind write-back),
         # означают, что разметка читала устаревшие значения — кадр
@@ -2942,6 +3078,20 @@ module Egui
               end
             end
           else
+            # Flex-only vocabulary on a plain box: Ui#box has no
+            # align/justify/gap — they are silently dropped here. The
+            # linter flags the same markup statically; this warn-once
+            # covers apps that never lint their markup.
+            unless node.box_flex
+              %w(justify align gap).each do |a|
+                key = "#{node.path}:#{a}"
+                if node.attrs[a]? && !@warned_box_flex_only.includes?(key)
+                  @warned_box_flex_only << key
+                  STDERR.puts "exml: <box> #{a}=\"#{node.attrs[a]}\" ignored" \
+                              " (flex-only — add flex=\"true\") at #{node.path}"
+                end
+              end
+            end
             pos = box_positioning_attrs(node, rt)
             ui.box(node.box_row ? :row : :column,
               wrap: node.box_wrap, fill: box_attr_fill(node, rt),
@@ -3022,8 +3172,12 @@ module Egui
           # clobbered (TextEdit owns its buffer); unparseable text
           # just doesn't write. trim strips the write-back.
           shown = node.numeric ? rt.float(key).to_s : rt.string(key)
+          # password: literal true/false or a `{slot}` (one shared
+          # markup where only some fields are secrets)
+          secret = node.input_password.try { |p| rt.interpolate(p) == "true" } || false
           ref_set(node, ui.text_edit_singleline(shown,
             hint: node.hint_attr, focus_id: node.focus_id,
+            password: secret,
             required: node.input_required,
             pattern: node.input_pattern) do |t|
             t = t.strip if node.trim

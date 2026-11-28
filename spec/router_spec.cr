@@ -22,15 +22,19 @@ def routed_app(ctx : Egui::Context, ran : Hash(String, Bool),
                events : Array(Egui::Event) = [] of Egui::Event) : Nil
   ctx.begin_frame(Egui::RawInput.new(ROUTER_SCREEN, events, 0.016))
   ctx.routes do |r|
-    r.page "root/root" do |ui|
+    r.page "main/root" do |ui|
       ran["root"] = true
       ui.label("home")
     end
-    r.page "root/settings", title: "Settings" do |ui|
+    r.page "main/settings", title: "Settings" do |ui|
       ran["settings"] = true
       ui.add(Egui::TextEdit.new("", hint: "search", focus_id: "search"))
     end
-    r.modal "root/confirm", title: "Sure?" do |ui|
+    r.page "main/help" do |ui|
+      ran["help"] = true
+      ui.label("help")
+    end
+    r.modal "main/confirm", title: "Sure?" do |ui|
       ran["confirm"] = true
       ui.label("confirm body")
     end
@@ -40,55 +44,61 @@ end
 
 describe Egui::Route do
   it "parses window/page#fragment" do
-    r = Egui::Route.parse("root/settings#search").not_nil!
-    r.window.should eq("root")
+    r = Egui::Route.parse("main/settings#search").not_nil!
+    r.window.should eq("main")
     r.page.should eq("settings")
     r.fragment.should eq("search")
-    r.to_s.should eq("root/settings#search")
+    r.to_s.should eq("main/settings#search")
 
     bare = Egui::Route.parse("settings").not_nil!
-    bare.window.should eq("root")
+    bare.window.should eq("main")
     bare.page.should eq("settings")
     bare.fragment.should be_nil
-    bare.page_id.should eq("root/settings")
+    bare.page_id.should eq("main/settings")
 
-    Egui::Route.parse("root/root").not_nil!.fragment.should be_nil
+    Egui::Route.parse("main/root").not_nil!.fragment.should be_nil
+  end
+
+  it "aliases the legacy root window to main" do
+    Egui::Route.parse("root/settings").should eq(
+      Egui::Route.parse("main/settings"))
+    Egui::Route.parse("root/root").should eq(Egui::Route.root)
   end
 
   it "rejects garbage and foreign windows (soft — nil, never raise)" do
     Egui::Route.parse("").should be_nil
     Egui::Route.parse("a/b/c").should be_nil
     Egui::Route.parse("win2/settings").should be_nil # one window today
-    Egui::Route.parse("root/").should be_nil
+    Egui::Route.parse("main/").should be_nil
   end
 
   it "== compares by value" do
-    Egui::Route.parse("root/root").should eq(Egui::Route.root)
+    Egui::Route.parse("main/root").should eq(Egui::Route.root)
   end
 end
 
 describe Egui::Router do
-  it "starts at root/root and the stack obeys navigate/back/replace" do
+  it "starts at main/root and the stack obeys navigate/back/replace" do
     ctx = Egui::Context.new
     r = ctx.router
     r.current.should eq(Egui::Route.root)
 
-    r.navigate("root/settings")
-    r.current.page_id.should eq("root/settings")
+    r.navigate("main/settings")
+    r.current.page_id.should eq("main/settings")
 
     # Navigating to a page already in the stack goes back to it.
-    r.navigate("root/root")
-    r.current.page_id.should eq("root/root")
+    r.navigate("main/root")
+    r.current.page_id.should eq("main/root")
     r.back # nothing below home — stays
     r.current.should eq(Egui::Route.root)
 
-    r.navigate("root/settings")
+    r.navigate("main/settings")
     r.back
     r.current.should eq(Egui::Route.root)
 
-    r.navigate("root/settings")
-    r.replace("root/confirm")
-    r.current.page_id.should eq("root/confirm")
+    r.navigate("main/settings")
+    r.replace("main/confirm")
+    r.current.page_id.should eq("main/confirm")
   end
 
   it "soft-warns and ignores unparsable addresses" do
@@ -101,10 +111,10 @@ describe Egui::Router do
   it "renders only the top full page; the stack below is skipped" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
-    routed_app(ctx, ran) # first frame at root/root
+    routed_app(ctx, ran) # first frame at main/root
     ran.keys.should eq(["root"])
 
-    ctx.router.navigate("root/settings")
+    ctx.router.navigate("main/settings")
     ran.clear
     routed_app(ctx, ran)
     ran.keys.should eq(["settings"])
@@ -115,7 +125,7 @@ describe Egui::Router do
   it "renders the base page under a modal route and dims it (modal = page)" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
-    ctx.router.navigate("root/confirm")
+    ctx.router.navigate("main/confirm")
     routed_app(ctx, ran)
     ran.keys.should contain("root")
     ran.keys.should contain("confirm")
@@ -135,7 +145,7 @@ describe Egui::Router do
 
   it "the page back button pops the stack" do
     ctx = Egui::Context.new
-    ctx.router.navigate("root/settings")
+    ctx.router.navigate("main/settings")
     ran = {} of String => Bool
     routed_app(ctx, ran)
 
@@ -145,14 +155,14 @@ describe Egui::Router do
       Egui::Page::BACK_PAD + Egui::Page::BACK_D / 2.0,
       Egui::Page::HEADER_H / 2.0)
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(pos)])
-    ctx.router.current.page_id.should eq("root/settings") # press is not a click
+    ctx.router.current.page_id.should eq("main/settings") # press is not a click
     routed_app(ctx, ran, [Egui::Event.pointer_released(pos)])
     ctx.router.current.should eq(Egui::Route.root)
   end
 
   it "an unknown page renders the soft not-found page" do
     ctx = Egui::Context.new
-    ctx.router.navigate("root/void")
+    ctx.router.navigate("main/void")
     ran = {} of String => Bool
     routed_app(ctx, ran)
     ran.should be_empty # no app page ran
@@ -160,14 +170,14 @@ describe Egui::Router do
     text = ctx.painter.commands.select(Egui::TextCmd)
       .map(&.text).join
     text.should contain("Page not found")
-    text.should contain("root/void")
+    text.should contain("main/void")
     # the warning page still claims the window (a page, not a toast)
     ctx.available_rect.height.should be <= 0.0
   end
 
   it "a #fragment lands keyboard focus on the focus_id widget" do
     ctx = Egui::Context.new
-    ctx.router.navigate("root/settings#search")
+    ctx.router.navigate("main/settings#search")
     ran = {} of String => Bool
     routed_app(ctx, ran) # focus.request latches — current from next frame
     routed_app(ctx, ran)
@@ -180,7 +190,7 @@ describe Egui::Router do
 
   it "a fragment for another page does not focus this page's widget" do
     ctx = Egui::Context.new
-    ctx.router.navigate("root/confirm#search") # no focus_id in the modal
+    ctx.router.navigate("main/confirm#search") # no focus_id in the modal
     ran = {} of String => Bool
     routed_app(ctx, ran)
     id = Egui::Id.from("page/settings")
@@ -190,32 +200,32 @@ describe Egui::Router do
 
   it "the modal scrim IS the back: a click outside the card pops it" do
     ctx = Egui::Context.new
-    ctx.router.navigate("root/confirm")
+    ctx.router.navigate("main/confirm")
     ran = {} of String => Bool
     routed_app(ctx, ran) # frame 1: sizes the card, modal latches
 
     outside = Egui::Pos2.new(40.0, 40.0) # dimmed area, far from the card
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(outside)])
-    ctx.router.current.page_id.should eq("root/confirm") # press ≠ click
+    ctx.router.current.page_id.should eq("main/confirm") # press ≠ click
     routed_app(ctx, ran, [Egui::Event.pointer_released(outside)])
-    ctx.router.current.page_id.should eq("root/root")
+    ctx.router.current.page_id.should eq("main/root")
   end
 
   it "a click ON the modal card does not pop the route" do
     ctx = Egui::Context.new
-    ctx.router.navigate("root/confirm")
+    ctx.router.navigate("main/confirm")
     ran = {} of String => Bool
     routed_app(ctx, ran)
 
     on_card = Egui::Pos2.new(400.0, 300.0) # card center (480x220, centered)
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(on_card)])
     routed_app(ctx, ran, [Egui::Event.pointer_released(on_card)])
-    ctx.router.current.page_id.should eq("root/confirm")
+    ctx.router.current.page_id.should eq("main/confirm")
   end
 
   it "an app that never declares routes leaves the router idle" do
     ctx = Egui::Context.new
-    ctx.router.navigate("root/anything")
+    ctx.router.navigate("main/anything")
     ctx.begin_frame(Egui::RawInput.new(ROUTER_SCREEN, [] of Egui::Event, 0.016))
     ctx.end_frame # no ctx.routes — nothing renders, nothing raises
     ctx.available_rect.height.should be > 0.0
@@ -229,7 +239,7 @@ describe Egui::Router do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     router_frame(ctx) do |r|
-      r.page "root/root" do
+      r.page "main/root" do
         ctx.menu_bar { |bar| ran["menu"] = true }
         ctx.central_panel do |ui|
           ran["central"] = true
@@ -244,11 +254,146 @@ describe Egui::Router do
   end
 end
 
+describe "router back/forward history" do
+  it "a page popped by back returns by forward" do
+    ctx = Egui::Context.new
+    r = ctx.router
+    r.can_back?.should be_false
+    r.can_forward?.should be_false
+
+    r.navigate("main/settings")
+    r.navigate("main/help")
+    r.back
+    r.current.page_id.should eq("main/settings")
+    r.can_back?.should be_true
+    r.can_forward?.should be_true
+
+    r.forward
+    r.current.page_id.should eq("main/help")
+    r.can_forward?.should be_false
+  end
+
+  it "a jump to a page already in the stack keeps the tail as forward" do
+    ctx = Egui::Context.new
+    r = ctx.router
+    r.navigate("main/settings")
+    r.navigate("main/help")
+    r.navigate("main/root") # jump home — nothing below, stays
+    r.current.should eq(Egui::Route.root)
+    r.can_back?.should be_false
+
+    r.forward # settings — the popped tail, in order
+    r.current.page_id.should eq("main/settings")
+    r.forward # help
+    r.current.page_id.should eq("main/help")
+  end
+
+  it "a fresh navigate clears the forward stack (browser semantics)" do
+    ctx = Egui::Context.new
+    r = ctx.router
+    r.navigate("main/settings")
+    r.back
+    r.can_forward?.should be_true
+    r.navigate("main/help")
+    r.can_forward?.should be_false
+  end
+
+  it "modals are not history: back dismisses, forward waits, navigate closes" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran) # frame 1: the app registers main/confirm as modal
+
+    ctx.router.navigate("main/settings")
+    ctx.router.navigate("main/confirm")
+    ctx.router.current.page_id.should eq("main/confirm")
+
+    ctx.router.back # dismisses the dialog — no forward entry appears
+    ctx.router.current.page_id.should eq("main/settings")
+    ctx.router.can_forward?.should be_false
+
+    # Navigating to a page from a dialog closes the dialog.
+    ctx.router.navigate("main/confirm")
+    ctx.router.navigate("main/help")
+    ctx.router.current.page_id.should eq("main/help")
+    ctx.router.back
+    ctx.router.current.page_id.should eq("main/settings")
+    ctx.router.back
+    ctx.router.current.should eq(Egui::Route.root)
+  end
+
+  it "the mouse X1/X2 side buttons drive the router (not the page)" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    anywhere = Egui::Pos2.new(400.0, 300.0)
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(anywhere, :extra1),
+                          Egui::Event.pointer_released(anywhere, :extra1)])
+    ctx.router.current.should eq(Egui::Route.root) # X1 = back
+
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(anywhere, :extra2),
+                          Egui::Event.pointer_released(anywhere, :extra2)])
+    ctx.router.current.page_id.should eq("main/settings") # X2 = forward
+  end
+
+  it "the X1 back button dismisses an open modal (routed pages only)" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/confirm")
+
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(Egui::Pos2.new(400.0, 300.0), :extra1)])
+    ctx.router.current.page_id.should eq("main/root")
+    ctx.router.can_forward?.should be_false # the modal left no entry
+  end
+
+  it "Alt+Left / Alt+Right navigate (and are not stolen by focus nav)" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    alt = Egui::Modifiers.new(alt: true)
+    routed_app(ctx, ran, [Egui::Event.key_pressed(Egui::KeyCode::Left, alt)])
+    ctx.router.current.should eq(Egui::Route.root)
+    routed_app(ctx, ran, [Egui::Event.key_pressed(Egui::KeyCode::Right, alt)])
+    ctx.router.current.page_id.should eq("main/settings")
+  end
+
+  it "a touch edge pan navigates back; a vertical pan does not" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ctx.router.navigate("main/settings")
+
+    start = Egui::Pos2.new(5.0, 300.0) # inside the left edge zone
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
+    ctx.router.current.page_id.should eq("main/settings") # below commit
+
+    # Mostly-vertical drag (a scroll): never navigates.
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_moved(Egui::Pos2.new(30.0, 500.0), from_touch: true)])
+    ctx.router.current.page_id.should eq("main/settings")
+
+    # Cross the commit distance horizontally → back.
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_moved(Egui::Pos2.new(90.0, 310.0), from_touch: true)])
+    ctx.router.current.should eq(Egui::Route.root)
+
+    # A mouse drag from the edge is NOT a gesture — nothing latched.
+    ctx.router.navigate("main/settings")
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(start)])
+    routed_app(ctx, ran, [Egui::Event.pointer_moved(Egui::Pos2.new(200.0, 310.0))])
+    ctx.router.current.page_id.should eq("main/settings")
+  end
+end
+
 describe Egui::CLI do
   it "extracts --page and passes everything else through" do
-    out = Egui::CLI.parse(["--page", "root/settings", "file.txt",
+    out = Egui::CLI.parse(["--page", "main/settings", "file.txt",
                            "--page=root/root#x"])
-    out[:route].should eq("root/root#x") # last wins
+    out[:route].should eq("root/root#x") # raw passthrough; the router canonicalizes
     out[:argv].should eq(["file.txt"])
   end
 
@@ -262,5 +407,84 @@ describe Egui::CLI do
     out = Egui::CLI.parse(["--theme", "Light", "a.txt"])
     out[:route].should be_nil
     out[:argv].should eq(["--theme", "Light", "a.txt"])
+  end
+
+  it "extracts --lock (and --lock=0 disables)" do
+    out = Egui::CLI.parse(["--page", "main/settings", "--lock"])
+    out[:route].should eq("main/settings")
+    out[:lock].should be_true
+    out[:argv].should be_empty
+
+    Egui::CLI.parse(["--lock=0"])[:lock].should be_false
+    Egui::CLI.parse(["a.txt"])[:lock].should be_false
+  end
+end
+
+describe "router navigation lock" do
+  it "lock freezes the stack: navigate/back/replace are soft no-ops" do
+    ctx = Egui::Context.new
+    ctx.router.navigate("main/settings")
+    ctx.router.current.page_id.should eq("main/settings")
+
+    ctx.router.lock
+    ctx.router.locked?.should be_true
+    ctx.router.navigate("main/confirm")
+    ctx.router.back
+    ctx.router.replace("main/root")
+    ctx.router.current.page_id.should eq("main/settings")
+
+    # A locked page keeps rendering even when it "auto-completes" —
+    # the navigate its block fires every frame is a no-op.
+    ran = {} of String => Bool
+    routed_app(ctx, ran)
+    ran.keys.should eq(["settings"])
+
+    ctx.router.unlock
+    ctx.router.locked?.should be_false
+    ctx.router.back
+    ctx.router.current.should eq(Egui::Route.root)
+  end
+
+  it "lock covers the exml slot idiom: the renderer freezes the nav slots" do
+    doc = Egui::Exml.parse(
+      %(<page id="root/root"><button text="go" on_click="nav"/></page>)
+    )
+    rt = Egui::Exml::Runtime.new
+    rt.actions["nav"] = ->{ rt.strings["page"] = "sub" }
+    renderer = Egui::Exml::Renderer.new
+    ctx = Egui::Context.new
+    frame = ->{
+      ctx.begin_frame(Egui::RawInput.new(ROUTER_SCREEN, [] of Egui::Event,
+        0.016))
+      renderer.render_routes(ctx, doc, rt)
+      ctx.end_frame
+    }
+
+    ctx.router.lock
+    frame.call # the renderer syncs the standard nav slots to the lock
+    rt.frozen?("page").should be_true
+    rt.frozen?("tab").should be_true
+
+    # Every write path is a no-op: actions (the nav= idiom)…
+    rt.actions["nav"].call
+    rt.strings["page"]?.should be_nil
+    # …direct writes (floats too — bottom-nav's bind=), scoped writes…
+    rt.floats["page"] = 1.0
+    rt.floats["page"]?.should be_nil
+    scope = Egui::Exml::ScopedRuntime.new(rt)
+    scope.strings["page"] = "sub"
+    rt.strings["page"]?.should be_nil
+    # …and bound-scope echo writes (bind= write-back).
+    rt.strings["bound_slot"] = "old"
+    bound = Egui::Exml::BoundRuntime.new(rt, "bound_slot")
+    rt.freeze("bound_slot")
+    bound.strings["value"] = "new"
+    rt.strings["bound_slot"].should eq("old")
+
+    ctx.router.unlock
+    frame.call # the sync releases the standard slots
+    rt.frozen?("page").should be_false
+    rt.strings["page"] = "sub"
+    rt.strings["page"].should eq("sub")
   end
 end
