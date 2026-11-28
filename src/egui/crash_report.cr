@@ -30,12 +30,15 @@ module Egui
   # the stuck thread's stack. No backtrace on purpose: this stack is
   # the watchdog's poll loop; the stuck stack lives in the crash dump.
   # When the app is routed, `page` names the route the last frame was
-  # on (Router.last_page) — the page the hang happened on or under.
+  # on (Router.last_page); `input` is the last click from the global
+  # input history (InputLog) — the "what did the user press" trail
+  # every crash report carries.
   class FrameStuckError < Exception
-    def initialize(ms : Int32, page : String? = nil)
+    def initialize(ms : Int32, page : String? = nil, input : String? = nil)
       super("frame stuck for #{ms} ms — the frame thread never " \
             "finished (an update/layout/rasterize hang)." \
-            "#{page ? " Last page: #{page}." : ""} " \
+            "#{page ? " Last page: #{page}." : ""}" \
+            "#{input ? " Last input: #{input}." : ""} " \
             "If the app died with SIGABRT, the stuck thread's stack " \
             "is in the OS crash dump (C watchdog, 10 s).")
     end
@@ -58,16 +61,21 @@ module Egui
     end
 
     # Clear the mid-frame capture — the spec hook that lets each test
-    # case start from a clean slate.
+    # case start from a clean slate. Clears the InputLog trail too:
+    # one call, one clean slate.
     def self.reset : Nil
       @@captured = nil
+      InputLog.reset
     end
 
-    # The full text report (class, message, backtrace, cause chain) —
-    # one string for the clipboard button.
+    # The full text report (class, message, backtrace, cause chain)
+    # plus the input context (last page, last input, the recent-click
+    # trail — see egui/input_log.cr) — one string for the clipboard
+    # button.
     def self.report_text(ex : Exception) : String
       String.build do |io|
         format_exception(io, ex)
+        InputLog.format(io)
       end
     end
 

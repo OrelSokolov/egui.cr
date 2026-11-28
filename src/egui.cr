@@ -152,6 +152,7 @@ require "./egui/inspector"
 require "./egui/bench"
 require "./egui/capybara"
 require "./egui/crash_report"
+require "./egui/input_log"
 require "./egui/selftest"
 
 # Global renderer selection (the NOOP twins of the font/SVG

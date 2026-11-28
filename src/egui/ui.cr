@@ -489,10 +489,29 @@ module Egui
               else
                 Egui::Bench.span(widget.class.name) { widget.ui(self) }
               end
+        record_input(widget, resp) if resp.clicked?
         resp
       ensure
         @ctx.current_widget = parent
       end
+    end
+
+    # The global input history hook (see egui/input_log.cr): every
+    # widget reporting a click this frame lands in the 50-entry
+    # InputLog — kind + label + the routed page — so every crash
+    # report says what the user last pressed. Runs HERE, not inside
+    # the widgets: #add is the funnel both the live and the
+    # paint-cache replay paths return through (a cached click never
+    # re-enters Widget#ui).
+    private def record_input(widget : Widget, resp : Response) : Nil
+      what = String.build do |io|
+        io << widget.inspector_kind.downcase
+        if (label = widget.inspector_label) && !label.empty?
+          io << " " << label.inspect
+        end
+      end
+      page = @ctx.router?.try(&.current.to_s)
+      Egui::InputLog.record(what, page)
     end
 
     # --- retained paint (see paint_cache.cr) --------------------------------

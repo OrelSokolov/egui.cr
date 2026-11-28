@@ -2909,15 +2909,18 @@ module Egui
               reported = true
               STDERR.puts "[watchdog:crystal] frame stuck for #{elapsed_ms} ms " \
                           "(threshold #{threshold_ms}; EGUI_WATCHDOG_ABORT=0 disables the abort)" \
-                          "#{(page = Egui::Router.last_page) ? "; page: #{page}" : ""}"
+                          "#{(page = Egui::Router.last_page) ? "; page: #{page}" : ""}" \
+                          "#{(input = Egui::InputLog.last_description) ? "; input: #{input}" : ""}"
             end
             if threshold_ms > 0 && elapsed_ms >= threshold_ms && !stuck_reported
               stuck_reported = true
-              # Router.last_page — which route the app hung on/under
-              # (nil for page-less apps; the string is snapshot by the
-              # frame thread, see Router#render).
+              # Router.last_page / InputLog.last_description — which
+              # route the app hung on/under and what the user last
+              # pressed (nil for page-less/click-less apps; strings
+              # snapshot by the frame thread — see Router#render and
+              # egui/input_log.cr).
               ex = Egui::FrameStuckError.new(elapsed_ms.to_i32,
-                Egui::Router.last_page)
+                Egui::Router.last_page, Egui::InputLog.last_description)
               STDERR.puts ex # the standard STDERR line; the window shows it too
               # Don't clobber a genuine crash already captured — the
               # stuck frame may itself be the crash window's draw.
