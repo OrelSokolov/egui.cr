@@ -115,6 +115,7 @@ binaries:
   apps/logs_viewer:         {main: examples/logs_viewer.cr}
   apps/mobile_gallery:      {main: examples/mobile_gallery.cr}
   apps/mobile_gallery_exml: {main: examples/mobile_gallery_exml.cr}
+  apps/android_modal:       {main: examples/android_modal.cr}
 
   # The Vue SFC port tool (plans/completed/vue2velour.md) —
   # template+style → .exml/.ecss, the script half is a report for the

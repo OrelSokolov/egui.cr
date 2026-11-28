@@ -46,8 +46,8 @@ class MobileGalleryExmlApp < Egui::App
     end
     if @sheet_open
       closed = @sheet.show(ctx) do |body|
-        body.label("Bottom sheet: drag handle on top, tap the " \
-          "scrim to dismiss. v1 snaps (no drag-to-dismiss yet).")
+        body.label("Bottom sheet: тяните за ручку/тело вниз — " \
+          "свайк или тап по scrim закрывает.")
         body.separator
         body.list_tile("Sheet item A", leading_icon: :download)
         body.list_tile("Sheet item B", leading_icon: :copy)

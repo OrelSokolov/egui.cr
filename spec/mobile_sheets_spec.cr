@@ -1,8 +1,10 @@
 # Phase 4 overlays (plans/todo/mobile_widgets.md #13–#15): headless
 # state-machine and geometry checks — Dialog opens/closes on scrim tap
 # and its buttons fire; BottomSheet slides, settles at the bottom
-# edge, re-slides after a dismissal; PullToRefresh reserves/collapses
-# its spinner strip and resolves its class style keys.
+# edge, follows a pull-down drag finger, closes on a flick release,
+# springs back on a short pull, re-slides after a dismissal;
+# PullToRefresh reserves/collapses its spinner strip and resolves its
+# class style keys.
 
 require "spec"
 require "../src/egui"
@@ -26,6 +28,21 @@ def tap_events(at : Egui::Pos2) : Array(Egui::Event)
     Egui::Event.pointer_pressed(at),
     Egui::Event.pointer_released(at),
   ] of Egui::Event
+end
+
+# BottomSheet frames until `#show` reports closed (the exit slide is
+# animated — the caller keeps calling until it lands). Returns the
+# frame count spent, nil if it never closed.
+def sheet_run_exit(ctx : Egui::Context, sheet : Egui::BottomSheet,
+                   body : Egui::Ui ->, t : Float64, frames : Int32 = 80)
+  frames.times do |i|
+    closed = false
+    overlay_frame(ctx, time: t + (i + 1) * 0.016) do
+      closed = sheet.show(ctx, &body)
+    end
+    return i + 1 if closed
+  end
+  nil
 end
 
 describe Egui::Dialog do
@@ -130,11 +147,15 @@ describe Egui::BottomSheet do
     overlay_frame(ctx, time: t) { quiet = sheet.show(ctx, &body) }
     quiet.should be_false
 
-    # Tap the top-left corner — the scrim, outside the sheet.
+    # Tap the top-left corner — the scrim, outside the sheet. The
+    # exit slide STARTS (not closed yet: the sheet animates down
+    # while the caller keeps calling), then `#show` reports true the
+    # frame it lands.
     overlay_frame(ctx, tap_events(Egui::Pos2.new(5.0, 5.0)), t + 0.016) do
       quiet = sheet.show(ctx, &body)
     end
-    quiet.should be_true
+    quiet.should be_false
+    sheet_run_exit(ctx, sheet, body, t + 0.016).should_not be_nil
   end
 
   it "re-opens with a fresh slide after a scrim dismissal" do
@@ -148,15 +169,16 @@ describe Egui::BottomSheet do
     end
     sheet.sheet_rect.not_nil!.bottom.should be_close(600.0, 1.0)
 
-    # Dismiss, then re-open: the very first frame is mid-slide again
-    # (bottom edge below the screen), not a snap at the settled spot.
+    # Dismiss (animated), then re-open: the very first frame is
+    # mid-slide again (bottom edge below the screen), not a snap at
+    # the settled spot.
     overlay_frame(ctx, tap_events(Egui::Pos2.new(5.0, 5.0)), t) do
-      sheet.show(ctx, &body).should be_true
+      sheet.show(ctx, &body).should be_false
     end
     t += 0.016
-    overlay_frame(ctx, time: t) do
-      sheet.show(ctx, &body)
-    end
+    spent = sheet_run_exit(ctx, sheet, body, t).should_not be_nil
+    t += spent * 0.016
+    overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
     sheet.sheet_rect.not_nil!.bottom.should be > 600.0
     # And it settles again.
     30.times do
@@ -164,6 +186,84 @@ describe Egui::BottomSheet do
       overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
     end
     sheet.sheet_rect.not_nil!.bottom.should be_close(600.0, 1.0)
+  end
+
+  it "follows the finger down and closes on a drag release" do
+    ctx = Egui::Context.new
+    sheet = Egui::BottomSheet.new(id: "s4")
+    body = ->(ui : Egui::Ui) { ui.label("Filters") }
+    t = 0.016
+    32.times do
+      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      t += 0.016
+    end
+    settled = sheet.sheet_rect.not_nil!
+    settled.bottom.should be_close(600.0, 1.0)
+
+    # Grab the handle strip (press) and pull straight down 150px —
+    # the sheet follows the finger: its bottom edge leaves the screen
+    # by roughly the pulled distance.
+    grab = Egui::Pos2.new(200.0, settled.top + 16.0)
+    overlay_frame(ctx, [Egui::Event.pointer_moved(grab),
+      Egui::Event.pointer_pressed(grab)], t) { sheet.show(ctx, &body) }
+    t += 0.016
+    cur = grab
+    5.times do
+      cur = Egui::Pos2.new(grab.x, cur.y + 30.0)
+      overlay_frame(ctx, [Egui::Event.pointer_moved(cur)], t) do
+        sheet.show(ctx, &body)
+      end
+      t += 0.016
+    end
+    pulled = sheet.sheet_rect.not_nil!
+    # 150px down a ~60px sheet: t clamps to 0 — the sheet rides fully
+    # below the settled spot, bottom = screen + its own height.
+    pulled.bottom.should be > 600.0 + settled.height * 0.95
+    pulled.top.should be > settled.top
+
+    # Release: the pull (and the flick) dismisses — the animated exit
+    # runs and `#show` reports closed.
+    overlay_frame(ctx, [Egui::Event.pointer_released(cur)], t) do
+      sheet.show(ctx, &body).should be_false
+    end
+    t += 0.016
+    sheet_run_exit(ctx, sheet, body, t).should_not be_nil
+  end
+
+  it "springs back when the pull is short and slow" do
+    ctx = Egui::Context.new
+    sheet = Egui::BottomSheet.new(id: "s5")
+    body = ->(ui : Egui::Ui) { ui.label("Filters") }
+    t = 0.016
+    32.times do
+      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      t += 0.016
+    end
+    settled = sheet.sheet_rect.not_nil!
+
+    # A short slow pull (10px, one step): released under the 30%
+    # threshold with no flick → back to the settled spot, and `#show`
+    # never reports closed.
+    grab = Egui::Pos2.new(200.0, settled.top + 16.0)
+    overlay_frame(ctx, [Egui::Event.pointer_moved(grab),
+      Egui::Event.pointer_pressed(grab)], t) { sheet.show(ctx, &body) }
+    t += 0.016
+    moved = Egui::Pos2.new(grab.x, grab.y + 10.0)
+    overlay_frame(ctx, [Egui::Event.pointer_moved(moved)], t) do
+      sheet.show(ctx, &body)
+    end
+    t += 0.016
+    overlay_frame(ctx, [Egui::Event.pointer_released(moved)], t) do
+      sheet.show(ctx, &body).should be_false
+    end
+    t += 0.016
+    closed = false
+    80.times do
+      overlay_frame(ctx, time: t) { closed = sheet.show(ctx, &body) }
+      t += 0.016
+    end
+    closed.should be_false
+    sheet.sheet_rect.not_nil!.bottom.should be_close(600.0, 2.0)
   end
 
   it "honors the bottom_sheet class style keys" do
