@@ -1262,17 +1262,37 @@ class GalleryApp < Egui::App
   # Tree state (which branches are open) lives in Memory keyed by node
   # path — the app only tracks the selected leaf.
   private def tree_gallery(ui : Egui::Ui) : Nil
-    ui.label("Tree view (open/close state is app-independent):")
+    ui.label("Tree view (open/closed state and the keyboard cursor are \
+app-independent):")
     ui.label("selected: #{@tree_sel.empty? ? "(none)" : @tree_sel}")
     ui.tree_view("gallery_tree") do |tree|
-      tree.node("src", default_open: true) do |sub|
-        sub.leaf("egui.cr", @tree_sel == "src/egui.cr") { @tree_sel = "src/egui.cr" }
-        sub.node("widgets", default_open: true) do |leaf|
-          leaf.leaf("button.cr", @tree_sel == "src/widgets/button.cr") { @tree_sel = "src/widgets/button.cr" }
-          leaf.leaf("slider.cr", @tree_sel == "src/widgets/slider.cr") { @tree_sel = "src/widgets/slider.cr" }
+      # Click a row to focus the tree, then walk with the arrows \
+      # (Left/Right fold branches), Enter/Space activates.
+      fg = ui.style.visuals.text_color
+      tree.node("src", default_open: true,
+        icon: Egui::Icon.from_file(:lucide, :folder, tint: fg),
+        icon_open: Egui::Icon.from_file(:lucide, :folder_open, tint: fg)) do |sub|
+        sub.leaf("egui.cr", @tree_sel == "src/egui.cr",
+          icon: Egui::Icon.from_file(:lucide, :file_text, tint: fg)) do
+          @tree_sel = "src/egui.cr"
+        end
+        sub.node("widgets", default_open: true,
+          icon: Egui::Icon.from_file(:lucide, :folder, tint: fg),
+          icon_open: Egui::Icon.from_file(:lucide, :folder_open, tint: fg)) do |leaf|
+          leaf.leaf("button.cr", @tree_sel == "src/widgets/button.cr",
+            icon: Egui::Icon.from_file(:lucide, :file_text, tint: fg)) do
+            @tree_sel = "src/widgets/button.cr"
+          end
+          leaf.leaf("slider.cr", @tree_sel == "src/widgets/slider.cr",
+            icon: Egui::Icon.from_file(:lucide, :file_text, tint: fg)) do
+            @tree_sel = "src/widgets/slider.cr"
+          end
         end
       end
-      tree.leaf("README.md", @tree_sel == "README.md") { @tree_sel = "README.md" }
+      tree.leaf("README.md", @tree_sel == "README.md",
+        icon: Egui::Icon.from_file(:lucide, :file_text, tint: fg)) do
+        @tree_sel = "README.md"
+      end
     end
   end
 

@@ -1360,8 +1360,9 @@ module Egui
       Grid.new(id).show(self, &block)
     end
 
-    # Hierarchical list; see `TreeView`.
-    def tree_view(id : String, &block : TreeView ->) : Nil
+    # Hierarchical list; see `TreeView`. The returned Response is
+    # `changed` on any branch toggle, cursor move or activation.
+    def tree_view(id : String, &block : TreeView ->) : Response
       TreeView.new(id).show(self, &block)
     end
 

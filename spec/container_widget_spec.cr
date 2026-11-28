@@ -97,7 +97,9 @@ describe "container widget protocol" do
         resp = ui.add(tree)
       end
     end
-    resp.not_nil!.rect.width.should eq(0.0) # no aggregate rect — documented
+    # The container Response wraps the union of the rows' rects (the
+    # rows still paint individually).
+    resp.not_nil!.rect.width.should be > 0.0
     ctx.painter.commands.select(Egui::TextCmd)
       .map(&.text).join.should contain("README.md")
   end
