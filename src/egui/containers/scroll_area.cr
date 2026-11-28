@@ -229,6 +229,30 @@ module Egui
           hk.glide(input.dt, max_h_prev, ui.ctx)
         end
       end
+      # TV navigation (D-pad arrows move focus): the focused widget's
+      # rect (previous frame) must sit inside the viewport — a direct,
+      # inertia-free adjustment (a focus jump is discrete, not a
+      # fling). Only when this scroll owns the focus: the rect must lie
+      # in this area's content extent; with nested scrolls the
+      # innermost viewport scrolls this frame, the outer converges on
+      # the next. Stands down while the user drives the offset.
+      if memory.tv_navigation && !active && !canvas_drag &&
+         !ui.ctx.composited_gesture?(id) && (fr = memory.focused_rect?) &&
+         prev_content.y >= 0.0
+        content = Rect.from_min_size(viewport.min - offset, prev_content)
+        if content.contains?(fr.center)
+          dy = 0.0
+          dy = fr.max.y - viewport.max.y if fr.max.y > viewport.max.y
+          dy = fr.min.y - viewport.min.y if dy.zero? && fr.min.y < viewport.min.y
+          v_kin.direct(dy, max_v_prev) unless dy.zero?
+          if (hk = h_kin)
+            dx = 0.0
+            dx = fr.max.x - viewport.max.x if fr.max.x > viewport.max.x
+            dx = fr.min.x - viewport.min.x if dx.zero? && fr.min.x < viewport.min.x
+            hk.direct(dx, max_h_prev) unless dx.zero?
+          end
+        end
+      end
       offset = Vec2.new(h_kin.try(&.offset) || 0.0, v_kin.offset)
 
       # Draw offset on the physical pixel grid: the backend snaps glyph

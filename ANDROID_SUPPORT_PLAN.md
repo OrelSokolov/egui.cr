@@ -402,3 +402,40 @@ SO_RCVTIMEO/SO_SNDTIMEO.
 - `scripts/build_android.sh` с нуля собирает и ставит APK на эмулятор/устройство.
 - `examples/hello.cr` (кнопка + label + окно) реагирует на тач и клавиатуру.
 - Логи в logcat (`adb logcat -s egui_cr`), screencap-проверка UI.
+
+## 32-bit Android TV (armeabi-v7a) — MiTV и прочие ТВ-боксы
+
+Дешёвые ТВ (MiTV_MOOQ1/tarzan: armeabi-v7a, Android 11) не исполняют
+arm64 — для них собран второй конвейер, проверен на живом телеке
+(демка `examples/tv_demo.cr`, пульт: D-pad/OK/BACK).
+
+- **Компилятор**: патченый Crystal в `tmp/crystal-ios` (коммит
+  «Add initial support for 32-bit Android (arm-linux-androideabi)
+  target» поверх iOS-патча): новый `src/lib_c/arm-android/` (бионик
+  arm32: stat/sigaction/pthread LP32-раскладки) + `target.cr`. Сборка
+  демки: `ANDROID_PLATFORM=30 tmp/crystal-ios/bin/crystal build
+  --cross-compile --target=arm-linux-androideabi -Duse_pcre2
+  -Dwithout_openssl …` (фреймворк собирается и 1.21, и патченой 1.20 —
+  watchdog-тир в дайвере под version-guard).
+- **Нативные депсы**: `tmp/android/build_deps_arm32.sh` собирает
+  libgc/libpcre2/libevent в `etc/armeabi-v7a` (рецепт — зеркало
+  `build_deps_mac.sh`, CC = `armv7a-linux-androideabi33-clang`).
+- **__sync_-шим**: generic-arm кодген Crystal оставляет out-of-line
+  `__sync_val_compare_and_swap_1/4` и `__sync_lock_test_and_set_1/4`
+  (LLVM-стратегия «older architecture»); в shared-библиотеке их некому
+  резолвить (bionic их не экспортирует, в NDK r25 builtins их нет) —
+  `backend/android_sync_shim.c` реализует их поверх `__atomic`
+  (armv7 инлайнит в ldrex/strex).
+- **APK**: `ARCH_OVERRIDE=armeabi-v7a tmp/android/build_apk.sh …` —
+  triple `armv7a-linux-androideabi`, либы из `etc/armeabi-v7a`, плюс
+  вшивание `libclang_rt.builtins-arm-android.a` (см. пункт про
+  __sync_).
+- **ТВ-режим рендера**: драйверы, скрабящие переиспользуемые буферы
+  (MiTV), превращают idle-свап в строб мусором на каждый vsync — на
+  idle-кадрах драйвер ставит `egui_cr_android_skip_swap`, sokol
+  пропускает `eglSwapBuffers` (патч `_sapp_android_frame`), композитор
+  держит последний кадр.
+- **BACK пульта**: не выходит сразу — приходит Escape-кейвентом
+  (`egui_cr_android_back_note` считает), дайвер после кадра смотрит:
+  consumed → приложение обработало назад (попап/навигация), иначе
+  телефонное «BACK выходит» через `sapp_quit`.

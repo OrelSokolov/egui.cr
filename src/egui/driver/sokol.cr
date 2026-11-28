@@ -206,6 +206,14 @@ lib LibEguiCr
     # Editor-state mirror: focused field's utf8 text + cursor/anchor
     # (codepoint indexes) → Java cache + imm.updateSelection.
     fun android_ime_set_editor = egui_cr_android_ime_set_editor(text : UInt8*, cursor : Int32, anchor : Int32) : Void
+    # BACK-key arbitration counter (sokol_app.h): BACK arrives as an
+    # Escape KEY event and bumps this; the frame loop below decides
+    # handled-vs-quit after the frame.
+    fun android_back_count = egui_cr_android_back_count : Int32
+    # Idle-swap skip (sokol_app.h patch): set on the idle path so the
+    # vsync tick skips eglSwapBuffers instead of presenting the stale
+    # back buffer (the MiTV full-rate flicker).
+    fun android_skip_swap_set = egui_cr_android_skip_swap_set(v : Int32) : Void
   {% end %}
   fun request_quit = egui_cr_request_quit
   fun show_keyboard = egui_cr_show_keyboard(shown : Int32)
@@ -2897,6 +2905,10 @@ module Egui
         return if @@wd_spawned || ENV["EGUI_WATCHDOG"]? == "0"
         @@wd_spawned = true
         threshold_ms = wd_threshold_ms(5000)
+        # Isolated execution contexts are 1.21+ — the patched 1.20-based
+        # cross compilers (iOS, armv7-Android) build without the watchdog
+        # tier instead of failing on the missing constant.
+        {% if compare_versions(Crystal::VERSION, "1.21.0") >= 0 %}
         Fiber::ExecutionContext::Isolated.new("egui-wd") do
           reported = false
           stuck_reported = false
@@ -2928,6 +2940,7 @@ module Egui
             end
           end
         end
+        {% end %}
       end
 
       # --screenshot delivery: the shim stashed the back buffer after a
@@ -3103,10 +3116,12 @@ module Egui
         # AInputQueue fd — the input dispatcher then flags the window
         # "not responding (waited 10000ms for MotionEvent UP)" and touch
         # events never reach the app (observed on MIUI/Android 14). The
-        # compositor retains the last presented buffer, so skipping the
-        # paint leaves the screen unchanged; a fresh surface (resume)
-        # always produces RESUMED/FOCUSED events, which force a full
-        # frame before this branch can run.
+        # idle path ALSO skips sokol's eglSwapBuffers (sokol_app.h patch)
+        # so the compositor keeps the last latched buffer — a swap would
+        # present the stale back buffer, which drivers that scrub
+        # recycled buffers turn into a full-rate flicker (MiTV). A fresh
+        # surface (resume) always produces RESUMED/FOCUSED events, which
+        # force a full frame before this branch can run.
         # IME records queued by the Java InputConnection (UI thread) —
         # must land in @@events BEFORE the idle check so typing always
         # forces a full frame.
@@ -3120,6 +3135,14 @@ module Egui
            !app.ctx.textures.pending_destroys? &&
            fb_w == @@last_fb_w && fb_h == @@last_fb_h
           dbg_frame("idle", "moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?}")
+          # Skip the swap too (sokol_app.h patch): sokol's vsync tick
+          # still eglSwapBuffers's after frame_cb returns, presenting the
+          # stale back buffer — drivers that scrub recycled buffers
+          # strobe garbage (the MiTV flicker). Skipping keeps the last
+          # presented frame latched.
+          {% if flag?(:android) %}
+            LibEguiCr.android_skip_swap_set(1)
+          {% end %}
           {% unless flag?(:android) %}
             paint_frame(app.ctx, fb_w, fb_h, cache, touch_fonts: false)
           {% end %}
@@ -3211,6 +3234,17 @@ module Egui
         # Memory's text-input registry is complete for this frame.
         {% if flag?(:android) %}
           sync_android_ime(app.ctx)
+
+          # BACK-key arbitration (sokol_app.h patch): BACK was delivered
+          # as an Escape KEY event this frame and counted. The app had
+          # the whole update to consume it (close a popup, navigate
+          # back); unconsumed → the phone-era "BACK exits".
+          if (n = LibEguiCr.android_back_count) != @@back_count_seen
+            @@back_count_seen = n
+            unless app.ctx.input.consumed_keys.includes?(KeyCode::Escape)
+              LibEguiCr.request_quit
+            end
+          end
         {% end %}
 
         if (t0 = frame_t0) &&
@@ -3229,6 +3263,9 @@ module Egui
         @@ime_last = {false, TextInputKind::Plain, TextInputAction::Done}
         # Last editor mirror pushed ({text, cursor, anchor}).
         @@ime_ed_last = {"" , 0, -1}
+        # BACK-key arbitration: the shim counter value already processed
+        # (see the frame loop's BACK check).
+        @@back_count_seen = 0
 
         # Translate queued IME records (commit / delete / editor action)
         # from the shim ring into plain egui events. Composing text

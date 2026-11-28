@@ -11125,7 +11125,17 @@ _SOKOL_PRIVATE void _sapp_android_frame(double external_now) {
     _sapp_timing_update(&_sapp.timing, external_now);
     _sapp_android_update_dimensions(_sapp.android.current.window, false);
     _sapp_frame();
-    eglSwapBuffers(_sapp.android.display, _sapp.android.surface);
+    /* egui-cr patch (Android idle flicker): an idle frame_cb painted
+       nothing; swapping would present the stale back buffer — invisible
+       on compositors that preserve recycled buffers, a full-rate garbage
+       strobe on drivers that scrub them (MiTV). Skip the swap; the
+       compositor keeps presenting the last latched buffer. */
+    {
+        extern int egui_cr_android_skip_swap_poll(void);
+        if (!egui_cr_android_skip_swap_poll()) {
+            eglSwapBuffers(_sapp.android.display, _sapp.android.surface);
+        }
+    }
     /* egui-cr patch (Android quit): sapp_quit() only raises quit_ordered,
        and unlike the win32/x11/macos/emscriptem loops the Android frame
        path never checks it — SystemPorts::Quit.quit! was a silent no-op.
@@ -11205,38 +11215,40 @@ _SOKOL_PRIVATE bool _sapp_android_key_event(const AInputEvent* e) {
     if (AInputEvent_getType(e) != AINPUT_EVENT_TYPE_KEY) {
         return false;
     }
+    sapp_keycode key = SAPP_KEYCODE_INVALID;
     if (AKeyEvent_getKeyCode(e) == AKEYCODE_BACK) {
-        /* FIXME: this should be hooked into a "really quit?" mechanism
-           so the app can ask the user for confirmation, this is currently
-           generally missing in sokol_app.h
-        */
         /* egui-cr patch (IME): with the soft keyboard up, native apps
-           dismiss it on BACK and stay alive — quit only on the second
-           press. egui_cr_android_ime_shown/hide live in the shim; the
-           IME bridge owns the shown flag. */
+           dismiss it on BACK and stay alive. egui_cr_android_ime_shown/
+           hide live in the shim; the IME bridge owns the shown flag. */
         extern int egui_cr_android_ime_shown(void);
         extern void egui_cr_android_ime_hide(void);
         if (egui_cr_android_ime_shown()) {
             egui_cr_android_ime_hide();
             return true;
         }
-        _sapp_android_shutdown();
-        /* egui-cr patch: same rationale as the quit_ordered branch in
-           _sapp_android_frame — exit hard so the runtime's background
-           threads can't race the exit destructor pass. */
-        _exit(0);
-        return true;
-    }
+        /* egui-cr patch (Android TV / BACK arbitration): BACK no longer
+           exits here. It is delivered as an Escape KEY event and counted
+           (egui_cr_android_back_note in the shim); the driver checks the
+           counter after the frame — Escape consumed means the app
+           handled the back (popup close, router back), unconsumed falls
+           back to the phone-era "BACK exits" via sapp_quit. */
+        extern void egui_cr_android_back_note(void);
+        egui_cr_android_back_note();
+        key = SAPP_KEYCODE_ESCAPE;
+    } else {
     /* egui-cr patch (IME): soft keyboards ALSO deliver some keys as raw
        key events through the input queue — notably Enter in multiline
        mode (Gboard) and arrow keys — and hardware USB/BT keyboards use
        this path exclusively. Map the handful text editing needs into
        sokol KEY_DOWN/KEY_UP; character input itself keeps flowing
        through the InputConnection bridge (autocorrect, any layout).
-       Sokol and egui.cr keycode numbering matches (ENTER=257 etc.). */
-    sapp_keycode key = SAPP_KEYCODE_INVALID;
+       Sokol and egui.cr keycode numbering matches (ENTER=257 etc.).
+       egui-cr patch (TV): the D-pad center / gamepad A — the remote's
+       OK — maps onto Enter, so the focused widget activates on it. */
     switch (AKeyEvent_getKeyCode(e)) {
         case AKEYCODE_ENTER:       key = SAPP_KEYCODE_ENTER; break;
+        case AKEYCODE_DPAD_CENTER: key = SAPP_KEYCODE_ENTER; break;
+        case AKEYCODE_BUTTON_A:    key = SAPP_KEYCODE_ENTER; break;
         case AKEYCODE_DEL:         key = SAPP_KEYCODE_BACKSPACE; break;
         case AKEYCODE_FORWARD_DEL: key = SAPP_KEYCODE_DELETE; break;
         case AKEYCODE_DPAD_LEFT:   key = SAPP_KEYCODE_LEFT; break;
@@ -11246,6 +11258,7 @@ _SOKOL_PRIVATE bool _sapp_android_key_event(const AInputEvent* e) {
         case AKEYCODE_MOVE_HOME:   key = SAPP_KEYCODE_HOME; break;
         case AKEYCODE_MOVE_END:    key = SAPP_KEYCODE_END; break;
         default: break;
+    }
     }
     if (key == SAPP_KEYCODE_INVALID) {
         return false;

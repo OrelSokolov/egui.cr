@@ -186,6 +186,7 @@ static JavaVM* g_ime_jvm;
 static ANativeActivity* g_ime_act;
 static int g_ime_attached;          // sokol loop thread attached once
 static volatile int g_ime_shown;    // BACK-key arbitration (sokol_app.h)
+static volatile int g_back_count;   // BACK-key arbitration (sokol_app.h):
 
 static void sh_ime_push(const egui_ime_rec_t* rec) {
     pthread_mutex_lock(&g_ime_mu);
@@ -431,6 +432,25 @@ void egui_cr_android_ime_set_state(int show, int kind, int action) {
 
 int egui_cr_android_ime_shown(void) { return g_ime_shown; }
 void egui_cr_android_ime_hide(void) { egui_cr_android_ime_set_state(0, 0, 0); }
+
+// BACK-key arbitration (Android TV): sokol_app.h turns BACK into an
+// Escape KEY event and notes it here; the sokol driver reads the count
+// after the frame to decide quit-vs-handled.
+void egui_cr_android_back_note(void) { g_back_count++; }
+int egui_cr_android_back_count(void) { return g_back_count; }
+
+// Idle-swap skip (Android): on an idle frame (nothing painted) sokol_app
+// still eglSwapBuffers's the stale back buffer every vsync. Compositors
+// that keep the recycled buffer's contents make that invisible (MIUI);
+// drivers that scrub the released buffer strobe garbage at the full
+// refresh rate (observed on a MiTV: "сильно моргает"). The driver sets
+// this on its idle path; sokol_app polls right before the swap.
+static volatile int g_skip_swap;
+void egui_cr_android_skip_swap_set(int v) { g_skip_swap = v; }
+int egui_cr_android_skip_swap_poll(void) {
+    if (g_skip_swap) { g_skip_swap = 0; return 1; }
+    return 0;
+}
 
 // ---- System-ports bridge (ANDROID_SUPPORT_PLAN.md, phase 7) --------------
 // Same pattern as the IME bridge above, for the rest of the system ports:

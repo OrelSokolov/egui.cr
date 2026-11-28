@@ -66,6 +66,13 @@ module Egui
     getter data : IdTypeMap
     getter areas : Areas
     getter focus : Focus
+    # TV / D-pad navigation mode (Android TV remote, keyboard arrows on
+    # the desktop): focus never rests — when nothing on screen holds it,
+    # the first focusable takes it; Enter/Space on the focused
+    # click-only focusable clicks it (the remote's OK); ScrollArea
+    # brings the focused widget into view. Off by default — the desktop
+    # keeps the egui focus semantics.
+    property tv_navigation : Bool
     getter animations : AnimationManager
     # Cascade-driven transitions (`transition` style keys) — see
     # StyleAnimations (plans/animations.md Ур.1).
@@ -295,6 +302,7 @@ module Egui
     @color_cache = {} of Color32 => Hsva
     @scroll_rects = {} of Id => ScrollSink
     @prev_scroll_rects = {} of Id => ScrollSink
+    @tv_navigation = false
     @canvas_drag_owner = nil
     @canvas_drag_delta = Vec2.zero
     # Offset histories feeding kinetic scrolling (see history.cr) —
@@ -769,6 +777,17 @@ module Egui
 
       clicked = sense.click? && @clicked_id == id
       click_count = clicked ? @clicked_count : 0
+      # TV navigation (D-pad OK): Enter/Space on the focused click-only
+      # focusable clicks it. Drag-sensing widgets (text areas, canvases,
+      # sliders) are excluded — they read the keyboard themselves
+      # (caret motion, Enter submits) and an extra synthetic click
+      # would fight them.
+      if @tv_navigation && !clicked && sense.click? && sense.focusable? &&
+         !sense.drag? && @focus.id == id && (inp = @last_input) &&
+         (inp.consume_key(KeyCode::Enter) || inp.consume_key(KeyCode::Space))
+        clicked = true
+        click_count = 1
+      end
       pressed = sense.click? && @pointer_down && @potential_click_id == id &&
                 !@moved_too_much_for_click
       dragged = sense.drag? && @dragging_id == id
@@ -1001,6 +1020,16 @@ module Egui
       @focus.id.try { |fid| @text_inputs[fid]? }
     end
 
+    # Previous-frame rect of the focused widget, nil when nothing is
+    # focused or the widget vanished — what focus-driven scrolling
+    # (TV navigation) brings into view.
+    def focused_rect? : Rect?
+      fid = @focus.id || return nil
+      fi = @slot_of[fid]? || return nil
+      return nil unless @prv_stamp[fi] == @geo_gen - 1
+      @prv_rects[fi]?
+    end
+
     private def navigate_focus(input : InputState) : Nil
       # The focused widget claimed the whole keyboard (a terminal
       # passing Tab/arrows to its child): no focus navigation at all.
@@ -1011,6 +1040,13 @@ module Egui
         focusables << @slot_ids[i] if @prv_senses[i].focusable?
       end
       return if focusables.empty?
+
+      # TV navigation: focus must always sit somewhere — grab the first
+      # focusable when nothing on screen holds it (startup, page
+      # switch, the focused widget disappeared).
+      if @tv_navigation && !focusables.includes?(@focus.id)
+        @focus.request(focusables.first)
+      end
 
       if input.key_pressed?(KeyCode::Tab) && !input.modifiers.alt &&
          !input.modifiers.ctrl

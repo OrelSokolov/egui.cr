@@ -15,6 +15,11 @@ esac
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$PREBUILT"
 API=33
 TRIPLE=aarch64-linux-android
+# 32-bit Android TV (armeabi-v7a: MiTV etc.): ARCH_OVERRIDE=armeabi-v7a
+# switches the triple and the lib dir; deps must exist in etc/armeabi-v7a.
+if [ -n "$ARCH_OVERRIDE" ] && [ "$ARCH_OVERRIDE" != "arm64-v8a" ]; then
+  TRIPLE=armv7a-linux-androideabi
+fi
 LIB=egui_cr_android
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -38,8 +43,16 @@ if [ ! -f "$HERE/debug.keystore" ]; then
 fi
 
 OBJ="${1:?usage: build_apk.sh <crystal.o> [extra.o...]}"; shift
-OUTLIB="$HERE/apk/lib/arm64-v8a/lib$LIB.so"
-mkdir -p "$HERE/apk/lib/arm64-v8a"
+ARCH="${ARCH_OVERRIDE:-arm64-v8a}"
+# drop the OTHER arch's .so from the staging tree — aapt packs whatever
+# sits under apk/ and a stale arm64 lib makes the armeabi-v7a APK fail
+# with INSTALL_FAILED_NO_MATCHING_ABIS on a 32-bit-only device.
+rm -rf "$HERE/apk/lib"
+DEPDIR="$ROOT/etc/$ARCH"
+# arm64-v8a keeps the three link .a's at the top level (historical
+# layout), the arm32 stage puts everything in lib/ — search both.
+OUTLIB="$HERE/apk/lib/$ARCH/lib$LIB.so"
+mkdir -p "$HERE/apk/lib/$ARCH"
 
 # 1) link the shared library
 #    Audio (SystemPorts::Audio, minaudio shard): pass lib/minaudio/ext/
@@ -48,9 +61,24 @@ mkdir -p "$HERE/apk/lib/arm64-v8a"
 "$TOOLCHAIN/bin/clang" "--target=$TRIPLE$API" \
   -shared -u ANativeActivity_onCreate \
   -o "$OUTLIB" "$OBJ" "$@" \
-  -L"$ROOT/etc/arm64-v8a" \
+  -L"$DEPDIR" -L"$DEPDIR/lib" \
   -llog -landroid -lEGL -lGLESv3 -lcamera2ndk -lmediandk -lz -lgc -lpcre2-8 -levent -lm \
   -laaudio -lOpenSLES
+# 32-bit ARM: compiler-rt builtins (__sync_* 1/4-byte atomics, __aeabi_*)
+# are linked into executables automatically, but a SHARED library's
+# undefined refs survive to dlopen (bionic doesn't export them — the
+# MiTV's "cannot locate symbol __sync_val_compare_and_swap_4" crash).
+# Link the builtins archive into the .so itself.
+if [ "$ARCH" = "armeabi-v7a" ]; then
+  BUILTINS="$TOOLCHAIN/lib64/clang/14.0.7/lib/linux/libclang_rt.builtins-arm-android.a"
+  "$TOOLCHAIN/bin/llvm-ar" t "$BUILTINS" >/dev/null 2>&1 || {
+    echo "ERROR: missing $BUILTINS"; exit 1; }
+  "$TOOLCHAIN/bin/clang" "--target=$TRIPLE$API" -shared \
+    -u ANativeActivity_onCreate -o "$OUTLIB.rtb" "$OBJ" "$@" "$BUILTINS" \
+    -L"$DEPDIR" -L"$DEPDIR/lib" \
+    -llog -landroid -lEGL -lGLESv3 -lcamera2ndk -lmediandk -lz -lgc -lpcre2-8 -levent -lm \
+    -laaudio -lOpenSLES && mv "$OUTLIB.rtb" "$OUTLIB"
+fi
 
 # 2) Java IME bridge → classes.dex (javac + d8; aapt picks up apk/)
 mkdir -p "$HERE/classes"
