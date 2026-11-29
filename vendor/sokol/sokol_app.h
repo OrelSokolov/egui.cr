@@ -2935,6 +2935,12 @@ typedef struct {
         EAGLContext* eagl_ctx;
     #endif
     bool suspended;
+    /* egui-cr patch: screen-keyboard overlap height in POINTS (0 = hidden),
+       maintained by the UIKeyboard notifications in _sapp_textfield_dlg
+       regardless of keyboard_resizes_canvas (the egui-cr canvas never
+       resizes under the keyboard). Read through the shim's
+       egui_cr_keyboard_height(). */
+    float kbd_height;
 } _sapp_ios_t;
 
 #endif // _SAPP_IOS
@@ -7314,17 +7320,25 @@ _SOKOL_PRIVATE void _sapp_ios_show_keyboard(bool shown) {
     _sapp.onscreen_keyboard_shown = true;
     /* query the keyboard's size, and modify the content view's size */
 #if !defined(_SAPP_TVOS)
+    NSDictionary* info = notif.userInfo;
+    CGRect kbd_frame = [[info objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect screen_frame = _sapp.ios.window.windowScene.screen.bounds;
+    /* egui-cr patch: record the keyboard/screen overlap (points) — the
+       screen height minus the keyboard's top edge, so rotated or docked
+       frames stay correct (size.height alone is portrait-only). A nil
+       windowScene yields CGRectZero → a negative overlap → clamped 0. */
+    float overlap = (float)(screen_frame.size.height - kbd_frame.origin.y);
+    _sapp.ios.kbd_height = overlap > 0.0f ? overlap : 0.0f;
     if (_sapp.desc.ios.keyboard_resizes_canvas) {
-        NSDictionary* info = notif.userInfo;
-        CGFloat kbd_h = [[info objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue].size.height;
-        CGRect view_frame = _sapp.ios.window.windowScene.screen.bounds;
-        view_frame.size.height -= kbd_h;
+        CGRect view_frame = screen_frame;
+        view_frame.size.height -= kbd_frame.size.height;
         _sapp.ios.view.frame = view_frame;
     }
 #endif
 }
 - (void)keyboardWillBeHidden:(NSNotification*)notif {
     _sapp.onscreen_keyboard_shown = false;
+    _sapp.ios.kbd_height = 0.0f; /* egui-cr patch */
     if (_sapp.desc.ios.keyboard_resizes_canvas) {
         _sapp.ios.view.frame = _sapp.ios.window.windowScene.screen.bounds;
     }
@@ -7332,12 +7346,17 @@ _SOKOL_PRIVATE void _sapp_ios_show_keyboard(bool shown) {
 - (void)keyboardDidChangeFrame:(NSNotification*)notif {
     /* this is for the case when the screen rotation changes while the keyboard is open */
 #if !defined(_SAPP_TVOS)
-    if (_sapp.onscreen_keyboard_shown && _sapp.desc.ios.keyboard_resizes_canvas) {
+    if (_sapp.onscreen_keyboard_shown) {
         NSDictionary* info = notif.userInfo;
-        CGFloat kbd_h = [[info objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue].size.height;
-        CGRect view_frame = _sapp.ios.window.windowScene.screen.bounds;
-        view_frame.size.height -= kbd_h;
-        _sapp.ios.view.frame = view_frame;
+        CGRect kbd_frame = [[info objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue];
+        CGRect screen_frame = _sapp.ios.window.windowScene.screen.bounds;
+        float overlap = (float)(screen_frame.size.height - kbd_frame.origin.y);
+        _sapp.ios.kbd_height = overlap > 0.0f ? overlap : 0.0f; /* egui-cr patch */
+        if (_sapp.desc.ios.keyboard_resizes_canvas) {
+            CGRect view_frame = screen_frame;
+            view_frame.size.height -= kbd_frame.size.height;
+            _sapp.ios.view.frame = view_frame;
+        }
     }
 #endif
 }

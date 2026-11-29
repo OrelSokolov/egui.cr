@@ -32,6 +32,10 @@ class TextInputApp < Egui::App
       r.page "root/root" do
         ctx.window("iOS demo", Egui::Pos2.new(24.0, 60.0), width: 350.0) do |ui|
           ui.heading("Soft keyboard")
+          # Live bridge readout (Context#keyboard_height — the UIKeyboard
+          # notifications via the shim): points, 0 = hidden.
+          ui.label("keyboard: #{ctx.keyboard_height.round(1)}pt" \
+                   "#{" (shown)" if ctx.keyboard_shown?}")
           ui.label("plain: #{@plain.inspect}")
           response = ui.text_edit_singleline(@plain, hint: "single line") do |text|
             @plain = text

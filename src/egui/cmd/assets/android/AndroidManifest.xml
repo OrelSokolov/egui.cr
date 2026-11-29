@@ -34,7 +34,7 @@ __PERMISSIONS__
         android:label="__LABEL__"
         android:exported="true"
         android:configChanges="orientation|keyboardHidden|screenSize"
-        android:windowSoftInputMode="adjustResize">
+        android:windowSoftInputMode="adjustNothing">
       <meta-data android:name="android.app.lib_name" android:value="egui_cr_android" />
       <meta-data android:name="android.app.func_name" android:value="ANativeActivity_onCreate" />
       <intent-filter>

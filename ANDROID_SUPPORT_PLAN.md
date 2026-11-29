@@ -271,13 +271,30 @@ Bootstrap-трюк: `__crystal_main(argc, argv)` объявляется чере
         (34-й R8 8.2.2-dev падает внутренним NPE на анонимных классах).
       - Memory#end_frame: клик/тап мимо focused-виджета снимает фокус
         (upstream-поведение; без этого клавиатуру не убрать тапом).
-      - Манифест: `windowSoftInputMode="adjustResize"` (resize
-        подхватывается sokol'ом сам — _sapp_android_frame каждый кадр
-        перечитывает размеры), activity = com.eguicr.ime.EguiCrActivity.
+      - Манифест: `windowSoftInputMode="adjustNothing"` (canvas НЕ
+        ресайзится под клавиатуру — инсеты отдаёт приложению), activity
+        = com.eguicr.ime.EguiCrActivity.
+      - ✅ Размер клавиатуры: `egui_cr_keyboard_height` в шиме — высота
+        перекрытия клавиатуры с экраном в points (0 = скрыта), каждый
+        кадр из Sokol#poll_keyboard_height в
+        `RawInput#keyboard_height` → `Context#keyboard_height`. Android:
+        decor.getRootWindowInsets().getInsets(Type.ime()) через JNI
+        (тот же маршрут, что safe_area; API 30+; хэндлы JNI — в global
+        refs, горячий путь ~6 вызовов; локальные рефы — PushLocalFrame).
+        API 28/29 — ime() нет: классический диф
+        getWindowVisibleDisplayFrame против getRealMetrics (порог 1/8
+        экрана маскирует скрытое состояние; nav-bar инсет safe-area
+        вычитается, потому что открытая IME его накрывает). iOS: та же
+        `Context#keyboard_height` из UIKeyboard-нотификаций sokol'а
+        (`_sapp.ios.kbd_height`, overlap с экраном, points). Это и есть
+        причина adjustNothing: ресайзящееся окно съедает ime-инсеты
+        (getInsets(Type.ime()) возвращает 0), а targetSdk 35
+        (edge-to-edge enforcement) всё равно ломает adjustResize —
+        insets-путь единственно будущий.
       - Проверено на эмуляторе (tmp/android/ime_test.cr): show/hide по
         фокусу, ввод с composing-переписыванием (e→ee→eee→backspace→ee),
         парольное поле (kind=1, маска ●●), multiline (Enter → \n),
-        BACK-двухступенчатый, adjustResize, эмодзи (codepoint доходит
+        BACK-двухступенчатый, эмодзи (codepoint доходит
         целый; рендерится тофу — шрифтовая цепочка без NotoColorEmoji).
       - Ограничения/TODO: русская раскладка не проверена на устройстве
         (путь кодировко-независимый, кириллица в BMP — должна работать);

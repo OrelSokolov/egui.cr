@@ -2148,6 +2148,226 @@ void egui_cr_system_prefs(float* font_scale, int* reduced_motion) {
 }
 #endif
 
+// ---- On-screen keyboard height (points; 0 = hidden) -----------------------
+// The keyboard counterpart of the safe-area probe above: how much of the
+// SCREEN the soft keyboard occludes. The canvas never resizes under the
+// keyboard (iOS: keyboard_resizes_canvas is off; Android: the manifest
+// runs adjustNothing), so this height is the single truth — apps carve
+// their visible area out of it (modals cut to it, focused inputs scroll
+// above it). iOS: the UIKeyboard notifications maintain _sapp.ios.
+// kbd_height (UIKit points, no conversion). Android: the same JNI route
+// as the safe area, but EVERY frame — the IME shows/hides without a
+// framebuffer-size change, so the size-keyed cache does not apply; the
+// method ids resolve once into global refs, keeping the hot path to a
+// handful of calls. API 30+: WindowInsets.Type.ime() — exact. API 28/29:
+// the platform has no ime() — the classic visible-display-frame diff
+// (real display height minus the occluded bottom, nav-bar-corrected,
+// thresholded so the hidden state reads 0).
+#if defined(SH_IOS)
+float egui_cr_keyboard_height(void) {
+    return _sapp.ios.kbd_height;
+}
+#elif defined(__ANDROID__)
+#include <jni.h>
+float egui_cr_dpi_scale(void); // density probe, defined below in this file
+
+// JNI handles for the probe (resolved once; NewGlobalRef so they survive
+// local-ref cleanup). Two routes:
+//   exact (API 30+): decor.getRootWindowInsets().getInsets(Type.ime()).bottom
+//   frame  (any):    decor.getWindowVisibleDisplayFrame vs Display.getRealMetrics
+static jclass sh_kbd_type_cls;   // android/view/WindowInsets$Type
+static jmethodID sh_kbd_ime;     // Type.ime ()I
+static jclass sh_kbd_view_cls;   // android/view/View
+static jmethodID sh_kbd_get_rwi; // View.getRootWindowInsets ()Landroid/view/WindowInsets;
+static jmethodID sh_kbd_get_vdf; // View.getWindowVisibleDisplayFrame (Landroid/graphics/Rect;)V
+static jclass sh_kbd_rwi_cls;    // android/view/WindowInsets
+static jmethodID sh_kbd_get_insets; // WindowInsets.getInsets (I)Landroid/graphics/Insets;
+static jclass sh_kbd_ins_cls;    // android/graphics/Insets
+static jfieldID sh_kbd_ins_bottom;
+static jclass sh_kbd_rect_cls;   // android/graphics/Rect
+static jmethodID sh_kbd_rect_init;
+static jfieldID sh_kbd_rect_bottom;
+static jclass sh_kbd_dm_cls;     // android/util/DisplayMetrics
+static jmethodID sh_kbd_dm_init;
+static jfieldID sh_kbd_dm_hpx;
+static int sh_kbd_exact_ok, sh_kbd_frame_ok, sh_kbd_resolved;
+static float sh_kbd_px;          // last reported overlap, px
+
+static void sh_kbd_resolve(JNIEnv* env) {
+    if (sh_kbd_resolved) return;
+    sh_kbd_resolved = 1;
+    #define SH_KBD_GR(dst, local) do { \
+        if (local) dst = (jclass)(*env)->NewGlobalRef(env, (local)); \
+        if (!(dst)) { (*env)->ExceptionClear(env); } \
+    } while (0)
+
+    jclass c = (*env)->FindClass(env, "android/view/View");
+    SH_KBD_GR(sh_kbd_view_cls, c);
+    if (sh_kbd_view_cls) {
+        sh_kbd_get_rwi = (*env)->GetMethodID(env, sh_kbd_view_cls,
+            "getRootWindowInsets", "()Landroid/view/WindowInsets;");
+        sh_kbd_get_vdf = (*env)->GetMethodID(env, sh_kbd_view_cls,
+            "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_get_rwi = NULL; sh_kbd_get_vdf = NULL; }
+    }
+    // exact route: all three pieces must resolve (below API 30 Type.ime()
+    // or getInsets(I) is missing → NoSuchMethodError → exact stays off)
+    jclass c_type = (*env)->FindClass(env, "android/view/WindowInsets$Type");
+    jmethodID m_ime = c_type
+        ? (*env)->GetStaticMethodID(env, c_type, "ime", "()I") : NULL;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_ime = NULL; }
+    jclass c_rwi = (*env)->FindClass(env, "android/view/WindowInsets");
+    SH_KBD_GR(sh_kbd_rwi_cls, c_rwi);
+    if (sh_kbd_rwi_cls) {
+        sh_kbd_get_insets = (*env)->GetMethodID(env, sh_kbd_rwi_cls,
+            "getInsets", "(I)Landroid/graphics/Insets;");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_get_insets = NULL; }
+    }
+    jclass c_ins = (*env)->FindClass(env, "android/graphics/Insets");
+    SH_KBD_GR(sh_kbd_ins_cls, c_ins);
+    if (sh_kbd_ins_cls) {
+        sh_kbd_ins_bottom = (*env)->GetFieldID(env, sh_kbd_ins_cls, "bottom", "I");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_ins_bottom = NULL; }
+    }
+    if (m_ime && c_type && sh_kbd_get_rwi && sh_kbd_get_insets &&
+        sh_kbd_ins_cls && sh_kbd_ins_bottom) {
+        SH_KBD_GR(sh_kbd_type_cls, c_type);
+        sh_kbd_ime = m_ime;
+        sh_kbd_exact_ok = 1;
+    }
+    // frame route (Rect + DisplayMetrics via the activity's WindowManager)
+    jclass c_rect = (*env)->FindClass(env, "android/graphics/Rect");
+    SH_KBD_GR(sh_kbd_rect_cls, c_rect);
+    if (sh_kbd_rect_cls) {
+        sh_kbd_rect_init = (*env)->GetMethodID(env, sh_kbd_rect_cls, "<init>", "()V");
+        sh_kbd_rect_bottom = (*env)->GetFieldID(env, sh_kbd_rect_cls, "bottom", "I");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_rect_init = NULL; sh_kbd_rect_bottom = NULL; }
+    }
+    jclass c_dm = (*env)->FindClass(env, "android/util/DisplayMetrics");
+    SH_KBD_GR(sh_kbd_dm_cls, c_dm);
+    if (sh_kbd_dm_cls) {
+        sh_kbd_dm_init = (*env)->GetMethodID(env, sh_kbd_dm_cls, "<init>", "()V");
+        sh_kbd_dm_hpx = (*env)->GetFieldID(env, sh_kbd_dm_cls, "heightPixels", "I");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_dm_init = NULL; sh_kbd_dm_hpx = NULL; }
+    }
+    if (sh_kbd_get_vdf && sh_kbd_rect_cls && sh_kbd_rect_init &&
+        sh_kbd_rect_bottom && sh_kbd_dm_cls && sh_kbd_dm_init && sh_kbd_dm_hpx) {
+        sh_kbd_frame_ok = 1;
+    }
+    #undef SH_KBD_GR
+}
+
+// Keyboard/screen overlap in px; caches the last successful read (a
+// transient JNI failure must not flap the height to 0).
+static float sh_android_kbd_px(void) {
+    ANativeActivity* act = (ANativeActivity*)sapp_android_get_native_activity();
+    if (!act || !act->vm || !act->clazz) return sh_kbd_px;
+    JavaVM* vm = act->vm;
+    JNIEnv* env = NULL;
+    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        // The sokol loop thread is normally attached; attach-and-stay
+        // as a fallback (the thread lives as long as the app).
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return sh_kbd_px;
+    }
+    sh_kbd_resolve(env);
+    if (!sh_kbd_exact_ok && !sh_kbd_frame_ok) return sh_kbd_px;
+
+    // The probe creates a batch of local refs every call — wrap it in a
+    // local frame so nothing accumulates on this long-lived thread.
+    if ((*env)->PushLocalFrame(env, 16) != JNI_OK) { (*env)->ExceptionClear(env); return sh_kbd_px; }
+
+    jclass act_cls = (*env)->GetObjectClass(env, act->clazz);
+    jmethodID get_window = act_cls
+        ? (*env)->GetMethodID(env, act_cls, "getWindow", "()Landroid/view/Window;") : NULL;
+    jobject window = get_window ? (*env)->CallObjectMethod(env, act->clazz, get_window) : NULL;
+    jclass win_cls = window ? (*env)->GetObjectClass(env, window) : NULL;
+    jmethodID get_decor = win_cls
+        ? (*env)->GetMethodID(env, win_cls, "getDecorView", "()Landroid/view/View;") : NULL;
+    jobject decor = get_decor ? (*env)->CallObjectMethod(env, window, get_decor) : NULL;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); decor = NULL; }
+    if (!decor) { (*env)->PopLocalFrame(env, NULL); return sh_kbd_px; }
+
+    // exact: root insets ime().bottom (0 with a hidden IME; non-zero only
+    // because the window is adjustNothing — a resized window reports 0)
+    if (sh_kbd_exact_ok) {
+        jobject rwi = (*env)->CallObjectMethod(env, decor, sh_kbd_get_rwi);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); rwi = NULL; }
+        if (rwi) {
+            jint mask = (*env)->CallStaticIntMethod(env, sh_kbd_type_cls, sh_kbd_ime);
+            jobject ins = (*env)->CallObjectMethod(env, rwi, sh_kbd_get_insets, mask);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ins = NULL; }
+            if (ins) {
+                jint px = (*env)->GetIntField(env, ins, sh_kbd_ins_bottom);
+                (*env)->PopLocalFrame(env, NULL);
+                sh_kbd_px = (float)px;
+                return sh_kbd_px;
+            }
+        }
+        // fall through to the frame diff on a null insets object
+    }
+
+    // fallback (API 28/29, or the exact read failing): visible display
+    // frame vs the real display height. When the IME is hidden the diff
+    // is the nav bar (or 0 in gesture mode) — thresholded away; when it
+    // is open the diff is keyboard + nav bar (the IME covers the bar), so
+    // the navigationBars inset from the safe-area probe is shaved back off.
+    if (sh_kbd_frame_ok) {
+        jobject rect = (*env)->NewObject(env, sh_kbd_rect_cls, sh_kbd_rect_init);
+        (*env)->CallVoidMethod(env, decor, sh_kbd_get_vdf, rect);
+        if ((*env)->ExceptionCheck(env) || !rect) {
+            (*env)->ExceptionClear(env);
+            (*env)->PopLocalFrame(env, NULL);
+            return sh_kbd_px;
+        }
+        jint bottom = (*env)->GetIntField(env, rect, sh_kbd_rect_bottom);
+        jmethodID get_wm = act_cls
+            ? (*env)->GetMethodID(env, act_cls, "getWindowManager", "()Landroid/view/WindowManager;") : NULL;
+        jobject wm = get_wm ? (*env)->CallObjectMethod(env, act->clazz, get_wm) : NULL;
+        jclass wm_cls = wm ? (*env)->GetObjectClass(env, wm) : NULL;
+        jmethodID get_disp = wm_cls
+            ? (*env)->GetMethodID(env, wm_cls, "getDefaultDisplay", "()Landroid/view/Display;") : NULL;
+        jobject disp = get_disp ? (*env)->CallObjectMethod(env, wm, get_disp) : NULL;
+        jclass disp_cls = disp ? (*env)->GetObjectClass(env, disp) : NULL;
+        jmethodID get_rm = disp_cls
+            ? (*env)->GetMethodID(env, disp_cls, "getRealMetrics", "(Landroid/util/DisplayMetrics;)V") : NULL;
+        jobject dm = sh_kbd_dm_cls ? (*env)->NewObject(env, sh_kbd_dm_cls, sh_kbd_dm_init) : NULL;
+        if (dm && get_rm && disp) {
+            (*env)->CallVoidMethod(env, disp, get_rm, dm);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            else {
+                jint hpx = (*env)->GetIntField(env, dm, sh_kbd_dm_hpx);
+                int diff = hpx - bottom;
+                if (diff < hpx / 8) {
+                    diff = 0; // hidden: the residual is the nav bar
+                } else {
+                    // IME open: subtract the bar it covers (safe-area
+                    // probe's navigationBars inset, points → px)
+                    sh_android_safe_area_refresh((float)sapp_width(), (float)sapp_height());
+                    float density = egui_cr_dpi_scale();
+                    if (density > 0.0f)
+                        diff -= (int)(sh_android_safe[2] * density + 0.5f);
+                    if (diff < 0) diff = 0;
+                }
+                sh_kbd_px = (float)diff;
+            }
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return sh_kbd_px;
+}
+
+float egui_cr_keyboard_height(void) {
+    float density = egui_cr_dpi_scale();
+    if (density <= 0.0f) density = 1.0f;
+    return sh_android_kbd_px() / density;
+}
+#else
+// Desktops have no soft keyboard — the architectural no-op.
+float egui_cr_keyboard_height(void) {
+    return 0.0f;
+}
+#endif
+
 static void sh_event_cb(const sapp_event* ev) {
 #if defined(SH_IOS)
     if (ev->type >= SAPP_EVENTTYPE_TOUCHES_BEGAN &&

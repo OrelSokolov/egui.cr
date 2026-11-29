@@ -270,13 +270,20 @@ module Egui
     # animator_duration_scale == 0; nil on desktops). Same override
     # semantics as `font_scale`.
     property reduced_motion : Bool?
+    # On-screen keyboard overlap with the screen, in points (0 = hidden) —
+    # the mobile backend probes (IME insets via JNI on Android, UIKeyboard
+    # notifications on iOS); nil on desktops — the no-op shim. When
+    # present, `Context#begin_frame` applies it (overriding a manual
+    # `Context#keyboard_height=`).
+    property keyboard_height : Float64?
 
     def initialize(@screen_rect : Rect = Rect.zero,
                    @events : Array(Event) = [] of Event,
                    @time : Float64 = 0.0,
                    @safe_area : SafeArea? = nil,
                    @font_scale : Float64? = nil,
-                   @reduced_motion : Bool? = nil)
+                   @reduced_motion : Bool? = nil,
+                   @keyboard_height : Float64? = nil)
     end
   end
 

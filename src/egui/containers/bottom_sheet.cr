@@ -137,6 +137,15 @@ module Egui
       # area — spanning the whole window would cover/dim the inspector
       # and stretch the sheet's centered content past the app screen.
       screen = ctx.app_screen_rect
+      # Клавиатура (adjustNothing-контракт: канвас НЕ прыгает — видимую
+      # область режем сами): шит якорится над клавиатурой, как нативные
+      # M3-модалы. Перекрытие считается с ВИДИМОЙ областью: IME накрывает
+      # и nav-bar, который из app-экрана уже вырезан safe-area — вычесть
+      # полную высоту значило бы вычесть его дважды и оставить полосу
+      # между шитом и клавиатурой. Скрытая клавиатура = 0 → низ экрана.
+      bottom_cut = {ctx.input.screen_rect.max.y - screen.max.y, 0.0}.max
+      lift = {ctx.keyboard_height - bottom_cut, 0.0}.max
+      anchor = screen.bottom - lift
       v = ctx.style.visuals
       pad = ctx.style.spacing.window_padding
       vars = ctx.stylesheet.resolve("bottom_sheet")
@@ -157,7 +166,7 @@ module Egui
         # anyway, so a frame-old rect is exactly what the finger saw
         # when it grabbed.
         card_prev = @sheet_rect || Rect.from_min_size(
-          Pos2.new(screen.left, screen.bottom - ESTIMATE_H),
+          Pos2.new(screen.left, anchor - ESTIMATE_H),
           Vec2.new(width, ESTIMATE_H))
         card_h = {card_prev.height, 1.0}.max
 
@@ -237,22 +246,22 @@ module Egui
         prev_h = (ctx.memory.layer_sizes[root]? ||
                   Vec2.new(width, ESTIMATE_H)).y
         h = {prev_h, screen.height * vars.f64("max_height_share", 0.7)}.min
-        y = screen.bottom - h * t
+        y = anchor - h * t
         rect = Rect.from_min_size(Pos2.new(screen.left, y),
           Vec2.new(width, h))
         @sheet_rect = rect
 
         # Shell: rounded TOP corners, square bottom — the rounded
-        # shell is painted past the screen's bottom edge and a square
-        # patch fills its rounding back to a straight edge, the same
-        # trick `#modal`'s footer band uses.
+        # shell is painted past the sheet's bottom edge (the anchor)
+        # and a square patch fills its rounding back to a straight
+        # edge, the same trick `#modal`'s footer band uses.
         fill = vars.color?("sheet_fill") || v.window_fill
         radius = vars.f64("corner_radius", 12.0)
         ctx.painter.rect(Rect.new(rect.min,
-          Pos2.new(rect.right, screen.bottom + radius + 1.0)),
+          Pos2.new(rect.right, anchor + radius + 1.0)),
           radius, fill, nil, 0.0)
         ctx.painter.rect(Rect.from_min_size(
-          Pos2.new(rect.left, screen.bottom - 1.0),
+          Pos2.new(rect.left, anchor - 1.0),
           Vec2.new(width, radius + 2.0)), 0.0, fill, nil, 0.0)
 
         # The drag handle bar.

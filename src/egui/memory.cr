@@ -351,6 +351,12 @@ module Egui
       # Context#wants_text_input? / Sokol#sync_android_ime).
       @text_inputs = {} of Id => NamedTuple(kind: TextInputKind, action: TextInputAction,
                                             text: String, cursor: Int32, anchor: Int32)
+      # Snapshot «фокус — в текстовом поле», снятый в #end_frame по
+      # свежему реестру. Реестр чистится в #begin_frame и заполняется
+      # по ходу кадра, так что читающий его в начале кадра (скролл-к-
+      # фокусу ScrollArea) всегда видит пустоту; снапшот переносит
+      # ответ на следующий кадр.
+      @focus_is_text_input = false
 
       @press_pos = nil
       @press_time = 0.0
@@ -557,6 +563,13 @@ module Egui
     end
 
     def end_frame : Nil
+      # Snapshot for focus-driven scrolling (ScrollArea): was the
+      # focused widget a text input THIS frame — the registry below is
+      # cleared in #begin_frame and refilled while widgets draw, so a
+      # mid-frame reader (ScrollArea renders before its children
+      # re-register) always sees it empty. Take the answer HERE, with
+      # the full frame's registry.
+      @focus_is_text_input = !!@focus.id.try { |fid| @text_inputs[fid]? }
       # Rebuild the used-id set from the slot stamps (registration
       # order), free the slots of widgets absent this frame, compact
       # when recycling has left too many holes. The freed slots' prev
@@ -1050,6 +1063,12 @@ module Egui
     def focused_text_input : NamedTuple(kind: TextInputKind, action: TextInputAction,
                                         text: String, cursor: Int32, anchor: Int32)?
       @focus.id.try { |fid| @text_inputs[fid]? }
+    end
+
+    # End-frame snapshot of «the focused widget is a text input» — see
+    # #end_frame. This is what focus-driven scrolling reads mid-frame.
+    def focus_is_text_input? : Bool
+      @focus_is_text_input
     end
 
     # Previous-frame rect of the focused widget, nil when nothing is

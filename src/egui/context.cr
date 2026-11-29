@@ -475,6 +475,23 @@ module Egui
       @safe_area
     end
 
+    # On-screen keyboard overlap with the screen, points (0 = hidden).
+    # The backend detector (WindowInsets.Type.ime on Android, the
+    # UIKeyboard notifications on iOS) feeds it every frame through
+    # begin_frame; a manual setter is for desktop mocks/probes and stays
+    # authoritative only where the platform does not report (desktops).
+    def keyboard_height=(height : Float64) : Nil
+      @keyboard_height = height
+    end
+
+    def keyboard_height : Float64
+      @keyboard_height
+    end
+
+    def keyboard_shown? : Bool
+      @keyboard_height > 0.0
+    end
+
     # The app-facing screen — the raw screen transformed by the
     # system-bar insets (see VisibleScreen). Everything that lays out
     # against «the screen» goes through this, not through the raw
@@ -595,6 +612,11 @@ module Egui
       # Этап 4 of plans/responsive-mobile.md). Backends set them from
       # the OS; zero insets reproduce the pre-safe-area layout.
       @safe_area = SafeArea.zero
+      # On-screen keyboard overlap with the screen, points (0 = hidden) —
+      # the IME-insets / UIKeyboard probe in the backend feeds it every
+      # frame; the canvas never resizes under the keyboard, so apps cut
+      # their visible area and scroll focused inputs against THIS value.
+      @keyboard_height = 0.0
       # The transform over the raw screen (rebuilt every frame in
       # begin_frame; Rect.zero + zero insets until the first frame).
       @visible_screen = VisibleScreen.new(Rect.zero, SafeArea.zero)
@@ -648,6 +670,14 @@ module Egui
       end
       if (os_reduced = raw.reduced_motion)
         self.reduced_motion = os_reduced
+      end
+      # On-screen keyboard height (points, 0 = hidden): same backend-wins
+      # authority — a negative probe is garbage-guarded to 0. A CHANGE
+      # repaints: the lift of the sheet / the focus scroll must land the
+      # frame the IME settles, not a second later (the idle gate).
+      if (kh = raw.keyboard_height)
+        request_repaint if (kh - @keyboard_height).abs > 0.5
+        @keyboard_height = kh.positive? ? kh : 0.0
       end
       # Touch-first input (Этап 6): the first finger event flips the
       # pointer to coarse — sticky, it never flips back (see

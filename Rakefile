@@ -52,6 +52,7 @@ BIN_APPS   = %w[
   wizard lottie_crystal hello_exml stress_scroll search1m crash_demo
   logs_viewer mobile_gallery mobile_gallery_exml ios_settings ios_settings_exml
   egui_scroll fullscreen_demo android_modal back_forward_demo tv_demo
+  inputs_oracle
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase

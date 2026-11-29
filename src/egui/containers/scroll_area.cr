@@ -142,6 +142,19 @@ module Egui
           ui.cursor.y + (hbar_top? ? bar_w : 0.0)),
         Vec2.new({ui.available_width - vbar_w, 0.0}.max,
           {height - hbar_h, 0.0}.max))
+      # Soft-keyboard cut (the adjustNothing contract — the canvas does
+      # not resize, WE carve the visible area): with the IME up, the
+      # viewport's VISIBLE bottom ends at the screen bottom minus the
+      # keyboard height, so the scrollable extent grows by the occluded
+      # strip (native adjustResize parity — the last fields must be able
+      # to clear the keyboard). Sheets lift themselves above the IME
+      # (BottomSheet#show), so their viewports sit clear of the cut.
+      kbd_cut = 0.0
+      if ui.ctx.keyboard_shown?
+        cut = ui.ctx.input.screen_rect.max.y - ui.ctx.keyboard_height
+        kbd_cut = {viewport.max.y - cut, 0.0}.max
+      end
+      kbd_view_h = {viewport.height - kbd_cut, 0.0}.max
 
       offset = memory.data.get_vec2(id, Vec2.zero)
       # Sentinel content (negative) = first frame: the real content size
@@ -158,7 +171,7 @@ module Egui
       # input drives the offset (wheel below, thumb later); once input
       # stops the offset glides on by that velocity, decaying (see
       # KineticScroller).
-      max_v_prev = {prev_content.y - viewport.height, 0.0}.max
+      max_v_prev = {prev_content.y - kbd_view_h, 0.0}.max
       max_h_prev = {prev_content.x - viewport.width, 0.0}.max
       v_kin = KineticScroller.new(offset.y,
         memory.data.get_f64(kin_id, 0.0), memory.scroll_history(id))
@@ -229,20 +242,33 @@ module Egui
           hk.glide(input.dt, max_h_prev, ui.ctx)
         end
       end
-      # TV navigation (D-pad arrows move focus): the focused widget's
-      # rect (previous frame) must sit inside the viewport — a direct,
-      # inertia-free adjustment (a focus jump is discrete, not a
-      # fling). Only when this scroll owns the focus: the rect must lie
-      # in this area's content extent; with nested scrolls the
-      # innermost viewport scrolls this frame, the outer converges on
-      # the next. Stands down while the user drives the offset.
-      if memory.tv_navigation && !active && !canvas_drag &&
-         !ui.ctx.composited_gesture?(id) && (fr = memory.focused_rect?) &&
+      # Focus-driven scrolling — a direct, inertia-free adjustment (a
+      # focus jump is discrete, not a fling). Two triggers:
+      #   * TV navigation (D-pad arrows move focus): the focused
+      #     widget's rect (previous frame) must sit inside the viewport;
+      #   * the soft keyboard (adjustNothing contract: the canvas does
+      #     not resize — WE carve the visible area): a focused text
+      #     input must sit inside the viewport CUT BY the keyboard's
+      #     height at the screen bottom, the mobile counterpart of
+      #     native scroll-into-view. Sheets lift themselves above the
+      #     keyboard (BottomSheet#show), so their inner viewports are
+      #     already clear of the cut.
+      # Only when this scroll owns the focus: the rect must lie in this
+      # area's content extent; with nested scrolls the innermost
+      # viewport scrolls this frame, the outer converges on the next.
+      # Stands down while the user drives the offset.
+      kbd_scroll = ui.ctx.keyboard_shown? && memory.focus_is_text_input?
+      fr = memory.focused_rect?
+      if fr && (memory.tv_navigation || kbd_scroll) && !active &&
+         !canvas_drag && !ui.ctx.composited_gesture?(id) &&
          prev_content.y >= 0.0
         content = Rect.from_min_size(viewport.min - offset, prev_content)
         if content.contains?(fr.center)
+          # The visible band: the viewport, cut by the keyboard when
+          # its bottom is occluded (kbd_cut — 0 for lifted sheets).
+          vis_bottom = viewport.max.y - kbd_cut
           dy = 0.0
-          dy = fr.max.y - viewport.max.y if fr.max.y > viewport.max.y
+          dy = fr.max.y - vis_bottom if fr.max.y > vis_bottom
           dy = fr.min.y - viewport.min.y if dy.zero? && fr.min.y < viewport.min.y
           v_kin.direct(dy, max_v_prev) unless dy.zero?
           if (hk = h_kin)
@@ -376,7 +402,7 @@ module Egui
       yield inner
 
       content_size = inner.min_rect.size
-      max_v = {content_size.y - viewport.height, 0.0}.max
+      max_v = {content_size.y - kbd_view_h, 0.0}.max
       max_h = {content_size.x - viewport.width, 0.0}.max
       offset = Vec2.new(offset.x.clamp(0.0, max_h), offset.y.clamp(0.0, max_v))
       memory.data.set_vec2(id, offset)

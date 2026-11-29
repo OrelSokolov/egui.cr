@@ -239,6 +239,10 @@ lib LibEguiCr
     # Android). Same prebuilt-library caveat as safe_area above.
     fun system_prefs = egui_cr_system_prefs(font_scale : Float32*,
       reduced_motion : Int32*) : Void
+    # On-screen keyboard height in points (0 = hidden) — IME insets via
+    # JNI on Android, the UIKeyboard notifications on iOS. Same
+    # prebuilt-library caveat as safe_area above.
+    fun keyboard_height = egui_cr_keyboard_height : Float32
   {% end %}
   fun fullscreen_q = egui_cr_fullscreen_q : Int32
   # R-local read (no roundtrip) — sync_fullscreen polls it every frame
@@ -2108,6 +2112,7 @@ module Egui
                 fb_h.to_f64 / @@pixels_per_point)),
             @@events, time)
           raw.safe_area = poll_safe_area
+          raw.keyboard_height = poll_keyboard_height
           if (prefs = poll_system_prefs)
             raw.font_scale = prefs[0]
             raw.reduced_motion = prefs[1]
@@ -2632,6 +2637,19 @@ module Egui
           LibEguiCr.safe_area(pointerof(t), pointerof(r),
             pointerof(b), pointerof(l))
           Egui::SafeArea.new(t.to_f64, r.to_f64, b.to_f64, l.to_f64)
+        {% else %}
+          nil
+        {% end %}
+      end
+
+      # On-screen keyboard height in points for this frame (0 = hidden) —
+      # the backend probe (backend/sokol_shim.c: IME insets via JNI on
+      # Android, UIKeyboard notifications on iOS). nil on desktops: the
+      # no-op there leaves RawInput.keyboard_height unset and a manual
+      # Context#keyboard_height= stays authoritative.
+      private def self.poll_keyboard_height : Float64?
+        {% if flag?(:ios) || flag?(:android) %}
+          LibEguiCr.keyboard_height.to_f64
         {% else %}
           nil
         {% end %}
@@ -3262,6 +3280,7 @@ module Egui
               fb_h.to_f64 / @@pixels_per_point)),
           @@events, time)
         raw.safe_area = poll_safe_area
+        raw.keyboard_height = poll_keyboard_height
         if (prefs = poll_system_prefs)
           raw.font_scale = prefs[0]
           raw.reduced_motion = prefs[1]
