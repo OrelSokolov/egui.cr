@@ -1,0 +1,11 @@
+<exml>
+  <!-- Tasksdown — the chrome for examples/tasksdown.cr. Everything is
+       one custom element: the app draws the sidebar (plans files) and
+       the board (collapsible task tree) itself. Edit this file while
+       the app runs — it hot-reloads. -->
+  <page id="root/root">
+    <central>
+      <tasksdown_ui/>
+    </central>
+  </page>
+</exml>

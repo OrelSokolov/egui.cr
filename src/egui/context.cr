@@ -417,6 +417,8 @@ module Egui
         ["system", "monospace"]).uniq.sort
     end
     property textures : TextureRegistry
+    # Custom GPU fragment shaders (backend-owned — see shaders.cr).
+    property shaders : ShaderRegistry
     # Image-by-URL cache (Context#load_image_url) — one entry per URL,
     # holding the fetch/decode/upload state. Like @texture_cache it
     # lives for the Context's lifetime; a failed URL stays failed
@@ -571,6 +573,7 @@ module Egui
       @cursor_image = nil
       @fonts = NoopFonts.selected? ? NoopFonts.instance : MonospaceFonts.new
       @textures = DummyTextureRegistry.new
+      @shaders = DummyShaderRegistry.new
       @prev_time = nil
       @fps = 0.0
       @repaint_outstanding = 0
