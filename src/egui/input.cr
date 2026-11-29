@@ -331,8 +331,16 @@ module Egui
     # Event#from_touch). Latched from the previous frame when no pointer
     # events arrive, so it stays stable through a drag; a real mouse
     # move/press clears it. Hybrid touch+mouse devices thus switch modes
-    # on whichever was touched last.
+    # on whichever was touched last. On a touch-first platform (Android /
+    # iOS — no mouse events will ever arrive) it STARTS true, so the
+    # per-frame touch-semantics decisions (text selection vs
+    # drag-to-scroll) hold from the very first frame, not only after
+    # the first finger event.
     getter? touch_pointer : Bool
+
+    # Touch-first platform (the Android/iOS backends): the initial
+    # touch_pointer seed — see the getter above.
+    TOUCH_FIRST = {{ flag?(:android) || flag?(:ios) }}
     # True when this frame's wheel deltas are PRECISE (macOS trackpad /
     # touchpad pixel deltas — Event#scroll_precise?): a continuous
     # stream carrying the full motion, OS momentum included. Scroll
@@ -377,7 +385,7 @@ module Egui
                    @dropped_files : Array(String) = [] of String,
                    @zoom_delta : Float64 = 1.0,
                    @zoom_pos : Pos2? = nil,
-                   @touch_pointer : Bool = false,
+                   @touch_pointer : Bool = TOUCH_FIRST,
                    @seconds_since_activity : Float64 = 0.0,
                    @scroll_precise : Bool = false,
                    @scroll_gesture : Bool = false,
@@ -463,7 +471,7 @@ module Egui
       dropped_files = [] of String
       zoom_delta = 1.0
       zoom_pos : Pos2? = nil
-      touch_pointer = prev.try(&.touch_pointer?) || false
+      touch_pointer = prev.try(&.touch_pointer?) || TOUCH_FIRST
       scroll_precise = false
       scroll_gesture = false
       scroll_momentum = false

@@ -10,9 +10,14 @@
 # across widgets, double-click selects a word, Ctrl+C copies. The
 # selection indexes live in the FLATTENED row text — which is the
 # markup-stripped text (exactly what the runs spell out), so copying
-# yields clean prose without the markers. Links stay live: the cursor
-# becomes a pointer over a link span, and a click opens it (a drag
-# that turns into a selection does not).
+# yields clean prose without the markers. The same tri-state
+# `userselect` as Label: nil (default) = selectable with a mouse,
+# inert under a touch finger (the scroll's drag-to-scroll owns the
+# finger; see Label's class comment); true forces selection on touch
+# too, false is inert everywhere. Links stay live either way: the
+# cursor becomes a pointer over a link span, and a click opens it (a
+# drag that turns into a selection does not) — an inert-but-linked
+# label senses click only, so taps keep working on touch.
 
 module Egui
   class RichLabel
@@ -44,7 +49,7 @@ module Egui
 
     getter rich : RichText
     getter wrap : Bool?
-    getter? userselect : Bool
+    getter userselect : Bool?
     # Link click interceptor: when set, it receives the raw target
     # (markdown viewers navigate themselves); nil opens through the
     # OS (`Hyperlink.open_url`).
@@ -63,7 +68,7 @@ module Egui
     property preset : Tuple(Array(TextRun), Array(RichText::LinkSpan))?
 
     def initialize(text : String, size : Float64? = nil,
-                   wrap : Bool? = nil, userselect : Bool = true,
+                   wrap : Bool? = nil, userselect : Bool? = nil,
                    id : String? = nil, line_height : Float64? = nil)
       @rich = RichText.new(text)
       @rich.size(size) if size
@@ -74,12 +79,23 @@ module Egui
     end
 
     def initialize(@rich : RichText, wrap : Bool? = nil,
-                   userselect : Bool = true, id : String? = nil,
+                   userselect : Bool? = nil, id : String? = nil,
                    line_height : Float64? = nil)
       @wrap = wrap
       @userselect = userselect
       @id_name = id
       @line_height = line_height
+    end
+
+    # The tri-state `userselect` resolved for THIS frame — same rule
+    # as Label: nil (default) is auto, selectable with a mouse, inert
+    # under a touch finger; true/false force it.
+    def selectable?(ctx : Context) : Bool
+      case @userselect
+      in true  then true
+      in false then false
+      in nil   then !ctx.input.touch_pointer?
+      end
     end
 
     def style_properties : Array(StyleProp)
@@ -100,7 +116,10 @@ module Egui
     def paint_cache_key(ui : Ui)
       id = cache_id(ui)
       ctx = ui.ctx
-      if @userselect
+      # Resolved per frame (nil = auto): a touch finger flips it, and
+      # the key must flip with it (Label#paint_cache_key).
+      selectable = selectable?(ctx)
+      if selectable
         # Press/drag/release frames place the caret and fire link
         # clicks — all must run for real (the primary and secondary
         # buttons carry separate press state).
@@ -121,12 +140,20 @@ module Egui
       # false positive only costs the cache miss. A preset carries its
       # spans explicitly.
       preset_linked = @preset.try { |p| !p[1].empty? }
-      return nil if state == "hover" &&
-                    (preset_linked || @rich.text.includes?("]("))
+      linked = preset_linked || @rich.text.includes?("](")
+      return nil if state == "hover" && linked
+      # Inert but linked (touch): there are no hover frames to lean
+      # on, so the press and release frames of a tap must run for
+      # real — clicked? fires on the release and link_at needs the
+      # live galley. The frames BETWEEN them (the scroll drag) stay
+      # cached.
+      return nil if !selectable && linked &&
+                    (ctx.input.pointer_pressed? ||
+                     ctx.input.pointer_released?)
       style = effective_style(ui, id)
       {"richlabel", @rich.text, @rich.size, @rich.color, @rich.bold?,
        @rich.italic?, @rich.underline?, @rich.strikethrough?,
-       @wrap, @userselect, @line_height, @link_handler.nil?,
+       @wrap, selectable, @line_height, @link_handler.nil?,
        ui.layout.vertical?, ui.available_width,
        ctx.mono_fonts.nil?, style.object_id,
        @style_override.try(&.hash),
@@ -137,7 +164,7 @@ module Egui
     # and the cell's re-registration — a paint-cache replay must keep
     # the galley hit-testable for the global selection gesture.
     def cache_replay(ui : Ui, response : Response) : Nil
-      return unless @userselect
+      return unless selectable?(ui.ctx)
       ui.ctx.set_cursor_icon(Egui::CursorIcon::Text) if response.hovered?
       # response.id, NOT cache_id(ui) — the replay minted this widget's
       # id span already, so peeking the next id would hand back the
@@ -198,13 +225,33 @@ module Egui
       galley = fonts.layout(runs, max_width, resolve, @line_height)
 
       rect = ui.allocate_at_least(galley.size)
-      response = ui.interact(rect, id,
-        @userselect ? Sense.click_and_drag : Sense.none)
+      selectable = selectable?(ui.ctx)
+      # Drag-sense only while selectable: an inert label must not claim
+      # the finger — the scroll's canvas drag owns the gesture (the
+      # mobile case; see Label's class comment). An inert-but-LINKED
+      # label keeps click-only sense: link taps stay alive, and a
+      # moved-too-much tap degrades to a scroll, never a click.
+      sense = if selectable
+                Sense.click_and_drag
+              elsif links.empty?
+                Sense.none
+              else
+                Sense.click
+              end
+      response = ui.interact(rect, id, sense)
 
-      if @userselect
+      if selectable
         paint(ui, response, id, rect, galley, runs, links, fonts, style,
           face_family)
       else
+        # Links stay live on the inert path (touch): the pointer cursor
+        # over a span, a click opens it.
+        if response.hovered? && (pos = ui.ctx.input.pointer_pos) &&
+           (link_at(galley, rect, pos, fonts, resolve, links))
+          ui.ctx.set_cursor_icon(CursorIcon::Pointer)
+        end
+        open_link_on_click(ui.ctx, response, rect, galley, links, fonts,
+          resolve)
         ui.painter.paint_galley(rect.min, galley, fonts,
           visuals.text_color, face_family, resolve)
       end
@@ -241,14 +288,7 @@ module Egui
       # it — a drag through a link still selects text (the gesture
       # lives in TextSelection). An app-set #link_handler intercepts
       # the raw target (markdown viewers navigate themselves).
-      if response.clicked? && (pos = ctx.input.pointer_pos) &&
-         (span = link_at(galley, rect, pos, fonts, resolve, links))
-        if (handler = @link_handler)
-          handler.call(span.url)
-        else
-          Hyperlink.open_url(span.url)
-        end
-      end
+      open_link_on_click(ctx, response, rect, galley, links, fonts, resolve)
 
       # Mouse copy: right-click / long-press opens Copy / Select all
       # (the Label twin of TextEditMenu), acting on the GLOBAL
@@ -290,6 +330,25 @@ module Egui
 
       ui.painter.paint_galley(rect.min, galley, fonts, visuals.text_color,
         face_family, resolve, segs, visuals.text_selection)
+    end
+
+    # A click (press+release without a drag) on a link span opens it —
+    # shared by the selectable and inert paths so links stay tappable
+    # when selection is off (touch). An app-set #link_handler
+    # intercepts the raw target (markdown viewers navigate
+    # themselves).
+    private def open_link_on_click(ctx : Context, response : Response,
+                                   rect : Rect, galley : Galley,
+                                   links : Array(RichText::LinkSpan),
+                                   fonts : Fonts,
+                                   resolve : (String?, Bool, Bool) -> Fonts) : Nil
+      return unless response.clicked? && (pos = ctx.input.pointer_pos) &&
+                    (span = link_at(galley, rect, pos, fonts, resolve, links))
+      if (handler = @link_handler)
+        handler.call(span.url)
+      else
+        Hyperlink.open_url(span.url)
+      end
     end
 
     # The link span under `pos`, if any: char index in the flattened

@@ -7,15 +7,21 @@
 # greedy by words, with a per-character fallback when a single word
 # is longer than the whole width.
 #
-# Selectable by default (`userselect: true`, upstream
-# `interaction.selectable_labels`): the label registers its galley as a
-# cell of the DOCUMENT-WIDE text selection (see TextSelection — the
-# browser model). Press places the caret, dragging selects across
+# Selectable text — the tri-state `userselect` (upstream
+# `interaction.selectable_labels`): `nil` (the default) is AUTO — the
+# label registers its galley as a cell of the DOCUMENT-WIDE text
+# selection (see TextSelection — the browser model) while the pointer
+# is a mouse: press places the caret, dragging selects across
 # widgets, double-click selects a word, triple-click the whole label,
 # Shift+click extends, Ctrl/Cmd+C copies the selection, Ctrl/Cmd+A
 # selects all and a secondary press (right click) or long-press opens a
-# Copy / Select all context menu. `userselect: false` reverts to the
-# inert paint-only label (upstream `Sense::hover()`).
+# Copy / Select all context menu. Under a touch finger the auto label
+# goes INERT: a selectable cell senses drag and would claim the
+# finger, blocking the scroll's drag-to-scroll gesture (the mobile
+# markdown/list case), so on touch the label paints only and the
+# swipe scrolls. `userselect: true` forces the selectable behavior on
+# touch too (a text-viewer opt-in); `false` reverts to the inert
+# paint-only label (upstream `Sense::hover()`) everywhere.
 #
 # CSS-wise the label styles under the "label" class and reads the
 # box-model `padding` (per-side `padding.top/…` or the scalar shorthand):
@@ -31,7 +37,7 @@ module Egui
 
     getter rich : RichText
     getter wrap : Bool?
-    getter? userselect : Bool
+    getter userselect : Bool?
     # Line-height multiplier for the galley (nil = Fonts::LINE_H_FACTOR).
     # Paragraph-style labels (markdown body) pass a roomier factor so
     # decorated runs (the inline-code chip) fit inside the line box.
@@ -55,7 +61,7 @@ module Egui
     property baseline_shift : Float64 = 0.0
 
     def initialize(text : String, size : Float64? = nil, wrap : Bool? = nil,
-                   userselect : Bool = true, id : String? = nil,
+                   userselect : Bool? = nil, id : String? = nil,
                    line_height : Float64? = nil, align : Symbol? = nil)
       @rich = RichText.new(text)
       @rich.size(size) if size
@@ -68,7 +74,7 @@ module Egui
     end
 
     def initialize(@rich : RichText, wrap : Bool? = nil,
-                   userselect : Bool = true, id : String? = nil,
+                   userselect : Bool? = nil, id : String? = nil,
                    @preset_runs : Array(TextRun)? = nil,
                    line_height : Float64? = nil, align : Symbol? = nil)
       @wrap = wrap
@@ -76,6 +82,19 @@ module Egui
       @id_name = id
       @line_height = line_height
       @align = align
+    end
+
+    # The tri-state `userselect` resolved for THIS frame: nil (the
+    # default) is auto — selectable while the pointer is a mouse, inert
+    # under a touch finger (an inert label does not sense drag, so the
+    # scroll's canvas drag owns the gesture; see the class comment).
+    # true/false force it either way.
+    def selectable?(ctx : Context) : Bool
+      case @userselect
+      in true  then true
+      in false then false
+      in nil   then !ctx.input.touch_pointer?
+      end
     end
 
     # Text-decoration chainables (the `Hyperlink#underline` parity):
@@ -122,7 +141,11 @@ module Egui
       return nil if @preset_runs
       id = cache_id(ui)
       ctx = ui.ctx
-      if @userselect
+      # Resolved per frame (nil = auto): a touch finger flips it, and
+      # the key must flip with it — a cached mouse-mode galley must
+      # not replay as selectable geometry (or vice versa).
+      selectable = selectable?(ctx)
+      if selectable
         # SECONDARY presses open the context menu; primary and
         # secondary buttons carry separate press state.
         return nil if ctx.input.secondary_pressed? ||
@@ -153,7 +176,7 @@ module Egui
       if width_terms
         ({"label", @rich.text, @rich.size, @rich.color, @rich.bold?,
          @rich.italic?, @rich.underline?, @rich.strikethrough?,
-         @wrap, @align, @userselect, @line_height,
+         @wrap, @align, selectable, @line_height,
          ui.layout.vertical?, ui.wrap_x, ui.max_rect.width,
          ui.available_width, base.object_id, stated.object_id,
          ui.style.object_id, @style_override.try(&.hash),
@@ -161,7 +184,7 @@ module Egui
       else
         ({"label", @rich.text, @rich.size, @rich.color, @rich.bold?,
          @rich.italic?, @rich.underline?, @rich.strikethrough?,
-         @wrap, @align, @userselect, @line_height,
+         @wrap, @align, selectable, @line_height,
          ui.layout.vertical?, ui.wrap_x, base.object_id,
          stated.object_id, ui.style.object_id,
          @style_override.try(&.hash), family}).hash
@@ -174,7 +197,7 @@ module Egui
     # global selection gesture (TextSelection#reregister refreshes the
     # geometry from the replayed Response#rect).
     def cache_replay(ui : Ui, response : Response) : Nil
-      return unless @userselect
+      return unless selectable?(ui.ctx)
       ui.ctx.set_cursor_icon(Egui::CursorIcon::Text) if response.hovered?
       # response.id, NOT cache_id(ui) — the replay minted this widget's
       # id span already, so peeking the next id would hand back the
@@ -320,8 +343,9 @@ module Egui
       # overrides the wrapped galley width; text centers in the rect).
       size = styled_size(size, class_vars, ui, id)
       rect = ui.allocate_at_least(size)
+      selectable = selectable?(ui.ctx)
       response = ui.interact(rect, id,
-        @userselect ? Sense.click_and_drag : Sense.none)
+        selectable ? Sense.click_and_drag : Sense.none)
 
       # CSS `background` on a text element: a value resolved through
       # the one cascade order (inline `style:` → the inspector's
@@ -364,7 +388,7 @@ module Egui
                 end
       content = Rect.from_min_size(
         Pos2.new(rect.min.x + pad.left + slack_x, text_top), galley.size)
-      if @userselect
+      if selectable
         paint_selectable(ui, response, id, content, galley, fonts,
           face_family, style, align, tracking)
       else

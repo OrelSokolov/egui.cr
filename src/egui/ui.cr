@@ -889,19 +889,22 @@ module Egui
       true
     end
 
-    # egui `ui.label` — selectable text by default (`userselect: false`
-    # for the inert paint-only label). `wrap` nil (default) wraps the
-    # label against the available width in a vertical layout; `true`
-    # wraps always, `false` never. `align:` (:left/:center/:right)
-    # places the text inside the rect (nil = left).
+    # egui `ui.label` — selectable text by default, the `userselect`
+    # tri-state (nil = auto: selectable with a mouse, inert under a
+    # touch finger so the swipe scrolls — see Label; `false` = inert
+    # everywhere; `true` = forced selectable). `wrap` nil (default)
+    # wraps the label against the available width in a vertical
+    # layout; `true` wraps always, `false` never. `align:`
+    # (:left/:center/:right) places the text inside the rect (nil =
+    # left).
     def label(text : String, wrap : Bool? = nil,
-              userselect : Bool = true, align : Symbol? = nil) : Response
+              userselect : Bool? = nil, align : Symbol? = nil) : Response
       add(Label.new(text, wrap: wrap, userselect: userselect, align: align))
     end
 
     # egui `ui.label(RichText)`.
     def rich(text : RichText, wrap : Bool? = nil,
-             userselect : Bool = true, align : Symbol? = nil) : Response
+             userselect : Bool? = nil, align : Symbol? = nil) : Response
       add(Label.new(text, wrap: wrap, userselect: userselect, align: align))
     end
 
@@ -2869,7 +2872,10 @@ module Egui
       pos = position.try(&.to_s) || vars.str?("position")
       return nil unless {"relative", "absolute", "fixed"}.includes?(pos)
 
-      viewport = @ctx.input.screen_rect
+      # The screen CSS absolute/fixed offsets resolve against — the
+      # VISIBLE screen (Context#visible_screen), so a fixed bar sits
+      # beside the system nav bar, not under it.
+      viewport = @ctx.visible_screen.rect
       base = pos == "fixed" ? viewport : (@pos_context || viewport)
       mk_off = ->(explicit : Float64 | Int32 | String?, key : String, axis : Symbol) {
         case e = explicit

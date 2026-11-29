@@ -141,10 +141,13 @@ abstract `ui(ui : Ui) : Response`; `Ui#add`, `Ui#button`, `Ui#label`.
 **Label** (`widgets/label.rs`): builds text layout (`LayoutJob` →
 `Galley` via `fonts`), `allocate_exact_size(galley.size, sense)`,
 paints `TextShape`. egui-cr: `widgets/label.cr` — measure via
-`ctx.fonts.measure`, allocate, paint. Selectable by default
-(`userselect: true`, upstream `interaction.selectable_labels`):
-click+drag sense, cursor/anchor system state like TextEdit, Ctrl+C
-copies the selection; `userselect: false` → `Sense.none` response.
+`ctx.fonts.measure`, allocate, paint. Selectable by default — the
+`userselect` tri-state (nil = auto, upstream
+`interaction.selectable_labels`): selectable while the pointer is a
+mouse (click+drag sense, the document-wide selection, Ctrl+C copies);
+under a touch finger the auto label is inert (`Sense.none`) so a
+swipe scrolls instead of selecting; `true` forces selection on touch,
+`false` is inert everywhere.
 
 **Button** (`widgets/button.rs`, atomics in 0.36): sense = click;
 size = text + 2·button_padding; `allocate` → `interact` → paint frame
