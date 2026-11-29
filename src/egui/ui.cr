@@ -1381,8 +1381,15 @@ module Egui
 
     # Hierarchical list; see `TreeView`. The returned Response is
     # `changed` on any branch toggle, cursor move or activation.
-    def tree_view(id : String, &block : TreeView ->) : Response
-      TreeView.new(id).show(self, &block)
+    # `scroll_mode:` picks the wheel/cursor behavior: :default (a
+    # dashed ring glides and marks the future active element —
+    # activation stays with Enter/Space/click) or :immediate (no ring:
+    # the leaf activates instantly, like a click). `max_height:` bounds
+    # the internal scroll viewport.
+    def tree_view(id : String, scroll_mode : Symbol = :default,
+                  max_height : Float64? = nil, &block : TreeView ->) : Response
+      TreeView.new(id, scroll_mode: scroll_mode, max_height: max_height)
+        .show(self, &block)
     end
 
     # Header + body table; see `Table`.

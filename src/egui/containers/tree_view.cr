@@ -37,6 +37,25 @@
 # opening a branch renders its children, which see the same flag;
 # collapse only reaches visible branches (hidden ones keep their state,
 # GTK-style).
+#
+# Scrolling: the root renders its rows through an internal scroll
+# viewport (the host's remaining height; `max_height:` bounds it), so a
+# tree taller than the window keeps every row reachable. The WHEEL is
+# navigation, not pixel travel: over the tree each notch steps the
+# keyboard cursor to the next/previous visible row — exactly the Up/
+# Down keys — and the viewport follows the cursor. `scroll_mode:` picks
+# the flavor (an option on #initialize / Ui#tree_view):
+#   :default   — the cursor row is outlined with a DASHED ring that
+#                GLIDES from row to row: the ring MARKS the FUTURE
+#                active element, nothing activates by itself — Enter/
+#                Space/click confirm (the classic keyboard behavior).
+#                The viewport EASES to the cursor.
+#   :immediate — no outline at all: the row the cursor lands on
+#                ACTIVATES right away (the leaf turns selected/blue
+#                instantly, like a click), and the viewport snaps.
+# The tree claims the wheel only while its rows overflow the viewport
+# (a fitting tree chains the wheel to whatever scrollable sits under
+# it, browser rule).
 
 module Egui
   class TreeView
@@ -62,9 +81,15 @@ module Egui
 
     def initialize(id : String, @depth : Int32 = 0,
                    @base_id : Id = Id.from("tree"),
-                   @frame : Frame? = nil)
+                   @frame : Frame? = nil,
+                   @scroll_mode : Symbol = :default,
+                   @max_height : Float64? = nil)
       @base_id = Id.from("tree/#{id}") if @depth.zero?
     end
+
+    # The internal scroll viewport (Rect, set by #render — nil on
+    # nested children, which render through the root's viewport).
+    @viewport : Rect? = nil
 
     # `show` returns the container Response (`changed` on any toggle,
     # cursor move or activation this frame).
@@ -81,8 +106,12 @@ module Egui
       # Ids the root owns (children reach them through the shared ref).
       getter focus_id : Id
       getter cursor_cell : Id
+      # The root's internal-viewport id (offset/content cells + the
+      # gliding-ring cells hang off it) — paint_row runs on nested
+      # child instances whose own @base_id is a node id, not the root.
+      getter scroll_id : Id
 
-      def initialize(@focus_id : Id, @cursor_cell : Id)
+      def initialize(@focus_id : Id, @cursor_cell : Id, @scroll_id : Id)
       end
 
       # The keyboard cursor (the highlighted row's node id).
@@ -96,6 +125,24 @@ module Egui
       property prev_row : Id? = nil
       property last_row : Id? = nil
       property bounds : Rect? = nil
+      # Rows in render order + their rects (by node id value): the
+      # wheel walk resolves against the order after traversal, the
+      # reveal and the ring glide need the cursor row's rect.
+      property rows = [] of Id
+      property row_rects = {} of UInt64 => Rect
+      # Net wheel notches latched this frame (a row per notch; resolved
+      # against `rows` in finish_frame).
+      property wheel : Int32 = 0
+      # The cursor moved this frame (a navigation key, the wheel or a
+      # click) — the viewport reveal may run.
+      property cursor_moved = false
+      # The LEAF rows' activation handlers (click blocks), by node id
+      # value — the :immediate walk activates the row it lands on. In
+      # :default the ring only marks the future active row. Nodes
+      # never auto-activate (their click toggles the branch).
+      property handlers = {} of UInt64 => ->
+      # The cursor ring renders dashed (the default scroll mode).
+      property dashed_cursor = false
       # The tree holds keyboard focus this frame.
       property focused = false
       # Any cursor/branch state changed — one repaint request at the end.
@@ -132,12 +179,171 @@ module Egui
     private def render(ui : Ui, &) : Nil
       @ui = ui
       @path_prefix = @base_id
-      if @depth.zero?
-        @frame = start_frame(ui)
-        yield self
-        finish_frame(ui, @frame.not_nil!)
-      else
+      unless @depth.zero?
         yield self # nested child: frame already bound by the parent
+        return
+      end
+      ctx = ui.ctx
+      memory = ctx.memory
+
+      # The internal scroll viewport: the tree takes the host's
+      # remaining height (max_height: bounds it), the rows lay out in a
+      # child Ui shifted by the offset and clipped to the window — the
+      # scheme of a one-axis ScrollArea without the pixel wheel (the
+      # wheel walks the cursor instead, see start_frame).
+      height = {@max_height || ui.available_height, ui.available_height}.min
+      viewport = Rect.from_min_size(ui.cursor,
+        Vec2.new(ui.available_width, height))
+      @viewport = viewport
+      scroll_id = @base_id.child(SCROLL_SALT)
+      offset = memory.data.get_vec2(scroll_id, Vec2.zero)
+      prev_content = memory.data.get_vec2(scroll_id.child(0),
+        Vec2.new(-1.0, -1.0))
+
+      # Wheel ownership (browser chaining rule): only a tree whose rows
+      # overflow the viewport claims the wheel — a fitting one hands it
+      # to whatever scrollable sits under it. register_scroll_area also
+      # keeps the offset/content cells alive (it use_ids them).
+      can_v = prev_content.y < 0.0 ||
+              prev_content.y - viewport.height > 0.5
+      if can_v
+        memory.register_scroll_area(scroll_id, viewport, ui.layer,
+          can_v: true, can_h: false)
+      else
+        memory.use_id(scroll_id)
+        memory.use_id(scroll_id.child(0))
+      end
+
+      # Draw offset on the physical pixel grid (the backend snaps glyph
+      # quads; a fractionally gliding offset would wobble text against
+      # the row chrome — see ScrollArea).
+      ppp = ctx.pixels_per_point
+      draw_off = (offset.y * ppp).round / ppp
+
+      outer_clip = ui.painter.clip
+      clip_min = Pos2.new({outer_clip.min.x, viewport.min.x}.max,
+        {outer_clip.min.y, viewport.min.y}.max)
+      clip_max = Pos2.new({outer_clip.max.x, viewport.max.x}.min,
+        {outer_clip.max.y, viewport.max.y}.min)
+      window = Rect.new(clip_min, clip_max)
+      ui.painter.clip = window
+      inner = ui.child_ui(
+        Rect.from_min_size(
+          Pos2.new(viewport.min.x, viewport.min.y - draw_off),
+          Vec2.new(viewport.width, viewport.height)),
+        id: scroll_id.child(1))
+      inner.v_overflow = true
+      inner.layer = ui.layer
+      inner.clip = window
+
+      @frame = start_frame(inner)
+      @ui = inner
+      yield self
+      finish_frame(ui, @frame.not_nil!)
+
+      ui.painter.clip = outer_clip
+
+      content_size = inner.min_rect.size
+      max_v = {content_size.y - viewport.height, 0.0}.max
+      offset = Vec2.new(offset.x, offset.y.clamp(0.0, max_v))
+      memory.data.set_vec2(scroll_id, offset)
+      memory.data.set_vec2(scroll_id.child(0), content_size)
+
+      ui.min_rect = ui.min_rect.union(viewport)
+      ui.cursor = ui.cursor +
+        Vec2.new(0.0, height + ui.style.spacing.item_spacing.y)
+
+      reveal_and_glide(ui, scroll_id) unless ui.measuring?
+    end
+
+    # After the rows rendered: bring the keyboard cursor row into the
+    # viewport (the offset cell is ours to write now) and advance the
+    # two default-mode animations — the eased reveal and the gliding
+    # cursor ring.
+    #
+    #   :immediate — the offset and the ring snap to the cursor row.
+    #   :default   — the offset chases a stored target (exponential
+    #                approach, SMOOTH_RATE) and the dashed ring eases
+    #                toward the row's rect (RING_RATE), repainting
+    #                until both land.
+    private def reveal_and_glide(ui : Ui, scroll_id : Id) : Nil
+      ctx = ui.ctx
+      memory = ctx.memory
+      input = ctx.input
+      f = @frame.not_nil!
+
+      if f.cursor_moved && (vp = @viewport) && (hid = f.highlight) &&
+         (rect = f.row_rects[hid.value]?)
+        content = memory.data.get_vec2(scroll_id.child(0),
+          Vec2.new(-1.0, -1.0))
+        max_v = content.y >= 0.0 ? {content.y - vp.height, 0.0}.max : 0.0
+        dy = 0.0
+        dy = rect.max.y - vp.max.y if rect.max.y > vp.max.y
+        dy = rect.min.y - vp.min.y if dy.zero? && rect.min.y < vp.min.y
+        off = memory.data.get_vec2(scroll_id, Vec2.zero)
+        goal = (off.y + dy).clamp(0.0, max_v)
+        if @scroll_mode == :immediate || goal == off.y
+          memory.data.set_f64(scroll_id.child(SMOOTH_SALT), Float64::NAN)
+          memory.data.set_vec2(scroll_id, Vec2.new(off.x, goal))
+        else
+          memory.data.set_f64(scroll_id.child(SMOOTH_SALT), goal)
+        end
+      end
+
+      # The eased reveal (default mode): step the offset toward the
+      # stored target each frame.
+      smooth_id = scroll_id.child(SMOOTH_SALT)
+      memory.use_id(smooth_id)
+      target = memory.data.get_f64(smooth_id, Float64::NAN)
+      unless target.nan?
+        off = memory.data.get_vec2(scroll_id, Vec2.zero)
+        remain = target - off.y
+        if remain.abs < 0.75
+          memory.data.set_vec2(scroll_id, Vec2.new(off.x, target))
+          memory.data.set_f64(smooth_id, Float64::NAN)
+        else
+          step = remain * (1.0 - Math.exp(-input.dt * SMOOTH_RATE))
+          memory.data.set_vec2(scroll_id, Vec2.new(off.x, off.y + step))
+        end
+        ctx.request_repaint
+      end
+
+      # The gliding dashed ring (default mode): ease the stored rect
+      # toward the cursor row's rect. In :immediate the cells stay at
+      # the sentinel — paint_row draws the plain solid outline.
+      if @scroll_mode == :default
+        ring_min_id = scroll_id.child(RING_MIN_SALT)
+        ring_size_id = scroll_id.child(RING_SIZE_SALT)
+        memory.use_id(ring_min_id)
+        memory.use_id(ring_size_id)
+        if (hid = f.highlight) && (rect = f.row_rects[hid.value]?)
+          cur = memory.data.get_vec2(ring_min_id, RING_NONE)
+          if cur == RING_NONE
+            # First appearance (or after reversion) — start on the row.
+            memory.data.set_vec2(ring_min_id, Vec2.new(rect.min.x, rect.min.y))
+            memory.data.set_vec2(ring_size_id, rect.size)
+          else
+            k = 1.0 - Math.exp(-input.dt * RING_RATE)
+            size = memory.data.get_vec2(ring_size_id, rect.size)
+            min_d = Vec2.new(rect.min.x - cur.x, rect.min.y - cur.y)
+            size_d = Vec2.new(rect.size.x - size.x, rect.size.y - size.y)
+            if min_d.x.abs < 0.75 && min_d.y.abs < 0.75 &&
+               size_d.x.abs < 0.75 && size_d.y.abs < 0.75
+              memory.data.set_vec2(ring_min_id, Vec2.new(rect.min.x, rect.min.y))
+              memory.data.set_vec2(ring_size_id, rect.size)
+            else
+              memory.data.set_vec2(ring_min_id,
+                Vec2.new(cur.x + min_d.x * k, cur.y + min_d.y * k))
+              memory.data.set_vec2(ring_size_id,
+                Vec2.new(size.x + size_d.x * k, size.y + size_d.y * k))
+              ctx.request_repaint
+            end
+          end
+        else
+          # The cursor vanished — the ring re-appears on the row next
+          # time one shows up (sentinel reset).
+          memory.data.set_vec2(ring_min_id, RING_NONE)
+        end
       end
     end
 
@@ -152,7 +358,7 @@ module Egui
       # The cursor cell has no #interact of its own — mark it used or
       # end-frame pruning drops it every frame.
       ctx.memory.use_id(cursor_cell)
-      frame = Frame.new(focus_id, cursor_cell)
+      frame = Frame.new(focus_id, cursor_cell, @base_id.child(SCROLL_SALT))
       frame.focused = ctx.memory.focus.has_focus?(focus_id)
       if frame.focused
         input = ctx.input
@@ -168,6 +374,19 @@ module Egui
       end
       cursor = ctx.memory.data.get_string(cursor_cell, "")
       frame.highlight = Id.new(cursor.to_u64(16)) unless cursor.empty?
+      frame.dashed_cursor = @scroll_mode == :default
+      # The wheel over the tree (the tree owns the sink while it
+      # overflows): a row per notch, the exact Up/Down walk. The wheel
+      # also drives the tree's keyboard focus — the ring shows right
+      # away, and the arrows continue from wherever the wheel left the
+      # cursor. Notches resolve against the full row order AFTER the
+      # traversal (finish_frame) — the walk order is render order.
+      if ctx.memory.active_scroll_area? == @base_id.child(SCROLL_SALT) &&
+         !(scroll_y = ctx.input.scroll.y).zero? &&
+         (steps = scroll_y.round.to_i) != 0
+        frame.wheel = steps
+        ctx.memory.focus.request(focus_id)
+      end
       frame
     end
 
@@ -182,7 +401,25 @@ module Egui
         ctx.input.consume_key(KeyCode::End)
         f.highlight = f.last_row
         f.highlight_seen = !f.last_row.nil?
+        f.cursor_moved = true
         f.changed = true
+        step_activation(ctx, f.last_row)
+      end
+      # The wheel walk: net notches against the rendered row order.
+      # Down from no cursor starts at the first row; the ends clamp.
+      if f.wheel != 0 && !f.rows.empty?
+        steps = f.wheel
+        f.wheel = 0
+        idx = f.highlight.try { |h| f.rows.index(h) }
+        idx = steps > 0 ? -1 : f.rows.size if idx.nil?
+        target = (idx + steps).clamp(0, f.rows.size - 1)
+        if (hid = f.rows[target]?) && hid != f.highlight
+          f.highlight = hid
+          f.highlight_seen = true
+          f.cursor_moved = true
+          f.changed = true
+          step_activation(ctx, hid)
+        end
       end
       if f.focused
         ctx.input.consume_key(KeyCode::Up) if f.up
@@ -252,7 +489,8 @@ module Egui
              &on_click : ->) : Nil
       ui = @ui.not_nil!
       node_id = @path_prefix.child(Id.from(text).value)
-      render_row(ui, node_id, text, icon, nil, nil, selected) do
+      render_row(ui, node_id, text, icon, nil, nil, selected,
+        leaf_row: true) do
         on_click.call
       end
     end
@@ -278,7 +516,8 @@ module Egui
     # row's action (toggle / leaf click) on click or Enter/Space.
     private def render_row(ui : Ui, node_id : Id, text : String,
                            icon : Svg?, icon_open : Svg?, open : Bool?,
-                           selected : Bool, &on_activate : ->) : Nil
+                           selected : Bool, leaf_row : Bool = false,
+                           &on_activate : ->) : Nil
       ctx = ui.ctx
       f = @frame.not_nil!
 
@@ -292,6 +531,9 @@ module Egui
       response = ui.interact(row, node_id, Sense.click)
 
       highlighted = f.highlight == node_id
+      # The leaf's click handler, reachable by the wheel/key walk
+      # (nodes never auto-activate — their click toggles the branch).
+      f.handlers[node_id.value] = on_activate if leaf_row
 
       # The Down walk claims rows AFTER the cursor (the previously
       # rendered row): the row that follows the cursor takes it — and
@@ -301,7 +543,9 @@ module Egui
         ctx.input.consume_key(KeyCode::Down)
         f.highlight = node_id
         highlighted = true
+        f.cursor_moved = true
         f.changed = true
+        step_activation(ctx, node_id)
       end
       # Home lands on the first rendered row.
       if f.home && f.prev_row.nil?
@@ -309,7 +553,9 @@ module Egui
         ctx.input.consume_key(KeyCode::Home)
         f.highlight = node_id
         highlighted = true
+        f.cursor_moved = true
         f.changed = true
+        step_activation(ctx, node_id)
       end
 
       activated = false
@@ -318,8 +564,12 @@ module Egui
         if f.up
           f.up = false
           ctx.input.consume_key(KeyCode::Up)
-          f.highlight = f.prev_row if f.prev_row
+          if (prev = f.prev_row)
+            f.highlight = prev
+            f.cursor_moved = true
+          end
           f.changed = true
+          step_activation(ctx, f.highlight)
         elsif f.left
           f.left = false
           ctx.input.consume_key(KeyCode::Left)
@@ -327,6 +577,7 @@ module Egui
             ctx.memory.data.set_bool(node_id, false)
           elsif (parent = parent_row_id) # leaf/closed: jump to parent
             f.highlight = parent
+            f.cursor_moved = true
           end
           f.changed = true
         elsif f.right
@@ -355,10 +606,13 @@ module Egui
         ctx.memory.focus.request(f.focus_id)
         f.highlight = node_id
         f.highlight_seen = true # the row rendered — keep the new cursor
+        f.cursor_moved = true
         activated = true
         f.changed = true
       end
 
+      # A direct activation (click, Enter, Space) — the confirm path in
+      # both modes.
       on_activate.call if activated
 
       glyph = case open
@@ -366,16 +620,39 @@ module Egui
               else icon
               end
       paint_row(ui, row, text, glyph, open, highlighted, selected,
-        response.hovered?, f.focused)
+        response.hovered?, f.focused, f.dashed_cursor)
 
       f.prev_row = node_id
       f.last_row = node_id
+      f.rows << node_id
+      f.row_rects[node_id.value] = row
       f.bounds = (b = f.bounds) ? b.union(row) : row
+    end
+
+    # The walk landed the cursor on `target`. In :immediate the row
+    # ACTIVATES right away (its click handler — the leaf turns
+    # selected/blue, like a click). In :default the ring only MARKS the
+    # future active element — activation stays with Enter/Space/click
+    # (the classic behavior); nodes never auto-activate in either mode
+    # (their click toggles the branch). The mode comes from the shared
+    # frame — render_row runs on nested child instances whose own
+    # @scroll_mode is not the root's.
+    private def step_activation(ctx : Context, target : Id?) : Nil
+      return unless target
+      f = @frame.not_nil!
+      return if f.dashed_cursor
+      if (h = f.handlers[target.value]?)
+        h.call
+        f.changed = true
+      end
     end
 
     private def paint_row(ui : Ui, row : Rect, text : String, glyph : Svg?,
                           open : Bool?, highlighted : Bool, selected : Bool,
-                          hovered : Bool, focused : Bool) : Nil
+                          hovered : Bool, focused : Bool,
+                          dashed : Bool = false) : Nil
+      ctx = ui.ctx
+      f = @frame.not_nil!
       v = ui.style.visuals
       font_size = ui.style.font_size
 
@@ -385,10 +662,26 @@ module Egui
         ui.painter.rect(row, 3.0, v.fade_color(v.selection_fill, 0.4))
       end
       if highlighted
-        if focused
-          # The cursor ring (GTK: a focus outline on the cursor row).
-          ui.painter.rect(row, 3.0, nil, v.text_color, 1.0)
+        if focused && dashed
+          # The DASHED cursor ring (default mode) — GTK's focus outline
+          # on the cursor row, gliding between rows. It marks the
+          # FUTURE active element: the row activates only on Enter/
+          # Space/click, never by itself.
+          min = ctx.memory.data.get_vec2(
+            f.scroll_id.child(RING_MIN_SALT), RING_NONE)
+          ring = if min == RING_NONE
+            row
+          else
+            size = ctx.memory.data.get_vec2(
+              f.scroll_id.child(RING_SIZE_SALT), row.size)
+            Rect.from_min_size(Pos2.new(min.x, min.y), size)
+          end
+          ui.painter.add(RectCmd.new(ui.painter.clip, ring, 3.0, nil,
+            v.text_color, 1.0, stroke_style: :dashed))
         else
+          # The plain cursor tint: the :immediate mode's whole cursor
+          # look (the leaf itself turns selected/blue on activation),
+          # and the default mode's row before the tree gains focus.
           ui.painter.rect(row, 3.0, v.fade_color(v.selection_fill, 0.25))
         end
       end
@@ -417,7 +710,18 @@ module Egui
       resp
     end
 
-    FOCUS_SALT  = 0x7EE1_u64 # "tree"
-    CURSOR_SALT = 0xC0_u64   # cursor
+    FOCUS_SALT  = 0x7EE1_u64  # "tree"
+    CURSOR_SALT = 0xC0_u64    # cursor
+    SCROLL_SALT = 0x5C0_u64   # the internal viewport (offset/content)
+    SMOOTH_SALT = 0x540B_u64  # eased-reveal target (NaN = none)
+    RING_MIN_SALT  = 0x21_u64 # gliding ring: animated min corner
+    RING_SIZE_SALT = 0x22_u64 # gliding ring: animated size
+    # Sentinel "no ring stored" (Rect coordinates are always on-screen
+    # positive; a NaN-less Vec2 needs an impossible value).
+    RING_NONE = Vec2.new(-1.0e30, -1.0e30)
+    # Default-mode easing rates (1/s): the viewport reveal and the
+    # dashed-ring glide.
+    SMOOTH_RATE = 12.0
+    RING_RATE   = 18.0
   end
 end
