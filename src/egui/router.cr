@@ -511,10 +511,19 @@ module Egui
     # pages render with Page's own X1 handling off (mouse_back: false)
     # so nothing double-fires.
 
-    # Touch edge-pan tuning: how close to the screen edge (points) a
-    # pan must start, and how far it must travel before it commits.
-    EDGE_W     = 24.0
-    PAN_COMMIT = 48.0
+    # Touch edge-pan tuning — DERIVED from the window width, not fixed
+    # pixels: a 48pt commit distance tuned on a phone is a hair's
+    # travel on a 27" window. Basis is a ~390pt phone screen (where
+    # 24/48 points were tuned): the edge zone is 1/16 of the width,
+    # the commit distance 1/8. Both clamp so degenerate windows (tiny
+    # overlays, 5K panels) stay usable.
+    private def edge_w(width : Float64) : Float64
+      (width / 16.0).clamp(20.0, 64.0)
+    end
+
+    private def pan_commit(width : Float64) : Float64
+      (width / 8.0).clamp(40.0, 160.0)
+    end
 
     # Trackpad swipe tuning: the backend delivers precise deltas as
     # sapp units (points ×0.1 — sokol's hasPreciseScrollingDeltas
@@ -608,11 +617,12 @@ module Egui
             {g.phase, g.displacement, g.hint_progress}
         end
         if g.hint?
+          vs = @ctx.visible_screen
           @nav_hint = {
             side: g.hint_side,
             progress: g.hint_progress.to_f64,
             y: input.pointer_pos.try(&.y) ||
-               (input.screen_rect.top + input.screen_rect.height / 2.0),
+               (vs.rect.top + vs.height / 2.0),
           }
         end
       end
@@ -624,18 +634,23 @@ module Egui
       # vertical-ish pan (scrolling) never qualifies.
       if input.pointer_pressed? && input.touch_pointer? &&
          (pos = input.pointer_pos)
-        screen = input.screen_rect
-        if pos.x <= screen.left + EDGE_W
+        # Edge zones live at the VISIBLE screen's edges (system bars
+        # overlay the raw screen on Android) — pointer coordinates
+        # share the space, only the zone bounds shrink.
+        screen = @ctx.visible_screen.rect
+        edge = edge_w(screen.width)
+        if pos.x <= screen.left + edge
           @nav_pan = {pos, true}
-        elsif pos.x >= screen.right - EDGE_W
+        elsif pos.x >= screen.right - edge
           @nav_pan = {pos, false}
         end
       end
       if (pan = @nav_pan)
+        commit = pan_commit(@ctx.visible_screen.width)
         if input.pointer_down? && (pos = input.pointer_pos)
           dx = pos.x - pan[0].x
           dy = pos.y - pan[0].y
-          if dx.abs > PAN_COMMIT && dx.abs > dy.abs * 2.0
+          if dx.abs > commit && dx.abs > dy.abs * 2.0
             if pan[1]
               back if dx > 0.0
             else
@@ -645,11 +660,11 @@ module Egui
           elsif pan[1] && dx > 0.0
             # Left-edge drag to the right — the back preview.
             @nav_hint = {side: :left,
-                         progress: (dx / PAN_COMMIT).clamp(0.0, 1.0),
+                         progress: (dx / commit).clamp(0.0, 1.0),
                          y: pos.y}
           elsif !pan[1] && dx < 0.0
             @nav_hint = {side: :right,
-                         progress: (dx.abs / PAN_COMMIT).clamp(0.0, 1.0),
+                         progress: (dx.abs / commit).clamp(0.0, 1.0),
                          y: pos.y}
           end
         else
@@ -672,7 +687,7 @@ module Egui
 
       painter = @ctx.painter
       visuals = @ctx.style.visuals
-      screen = @ctx.input.screen_rect
+      screen = @ctx.visible_screen.rect
 
       left = hint[:side] == :left
       radius = 44.0 + 30.0 * hint[:progress]

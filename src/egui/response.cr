@@ -243,7 +243,7 @@ module Egui
 
       # Keep inside the screen: flip back left/up at the right/bottom
       # edge so the tooltip is always fully visible.
-      screen = @ctx.input.screen_rect
+      screen = @ctx.visible_screen.rect
       if screen.width > 0.0
         pos = Pos2.new(
           { {pos.x, screen.right - size.x}.min, screen.left }.max,

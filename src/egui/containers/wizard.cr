@@ -185,7 +185,7 @@ module Egui
     # of growing the card.
     def show(ctx : Context) : Bool
       return true if @steps.empty?
-      host = ctx.input.screen_rect.size
+      host = ctx.visible_screen.size
       width = @width || {host.x * SCREEN_SHARE, MIN_CARD.x}.max
       width = {width, host.x}.min
       @body_floor = @min_body_height ||

@@ -123,14 +123,14 @@ module Egui
       case @unit
       when :px   then @value
       when :rem  then @value * ctx.style.font_size * ctx.font_scale
-      when :vw   then @value / 100.0 * ctx.input.screen_rect.width
-      when :vh   then @value / 100.0 * ctx.input.screen_rect.height
+      when :vw   then @value / 100.0 * ctx.visible_screen.width
+      when :vh   then @value / 100.0 * ctx.visible_screen.height
       when :vmin
-        r = ctx.input.screen_rect
-        @value / 100.0 * {r.width, r.height}.min
+        s = ctx.visible_screen.size
+        @value / 100.0 * {s.x, s.y}.min
       when :vmax
-        r = ctx.input.screen_rect
-        @value / 100.0 * {r.width, r.height}.max
+        s = ctx.visible_screen.size
+        @value / 100.0 * {s.x, s.y}.max
       when :safe_top    then @value * ctx.safe_area.top
       when :safe_right  then @value * ctx.safe_area.right
       when :safe_bottom then @value * ctx.safe_area.bottom

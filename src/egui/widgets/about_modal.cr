@@ -33,7 +33,7 @@ module Egui
       clicked = ctx.modal(@id, width: @width, title: @title,
         buttons: ["Close"],
         on_scrim_click: ->{ closed = true; nil }) do |ui|
-        cap = ctx.input.screen_rect.height * BODY_SCREEN_SHARE
+        cap = ctx.visible_screen.height * BODY_SCREEN_SHARE
         ScrollArea.new(max_height: cap).show(ui) do |scroll|
           scroll.add(Egui::Markdown.new(@markdown, id: "#{@id}_md",
             background: page))

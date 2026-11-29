@@ -16,9 +16,10 @@
 module Egui
   # Safe-area insets in points (CSS `env(safe-area-inset-*)` analog —
   # notch, status bar, home indicator). Backends set them from the OS
-  # (`Context#safe_area=`); `Context#begin_frame` carves them out of
-  # the root region every panel lays out against, and `env()` style
-  # lengths resolve to the same numbers.
+  # (`Context#safe_area=`); `Context#begin_frame` feeds them into
+  # VisibleScreen — the app-facing transform of the raw screen — whose
+  # #rect is the root region every panel lays out against, and `env()`
+  # style lengths resolve to the same numbers.
   struct SafeArea
     getter top : Float64
     getter right : Float64
@@ -440,21 +441,21 @@ module Egui
     # the icon). Reset each begin_frame, set via #set_cursor_image.
     getter cursor_image : CustomCursorImage?
 
-    # egui `Context::available_rect`: screen area not yet claimed by
-    # panels. Reset each begin_frame; every panel takes a bite; the
-    # central panel takes what's left (panels must be added first —
-    # the upstream ordering rule).
+    # egui `Context::available_rect`: visible-screen area (see
+    # #visible_screen) not yet claimed by panels. Reset each
+    # begin_frame; every panel takes a bite; the central panel takes
+    # what's left (panels must be added first — the upstream ordering
+    # rule).
     getter available_rect : Rect
 
     # The screen area the APP owns this frame: #available_rect as it
     # stood right after the debug inspectors bit their panels — the
-    # full window minus any open inspector column/strip (and minus the
-    # safe area). App-level modal overlays (BottomSheet, Dialog) anchor
-    # here instead of the raw `#input.screen_rect`, so an open
-    # inspector is never dimmed, covered or click-blocked by a modal:
-    # the sheet spans the app's screen, not the window. Without
-    # #pump_inspectors (no inspector enabled, or a bare harness) it
-    # equals the plain screen minus the safe area.
+    # visible screen minus any open inspector column/strip. App-level
+    # modal overlays (BottomSheet, Dialog) anchor here instead of the
+    # raw `#input.screen_rect`, so an open inspector is never dimmed,
+    # covered or click-blocked by a modal: the sheet spans the app's
+    # screen, not the window. Without #pump_inspectors (no inspector
+    # enabled, or a bare harness) it equals the visible screen.
     getter app_screen_rect : Rect
 
     # Safe-area insets (see `SafeArea`): backends set them once per
@@ -462,11 +463,23 @@ module Egui
     # root region panels lay out against shrinks accordingly.
     def safe_area=(insets : SafeArea) : Nil
       @safe_area = insets
+      # The transform follows the insets immediately — a mid-frame
+      # manual setter (desktop opt-in) must not serve the next
+      # reader a stale visible screen. begin_frame rebuilds from the
+      # fresh RawInput anyway; pre-frame calls ride the last frame's
+      # screen_rect (Rect.zero before the first frame).
+      @visible_screen = VisibleScreen.new(@input.screen_rect, insets)
     end
 
     def safe_area : SafeArea
       @safe_area
     end
+
+    # The app-facing screen — the raw screen transformed by the
+    # system-bar insets (see VisibleScreen). Everything that lays out
+    # against «the screen» goes through this, not through the raw
+    # `input.screen_rect`.
+    getter visible_screen : VisibleScreen
 
     @prev_time : Float64?
     @repaint_outstanding : Int32
@@ -582,6 +595,9 @@ module Egui
       # Этап 4 of plans/responsive-mobile.md). Backends set them from
       # the OS; zero insets reproduce the pre-safe-area layout.
       @safe_area = SafeArea.zero
+      # The transform over the raw screen (rebuilt every frame in
+      # begin_frame; Rect.zero + zero insets until the first frame).
+      @visible_screen = VisibleScreen.new(Rect.zero, SafeArea.zero)
     end
 
     # Swap the interact-capture log (nil = not capturing); returns the
@@ -641,21 +657,16 @@ module Egui
       # 44pt (Apple HIG; Material's 48dp is the same idea) scaled by
       # the Этап-5 multiplier, 0 on a fine pointer.
       @memory.hit_floor = pointer_coarse? ? 44.0 * @font_scale : 0.0
-      # The root region every panel bites out of: the screen minus the
-      # safe-area insets ( notch/status bar/home indicator). Media
-      # conditions keep matching against the FULL screen_rect below —
-      # a device's width class does not change because of a notch.
-      @available_rect = if @safe_area.zero?
-        raw.screen_rect
-      else
-        Rect.new(
-          Pos2.new(raw.screen_rect.min.x + @safe_area.left,
-            raw.screen_rect.min.y + @safe_area.top),
-          Pos2.new(raw.screen_rect.max.x - @safe_area.right,
-            raw.screen_rect.max.y - @safe_area.bottom))
-      end
-      # The app's screen starts as the whole (safe-area-adjusted)
-      # window; #pump_inspectors re-captures it after the inspector
+      # The root region every panel bites out of — the VISIBLE screen:
+      # the raw screen transformed by VisibleScreen (the Android
+      # nav-bar/status-bar/cutout strip carved out; the desktop whole
+      # screen). Media conditions keep matching against the FULL
+      # screen_rect below — a device's width class does not change
+      # because of a notch.
+      @visible_screen = VisibleScreen.new(raw.screen_rect, @safe_area)
+      @available_rect = @visible_screen.rect
+      # The app's screen starts as the whole visible screen;
+      # #pump_inspectors re-captures it after the inspector
       # panels bite, so modal overlays never anchor to a raw window
       # that an open inspector has grown (see #app_screen_rect).
       @app_screen_rect = @available_rect
@@ -1536,7 +1547,7 @@ module Egui
     private def constrain_floating(pos : Pos2, size : Vec2,
                                    min_width : Float64? = nil,
                                    constrain_y : Bool = false) : {Pos2, Vec2}
-      screen = @input.screen_rect
+      screen = @visible_screen.rect
       return {pos, size} if screen.width <= 0.0
       w = {size.x, screen.width}.min
       w = {w, min_width.not_nil!}.max if min_width
@@ -1582,12 +1593,12 @@ module Egui
       pos, size = constrain_floating(pos, size, WINDOW_MIN_SIZE.x, fixed)
       @memory.areas.set_pos(win_id, pos)
       content_min = pos + Vec2.new(pad.x, title_h + pad.y)
-      # Auto-fit windows stop at the screen bottom (upstream `Resize`
-      # max_size): content taller than the screen must live inside a
-      # ScrollArea — not be painted past the edge where it can't be
-      # reached. Dragging the window up moves the clip with it, so
-      # unscrolled overflow stays reachable exactly as before.
-      screen = @input.screen_rect
+      # Auto-fit windows stop at the visible screen bottom (upstream
+      # `Resize` max_size): content taller than the screen must live
+      # inside a ScrollArea — not be painted past the edge where it
+      # can't be reached. Dragging the window up moves the clip with
+      # it, so unscrolled overflow stays reachable exactly as before.
+      screen = @visible_screen.rect
       if fixed
         clip = Rect.from_min_size(pos, size)
         content_h = {size.y - title_h - 2 * pad.y, 1.0}.max
@@ -1639,8 +1650,9 @@ module Egui
         size = size + grip_resp.drag_delta
         size = Vec2.new({size.x, WINDOW_MIN_SIZE.x}.max,
           {size.y, WINDOW_MIN_SIZE.y}.max)
-        # Never past the screen edges (upstream `Resize` max_size).
-        screen = @input.screen_rect
+        # Never past the visible screen edges (upstream `Resize`
+        # max_size).
+        screen = @visible_screen.rect
         if screen.width > 0.0
           size = size.min(Vec2.new(screen.right - pos.x, screen.bottom - pos.y))
         end
@@ -1740,7 +1752,7 @@ module Egui
     # window drag) flips back and forth as space allows.
     def dropdown_anchor(id : String, button : Rect) : Pos2
       height = @memory.layer_sizes[Id.from("popup/#{id}")]?.try(&.y) || 0.0
-      screen = @input.screen_rect
+      screen = @visible_screen.rect
       return Pos2.new(button.left, button.bottom) if height <= 0.0 ||
                                                      screen.width <= 0.0
       space_below = screen.bottom - button.bottom
@@ -1816,7 +1828,7 @@ module Egui
       # never paints past the window edge, the same two-axis clamp
       # tooltips and modals already live under.
       @memory.layer_sizes[pop_id] = outer.size
-      screen = @input.screen_rect
+      screen = @visible_screen.rect
       outer = outer.intersect(screen) if screen.height > 0.0
       @memory.popup_rects[pop_id] = outer
       @painter.clip = outer
@@ -1892,7 +1904,7 @@ module Egui
       @memory.mark_modal
       modal_id = Id.from("modal/#{id}")
       layer = LayerId.new(Order::Foreground, modal_id)
-      screen = @input.screen_rect
+      screen = @visible_screen.rect
       v = style.visuals
       pad = style.spacing.window_padding
       h1_pt = 24.0    # h1 title size
@@ -2054,7 +2066,7 @@ module Egui
       close_id = Id.from("embedded/#{id}/close")
       title_id = win_id.child(0_u64)
       layer = LayerId.new(Order::Foreground, win_id)
-      screen = @input.screen_rect
+      screen = @visible_screen.rect
       v = style.visuals
       pad = style.spacing.window_padding
       win11 = frame == :win11
@@ -2514,7 +2526,7 @@ module Egui
       delta = response.drag_delta
       grow = vertical ? (edge == :top ? -delta.y : delta.y)
                       : (edge == :left ? -delta.x : delta.x)
-      extent = vertical ? @input.screen_rect.height : @input.screen_rect.width
+      extent = vertical ? @visible_screen.height : @visible_screen.width
       new_size = (size + grow).clamp(PANEL_MIN_SIZE, extent * 0.9)
       @memory.data.set_f64(pid.child(PANEL_SIZE_SALT), new_size)
       request_repaint

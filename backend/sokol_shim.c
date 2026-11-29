@@ -1960,16 +1960,20 @@ float egui_cr_dpi_scale(void); // density probe, defined below in this file
 // under the keyboard) via JNI off the NativeActivity. Values arrive in
 // px and convert to points with the density (egui_cr_dpi_scale below).
 static float sh_android_safe[4] = { 0, 0, 0, 0 }; // t r b l, points
-static int sh_android_safe_done = 0;
+static int sh_android_safe_ok = 0;
 static float sh_android_last_w = 0, sh_android_last_h = 0;
 
 static void sh_android_safe_area_refresh(float fb_w, float fb_h) {
     // Insets change on rotation/fold (framebuffer size change); poll
-    // the first frame and every size change instead of paying ~20 JNI
-    // calls per frame.
-    if (sh_android_safe_done && fb_w == sh_android_last_w && fb_h == sh_android_last_h)
+    // the first frames and every size change instead of paying ~20 JNI
+    // calls per frame. The first frame may run BEFORE the activity's
+    // decor view is laid out — getRootWindowInsets() returns null and
+    // the read "fails" while the framebuffer size stays the same (the
+    // nav bar overlays the canvas, it does not resize it), so a failed
+    // read is retried on the next frame; only a SUCCESSFUL read is
+    // cached (sh_android_safe_ok).
+    if (sh_android_safe_ok && fb_w == sh_android_last_w && fb_h == sh_android_last_h)
         return;
-    sh_android_safe_done = 1;
     sh_android_last_w = fb_w; sh_android_last_h = fb_h;
     sh_android_safe[0] = sh_android_safe[1] = sh_android_safe[2] = sh_android_safe[3] = 0.0f;
 
@@ -2025,6 +2029,7 @@ static void sh_android_safe_area_refresh(float fb_w, float fb_h) {
     sh_android_safe[1] = (*env)->GetIntField(env, ins, f_right) / density;
     sh_android_safe[2] = (*env)->GetIntField(env, ins, f_bottom) / density;
     sh_android_safe[3] = (*env)->GetIntField(env, ins, f_left) / density;
+    sh_android_safe_ok = 1; // values read — cache until the size changes
 }
 
 void egui_cr_safe_area(float* top, float* right, float* bottom, float* left) {
@@ -2353,6 +2358,11 @@ void egui_cr_sapp_run(cr_init_cb init, cr_frame_cb frame, cr_event_cb event,
 }
 
 void egui_cr_gfx_init(void) {
+#if defined(__ANDROID__)
+    // DBG (splash-лаг crash): sg_setup момент + поток
+    __android_log_print(ANDROID_LOG_INFO, "egui_cr_io",
+        "DBG gfx_init (sg_setup) tid=%d", (int)gettid());
+#endif
     sg_setup(&(sg_desc){
         .environment = sglue_environment(),
         // Defaults are 128 images / 256 views — an icon-catalog frame
@@ -6825,6 +6835,12 @@ static int g_atlas_count = 0;
 
 uint32_t egui_cr_atlas_create(int w, int h, const void* cov) {
     if (g_sg_down) return 0;
+#if defined(__ANDROID__)
+    // DBG (splash-лаг crash): кто и когда создаёт атлас до/после sg_setup
+    __android_log_print(ANDROID_LOG_INFO, "egui_cr_io",
+        "DBG atlas_create %dx%d tid=%d ra1=%p", w, h, (int)gettid(),
+        __builtin_return_address(1));
+#endif
 
     if (!sh_run_direct()) return sh_tex_make_detached(w, h, cov, 0, 1);
     if (!sh_gl_ok()) return 0; // nil-context mid-frame — see sh_gl_ok

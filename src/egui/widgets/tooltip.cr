@@ -133,7 +133,7 @@ module Egui
       margin = Vec2.new(6.0, 4.0)
       size = text_size + margin * 2.0
       offset = vars.f64("offset", 6.0)
-      screen = ctx.input.screen_rect
+      screen = ctx.visible_screen.rect
 
       x = anchor.center.x - size.x / 2.0
       y = anchor.bottom + offset
