@@ -31,9 +31,6 @@
 #     (every label-like widget already shares the row center line, so
 #     the common case renders correctly);
 #   * shrinking floors at 0, not min-content (no min-content pass);
-#   * an `auto`-basis child never grows past its natural size (CSS
-#     caps it at max-content — here natural == max-content by
-#     definition of the measure cell);
 #   * percentages resolve only against a definite axis (in flow the
 #     width is definite, the height is not — `box(height: …)` or an
 #     absolute top+bottom stretch makes it definite).
@@ -51,6 +48,12 @@ module Egui
       property basis : Float64 | String | Nil
       property order : Int32
       property align_self : Symbol?
+      # CSS main-axis auto margins (`margin-top: auto` in a column,
+      # `margin-left: auto` in a row): the line's positive free space
+      # distributes onto them — a `margin-top: auto` footer pins to the
+      # container's bottom (see #place).
+      property margin_main_start_auto : Bool = false
+      property margin_main_end_auto : Bool = false
       getter block : (Ui ->)?
       getter widget : Widget?
       property natural : Vec2 = Vec2.zero
@@ -60,7 +63,9 @@ module Egui
       def initialize(@grow : Float64 = 0.0, @shrink : Float64 = 1.0,
                      @basis : Float64 | String | Nil = nil,
                      @order : Int32 = 0, @align_self : Symbol? = nil,
-                     @block : (Ui ->)? = nil, @widget : Widget? = nil)
+                     @block : (Ui ->)? = nil, @widget : Widget? = nil,
+                     @margin_main_start_auto : Bool = false,
+                     @margin_main_end_auto : Bool = false)
       end
     end
 
@@ -85,6 +90,12 @@ module Egui
     # (column-gap) — per CSS, each applies along its axis whatever
     # the direction is.
     property gap : Vec2 = Vec2.zero
+    # CSS `display: grid; grid-template-columns: repeat(N, 1fr)` —
+    # equal-width columns, N items per line: line breaking chunks by
+    # N and each item's main size is (main - (N-1)·gap) / N. A
+    # `.gallery-grid { grid-template-columns: repeat(3, 1fr) }` then
+    # lays out its thumbs exactly like the browser.
+    property columns : Int32 = 0
 
     @children : Array(Child) = [] of Child
 
@@ -99,17 +110,23 @@ module Egui
     def child(grow : Float64 = 0.0, shrink : Float64 = 1.0,
               basis : Float64 | String | Symbol? = nil,
               order : Int32 = 0, align_self : Symbol? = nil,
+              margin_main_start_auto : Bool = false,
+              margin_main_end_auto : Bool = false,
               &block : Ui ->) : Nil
       @children << Child.new(grow, shrink,
-        basis.is_a?(Symbol) ? nil : basis, order, align_self, block)
+        basis.is_a?(Symbol) ? nil : basis, order, align_self, block, nil,
+        margin_main_start_auto, margin_main_end_auto)
     end
 
     # A ready `Widget` (the `Widget#ui` protocol) as a flex item.
     def add(widget : Widget, grow : Float64 = 0.0, shrink : Float64 = 1.0,
             basis : Float64 | String | Symbol? = nil, order : Int32 = 0,
-            align_self : Symbol? = nil) : Nil
+            align_self : Symbol? = nil,
+            margin_main_start_auto : Bool = false,
+            margin_main_end_auto : Bool = false) : Nil
       @children << Child.new(grow, shrink,
-        basis.is_a?(Symbol) ? nil : basis, order, align_self, nil, widget)
+        basis.is_a?(Symbol) ? nil : basis, order, align_self, nil, widget,
+        margin_main_start_auto, margin_main_end_auto)
     end
 
     # --- the two passes ---------------------------------------------------
@@ -161,12 +178,13 @@ module Egui
         k = widget.paint_cache_key(probe)
         return nil unless k
         rh = {k, child.grow, child.shrink, child.basis, child.order,
-              child.align_self}.hash
+              child.align_self, child.margin_main_start_auto,
+              child.margin_main_end_auto}.hash
         h = (h ^ rh) &* 0x100000001b3
       end
       (h ^ {ui.max_rect.width, ui.max_rect.height, ui.style.object_id,
             @direction, @wrap, @justify, @align, @align_content,
-            @gap}.hash) &* 0x100000001b3
+            @gap, @columns}.hash) &* 0x100000001b3
     end
 
     def render_uncached(ui : Ui) : Rect
@@ -183,6 +201,10 @@ module Egui
         : (height_definite ? ui.max_rect.height : 0.0)
       cross_size = row ? (height_definite ? ui.max_rect.height : 0.0)
         : ui.max_rect.width
+      # A vertical flex inside a scroll region (`v_overflow` — CSS
+      # overflow-y content): the container SCROLLS instead of
+      # squeezing its children (see #resolve_main).
+      scrolls = !row && ui.v_overflow
 
       ordered = @children.each_with_index
         .to_a.sort_by { |(child, i)| {child.order, i} }
@@ -231,13 +253,21 @@ module Egui
         ordered.each_with_index do |child, i|
           cid = @flex_id.child(i.to_u64 + 1)
           ids << cid
+          # CSS grid (`columns`): an item's measure runs at TRACK width,
+          # not the whole container — a `1fr` track is the item's
+          # definite width, so a `aspect-ratio` thumb measures square
+          # and the line's cross extent is the track, not the icon.
+          cell_w = @columns > 0 ?
+            {(avail - @gap.x * (@columns - 1)) / @columns, 0.0}.max : avail
           cell = ui.child_ui(
             Rect.from_min_size(ui.max_rect.min,
-              Vec2.new(ui.max_rect.width, 1e6)),
+              Vec2.new(cell_w, 1e6)),
             id: cid)
           # Items measure shrink-to-fit (CSS): a block box child must
-          # not stretch to the full measure width (see Ui#flex_item_measure).
-          cell.flex_item_measure = true
+          # not stretch to the full measure width (see
+          # Ui#flex_item_measure) — EXCEPT grid items, which stretch
+          # into their track (CSS `justify-self: stretch`).
+          cell.flex_item_measure = @columns <= 0
           if measuring
             # Already inside the ancestor's measure bracket: the paint
             # is truncated by it and interact is dead — run directly.
@@ -269,7 +299,7 @@ module Egui
         lines = Egui::Bench.span("flex.distribute") { break_lines(ordered, main_size) }
         Egui::Bench.span("flex.distribute") do
         lines.each do |line|
-          resolve_main(line, main_size, row)
+          resolve_main(line, main_size, row, scrolls)
           crosses = line.items.map { |c| row ? c.natural.y : c.natural.x }
           line.cross = crosses.max? || 0.0
         end
@@ -362,9 +392,23 @@ module Egui
       miss0 = ctx.paint_cache.real_misses
       ids = cell_ids
       Egui::Bench.span("flex.real") do
+        total = ordered.size
         ordered.each_with_index do |child, i|
           cell = ui.child_ui(child.slot,
             id: ids ? ids.not_nil![i] : @flex_id.child(i.to_u64 + 1))
+          # CSS: a grown/stretched slot IS the item's definite extent —
+          # mark the cell so a box rendering into it (and a nested flex
+          # inside THAT) treats the region as a definite height
+          # (justify-content of a grown child centers from the first
+          # frame; see Ui#flex_cell). The slot never shrinks below the
+          # natural size, so the bounded region cannot squeeze content.
+          cell.flex_cell = child.slot.width > child.natural.x + EPS ||
+                           child.slot.height > child.natural.y + EPS
+          # CSS structural pseudo-classes: the boundary kids carry
+          # :first-child/:last-child into their cascade (the box
+          # consumes the flags — see Ui#pending_last_child).
+          cell.pending_first_child = (i == 0)
+          cell.pending_last_child = (i == total - 1)
           ui.ctx.memory.use_id(cell.id)
           run_child(child, cell)
           ui.min_rect = ui.min_rect.union(cell.min_rect)
@@ -403,11 +447,12 @@ module Egui
       h = 0xcbf29ce484222325_u64
       ordered.each do |c|
         rh = {c.grow, c.shrink, c.basis, c.order, c.align_self,
+              c.margin_main_start_auto, c.margin_main_end_auto,
               c.natural.x, c.natural.y}.hash
         h = (h ^ rh) &* 0x100000001b3
       end
       (h ^ {main_size, cross_size, @direction, @wrap, @justify,
-            @align, @align_content, @gap}.hash) &* 0x100000001b3
+            @align, @align_content, @gap, @columns}.hash) &* 0x100000001b3
     end
 
     private def natural_main(child : Child, row : Bool) : Float64
@@ -426,6 +471,16 @@ module Egui
                             main_size : Float64) : Array(Line)
       lines = [Line.new]
       single = @wrap == :nowrap
+      # Grid mode: hard chunking — exactly N items per line.
+      if @columns > 0
+        grid = [] of Line
+        ordered.each_slice(@columns) do |slice|
+          l = Line.new
+          slice.each { |c| l.items << c }
+          grid << l
+        end
+        return grid
+      end
       ordered.each do |child|
         line = lines.last
         used = line.items.sum(&.base) + @gap.x * {line.items.size - 1, 0}.max
@@ -440,14 +495,26 @@ module Egui
     end
 
     # Resolve each line's main sizes in place: grow distributes
-    # positive free space (auto-basis children capped at their natural
-    # size — they never grow past content), shrink takes negative free
-    # space proportionally to `shrink × size` (floor 0). Leftover free
-    # space stays for justify-content.
-    private def resolve_main(line : Line, main_size : Float64, row : Bool) : Nil
+    # positive free space proportionally to the factors (CSS: an
+    # `auto`-basis child starts at its natural size and grows BEYOND
+    # it — `flex: 1` content-based items stretch like in a browser),
+    # shrink takes negative free space proportionally to
+    # `shrink × size` (floor 0). Leftover free space stays for
+    # justify-content.
+    private def resolve_main(line : Line, main_size : Float64, row : Bool,
+                             scrolls : Bool = false) : Nil
       items = line.items
       sizes = items.map(&.base)
       gaps = @gap.x * {items.size - 1, 0}.max
+
+      # Grid mode: every item is an equal `1fr` track — the line's
+      # main size split into whole tracks (a partially filled last
+      # line still uses whole tracks, like CSS grid).
+      if @columns > 0 && main_size > EPS && !items.empty?
+        track = {(main_size - @gap.x * (@columns - 1)) / @columns, 0.0}.max
+        line.sizes = items.map { track }
+        return
+      end
 
       # An INDEFINITE main axis (a column flex in flow, no explicit
       # height — CSS `height: auto`): the container grows with its
@@ -460,23 +527,20 @@ module Egui
 
       free = main_size - sizes.sum - gaps
       if free > EPS
-        # grow, capped for auto-basis children at their natural main
+        # grow: CSS free-space distribution — every grower takes its
+        # share of the free space, auto-basis children included (a
+        # max-content cap belongs on `max-width`, not on flex-grow)
         loop do
           free = main_size - sizes.sum - gaps
           break if free <= EPS
-          cap_of = ->(i : Int32) do
-            items[i].basis.nil? ? natural_main(items[i], row) : Float64::INFINITY
-          end
-          growers = items.each_index.select do |i|
-            items[i].grow > 0.0 && sizes[i] < cap_of.call(i) - EPS
-          end.to_a
+          growers = items.each_index
+            .select { |i| items[i].grow > 0.0 }.to_a
           break if growers.empty?
           sum_grow = growers.sum { |i| items[i].grow }
           break if sum_grow <= 0.0
           moved = false
           growers.each do |i|
-            take = {free * items[i].grow / sum_grow,
-                    cap_of.call(i) - sizes[i]}.min
+            take = free * items[i].grow / sum_grow
             if take > EPS
               sizes[i] += take
               moved = true
@@ -485,6 +549,14 @@ module Egui
           break unless moved
         end
       elsif free < -EPS
+        # CSS `min-height: auto`: a flex item never shrinks below its
+        # content size. The framework simplification floors the shrink
+        # at 0 (no min-content pass) — fine in a bounded region, but
+        # inside a scroll one (`scrolls` — the Ui is v_overflow, CSS
+        # overflow-y) the container must SCROLL past the fold instead
+        # of squeezing the children to nothing: keep the natural sizes,
+        # the content allocates below and the scroller picks it up.
+        return line.sizes = sizes if scrolls
         total = items.each_index.sum do |i|
           items[i].shrink > 0.0 ? items[i].shrink * sizes[i] : 0.0
         end
@@ -534,7 +606,19 @@ module Egui
         sizes = line.sizes
         used = sizes.sum + @gap.x * {sizes.size - 1, 0}.max
         free = main_size > EPS ? main_size - used : 0.0
-        offsets = justify_offsets(sizes.size, free)
+        # CSS §8.1 main-axis auto margins: positive free space
+        # distributes equally onto them BEFORE justify-content — which
+        # auto margins then neutralize. A start-auto margin shifts its
+        # item (and whatever follows); an end-auto margin pushes the
+        # items after it. `.bottombar { margin-top: auto }` in a column
+        # pins to the container's bottom this way.
+        autos = line.items.count { |c|
+          c.margin_main_start_auto || c.margin_main_end_auto
+        }
+        auto_share = autos > 0 && free > EPS ? free / autos : 0.0
+        offsets = auto_share > 0.0 ?
+          justify_offsets(sizes.size, 0.0) :
+          justify_offsets(sizes.size, free)
 
         cross_pos = cross_at[li]
         # wrap-reverse mirrors the line stack on the cross axis.
@@ -546,7 +630,8 @@ module Egui
         logical = 0.0
         line.items.each_with_index do |child, i|
           size_i = sizes[i]
-          logical_pos = logical + offsets[i]
+          logical_pos = logical + offsets[i] +
+            (auto_share > 0.0 && child.margin_main_start_auto ? auto_share : 0.0)
           # row-reverse / column-reverse mirror the logical axis.
           main_pos = rev_main && main_size > EPS ?
             main_size - logical_pos - size_i : logical_pos
@@ -567,6 +652,9 @@ module Egui
               Vec2.new(slot_cross, size_i))
           end
           logical += size_i + @gap.x
+          # An END auto margin occupies space AFTER its item — the
+          # following items (and only them) shift past it.
+          logical += auto_share if auto_share > 0.0 && child.margin_main_end_auto
         end
       end
     end

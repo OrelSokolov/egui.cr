@@ -149,6 +149,66 @@ describe "Ui#flex" do
     end
   end
 
+  describe "main-axis auto margins" do
+    it "margin-top: auto pins the item to the column's bottom" do
+      # The sticky-footer pattern: `.bottombar { margin-top: auto }`
+      # absorbs all free space above itself.
+      slots = flex_slots(direction: :column) { |f, s|
+        f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s))
+        f.child(margin_main_start_auto: true) do |cell|
+          cell.add(FlexItem.new(Egui::Vec2.new(40.0, 30.0), s))
+        end
+      }
+      expect_close(slot_tops(slots), [0.0, 570.0], 0.5)
+      slots[1].bottom.should be_close(600.0, 0.5)
+    end
+
+    it "margin-left: auto pushes the item to the row's end" do
+      slots = flex_slots { |f, s|
+        f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s))
+        f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s),
+          margin_main_start_auto: true)
+      }
+      slots[1].right.should be_close(800.0, 0.5)
+      slots[0].left.should be_close(0.0, 0.5)
+    end
+
+    it "an end auto margin pushes the items after it" do
+      slots = flex_slots { |f, s|
+        f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s),
+          margin_main_end_auto: true)
+        f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s))
+      }
+      # 40 + auto-margin 720 = the second item hugs the right edge
+      expect_close(slot_lefts(slots), [0.0, 760.0], 0.5)
+    end
+  end
+
+  describe "grid columns" do
+    it "items measure at TRACK width — aspect-ratio thumbs square" do
+      ctx = Egui::Context.new
+      ctx.stylesheet.rule("thumb", Egui::StyleVars{"aspect_ratio" => 1.0})
+      slots = [] of Egui::Rect
+      flex_frame(ctx) do |c|
+        c.window("w") do |ui|
+          ui.flex(position: :fixed, top: 0, right: 0, bottom: 0, left: 0,
+            margin: Egui::Vec2.zero, columns: 3) do |f|
+            3.times do
+              f.child do |cell|
+                r = cell.box(:column, style_class: "thumb") { |b| b.label("x") }
+                slots << r unless cell.measuring?
+              end
+            end
+          end
+        end
+      end
+      # 3 equal 1fr tracks of 800; a width-auto block with
+      # aspect-ratio: 1/1 fills its track square.
+      expect_close(slot_widths(slots), [266.7, 266.7, 266.7], 1.0)
+      expect_close(slot_heights(slots), [266.7, 266.7, 266.7], 1.0)
+    end
+  end
+
   describe "flex-grow / flex-shrink / basis" do
     it "grow divides free space by the factors (explicit basis 0)" do
       slots = flex_slots { |f, s|
@@ -158,11 +218,13 @@ describe "Ui#flex" do
       expect_close(slot_widths(slots), [200.0, 600.0], 0.5)
     end
 
-    it "an auto basis never grows past the natural size (CSS max-content cap)" do
+    it "an auto basis grows past the natural size like CSS flex: 1" do
       slots = flex_slots { |f, s|
         2.times { f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s), grow: 1) }
       }
-      expect_close(slot_widths(slots), [40.0, 40.0], 0.5)
+      # CSS: auto-basis items start at 40 and share the free space
+      # 800 - 80 = 720 equally → 40 + 360 each.
+      expect_close(slot_widths(slots), [400.0, 400.0], 0.5)
     end
 
     it "shrink takes overflow proportionally to shrink × size" do

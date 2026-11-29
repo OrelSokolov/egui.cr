@@ -196,4 +196,57 @@ describe "keyframes" do
     # Round-trip: the serialized document keeps the block.
     doc.to_s.should contain("@keyframes slide {")
   end
+
+  it "an animated margin.left slides the bar without resizing the track" do
+    # The indeterminate-bar recipe: an auto-width track (`overflow:
+    # hidden`) whose definite-width bar slides on an animated
+    # `margin.left` (-42%..100%). The shift must stay paint-only for
+    # the ANCESTORS — the track never resizes with the phase (a
+    # browser block never grows from a child margin); only the bar's
+    # own rect moves.
+    ctx = Egui::Context.new
+    ctx.stylesheet.keyframes("indet", {
+      "from" => Egui::StyleVars{
+        "margin.left" => Egui::StyleLength.new(-42.0, :percent),
+      },
+      "to" => Egui::StyleVars{
+        "margin.left" => Egui::StyleLength.new(100.0, :percent),
+      },
+    })
+    ctx.stylesheet.rule("track", Egui::StyleVars{
+      "height"   => 4.0,
+      "overflow" => "hidden",
+    })
+    ctx.stylesheet.rule("bar", Egui::StyleVars{
+      "width"            => Egui::StyleLength.new(42.0, :percent),
+      "height"           => 4.0,
+      "animation"        => "indet 1000ms",
+      "animation.easing" => "linear",
+    })
+
+    track_rects = [] of Egui::Rect
+    bar_rects = [] of Egui::Rect
+    # Phases 0.0 / 0.5 / 0.9 of the 1s run (run starts at the first
+    # sighting, ~t=0.016).
+    [0.016, 0.516, 0.916].each do |t|
+      keyframes_frame(ctx, t) do |c|
+        c.central_panel do |ui|
+          track_rects << ui.box(style_class: "track") do |inner|
+            bar_rects << inner.box(style_class: "bar") { }
+          end
+        end
+      end
+    end
+
+    # The track is fixed: same origin, same width, every phase.
+    track_rects.each do |r|
+      r.min.x.should be_close(track_rects.first.min.x, 0.01)
+      r.width.should be_close(track_rects.first.width, 0.01)
+    end
+    # The bar DID slide: -42% pulls it left of the track's slot, the
+    # late phase drives it past the track's right edge.
+    bar_rects[0].min.x.should be < track_rects.first.min.x
+    bar_rects[1].min.x.should be > bar_rects[0].min.x
+    bar_rects[2].max.x.should be > track_rects.first.max.x
+  end
 end

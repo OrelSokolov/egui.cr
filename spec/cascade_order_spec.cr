@@ -190,4 +190,25 @@ describe "cascade layer order" do
     Egui::StyleSheet.split_selector("sidebar.tab")
       .should eq({"sidebar.tab", nil})
   end
+
+  it "split_selector strips a CSS-style leading dot" do
+    Egui::StyleSheet.split_selector(".card").should eq({"card", nil})
+    Egui::StyleSheet.split_selector(".card.label").should eq({"card.label", nil})
+    Egui::StyleSheet.split_selector(".card:hover").should eq({"card", "hover"})
+    # a lone dot is an empty selector — the rule is rejected downstream
+    Egui::StyleSheet.split_selector(".").should eq({"", nil})
+  end
+
+  it "a dotted stylesheet rule resolves like its dotless twin" do
+    dotted = Egui::StyleSheet.new
+    dotted.rule(".badge", Egui::StyleVars{
+      "background" => Egui::Color32.rgb(9, 9, 9),
+    })
+    plain = Egui::StyleSheet.new
+    plain.rule("badge", Egui::StyleVars{
+      "background" => Egui::Color32.rgb(9, 9, 9),
+    })
+    dotted.resolve("badge").color("background", Egui::Color32.rgb(0, 0, 0))
+      .should eq(plain.resolve("badge").color("background", Egui::Color32.rgb(0, 0, 0)))
+  end
 end

@@ -33,11 +33,12 @@
 # land focus on widgets created with a matching `focus_id:`.
 #
 # History is a JOURNAL (see Egui::NavHistory — global, mutex-guarded
-# app state): every page transition appends to a ring of the last
-# NavHistory::ROUTE_LIMIT routes; #back and #forward walk the
-# pointer; NOTHING is ever cleared (unlike a browser, forward
-# entries survive a fresh navigate — "a buffer of the last 10
-# transitions"). MODALS ARE NOT JOURNAL ENTRIES: showing a modal
+# app state): every page transition truncates the entries above the
+# pointer and appends to a ring of the last NavHistory::ROUTE_LIMIT
+# routes — browser semantics (back keeps the forward entries
+# reachable, a fresh navigate commits to a new branch); #back and
+# #forward walk the pointer. MODALS ARE NOT JOURNAL ENTRIES: showing
+# a modal
 # never touches the journal, #back with a modal on top just dismisses
 # it, #forward waits until the dialog is closed, and navigating to a
 # page closes the overlays.
@@ -53,6 +54,17 @@
 #
 # Unknown addresses are a SOFT warning: one line on stderr plus a
 # "Page not found" page with a back button — never a crash.
+#
+# The INTERACTIVE WINDOW TITLE: every routed frame the router composes
+# the platform window title from the app title (Egui.run `title:` →
+# Context#app_title) plus the showing page's name — the page's own
+# `title:` declaration, or its I18n entry (Egui::I18n.page_title,
+# "main/settings" → "Настройки"): a non-root page with a name reads
+# "App - Page" ("Hello - Settings"); the root page and pages without
+# one keep the plain app title. Back/forward move the journal, the
+# next frame recomposes — no extra plumbing. Only the actual change
+# goes through SystemPorts::Window.set_title (which also keeps the
+# custom-chrome caption in sync).
 #
 # Navigation can be frozen: `ctx.router.lock` (or the CLI pair
 # `--page main/settings --lock`) pins the current route on screen
@@ -176,6 +188,10 @@ module Egui
     @decls : Hash(String, PageDecl) = {} of String => PageDecl
     @warned : Set(String) = Set(String).new
     @locked : Bool = false
+    # The last window title this router applied (nil = nothing yet) —
+    # #sync_window_title calls the Window port only on an actual
+    # change, so a routed frame costs one string compare while idle.
+    @window_title : String? = nil
 
     def initialize(@ctx : Context)
       # A new Router is a new app boot: the global journal starts
@@ -227,13 +243,13 @@ module Egui
 
     # Push an address ("main/settings#theme"). A MODAL target (a page
     # registered through r.modal) rides as an overlay without
-    # touching the journal — modals are not navigation. A page target
-    # already IN the journal JUMPS the pointer to it (dedup: every
-    # back/forward step must change the visible page; the entries
-    # above stay — nothing is ever erased); a NEW page appends to the
-    # journal, capped at NavHistory::ROUTE_LIMIT (the oldest entry
-    # shifts out). Idempotent for the page the pointer already sits
-    # on. Navigating to a page closes the open overlays. The fragment
+    # touching the journal — modals are not navigation. A page
+    # target truncates the forward entries above the pointer and
+    # appends to the journal as a NEW entry (browser semantics: a
+    # revisit is a new visit — the journal records the walk order),
+    # capped at NavHistory::ROUTE_LIMIT (the oldest entry shifts
+    # out). Idempotent for the page the pointer already sits on.
+    # Navigating to a page closes the open overlays. The fragment
     # (if any) is armed to focus a `focus_id:`-named widget on the
     # page. Unparsable addresses are a soft warning, nothing changes.
     def navigate(address : String) : Nil
@@ -383,6 +399,31 @@ module Egui
       @decls.keys.dup
     end
 
+    # The window title the router last applied (see the file header —
+    # "App - Page" while a named non-root page shows). Nil when the
+    # driver never supplied an app title: the platform title is left
+    # exactly as it booted.
+    def window_title : String?
+      @window_title
+    end
+
+    # Compose and apply the interactive window title (file header):
+    # "App - Page" while a non-root page with a name shows — the
+    # page's `title:` declaration or its I18n entry — plain app title
+    # on the root page / a nameless page. A nil app title (headless
+    # runs without a driver) opts out entirely.
+    private def sync_window_title(base : Route, decl : PageDecl?) : Nil
+      app_title = @ctx.app_title
+      return if app_title.nil?
+      page_title = unless base == Route.root
+        decl.try(&.title) || I18n.page_title(base.page_id)
+      end
+      wanted = page_title ? "#{app_title} - #{page_title}" : app_title
+      return if @window_title == wanted
+      @window_title = wanted
+      SystemPorts::Window.set_title(wanted)
+    end
+
     protected def render : Nil
       return if @decls.empty? # app declared no pages this frame
       process_nav_input
@@ -399,8 +440,10 @@ module Egui
 
       base = NavHistory.page
       if (decl = @decls[base.page_id]?) && !decl.modal?
+        sync_window_title(base, decl)
         render_page(base, decl)
       else
+        sync_window_title(base, nil)
         render_not_found(base)
       end
 

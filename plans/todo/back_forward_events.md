@@ -105,11 +105,16 @@ Router обрабатывает ввод в начале рендера routed-�
 page1..page4, кнопки Next/Prev, прыжки 1-4, Back/Forward (с
 can_back?/can_forward?), модалка «вне history».
 
-## Stage 2 (не сейчас)
+## Stage 2
 
-- Android: `onBackPressed` в EguiCrActivity → очередь в sokol_shim →
-  событие back в фреймворк (сейчас системный back завершает активити).
-  Predictive back (Android 13+) — отдельно.
+- Android: ~~`onBackPressed` в EguiCrActivity → очередь в sokol_shim →
+  событие back в фреймворк~~ — реализовано проще: sokol_app.h доставляет
+  BACK как Escape-кейвент + счётчик (`egui_cr_android_back_note`);
+  дайвер после кадра отдаёт его роутеру (`router.back`), на дне стека —
+  двойное нажатие с системным тостом-подсказкой
+  (`Context#android_back_exit_hint`, окно `BACK_EXIT_WINDOW` = 2 c),
+  только затем выход (см. ANDROID_SUPPORT_PLAN.md). Predictive back
+  (Android 13+) — отдельно.
 - Интерактивная (палец ведёт страницу) анимация перехода, как
   UINavigationController — сейчас навигация срабатывает по порогу,
   без превью.

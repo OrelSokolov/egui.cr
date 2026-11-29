@@ -7,6 +7,16 @@
 # The alpha bar is a cached white→transparent ramp texture tinted with
 # the current RGB over a checkerboard. Dragging any control edits the
 # Hsva; the result flows out through the Ui#color_edit32 block.
+#
+# The readout below the swatch is EDITABLE: the hex field (#RGB,
+# #RRGGBB, #RRGGBBAA — a TextEdit, commits live while typing and on
+# Enter / blur via #field_commit) shares its row with the alpha as a
+# NumberInput spin box (0..100 percents — the "%" is a painted suffix,
+# only the number is typed); the per-channel R / G / B NumberInput
+# spin boxes (0..255) fill the row below — the updown arrows, Up/Down
+# keys and the wheel step them, typing commits on Enter or blur, and
+# the widget owns parsing/validation itself. The whole content is
+# inset by PAD on every side so the picker reads as a framed panel.
 
 module Egui
   class ColorPicker
@@ -14,6 +24,11 @@ module Egui
 
     SV_SIZE  = 64
     HUE_W    = 64
+
+    # Inner padding on every side (the picker doesn't hug the popup's
+    # edge) and the gap between the R/G/B/A percent fields.
+    PAD = 8.0
+    GAP = 4.0
 
     def initialize(@color : Color32)
     end
@@ -28,7 +43,11 @@ module Egui
       size = 180.0
 
       # --- SV square -----------------------------------------------------
-      square = Rect.from_min_size(ui.cursor, Vec2.new(size, size))
+      # PAD insets the whole content (square, bars, swatch, fields)
+      # from the popup's edges.
+      square = Rect.from_min_size(
+        Pos2.new(ui.cursor.x + PAD, ui.cursor.y + PAD),
+        Vec2.new(size, size))
       sv_tex = sv_texture(ui.ctx, hsv.h)
       ui.painter.image(square, sv_tex)
 
@@ -89,24 +108,101 @@ module Egui
       ui.painter.rect(swatch, 3.0, hsv.to_color,
         ui.style.visuals.button_stroke, 1.0)
 
-      # --- name / hex / rgba readout --------------------------------------
-      # Real selectable Labels (caret, drag-select, Ctrl+C, context
-      # menu) — the values are copyable text, not painted glyphs.
+      # --- name + hex / rgb / alpha inputs -------------------------------
+      # Real TextEdit fields (caret, drag-select, clipboard): the color
+      # name stays a bold Label; the hex value is a TextEdit (free-form
+      # text, #field_commit); the R / G / B channels and the alpha are
+      # NumberInput spin boxes — the updown arrows, the Up/Down keys
+      # and the wheel step them, typing commits on Enter or blur, and
+      # the widget owns parsing/validation (digits only, range-clamped)
+      # itself. The alpha's "%" is a PAINTED suffix — only the number
+      # is typed.
       color = hsv.to_color
-      hex_font = (ui.style.font_size * 0.8).round
       ui.cursor = Pos2.new(square.left, swatch.bottom + 4.0)
-      readout = [
-        ui.add(Label.new(
-          RichText.new(self.class.color_name(color)).bold, wrap: false)),
-        ui.add(Label.new(
-          RichText.new(hex_text(color)).size(hex_font), wrap: false)),
-        ui.add(Label.new(
-          RichText.new(rgba_text(color)).size(hex_font), wrap: false)),
-      ]
+      name_resp = ui.add(Label.new(
+        RichText.new(self.class.color_name(color)).bold, wrap: false))
 
-      outer = Rect.from_min_size(square.min,
-        Vec2.new({size, readout.max_of(&.rect.right) - square.left}.max,
-          readout.last.rect.bottom - square.top))
+      # Field widths are measured, not fixed: a field must FIT its
+      # widest content ("#RRGGBBAA", "100%") with slack, so at large
+      # font sizes the fields grow instead of clipping their values.
+      # The hex field and the alpha spin box SHARE one row under the
+      # name; R / G / B fill the row below.
+      fonts = ui.ctx.fonts_for(ui.style.font_family)
+      font_size = ui.style.font_size
+      # TextEdit's horizontal inset (button padding + border), one per
+      # side — see its own layout math.
+      inset_x = (ui.style.spacing.button_padding.x + 2.0) * 2.0
+      # NumberInput's spinner column (see its own layout).
+      spin_w = 16.0
+      fit_w = ->(text : String) do
+        fonts.measure(text, font_size).x + inset_x + 6.0
+      end
+      alpha_w = fonts.measure("100%", font_size).x + inset_x + spin_w + 6.0
+      hex_w = {size - alpha_w - GAP, fit_w.call("#RRGGBBAA")}.max
+
+      # hex: #RGB / #RRGGBB / #RRGGBBAA
+      hex_id = id.child(4)
+      # The edit buffer lives in IdTypeMap under the picker id — mark
+      # it used so end-frame pruning keeps the cell (it has no
+      # #interact call of its own; see Memory#use_id).
+      ui.ctx.memory.use_id(hex_id)
+      hex_buf = ui.ctx.memory.data.get_string(hex_id, "")
+      hex_row_y = name_resp.rect.bottom + 4.0
+      ui.cursor = Pos2.new(square.left, hex_row_y)
+      hex_resp = ui.add(TextEdit.new(
+        hex_buf.empty? ? hex_text(color) : hex_buf,
+        hint: "#RRGGBB", width: hex_w))
+      if hex_resp.changed? &&
+         (parsed = self.class.parse_hex?(hex_resp.widget_text.not_nil!))
+        hsv = hsv_for(parsed, hsv)
+      end
+      if (text = field_commit(ui, hex_id, hex_resp))
+        if (parsed = self.class.parse_hex?(text))
+          hsv = hsv_for(parsed, hsv)
+          ui.ctx.memory.data.set_string(hex_id, "")
+        end
+      end
+      hex_buf = ui.ctx.memory.data.get_string(hex_id, "")
+      unless hex_buf.empty? || self.class.parse_hex?(hex_buf)
+        paint_invalid(ui, hex_resp.rect)
+      end
+
+      # alpha, in percents — a NumberInput spin box sharing the hex
+      # row: 0..100, the "%" painted as the suffix
+      alpha_value = (color.a.to_f64 / 255.0 * 100.0).round.to_i32
+      ui.cursor = Pos2.new(hex_resp.rect.right + GAP, hex_row_y)
+      alpha_resp = ui.add(
+        NumberInput.new(alpha_value, range: 0..100, suffix: "%"))
+      if alpha_resp.changed? && (v = alpha_resp.widget_value)
+        hsv = Hsva.new(hsv.h, hsv.s, hsv.v, v / 100.0)
+      end
+
+      # R / G / B channels — NumberInput spin boxes (0..255) in the
+      # row below, natural width
+      row_y = {hex_resp.rect.bottom, alpha_resp.rect.bottom}.max + 4.0
+      channels = [color.r.to_i32, color.g.to_i32, color.b.to_i32]
+      channel_resps = [] of Response
+      ch_x = square.left
+      channels.each_index do |i|
+        ui.cursor = Pos2.new(ch_x, row_y)
+        resp = ui.add(NumberInput.new(channels[i], range: 0..255))
+        if resp.changed? && (v = resp.widget_value)
+          channels[i] = v.to_i32
+          hsv = hsv_for(
+            Color32.rgba(channels[0], channels[1], channels[2], color.a),
+            hsv)
+        end
+        ch_x = resp.rect.right + GAP
+        channel_resps << resp
+      end
+
+      outer = Rect.from_min_size(
+        Pos2.new(square.left - PAD, square.top - PAD),
+        Vec2.new({size + PAD * 2.0,
+                  (channel_resps + [name_resp, hex_resp,
+                                    alpha_resp]).max_of(&.rect.right) -
+                    (square.left - PAD)}.max,
+          channel_resps.last.rect.bottom - (square.top - PAD)))
       ui.min_rect = ui.min_rect.union(outer)
       ui.cursor = Pos2.new(ui.max_rect.min.x,
         outer.bottom + ui.style.spacing.item_spacing.y)
@@ -145,14 +241,92 @@ module Egui
       Hsva.new(hsv.h, hsv.s, hsv.v, a)
     end
 
-    # `#RRGGBB` — the common 6-digit form; alpha lives in the rgba row.
+    # `#RRGGBB` — the common 6-digit form; the 8-digit #RRGGBBAA form
+    # also parses (the hex field accepts both).
     private def hex_text(color : Color32) : String
       "#%02X%02X%02X" % [color.r, color.g, color.b]
     end
 
-    # 8-bit channels, matching the picker's own byte-level alpha bar.
-    private def rgba_text(color : Color32) : String
-      "rgba(%d, %d, %d, %d)" % [color.r, color.g, color.b, color.a]
+    # --- parsers / validators (the editable readout fields) -----------
+
+    # `#RGB`, `#RRGGBB`, `#RRGGBBAA` — the hash optional,
+    # case-insensitive, `#RGB` expands each digit (CSS shorthand).
+    # nil = not a color.
+    def self.parse_hex?(text : String) : Color32?
+      s = text.strip.downcase
+      s = s[1..] if s.starts_with?('#')
+      return nil unless {3, 6, 8}.includes?(s.size)
+      return nil unless s.matches?(/\A[0-9a-f]+\z/)
+      case s.size
+      when 3
+        Color32.rgb(s[0..0].to_i32(16) * 17,
+          s[1..1].to_i32(16) * 17, s[2..2].to_i32(16) * 17)
+      when 6
+        Color32.rgb(s[0..1].to_i32(16), s[2..3].to_i32(16),
+          s[4..5].to_i32(16))
+      else
+        Color32.rgba(s[0..1].to_i32(16), s[2..3].to_i32(16),
+          s[4..5].to_i32(16), s[6..7].to_i32(16))
+      end
+    end
+
+    # One R/G/B channel: an integer 0..255. nil = invalid.
+    def self.parse_channel?(text : String) : Int32?
+      v = text.strip.to_i32?
+      return nil if v.nil?
+      return nil unless v >= 0 && v <= 255
+      v
+    end
+
+    # PERCENT validator: 0..100, the `%` optional, fractional ok;
+    # returns the value scaled to 0.0..1.0. Out-of-range or non-numeric
+    # text is nil (the field shows the danger stroke instead of
+    # clamping).
+    def self.parse_percent?(text : String) : Float64?
+      s = text.strip
+      s = s[0...-1] if s.ends_with?('%')
+      v = s.to_f64?
+      return nil if v.nil?
+      return nil unless v >= 0.0 && v <= 100.0
+      v / 100.0
+    end
+
+    # The commit protocol of the readout fields: while a field holds
+    # focus its typed text lives in IdTypeMap under the picker id; on
+    # the frame the user presses Enter — or the field loses focus —
+    # the buffered text is returned for the caller to parse and apply.
+    # A BLUR always drops the buffer (the display reverts to the
+    # formatted value); Enter keeps it, so an INVALID value stays in
+    # the field — fix the typo and press Enter again. The caller clears
+    # the buffer itself when its parse succeeded (the display then
+    # normalizes to the formatted value of the new color).
+    private def field_commit(ui : Ui, buf_id : Id, resp : Response) : String?
+      if resp.changed?
+        ui.ctx.memory.data.set_string(buf_id, resp.widget_text.not_nil!)
+      end
+      if resp.has_focus? && ui.ctx.input.consume_key(KeyCode::Enter)
+        ui.ctx.memory.data.get_string(buf_id, "")
+      elsif resp.lost_focus?
+        text = ui.ctx.memory.data.get_string(buf_id, "")
+        ui.ctx.memory.data.set_string(buf_id, "")
+        text
+      end
+    end
+
+    # Recompute HSV from typed RGB; grays (s == 0) have no defined hue,
+    # so the previous hue survives — the hue cursor doesn't jump to
+    # red on every keystroke in a gray value.
+    private def hsv_for(c : Color32, old : Hsva) : Hsva
+      fresh = Hsva.from_color(c)
+      Hsva.new(fresh.s < 1e-6 ? old.h : fresh.h, fresh.s, fresh.v,
+        fresh.a)
+    end
+
+    # The danger ring around a field whose text doesn't parse — the
+    # same red the default theme's `text_edit:invalid` rule uses.
+    private def paint_invalid(ui : Ui, rect : Rect) : Nil
+      ui.painter.rect(rect, 4.0, nil,
+        DefaultTheme.invalid_stroke(ui.style.visuals.text_color), 1.5)
     end
 
     # Common CSS colors the readout names the swatch with: nearest match

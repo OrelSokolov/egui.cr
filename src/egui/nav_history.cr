@@ -9,12 +9,13 @@
 # reports read cross-thread). A fresh Router (a new app boot) resets
 # it via #reset.
 #
-# Semantics (plans/todo/back_forward_events.md): NOTHING is ever
-# cleared — unlike a browser, a fresh navigate does not wipe the
-# forward entries. Every page transition APPENDS to the log; back
-# and forward move the pointer; the log is capped at ROUTE_LIMIT
-# entries (the oldest shifts out). Showing/dismissing a modal never
-# touches the journal.
+# Semantics (plans/todo/back_forward_events.md) — browser-like:
+# every page transition truncates the log above the pointer and
+# appends the route as a NEW entry at the end (a revisit is a new
+# visit — the log records the walk order, not the set of visited
+# pages); back and forward move the pointer; the log is capped at
+# ROUTE_LIMIT entries (the oldest shifts out). Showing/dismissing a
+# modal never touches the journal.
 
 module Egui
   module NavHistory
@@ -79,27 +80,24 @@ module Egui
       @@mu.synchronize { @@modals.empty? && @@pos < @@log.size - 1 }
     end
 
-    # A page transition. If the page is already IN the journal, the
-    # pointer JUMPS to it — nothing is appended, nothing erased (the
-    # journal stays deduplicated: every back/forward step must change
-    # the visible page — walking onto a duplicate reads as "nothing
-    # happened"). A page NOT in the journal appends at the end, the
-    # pointer moves to it, the log caps at ROUTE_LIMIT. Idempotent
-    # for the page the pointer already sits on (immediate-mode pages
-    # re-navigating every frame must not grow the journal).
-    # Navigating to a page closes the open overlays. Returns true
-    # when the journal moved.
+    # A page transition, browser-style: the entries ABOVE the pointer
+    # die (back keeps them reachable, a fresh navigate commits to a
+    # new branch), then the route appends at the end as a NEW entry —
+    # a revisit is a new visit, never a jump back to an old index
+    # (the log records the walk order, not the set of visited pages).
+    # The log caps at ROUTE_LIMIT (the oldest entry shifts out).
+    # Idempotent for the page the pointer already sits on
+    # (immediate-mode pages re-navigating every frame must not grow
+    # the journal). Navigating to a page closes the open overlays.
+    # Returns true when the journal moved.
     def self.go_to(route : Route) : Bool
       @@mu.synchronize do
         return false if @@log[@@pos].page_id == route.page_id
         @@modals = [] of Route
-        if (idx = @@log.rindex { |r| r.page_id == route.page_id })
-          @@pos = idx
-        else
-          @@log << route
-          @@log.shift if @@log.size > ROUTE_LIMIT
-          @@pos = @@log.size - 1
-        end
+        @@log.pop(@@log.size - @@pos - 1) # the forward entries die
+        @@log << route
+        @@log.shift if @@log.size > ROUTE_LIMIT
+        @@pos = @@log.size - 1
         true
       end
     end

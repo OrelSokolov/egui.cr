@@ -240,11 +240,12 @@ describe "ecss" do
     ctx.inspector.tab = :class
     ctx.ecss = Egui::Ecss::Session.new(ctx, path)
 
-    # Taller than ECSS_SCREEN: the buttonlike prop table grew a
-    # `background-gradient` row, and on 600px the "rounding" row (the
-    # test's click target) falls past the bottom edge.
+    # Taller than ECSS_SCREEN: the buttonlike prop table keeps growing
+    # (background-gradient, then scale/bevel/shadow rows from the
+    # button-props WIP) — on 600px, later 800px, the "rounding" row
+    # (the test's click target) falls past the bottom edge.
     screen = Egui::Rect.from_min_size(Egui::Pos2.zero,
-      Egui::Vec2.new(800.0, 800.0))
+      Egui::Vec2.new(800.0, 1200.0))
     t = 0.016
     draw = ->(events : Array(Egui::Event)) do
       t += 0.016

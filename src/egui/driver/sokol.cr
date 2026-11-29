@@ -210,10 +210,20 @@ lib LibEguiCr
     # Escape KEY event and bumps this; the frame loop below decides
     # handled-vs-quit after the frame.
     fun android_back_count = egui_cr_android_back_count : Int32
+    # The BACK-exit hint toast (the driver's double-press-to-exit
+    # arbitration): 0 short / 1 long duration.
+    fun android_toast = egui_cr_android_toast(text : UInt8*, duration : Int32) : Void
     # Idle-swap skip (sokol_app.h patch): set on the idle path so the
     # vsync tick skips eglSwapBuffers instead of presenting the stale
     # back buffer (the MiTV full-rate flicker).
     fun android_skip_swap_set = egui_cr_android_skip_swap_set(v : Int32) : Void
+  {% end %}
+  # Idle display-link pause (GLKViewController.paused, GL backend):
+  # stops the 60 Hz drawRect train while idle; ios_wake unpauses from
+  # any thread (main-queue dispatch inside the shim).
+  {% if flag?(:ios) %}
+    fun ios_pause = egui_cr_ios_pause(v : Int32) : Void
+    fun ios_wake = egui_cr_ios_wake : Void
   {% end %}
   fun request_quit = egui_cr_request_quit
   fun show_keyboard = egui_cr_show_keyboard(shown : Int32)
@@ -494,6 +504,20 @@ module Egui
       # drawing thread, before any pump.
       @@main_queue = [] of ->
 
+      # Phase telemetry for the detached produce loop — see
+      # egui/phase.cr: Bench.span entries (deepest wins) plus the
+      # coarse produce_frame markers below, reported by a co-scheduler
+      # ticker fiber when an open frame stops advancing.
+
+      private def self.phase_ticker : Nil
+        loop do
+          sleep 0.25.seconds
+          if (line = Egui::Phase.stuck_line)
+            STDERR.puts line
+          end
+        end
+      end
+
       def self.in_frame? : Bool
         @@in_frame
       end
@@ -530,6 +554,13 @@ module Egui
         end
 
         def wake : Nil
+          # Idle display-link pause (iOS, on_frame_inner): a repaint
+          # requested between frames (fiber completion, dialog answer)
+          # must bring the link back — egui_cr_ios_wake dispatches to
+          # the main queue, so this is safe from any thread.
+          {% if flag?(:ios) %}
+            LibEguiCr.ios_wake
+          {% end %}
           # The doorbell exists in the detached-loop builds (Linux/Win32
           # and the inverted macOS loop — see run_detached); elsewhere
           # the loop ticks every vsync on its own and wake is a no-op.
@@ -1328,7 +1359,8 @@ module Egui
       # panel — see `egui/inspector.cr`) with the panel visible from
       # the start; `:hidden` enables it the same way but starts with
       # the panel closed (invoked via F12 or «Inspect»). Off by
-      # default.
+      # default. The launch flags --style-inspector / --page-inspector
+      # override this choice from the command line (see egui/cli.cr).
       # * *device_type* / *device* — стартовый режим эмуляции устройств
       #   (см. egui/display.cr): приложение объявляет свой дефолтный
       #   device_type ("desktop" / "phone" / "tablet" / "tv" / "car") или
@@ -1380,6 +1412,10 @@ module Egui
         @@icon = icon
         @@transparent = transparent
         @@title = title
+        # The router's interactive window title ("App - Page") reads
+        # the app title through the Context (headless core has no
+        # driver globals to peek at).
+        app.ctx.app_title = title
         # Normalize msaa to a sample count for the shim (Bool keeps its
         # old meaning: true = 4x, false = off). EGUI_MSAA can still
         # override this in the shim — this is just the parameter path.
@@ -1419,6 +1455,21 @@ module Egui
         # deep link) — the current page stays on screen forever,
         # nothing navigates away (Egui::Router#lock).
         app.ctx.router.lock if cli[:lock]
+        # --style-inspector / --page-inspector: force the corresponding
+        # inspector panel open at launch, overriding the app's
+        # run(inspector:) choice (a `inspector: :hidden` app launches
+        # with the panel visible — no code change). Enabling the
+        # subsystem also turns the right-click «Inspect …» picks on.
+        # The flags survive an app's own pre-parse
+        # (CLI.style_inspector? / CLI.page_inspector?).
+        if cli[:style_inspector] || Egui::CLI.style_inspector?
+          app.ctx.inspector_enabled = true
+          app.ctx.inspector.open = true
+        end
+        if cli[:page_inspector] || Egui::CLI.page_inspector?
+          app.ctx.inspector_enabled = true
+          app.ctx.pages_inspector.open = true
+        end
         # --pages: print the app's registered page ids and quit — the
         # windowless listing mode (see egui/driver/headless.cr).
         # Branched before --headless and any window/port setup, like
@@ -1656,6 +1707,9 @@ module Egui
             tag = drain_pipe_once(pipe, doorbell)
           end
           on_init_detached
+          # Phase ticker: same scheduler context as produce_frame —
+          # see #phase_ticker.
+          spawn phase_ticker
 
           app = @@app.not_nil!
           # Frame pacing: production is paced by the render thread's
@@ -1807,11 +1861,13 @@ module Egui
                 # invisible to Crystal — see #spawn_frame_watchdog.
                 wd_frame_begin
                 LibEguiCr.watchdog_produce_begin
+                Egui::Phase.produce_open!
                 begin
                   produce_frame
                 rescue ex : Exception
                   frame_crash(ex)
                 ensure
+                  Egui::Phase.produce_close!
                   LibEguiCr.watchdog_produce_end
                   wd_frame_end
                 end
@@ -2008,9 +2064,11 @@ module Egui
           # здесь на живом контексте A-петли — аналог pump_pass в
           # on_frame_inner (сам насос не нужен: между ожиданиями
           # doorbell планировщик этого контекста крутится сам).
+          Egui::Phase.set "mvc.unpark"
           Egui::Mvc.unpark_requests
           # Device emulation (egui/display.cr): a forced DPR (EGUI_DPR /
           # EGUI_RETINA / a device preset) overrides the host's scale.
+          Egui::Phase.set "dpr"
           ppp = Egui::Display.dpr || dpi_scale.to_f64
           @@pixels_per_point = ppp > 0.0 ? ppp : 1.0
           # One-shot window snap: the startup size could only guess the
@@ -2032,6 +2090,7 @@ module Egui
           # Texture bookkeeping first (see on_frame): the per-frame
           # update set resets before update/paint can touch textures.
           app.ctx.textures.begin_frame
+          Egui::Phase.set "adopt_scroll"
 
           # Composited scroll (plans/COMPOSITED_SCROLL.md): adopt the
           # render thread's applied offsets BEFORE begin_frame — the
@@ -2063,22 +2122,27 @@ module Egui
           # only wiring, and it doesn't run here.
           sync_fullscreen
 
+          Egui::Phase.set "begin_frame"
           bt = Time.instant
           app.ctx.begin_frame(raw)
           FrameBench.span("begin_frame", bt)
+          Egui::Phase.set "update"
           bt = Time.instant
-          app.ctx.inspector.before_update if app.ctx.inspector_enabled?
+          app.ctx.pump_inspectors
           Egui::WindowFrame.show(app.ctx, @@title, @@chrome_style) if @@chrome_active
           run_update(app)
           FrameBench.span("update", bt)
+          Egui::Phase.set "bench.hud"
           bt = Time.instant
           FrameBench.show(app.ctx)
           Egui::Bench::PerfOverlay.frame(app.ctx)
           FrameBench.span("bench.hud", bt)
+          Egui::Phase.set "end_frame"
           bt = Time.instant
           commands = app.ctx.end_frame
           FrameBench.span("end_frame", bt)
 
+          Egui::Phase.set "scroll_blockers"
           # Non-composited scroll sinks (textareas, terminals, plots)
           # ride the packet as blockers: the render thread forwards
           # wheel events over them instead of consuming them for a
@@ -2089,9 +2153,11 @@ module Egui
           @@last_fb_w = fb_w
           @@last_fb_h = fb_h
 
+          Egui::Phase.set "paint_frame"
           paint_frame(app.ctx, fb_w, fb_h, commands, touch_fonts: true)
           FrameBench.span("frame", bt0)
           FrameBench.frame_done(commands.size)
+          Egui::Phase.clear
 
           if (t0 = frame_t0) &&
              (slow_ms = (Time.instant - t0).total_milliseconds) > 100.0
@@ -2591,6 +2657,14 @@ module Egui
                                          btn : UInt32, key : UInt32,
                                          chr : UInt32,
                                          payload : Void*) : Nil
+        # iOS idle pause (on_frame_inner): any input brings the display
+        # link back BEFORE the frame that processes it — UIKit delivers
+        # touches while GLKView is paused, the frames do not. This
+        # callback runs on the main thread (the event delivery thread),
+        # so the direct pause-off is legal.
+        {% if flag?(:ios) %}
+          LibEguiCr.ios_pause(0)
+        {% end %}
         # sokol reports pointer positions in framebuffer pixels (macOS
         # multiplies by the backing scale); the UI works in points
         # (sapp_width), like upstream egui's pixels_per_point conversion.
@@ -3145,7 +3219,30 @@ module Egui
           {% if flag?(:android) %}
             LibEguiCr.android_skip_swap_set(1)
           {% end %}
-          {% unless flag?(:android) %}
+          # iOS joins Android's no-re-emit: GLKView's drawRect ticks at
+          # 60 Hz via CADisplayLink no matter what, and replaying the
+          # whole command buffer per tick pins a core even with nothing
+          # on screen changing (95%+ CPU in the simulator, the "idle
+          # app eats a whole core" report). The CAEAGLLayer keeps the
+          # last presented frame, so skipping the re-emit leaves the
+          # visuals identical; any event or repaint request takes the
+          # full path on the very next tick (≤16 ms).
+          {% if flag?(:ios) %}
+            # One step further: with no async work in flight the display
+            # link itself is paused — GLKView's per-tick resolve+blit
+            # costs a core even with an EMPTY drawRect (software blit in
+            # the simulator). Http/Mvc/dialog fibers and the PTY
+            # scheduler pass only run inside frames, so they gate the
+            # pause; wake paths (events, request_repaint, the shim's
+            # msgbox/orientation completions) bring the link back.
+            if !Egui::Http.pending? &&
+               !Egui::SystemPorts::AsyncDialogs.pending? &&
+               !Egui::Mvc.pending? &&
+               Egui::Driver::Base.frame_scheduler_pass.nil?
+              LibEguiCr.ios_pause(1)
+            end
+          {% end %}
+          {% unless flag?(:android) || flag?(:ios) %}
             paint_frame(app.ctx, fb_w, fb_h, cache, touch_fonts: false)
           {% end %}
           return
@@ -3174,9 +3271,9 @@ module Egui
         bt = Time.instant
         app.ctx.begin_frame(raw)
         FrameBench.span("begin_frame", bt)
-        # The inspector panel bites the bottom edge FIRST (before the
-        # chrome bar and the app's panels) so it sits under everything.
-        app.ctx.inspector.before_update if app.ctx.inspector_enabled?
+        # The inspector panels bite the bottom edge FIRST (before the
+        # chrome bar and the app's panels) so they sit under everything.
+        app.ctx.pump_inspectors
         # Default client-side chrome first: the caption is a top panel,
         # so the app's own panels land below it.
         Egui::WindowFrame.show(app.ctx, @@title, @@chrome_style) if @@chrome_active
@@ -3239,12 +3336,33 @@ module Egui
 
           # BACK-key arbitration (sokol_app.h patch): BACK was delivered
           # as an Escape KEY event this frame and counted. The app had
-          # the whole update to consume it (close a popup, navigate
-          # back); unconsumed → the phone-era "BACK exits".
+          # the whole update to consume it (close a popup, cancel an
+          # edit); unconsumed → the ROUTER takes it: can_back? pops the
+          # stack (Router#back — page back or a modal dismiss, the same
+          # thing the in-app back button does). At the bottom of the
+          # stack it's the phone-era "BACK exits" — but DOUBLE-PRESS:
+          # the first press only arms a toast hint (Context#
+          # android_back_exit_hint), the second within
+          # BACK_EXIT_WINDOW quits. hint = nil opts out into the
+          # instant quit.
           if (n = LibEguiCr.android_back_count) != @@back_count_seen
             @@back_count_seen = n
             unless app.ctx.input.consumed_keys.includes?(KeyCode::Escape)
-              LibEguiCr.request_quit
+              if (router = app.ctx.router?) && router.can_back?
+                router.back
+              else
+                hint = app.ctx.android_back_exit_hint
+                armed = @@back_exit_at &&
+                        (Time.instant - @@back_exit_at.not_nil!)
+                          .total_seconds < BACK_EXIT_WINDOW
+                if armed || hint.nil?
+                  LibEguiCr.request_quit
+                else
+                  @@back_exit_at = Time.instant
+                  LibEguiCr.android_toast(hint.to_unsafe, 1)
+                  egui_android_log("back: exit armed (double-press window)")
+                end
+              end
             end
           end
         {% end %}
@@ -3268,6 +3386,14 @@ module Egui
         # BACK-key arbitration: the shim counter value already processed
         # (see the frame loop's BACK check).
         @@back_count_seen = 0
+        # When the exit toast was shown (Time::Instant?) — the
+        # double-press window's anchor. Nil/BACK_EXIT_WINDOW-stale =
+        # not armed.
+        @@back_exit_at : Time::Instant? = nil
+        # The double-press-to-exit window: a second BACK at the bottom
+        # of the stack within this many seconds quits, the first only
+        # toasts the hint. 2s — the convention's common value.
+        BACK_EXIT_WINDOW = 2.0
 
         # Translate queued IME records (commit / delete / editor action)
         # from the shim ring into plain egui events. Composing text
@@ -3408,6 +3534,7 @@ module Egui
         # first use materializes — the family of every command anyway).
         tb = Time.instant
         if touch_fonts
+          Egui::Phase.set "paint.fonts"
           @@frame_counter += 1
           by_stack = {} of Egui::Driver::AtlasFonts => Array(Egui::TextCmd)
           commands.each do |cmd|
@@ -3451,6 +3578,7 @@ module Egui
         end
         FrameBench.span("paint.fonts", tb) if touch_fonts
 
+        Egui::Phase.set "paint.pass"
         tb = Time.instant
         LibEguiCr.begin_pass(fb_w, fb_h)
 
@@ -3510,6 +3638,7 @@ module Egui
         # invalidates the idle-frame cache — the cached commands may
         # reference the destroyed ids, and replaying them would hit
         # sg_apply_bindings with a dead view.
+        Egui::Phase.set "paint.evict"
         if ctx.textures.pending_destroys?
           ctx.textures.flush_destroys
           @@last_commands = nil

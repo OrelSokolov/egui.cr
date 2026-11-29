@@ -54,6 +54,60 @@ rake build:examples        # vendor C + crystal build
 ./bin/apps/widgets_gallery
 ```
 
+## octo — the project CLI
+
+`octo` is the native tool for building *applications* on the framework
+(no crosspack needed): it scaffolds a project from a template and
+cross-builds it for desktop/Android/iOS, taking the whole pipeline
+(shims, static runtimes, manifest, Info.plist, icons, signing) from
+the framework itself — a project without its own C dependencies needs
+only an `octo.yml` (name, id, entry, permissions).
+
+```bash
+rake build:cli             # compile bin/octo (from tools/octo.cr)
+bin/octo create myapp --target phone   # or desktop — a runnable template
+cd myapp
+octo build                 # desktop debug build  → bin/myapp
+octo build android         # APK                 → builds/myapp.apk
+octo build ios             # simulator .app      → builds/myapp.app
+octo run android           # build + install + launch on the device
+octo run ios               # … or in the simulator (boots one when none runs)
+octo run                   # build + launch the desktop binary
+octo deploy android        # release build → LIVE phone (first non-emulator device)
+octo deploy iphone         # signed device build → live iPhone (devicectl)
+octo deploy vagrant        # VM deploy — planned, stub for now
+octo installer android     # SIGNED release APK → builds/<name>-release.apk
+octo installer ios         # signed .app → builds/<name>.ipa
+octo installer windows     # installer packages (windows/macos/debian/arch…) —
+octo installer macos       #   planned, stubs for now (not just the binary)
+```
+
+`deploy` targets the one *physical* phone assumed to be plugged in
+(Android: the first `adb` device whose serial is not an emulator, pin
+with `OCTO_ANDROID_SERIAL`; iPhone: the first connected row in
+`devicectl list devices`, pin with `OCTO_IOS_DEVICE`). `installer`
+always produces a signed/distributable artifact: Android signs with a
+release keystore (`OCTO_ANDROID_KEYSTORE`/`_KEY_ALIAS`/`_KEY_PASS`, or
+a fresh debug-grade keystore is generated under `build/`), iOS needs a
+development identity + provisioning profile (`OCTO_IOS_IDENTITY`,
+`OCTO_IOS_PROFILE` or `ios_identity`/`ios_profile` in octo.yml) —
+signing inputs are validated before the multi-minute compile.
+
+The same binary ships through carat (`binaries: octo` in shard.yml —
+stdlib-only, no native backend), so `carat install` puts an `octo` on
+PATH without the `rake build:native` link step.
+
+`octo run android` installs on a connected device, booting an emulator
+(`OCTO_ANDROID_AVD` to pick the image) when none is attached; `octo run
+ios` boots a simulator (`OCTO_IOS_SIMULATOR`). The command logic is a
+stdlib-only library in `src/egui/cmd/` — builders/runners are
+requireable outside the CLI. Android needs the SDK/NDK (see
+ANDROID_SUPPORT_PLAN.md; JDK discovery falls back to
+`tmp/android/dl`), iOS cross-compiles through the iOS-capable Crystal
+in `tmp/crystal-ios` (`OCTO_IOS_CRYSTAL` to override) and its static
+deps are rebuilt by `scripts/build_ios_deps.sh` →
+`etc/aarch64-apple-ios{,-device}` (simulator/device respectively).
+
 ### Optimized iteration: `-O3` instead of `--release`
 
 `crystal build --release` merges the whole program into a single LLVM
@@ -396,15 +450,18 @@ computed run counters in the status panel).
 
 An app is a set of PAGES addressed `window/page` with an optional
 `#widget` fragment (`src/egui/router.cr`). One window exists today
-(`root`); every routed app starts at `root/root`:
+(`main`); every routed app starts at `main/root` — the window is
+`main`, the page is the navigation root. The legacy window name `root`
+still parses as an alias for `main`, so old exml files and CLI flags keep
+working:
 
 ```crystal
 class MyApp < Egui::App
   def update(ctx)
     ctx.routes do |r|
-      r.page "root/root" do |ui| …the home UI… end
-      r.page "root/settings", title: "Settings" do |ui| … end
-      r.modal "root/confirm-close", title: "Save changes?" do |ui| … end
+      r.page "main/root" do |ui| …the home UI… end
+      r.page "main/settings", title: "Settings" do |ui| … end
+      r.modal "main/confirm-close", title: "Save changes?" do |ui| … end
     end
   end
 end
@@ -420,17 +477,54 @@ end
   (clicks on the card itself never do).
 - Pages are declared every frame, immediate-mode style; the router
   renders the current stack when the `ctx.routes` block ends.
-- `--page root/settings#search` on the command line opens the app
+- `--page main/settings#search` on the command line opens the app
   straight at a page — and lands keyboard focus on the widget created
   with `focus_id: "search"` (`text_edit_singleline`, `TextEdit`,
   `TextArea`, `NumberInput`). Everything else in ARGV passes through
   to the app untouched.
+- `--lock` freezes navigation everywhere: the router pins the current
+  route (with `--page`, the one it just deep-linked to) and every
+  stack mutation — `navigate`/`back`/`replace`, the page back button,
+  the modal scrim, modal buttons — becomes a soft no-op. The page
+  stays on screen forever, even one that "auto-completes" by
+  navigating away. The same switch covers exml slot navigation
+  (velour/ios style): the renderer freezes the standard `page`/`tab`
+  slots, so `nav=`/`back=` rows, tab bars and `bind=` write-backs are
+  no-ops too, and any other slot can be frozen by hand
+  (`rt.freeze("screen")`). From code the same lever is
+  `ctx.router.lock` / `#unlock`.
+- `--pages` prints every page the app registers (modals included),
+  one id per line on stdout, and exits — the boot-state registry the
+  selftest walk covers, collected on a windowless frame run (no
+  window, no GL). A page-less app prints nothing (a note on stderr);
+  a boot crash exits 1. Shell completion into `--page`:
+  `bin/apps/notepad --page $(bin/apps/notepad --pages | pick)`.
+- `--selftest` is the built-in integration smoke test: the app walks
+  every page it registers (modals included), a few frames each — a
+  clean walk quits with exit 0, a crash on any page prints the
+  backtrace plus the failing page on stderr and exits 1; an app that
+  registers no pages passes on its boot frames alone (the walk covers
+  the app's boot-state registry, and "booted, no crash" is all it can
+  honestly prove for a page-less app). Today one
+  stage runs (pages); menu/button walks slot in later. See
+  `egui/selftest.cr`. `rake selftest` runs every built binary
+  through this mode windowless (`--headless`, the CI/Docker default)
+  and reports the failures (logs in `selftests/<app>.log`);
+  `rake selftest:gui` does the same with real windows.
+- `--headless` runs the same selftest walk without a window: no GL,
+  no display — the CI/Docker leg (see `egui/driver/headless.cr`).
+  `--headless` implies `--selftest`; `--shots <dir>` additionally
+  writes one CPU-rasterized PNG per walked page (`fail_<page>.png`
+  for one that crashed) as CI artifacts. Exit codes match the
+  windowed run. The binary still links the windowing/GL shared
+  libraries — a container image needs them present (Debian:
+  `libgl1 libx11-6`), just not a running display or GPU.
 - Unknown addresses are a soft warning: one stderr line and a
   "Page not found" page with a back button — never a crash.
 
 The same mechanism drives debugging and (later) screenshot generation
-in arbitrary app states. Runnable demos: `bin/apps/hello` (`root/root`),
-`bin/apps/notepad --page root/settings#search` (editor, settings page and
+in arbitrary app states. Runnable demos: `bin/apps/hello` (`main/root`),
+`bin/apps/notepad --page main/settings#search` (editor, settings page and
 a modal confirm-close page). Demo screenshots for those states:
 `python3 scripts/make_notepad_screenshots.py` (Linux/X11 — launches
 the app, deep-links each route, drives the modal with synthetic

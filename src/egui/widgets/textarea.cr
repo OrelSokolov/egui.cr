@@ -534,8 +534,9 @@ module Egui
       # changes. `frame: false` skips the box entirely.
       visuals = style.visuals
       # Box keys off the class bag: `fill` and `rounding` (unset keys
-      # keep the Visuals bezel defaults — same as TextEdit's box).
-      box_fill = vars.color?("fill") || visuals.button_weak
+      # keep the browser-default bezel — window_fill field, gray
+      # border — same as TextEdit's).
+      box_fill = vars.color?("fill") || visuals.window_fill
       box_rounding = vars.f64?("rounding") || 4.0
       if @frame
         if response.has_focus?

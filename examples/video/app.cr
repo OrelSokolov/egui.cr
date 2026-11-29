@@ -21,6 +21,17 @@
 # toggle fullscreen; double-click on the video does the same. Files can
 # be dropped onto the window.
 
+# Paint-in-place поверхность видео (кадр рисуется painter'ом, не через
+# Ui#add): StyledPart даёт инспектору мету — правый клик по видео
+# пикается, класс "video.area" появляется в Class-табе инспектора.
+class VideoSurfacePart < Egui::StyledPart
+  def initialize
+    # стилизуемых ключей нет (фон задаёт central_panel) — инспектор
+    # честно покажет «no stylable properties»
+    super("VideoSurface", "video.area", [] of Egui::StyleProp)
+  end
+end
+
 class VideoApp < Egui::App
   # ── theme (Raven Music tags: examples/music_components/music_tags.cr) ──
   BAR_BG   = Egui::Color32.rgb(0x05, 0x05, 0x08)
@@ -41,6 +52,10 @@ class VideoApp < Egui::App
 
   @seek_drag = false
   @seek_scratch = 0.0
+  # жёлтая заливка seek-полосы при даунскейле (per-element слой каскада
+  # — тот же, что редактирует инспектор; переключаем только по факту,
+  # чтобы не затирать пользовательские правки каждый кадр)
+  @warn_seek = false
   @volume = 0.8
   @muted = false
   # Manual content rotation: quarter-turns clockwise (the rotate button
@@ -67,6 +82,71 @@ class VideoApp < Egui::App
     # панели по умолчанию обводятся 1px window_stroke — серая рамка по
     # контуру кино-экрана не нужна
     @ctx.style.visuals.window_stroke = Egui::Color32.transparent
+    install_style_rules
+  end
+
+  # Классы бара видны инспектору: настоящий Button под скоупом "video"
+  # (#update обёртывает панели в Ui#with_style_scope) стайлится как
+  # "video.button" — прозрачный фон, круглая стеклянная подсветка на
+  # hover/active (вид старого ibtn), плавная через transition. Play —
+  # «video.play»: белый круг с тёмной иконкой.
+  private def install_style_rules : Nil
+    sheet = @ctx.stylesheet
+    sheet.rule("video.button", Egui::StyleVars{
+      "background" => Egui::Color32.transparent,
+      "stroke"     => Egui::Color32.transparent,
+      "padding"    => 0.0,
+      "rounding"   => 17.0, # 34/2 — круг
+      "transition" => 150.0,
+    })
+    sheet.rule("video.button:hover", Egui::StyleVars{
+      "background" => Egui::Color32.rgba(255, 255, 255, 0x12)})
+    sheet.rule("video.button:active", Egui::StyleVars{
+      "background" => Egui::Color32.rgba(255, 255, 255, 0x2B)})
+    sheet.rule("video.play", Egui::StyleVars{
+      "background"      => TEXT,
+      "stroke"          => Egui::Color32.transparent,
+      "padding"         => 0.0,
+      "rounding"        => 20.0, # 40/2 — круг
+      "scale"           => 1.0,
+      "transition"      => 150.0,
+      "transition.scale" => 120.0,
+    })
+    # hover должен перекрыть дефолтный button:hover темы (state-слой
+    # любого пути бьёт class-слой любого — resolve_chain); scale —
+    # пружинный зум бокса вокруг центра (старое поведение playround)
+    sheet.rule("video.play:hover", Egui::StyleVars{
+      "background" => TEXT,
+      "scale"      => 1.06,
+    })
+    sheet.rule("video.play:active", Egui::StyleVars{
+      "background" => Egui::Color32.rgba(0xec, 0xec, 0xf2, 0xd0),
+      "scale"      => 0.95,
+    })
+    # слайдеры: трек TRACK (НЕ прозрачный — сквозь стекло бара видео
+    # иначе просвечивает сквозь линию и рвёт её), заливка ACCENT,
+    # белая ручка; на hover ручка и рельс растут (старое поведение —
+    # ключи handle_size/rail_height state-aware и анимированы).
+    # Селекторы — "video.slider.*": Slider#ui сам открывает скоуп
+    # "slider", так что .part("seek") под скоупом "video" даёт путь
+    # video.slider.seek
+    [{"video.slider.vol", 6.0, 4.0}, {"video.slider.seek", 5.0, 3.0}].each do |path, handle, rail|
+      sheet.rule(path, Egui::StyleVars{
+        "stroke"         => TRACK,
+        "fill"           => ACCENT,
+        "selection_fill" => WHITE,
+        "handle_size"    => handle,
+        "rail_height"    => rail,
+        "transition"     => 100.0,
+      })
+    end
+    sheet.rule("video.slider.seek:hover", Egui::StyleVars{
+      "handle_size" => 10.0,
+      "rail_height" => 6.0,
+    })
+    sheet.rule("video.slider.vol:hover", Egui::StyleVars{
+      "handle_size" => 7.5,
+    })
   end
 
   def open_video(path : String) : Nil
@@ -145,6 +225,17 @@ class VideoApp < Egui::App
       ctx.request_repaint # debug only: keep the loop from idle-skipping
     end
 
+    # даунскейл (adaptive): заливка seek-полосы желтеет — WARN вместо
+    # ACCENT через per-element override слайдера
+    if @player.downscaled? != @warn_seek
+      @warn_seek = @player.downscaled?
+      if @warn_seek
+        ctx.set_id_style(Egui::Id.from("vbar/seek"), "fill", WARN)
+      else
+        ctx.clear_id_style(Egui::Id.from("vbar/seek"), "fill")
+      end
+    end
+
     # ── два режима рендеринга интерфейса ──────────────────────────────
     # OVERLAPPED (fullscreen): видео — на весь экран, обе полосы плавают
     # поверх (position: fixed) и прячутся после OVERLAY_HIDE_AFTER
@@ -159,14 +250,19 @@ class VideoApp < Egui::App
     chrome_visible = !fullscreen ||
                      ctx.input.seconds_since_activity < OVERLAY_HIDE_AFTER
     ctx.central_panel(fill: VIDEO_BG, scroll: false) do |ui|
-      video_area(ui)
-      if chrome_visible
-        paint_top_overlay(ui)
-        if fullscreen
-          paint_bar_overlay(ui, ctx)
-          # момент скрытия должен наступить даже на паузе (idle-гейт
-          # иначе заморозит кадр до следующего движения мыши)
-          ctx.request_repaint
+      # скоуп "video": добавленные ниже виджеты стайлятся как
+      # "video.button"/"video.play"/… — классы, которые инспектор
+      # показывает и правит (see #install_style_rules)
+      ui.with_style_scope("video") do
+        video_area(ui)
+        if chrome_visible
+          paint_top_overlay(ui)
+          if fullscreen
+            paint_bar_overlay(ui, ctx)
+            # момент скрытия должен наступить даже на паузе (idle-гейт
+            # иначе заморозит кадр до следующего движения мыши)
+            ctx.request_repaint
+          end
         end
       end
     end
@@ -175,7 +271,7 @@ class VideoApp < Egui::App
                  Egui::Orientation::Portrait
       ctx.bottom_panel(height: portrait ? MOBILE_BAR_H : DESKTOP_BAR_H,
         resizable: false, fill: BAR_BG) do |ui|
-        player_bar(ui, ctx, portrait)
+        ui.with_style_scope("video") { player_bar(ui, ctx, portrait) }
       end
     end
     VideoApp.add_update_ms((Time.instant - t0).total_milliseconds)
@@ -192,10 +288,11 @@ class VideoApp < Egui::App
     avail = Egui::Vec2.new(screen.width, screen.height)
     rect = screen
     # YouTube-style click-to-toggle on the video surface (when a file
-    # is open): play/pause + the center flash.
+    # is open): play/pause + the center flash. Интеракт обёрнут в
+    # with_inspector_widget — метa для пик-меню инспектора
     if @player.open?
-      resp = ui.interact(rect, Egui::Id.from("video/area"),
-        Egui::Sense::Click)
+      resp = ui.ctx.with_inspector_widget(VideoSurfacePart.new) {
+        ui.interact(rect, Egui::Id.from("video/area"), Egui::Sense::Click) }
       if resp.clicked?
         @player.toggle
         start_flash(@player.playing? ? :play : :pause)
@@ -631,36 +728,16 @@ class VideoApp < Egui::App
 
   # ── слайдеры панели ────────────────────────────────────────────────────
 
-  # Seek (YouTube-style): полоса на всю ширину окна вдоль верхней кромки
-  # бара. Тонкая линия + синяя заливка + белая ручка; на hover высота
-  # линии и ручка плавно растут в 2 раза. Превью во время перетаскивания,
-  # коммит на отпускании (или клике без перетаскивания).
+  # Seek (YouTube-style): настоящий Slider (класс "video.seek") на всю
+  # ширину бара вдоль верхней кромки. Превью во время перетаскивания,
+  # коммит на отпускании — клик без движения тоже коммитится: drag-only
+  # sense начинает drag прямо на нажатии (memory.cr, «drag starts on
+  # press»), значит отпускание всегда drag_stopped.
   private def seek_strip(ui : Egui::Ui, ctx : Egui::Context,
                          bar : Egui::Rect) : Nil
     p = @player
     strip = Egui::Rect.from_min_size(bar.min,
       Egui::Vec2.new(bar.width, SEEK_STRIP_H))
-    wid = Egui::Id.from("vbar/seek")
-    resp = ui.interact(strip, wid, Egui::Sense::Click | Egui::Sense::Drag)
-    hot = resp.hovered? || resp.dragged?
-    knob_r = ctx.animate_style_scalar(wid, "kr", hot ? 10.0 : 5.0, 100.0)
-    if resp.drag_started? || (resp.clicked? && !resp.dragged?)
-      ctx.input.pointer_pos.try do |ptr|
-        @seek_scratch = frac_at(strip, ptr.x, knob_r)
-        @seek_drag = resp.drag_started?
-        unless @seek_drag # одиночный клик — сразу коммит
-          commit_seek
-        end
-        ctx.request_repaint
-      end
-    elsif resp.dragged?
-      ctx.input.pointer_pos.try do |ptr|
-        @seek_scratch = frac_at(strip, ptr.x, knob_r)
-        ctx.request_repaint
-      end
-    elsif resp.drag_stopped?
-      commit_seek
-    end
     frac = if @seek_drag && p.duration > 0
              @seek_scratch
            elsif p.duration > 0
@@ -668,7 +745,28 @@ class VideoApp < Egui::App
            else
              0.0
            end
-    paint_seek(ui, ctx, wid, strip, frac, hot, knob_r)
+    row = ui.child_ui(strip, Egui::Id.from("vbar/seekrow"),
+      layout: Egui::Layout.left_to_right)
+    # КЛИП — панельный, НЕ полоса: layout-бокс узкий (18px), но
+    # hover-выросшая ручка (Ø20) обязана рисоваться поверх видео, как
+    # в оригинальном seek. Клип строки = амбиентный клип для paint-кэша
+    # (реплей пересекает клип команды с ним) — тугой клип съел бы
+    # ручку на закэшированных кадрах; движок при этом честно
+    # предупредит в консоль, что ручка превышает виджет.
+    row.clip = ui.clip
+    resp = row.add_sized(Egui::Vec2.new(strip.width, SEEK_STRIP_H),
+      Egui::Slider.new(frac, 0.0..1.0, id: "vbar/seek").part("seek"))
+    if resp.dragged? && (v = resp.widget_value)
+      @seek_scratch = v
+      @seek_drag = true
+      ctx.request_repaint
+    elsif resp.drag_stopped?
+      if (v = resp.widget_value)
+        @seek_scratch = v
+        @seek_drag = false
+      end
+      commit_seek
+    end
   end
 
   private def commit_seek : Nil
@@ -678,70 +776,21 @@ class VideoApp < Egui::App
     @seek_drag = false
   end
 
+  # настоящий Slider (класс "slider", часть "vol" под скоупом "video" —
+  # "video.vol": трек TRACK, заливка ACCENT, белая ручка). Пока тащим —
+  # value из Response, дальше app хранит @volume
   private def volume_slider(ui : Egui::Ui, ctx : Egui::Context,
                             w : Float64 = 120.0) : Nil
     ui.painter.clip = ui.clip
-    rect = ui.allocate_space(Egui::Vec2.new(w, 16.0))
-    wid = Egui::Id.from("vbar/vol")
-    resp = ui.interact(Egui::Rect.from_min_size(rect.min,
-      Egui::Vec2.new(w, 14.0)), wid, Egui::Sense::Click | Egui::Sense::Drag)
-    kw = ctx.animate_style_scalar(wid, "kw",
-      resp.hovered? || resp.dragged? ? 7.5 : 6.0, 100.0)
-    if (resp.dragged? || resp.clicked?) && (ptr = ctx.input.pointer_pos)
-      @volume = frac_at(rect, ptr.x, kw)
+    resp = ui.add_sized(Egui::Vec2.new(w, 16.0),
+      Egui::Slider.new(@muted ? 0.0 : @volume, 0.0..1.0, id: "vbar/vol")
+        .part("vol"))
+    if resp.changed? && (v = resp.widget_value)
+      @volume = v
       @muted = false if @volume > 0.02
       apply_volume
       ctx.request_repaint
     end
-    paint_slider(ui, rect, @muted ? 0.0 : @volume, kw)
-  end
-
-  # Доля по x с половинкой ручки: центр ручки ходит от rect.left + r
-  # до rect.right - r, чтобы кружок не выходил за границы слайдера
-  # (клип строки/окна иначе режет его половинку по краю).
-  private def frac_at(rect : Egui::Rect, x : Float64, r : Float64) : Float64
-    span = rect.width - 2 * r
-    span > 0 ? ((x - rect.left - r) / span).clamp(0.0, 1.0) : 0.0
-  end
-
-  # Отрисовка seek-полосы: линия и ручка КОНЦЕНТРИЧНЫ — центр фиксирован
-  # (strip.top + 10), при hover высота линии и радиус ручки плавно
-  # удваиваются (3→6px, 5→10px), ничего не смещается. Заливка синяя.
-  private def paint_seek(ui : Egui::Ui, ctx : Egui::Context,
-                         wid : Egui::Id, strip : Egui::Rect,
-                         frac : Float64, hot : Bool,
-                         knob_r : Float64) : Nil
-    p = ui.painter
-    frac = frac.clamp(0.0, 1.0)
-    track_h = ctx.animate_style_scalar(wid, "th", hot ? 6.0 : 3.0, 100.0)
-    cy = strip.top + 10.0
-    p.rect(Egui::Rect.from_min_size(
-      Egui::Pos2.new(strip.left, cy - track_h / 2.0),
-      Egui::Vec2.new(strip.width, track_h)), track_h / 2.0, fill: TRACK)
-    p.rect(Egui::Rect.from_min_size(
-      Egui::Pos2.new(strip.left, cy - track_h / 2.0),
-      Egui::Vec2.new(strip.width * frac, track_h)), track_h / 2.0,
-      fill: @player.downscaled? ? WARN : ACCENT)
-    p.circle_filled(Egui::Pos2.new(
-      strip.left + knob_r + frac * (strip.width - 2 * knob_r), cy),
-      knob_r, WHITE)
-  end
-
-  # Общая отрисовка слайдера: трек, заливка до frac, круглая ручка
-  # (радиус kw приходит извне — маппинг указателя и отрисовка должны
-  # ходить по одному диапазону). Центр ручки — с отступом на половинку
-  # круга, чтобы кружок не выходил за пределы слайдера.
-  private def paint_slider(ui : Egui::Ui, rect : Egui::Rect,
-                           frac : Float64, kw : Float64) : Nil
-    p = ui.painter
-    frac = frac.clamp(0.0, 1.0)
-    cy = rect.center.y
-    p.rect(Egui::Rect.from_min_size(Egui::Pos2.new(rect.left, cy - 2.0),
-      Egui::Vec2.new(rect.width, 4.0)), 2.0, fill: TRACK)
-    p.rect(Egui::Rect.from_min_size(Egui::Pos2.new(rect.left, cy - 2.0),
-      Egui::Vec2.new(rect.width * frac, 4.0)), 2.0, fill: ACCENT)
-    p.circle_filled(Egui::Pos2.new(
-      rect.left + kw + frac * (rect.width - 2 * kw), cy), kw, WHITE)
   end
 
   # ── примитивы (порты music_widgets_manual_app.cr, без зависимостей от Music) ──
@@ -752,97 +801,85 @@ class VideoApp < Egui::App
     ui.allocate_space(Egui::Vec2.new(w, h)) if w > 0 || h > 0
   end
 
-  # <t text= size= color= bold= w= align=/>
+  # <t text= size= color= bold= w= align=/> — настоящий Label (класс
+  # "label", под скоупом "video" — "video.label"): элайд через
+  # fonts.fit при фиксированной ширине w, цвет/жирность через RichText
   private def t(ui : Egui::Ui, text : String, *, size : Float64 = 14.0,
                 color : Egui::Color32? = nil, bold : Bool = false,
                 w : Float64 = 0.0, align : String = "l") : Nil
-    ui.painter.clip = ui.clip
     color = TEXT unless color
     fonts = ui.fonts
     fit = w > 0 ? fonts.fit(text, size, w) : text
     m = fonts.measure(fit, size)
     tw = w > 0 ? w : m.x
-    rect = ui.allocate_space(Egui::Vec2.new(tw, size * 1.35))
-    x = case align
-        when "c" then rect.center.x - m.x / 2.0
-        when "r" then rect.right - m.x
-        else          rect.left
-        end
-    ui.painter.text(Egui::Pos2.new(x, rect.center.y), fit, size, color, bold: bold)
+    rich = Egui::RichText.new(fit).size(size).color(color)
+    rich = rich.bold if bold
+    sym = case align
+          when "c" then :center
+          when "r" then :right
+          else          nil
+          end
+    ui.add_sized(Egui::Vec2.new(tw, size * 1.35),
+      Egui::Label.new(rich, wrap: false, align: sym))
   end
 
-  # иконка по имени провайдер/имя (Film/Volume-2/Rewind…)
+  # иконка по имени провайдер/имя (Film/Volume-2/Rewind…) — Svg для
+  # Button#icon и для прямой отрисовки
+  private def icon_svg(provider : Symbol, name : Symbol,
+                       tint : Egui::Color32) : Egui::Svg
+    case {provider, name}
+    when {:lucide, :film}       then Egui::Icon.from_file(:lucide, :film, tint: tint)
+    when {:lucide, :folder}     then Egui::Icon.from_file(:lucide, :folder_open, tint: tint)
+    when {:lucide, :volume_2}   then Egui::Icon.from_file(:lucide, :volume_2, tint: tint)
+    when {:lucide, :volume_x}   then Egui::Icon.from_file(:lucide, :volume_x, tint: tint)
+    when {:lucide, :volume_off} then Egui::Icon.from_file(:lucide, :volume_off, tint: tint)
+    when {:lucide, :rotate_cw}  then Egui::Icon.from_file(:lucide, :rotate_cw, tint: tint)
+    when {:lucide, :rotate_ccw} then Egui::Icon.from_file(:lucide, :rotate_ccw, tint: tint)
+    when {:lucide, :maximize}   then Egui::Icon.from_file(:lucide, :maximize, tint: tint)
+    when {:lucide, :minimize}   then Egui::Icon.from_file(:lucide, :minimize, tint: tint)
+    when {:lucide, :list_video} then Egui::Icon.from_file(:lucide, :list_video, tint: tint)
+    when {:bootstrap, :rewind}  then Egui::Icon.from_file(:bootstrap, :rewind_fill, tint: tint)
+    when {:bootstrap, :forward} then Egui::Icon.from_file(:bootstrap, :fast_forward_fill, tint: tint)
+    when {:bootstrap, :stop}    then Egui::Icon.from_file(:bootstrap, :stop_fill, tint: tint)
+    when {:bootstrap, :play}    then Egui::Icon.from_file(:bootstrap, :play_fill, tint: tint)
+    when {:bootstrap, :pause}   then Egui::Icon.from_file(:bootstrap, :pause_fill, tint: tint)
+    else                             Egui::Icon.from_file(:lucide, :circle, tint: tint)
+    end
+  end
+
   private def paint_icon(ui : Egui::Ui, provider : Symbol, name : Symbol,
                          tint : Egui::Color32, rect : Egui::Rect) : Nil
-    svg = case {provider, name}
-          when {:lucide, :film}       then Egui::Icon.from_file(:lucide, :film, tint: tint)
-          when {:lucide, :folder}     then Egui::Icon.from_file(:lucide, :folder_open, tint: tint)
-          when {:lucide, :volume_2}   then Egui::Icon.from_file(:lucide, :volume_2, tint: tint)
-          when {:lucide, :volume_x}   then Egui::Icon.from_file(:lucide, :volume_x, tint: tint)
-          when {:lucide, :volume_off} then Egui::Icon.from_file(:lucide, :volume_off, tint: tint)
-          when {:lucide, :rotate_cw}  then Egui::Icon.from_file(:lucide, :rotate_cw, tint: tint)
-          when {:lucide, :rotate_ccw} then Egui::Icon.from_file(:lucide, :rotate_ccw, tint: tint)
-          when {:lucide, :maximize}   then Egui::Icon.from_file(:lucide, :maximize, tint: tint)
-          when {:lucide, :minimize}   then Egui::Icon.from_file(:lucide, :minimize, tint: tint)
-          when {:lucide, :list_video} then Egui::Icon.from_file(:lucide, :list_video, tint: tint)
-          when {:bootstrap, :rewind}  then Egui::Icon.from_file(:bootstrap, :rewind_fill, tint: tint)
-          when {:bootstrap, :forward} then Egui::Icon.from_file(:bootstrap, :fast_forward_fill, tint: tint)
-          when {:bootstrap, :stop}    then Egui::Icon.from_file(:bootstrap, :stop_fill, tint: tint)
-          when {:bootstrap, :play}    then Egui::Icon.from_file(:bootstrap, :play_fill, tint: tint)
-          when {:bootstrap, :pause}   then Egui::Icon.from_file(:bootstrap, :pause_fill, tint: tint)
-          else Egui::Icon.from_file(:lucide, :circle, tint: tint)
-          end
     ui.painter.clip = ui.clip
-    svg.paint(ui, rect)
+    icon_svg(provider, name, tint).paint(ui, rect)
   end
 
-  # <ibtn icon= size= btn= color= on_click=/> — круглая подсветка на
-  # hover (плавная, через animate_style_scalar) + иконка
+  # <ibtn icon= size= btn= color= on_click=/> — настоящий Button
+  # (класс "video.button": прозрачный фон, круглая подсветка на
+  # hover/active — правится в инспекторе), иконка — Svg в квадрате
+  # size×size по центру кнопки btn×btn
   private def ibtn(ui : Egui::Ui, ctx : Egui::Context, id : String,
                    name : String, *, size : Float64 = 18.0,
                    btn : Float64 = 34.0, tint : Egui::Color32? = nil,
                    &on_click) : Nil
-    ui.painter.clip = ui.clip
-    rect = ui.allocate_space(Egui::Vec2.new(btn, btn))
-    wid = Egui::Id.from(id)
-    resp = ui.interact(rect, wid, Egui::Sense::Click)
-    hov = ctx.animate_style_scalar(wid, "hov",
-      resp.active? ? 0x2B : (resp.hovered? ? 0x12 : 0x00), 150.0)
-    if hov >= 0.5
-      ui.painter.circle_filled(rect.center, btn / 2.0,
-        Egui::Color32.new(255, 255, 255, hov.round.to_u8))
-    end
-    base = tint || ICON_FG
-    color = lerp_color(base, WHITE, hov / 0x12)
     provider, iname = icon_key(name)
-    paint_icon(ui, provider, iname, color,
-      Egui::Rect.from_min_size(Egui::Pos2.new(rect.center.x - size / 2.0,
-        rect.center.y - size / 2.0), Egui::Vec2.new(size, size)))
+    resp = ui.add_sized(Egui::Vec2.new(btn, btn),
+      Egui::Button.new("", id: id)
+        .icon(icon_svg(provider, iname, tint || ICON_FG))
+        .icon_size(size))
     if resp.clicked?
       on_click.call
       ctx.request_repaint
     end
   end
 
-  # <playround/> — круглая кнопка play/pause с пружинной шкалой на hover
+  # <playround/> — круглая play/pause (класс "video.play": белый круг,
+  # тёмная иконка)
   private def playround(ui : Egui::Ui, ctx : Egui::Context, id : String,
                         name : String, *, s : Float64 = 40.0,
                         size : Float64 = 18.0, &on_click) : Nil
-    ui.painter.clip = ui.clip
-    rect = ui.allocate_space(Egui::Vec2.new(s, s))
-    wid = Egui::Id.from(id)
-    resp = ui.interact(rect, wid, Egui::Sense::Click)
-    sc = ctx.animate_style_scalar(wid, "scale",
-      resp.active? ? 0.95 : (resp.hovered? ? 1.06 : 1.0), 120.0)
-    rs = s / 2.0 * sc
-    saved_clip = ui.painter.clip
-    ui.painter.clip = saved_clip.expand((rs - s / 2.0).abs)
-    ui.painter.circle_filled(rect.center, rs, TEXT)
-    paint_icon(ui, :bootstrap, name == "pause" ? :pause : :play, BAR_BG,
-      Egui::Rect.from_min_size(Egui::Pos2.new(
-        rect.center.x - size * sc / 2.0, rect.center.y - size * sc / 2.0),
-        Egui::Vec2.new(size * sc, size * sc)))
-    ui.painter.clip = saved_clip
+    svg = icon_svg(:bootstrap, name == "pause" ? :pause : :play, BAR_BG)
+    resp = ui.add_sized(Egui::Vec2.new(s, s),
+      Egui::Button.new("", id: id).icon(svg).icon_size(size).part("play"))
     if resp.clicked?
       on_click.call
       ctx.request_repaint
@@ -886,16 +923,6 @@ class VideoApp < Egui::App
     when "list_video" then {:lucide, :list_video}
     else                   {:lucide, :circle}
     end
-  end
-
-  private def lerp_color(a : Egui::Color32, b : Egui::Color32,
-                         t : Float64) : Egui::Color32
-    f = t.clamp(0.0, 1.0)
-    Egui::Color32.new(
-      (a.r.to_f64 + (b.r - a.r) * f).round.to_u8,
-      (a.g.to_f64 + (b.g - a.g) * f).round.to_u8,
-      (a.b.to_f64 + (b.b - a.b) * f).round.to_u8,
-      (a.a.to_f64 + (b.a - a.a) * f).round.to_u8)
   end
 
   # debug: cumulative update() duration, printed by the player's tick

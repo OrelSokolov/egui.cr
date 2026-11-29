@@ -204,3 +204,44 @@ describe "raster per-side border" do
     px.call(11, 24).should be < 50
   end
 end
+
+describe "ui.box class stroke_width" do
+  # Regression: the box's stroke_width ARGUMENT default (1.0) used to
+  # shadow the class chain's `stroke_width` — an ecss
+  # `.radio.on { stroke: #4f46e5; stroke_width: 6 }` (the mock2 port's
+  # radio) always stroked 1.0. The argument default is nil now; the
+  # class rule wins, 1.0 only when neither side sets it.
+  it "a class `stroke_width` rule reaches the RectCmd" do
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule("radio_on", Egui::StyleVars{
+      "stroke"       => Egui::Color32.rgb(0x4F, 0x46, 0xE5),
+      "stroke_width" => 6.0,
+    })
+    ctx.begin_frame(Egui::RawInput.new(BS_SCREEN, [] of Egui::Event, 0.016))
+    ctx.window("w") do |ui|
+      ui.box(:column, style_class: "radio_on") { |b| b.label("x") }
+    end
+    ctx.end_frame
+    cmd = ctx.painter.commands.select(Egui::RectCmd)
+      .find { |c| c.stroke_color == Egui::Color32.rgb(0x4F, 0x46, 0xE5) }
+      .not_nil!
+    cmd.stroke_width.should eq(6.0)
+    cmd.stroke_sides.should be_nil
+  end
+
+  it "an explicit argument still beats the class rule" do
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule("panel", Egui::StyleVars{
+      "stroke"       => Egui::Color32.rgb(1, 2, 3),
+      "stroke_width" => 6.0,
+    })
+    ctx.begin_frame(Egui::RawInput.new(BS_SCREEN, [] of Egui::Event, 0.016))
+    ctx.window("w") do |ui|
+      ui.box(:column, style_class: "panel", stroke_width: 2.0) { |b| b.label("x") }
+    end
+    ctx.end_frame
+    cmd = ctx.painter.commands.select(Egui::RectCmd)
+      .find { |c| c.stroke_color == Egui::Color32.rgb(1, 2, 3) }.not_nil!
+    cmd.stroke_width.should eq(2.0)
+  end
+end

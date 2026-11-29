@@ -71,6 +71,10 @@ module Egui
     # e.g. Context#end_frame's command flatten). Overhead when not
     # collecting: one class-var read + an inlined yield.
     def self.span(name : String, &)
+      # Phase diagnostics (see egui/phase.cr): record the span entry
+      # even when not collecting — the parked-fiber hang is diagnosed
+      # from the deepest live span.
+      Egui::Phase.set(name)
       return yield unless @@collecting || @@live
       open = OpenSpan.new
       @@stack << open

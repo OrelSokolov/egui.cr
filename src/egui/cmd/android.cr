@@ -1,0 +1,369 @@
+# Android build + run — the productized ANDROID_SUPPORT_PLAN.md pipeline
+# (the one tmp/android/build_apk.sh and perevodilka/android/
+# build_android.sh ran by hand):
+#
+#   crystal --cross-compile (aarch64-linux-android)
+#     → NDK-clang shims → link libegui_cr_android.so (the name is
+#       fixed: EguiCrActivity's System.loadLibrary hardcodes it and the
+#       manifest's android.app.lib_name matches)
+#     → javac+d8 the IME bridge → aapt/zipalign/apksigner
+#     → builds/<name>.apk
+#
+# `octo run android` (AndroidRunner) installs on a connected device or
+# boots an emulator when none is attached, then launches the activity.
+
+require "./builder"
+
+module Egui
+  module Cmd
+    class AndroidBuilder < Builder
+      API     = 33                       # NDK r25 tops out at API 33
+      TRIPLE  = "aarch64-linux-android"
+
+      getter sdk_dir : String
+      getter ndk_dir : String
+      getter build_tools : String
+      getter d8 : String
+      getter platform_jar : String
+      getter cc : String
+      getter release_keystore : String?
+
+      def initialize(config : Config, release : Bool = false,
+                     project_dir : String = Dir.current,
+                     @release_keystore : String? = nil)
+        super(config, release, project_dir)
+        @sdk_dir = find_sdk
+        @ndk_dir = find_ndk
+        prebuilt = host_tag == "darwin-x86_64" ? "darwin-x86_64" : "linux-x86_64"
+        # NDK r25 ships only darwin-x86_64/linux-x86_64 prebuilds; an
+        # arm64 mac runs the x86_64 toolchain through Rosetta fine.
+        @cc = File.join(ndk_dir, "toolchains", "llvm", "prebuilt", prebuilt, "bin", "clang")
+        unless Cmd.executable(@cc)
+          raise "no NDK clang at #{@cc} — install NDK 25.2.9519653 into #{sdk_dir}/ndk (see ANDROID_SUPPORT_PLAN.md)"
+        end
+        @build_tools = pick_build_tools { |d| d == "34.0.0" } ||
+                       raise("no build-tools in #{sdk_dir} (sdkmanager \"build-tools;34.0.0\")")
+        @d8 = File.join(pick_build_tools { |d| d == "35.0.0" } || @build_tools, "d8")
+        @platform_jar = File.join(sdk_dir, "platforms", "android-34", "android.jar")
+        unless File.file?(@platform_jar)
+          raise "no platforms/android-34 in #{sdk_dir} (sdkmanager \"platforms;android-34\")"
+        end
+      end
+
+      def build : String
+        bdir = File.join(build_root, "android")
+        stage = File.join(bdir, "apk")
+        Dir.mkdir_p(File.join(stage, "lib", "arm64-v8a"))
+        Dir.mkdir_p(output_root)
+
+        # 1) cross-compile the app object (host crystal, framework src
+        #    on CRYSTAL_PATH; -Dwithout_openssl: no libssl in the APK
+        #    link — see Rakefile run:android for the reasoning)
+        app_o = File.join(bdir, "app.o")
+        args = ["build", "--cross-compile", "--target=#{TRIPLE}",
+                "-Duse_pcre2", "-Dwithout_openssl"]
+        args << "--release" if release
+        args << "-o" << app_o << config.entry
+        Cmd.run_args(Cmd.crystal, args, cwd: project_dir,
+                     env: {"CRYSTAL_PATH" => crystal_path, "ANDROID_PLATFORM" => API.to_s})
+
+        # 2) C shims (GLES3; sokol_app owns ANativeActivity_onCreate on
+        #    Android — no separate native_app_glue object)
+        sokol_o = File.join(bdir, "sokol_shim_android.o")
+        nanosvg_o = File.join(bdir, "nanosvg_shim_android.o")
+        sokol_c = File.join(framework_dir, "backend", "sokol_shim.c")
+        nanosvg_c = File.join(framework_dir, "backend", "nanosvg_shim.c")
+        if stale?(sokol_o, sokol_c)
+          Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
+                  "-I#{File.join(framework_dir, "vendor", "sokol")}",
+                  "-I#{File.join(framework_dir, "vendor", "fontstash")}",
+                  "-I#{File.join(framework_dir, "vendor")}",
+                  "-c", sokol_c, "-o", sokol_o)
+        end
+        if stale?(nanosvg_o, nanosvg_c)
+          Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
+                  "-I#{File.join(framework_dir, "vendor", "nanosvg")}",
+                  "-c", nanosvg_c, "-o", nanosvg_o)
+        end
+
+        # 3) link the shared library — the fixed name (see class doc)
+        so = File.join(stage, "lib", "arm64-v8a", "libegui_cr_android.so")
+        Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-shared",
+                "-u", "ANativeActivity_onCreate",
+                "-o", so, app_o, sokol_o, nanosvg_o,
+                "-L#{File.join(framework_dir, "etc", "arm64-v8a")}",
+                "-lgc", "-lpcre2-8", "-levent",
+                "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lz",
+                "-lcamera2ndk", "-lmediandk", "-laaudio", "-lOpenSLES", "-lm")
+
+        # 4) IME bridge → classes.dex (javac --release 8; d8 from
+        #    build-tools 35 when present — the 34 R8 crashes on some
+        #    anonymous-class shapes). javac/d8/keytool run under the
+        #    discovered JDK's env (macOS /usr/bin/java is a stub).
+        classes = File.join(bdir, "classes")
+        Dir.mkdir_p(classes)
+        java_src = File.join(assets_dir, "android", "java")
+        java_env = self.java_env
+        Cmd.run_args("javac", ["--release", "8", "-nowarn", "-cp", platform_jar,
+                        "-d", classes] + Dir.glob(File.join(java_src, "**", "*.java")),
+                     env: java_env)
+        Cmd.run_args(d8, ["--release", "--lib", platform_jar, "--output", stage] +
+                     Dir.glob(File.join(classes, "**", "*.class")), env: java_env)
+
+        # 5) manifest from the template
+        manifest = File.join(bdir, "AndroidManifest.xml")
+        File.write(manifest, render_manifest)
+
+        # 6) keystore + package + sign. `release_keystore` (octo
+        #    installer android): sign with the project's RELEASE key —
+        #    alias/password from the env (see Config#android_*!). The
+        #    default is the auto-generated debug keystore (ADT-standard
+        #    password) for run/deploy builds.
+        ks_path, ks_pass, ks_alias =
+          if (rks = release_keystore)
+            rks = File.expand_path(rks, project_dir)
+            unless File.file?(rks)
+              raise "release keystore not found: #{rks}"
+            end
+            {rks, "pass:#{config.android_keystore_pass!}",
+             config.android_keystore_alias!}
+          else
+            keystore = File.join(bdir, "debug.keystore")
+            unless File.file?(keystore)
+              Cmd.run("keytool", "-genkeypair", "-keystore", keystore,
+                      "-storepass", "android", "-keypass", "android",
+                      "-alias", "androiddebugkey",
+                      "-dname", "CN=Android Debug,O=Android,C=US",
+                      "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+                      env: java_env)
+            end
+            {keystore, "pass:android", "androiddebugkey"}
+          end
+        unaligned = File.join(bdir, "app.unaligned.apk")
+        apk = File.join(output_root, "#{config.name}.apk")
+        res = File.join(assets_dir, "android", "res")
+        Cmd.run(aapt, "package", "-f",
+                "-M", manifest, "-S", res, "-I", platform_jar,
+                "-F", unaligned, stage)
+        Cmd.run(zipalign, "-f", "4", unaligned, apk)
+        Cmd.run(apksigner, "sign", "--ks", ks_path,
+                "--ks-pass", ks_pass, "--ks-key-alias", ks_alias,
+                apk, env: java_env)
+        if release_keystore
+          Cmd.run(apksigner, "verify", "--print-certs", apk, env: java_env)
+          Cmd.log("APK: #{apk} (release-signed with #{ks_path})")
+        else
+          Cmd.log("APK: #{apk}")
+        end
+        apk
+      end
+
+      # Env for the JDK tools (javac/d8/keytool): JAVA_HOME + PATH of
+      # the discovered JDK. JDK discovery mirrors tmp/android/
+      # build_apk.sh: JAVA_HOME env → a WORKING system javac (probe
+      # with -version; the macOS /usr/bin/java stub exists but errors)
+      # → the JDK downloaded into the framework's tmp/android/dl (mac
+      # bundle layout Contents/Home, then the flat linux layout).
+      private def java_env : Hash(String, String)
+        # 1) JAVA_HOME when its javac exists
+        if (home = ENV["JAVA_HOME"]?) && Cmd.executable(File.join(home, "bin", "javac"))
+          return with_java_home(home)
+        end
+        # 2) a working system javac (probe: the macOS /usr/bin/java
+        #    stub exists but errors at -version)
+        return {"PATH" => ENV["PATH"]? || ""} if Cmd.working?("javac")
+        # 3) the JDK downloaded into the framework's tmp/android/dl
+        if (home = find_downloaded_jdk)
+          return with_java_home(home)
+        end
+        raise "no working JDK — install one, set JAVA_HOME, or put a JDK into #{File.join(framework_dir, "tmp", "android", "dl")}"
+      end
+
+      private def with_java_home(home : String) : Hash(String, String)
+        {"JAVA_HOME" => home,
+         "PATH" => "#{File.join(home, "bin")}:#{ENV["PATH"]? || ""}"}
+      end
+
+      private def find_downloaded_jdk : String?
+        dl = File.join(framework_dir, "tmp", "android", "dl")
+        Dir.glob(File.join(dl, "jdk-*")).sort.each do |jdk|
+          [File.join(jdk, "Contents", "Home"), jdk].each do |home|
+            return home if Cmd.executable(File.join(home, "bin", "javac"))
+          end
+        end
+        nil
+      end
+
+      # The launcher activity — the IME bridge class (full name, not
+      # relative to the app package).
+      def activity : String
+        "com.eguicr.ime.EguiCrActivity"
+      end
+
+      private def render_manifest : String
+        perms = config.permissions.map { |p| permission_lines(p) }
+        # keep the camera/microphone optional-feature lines with their
+        # permissions (hardware may be absent on the device)
+        render_template(
+          File.join(assets_dir, "android", "AndroidManifest.xml"),
+          {
+            "PACKAGE"      => config.id,
+            "LABEL"        => config.display_name,
+            "VERSION_NAME" => config.version,
+            "PERMISSIONS"  => perms.join('\n'),
+            "DEBUGGABLE"   => release ? "false" : "true",
+          }
+        )
+      end
+
+      # octo.yml capabilities → manifest lines. Unknown names raise —
+      # a typo'd permission must not silently vanish from the APK.
+      private def permission_lines(name : String) : String
+        case name
+        when "notifications"
+          "  <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />"
+        when "camera"
+          "  <uses-permission android:name=\"android.permission.CAMERA\" />\n" \
+          "  <uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />"
+        when "record_audio"
+          "  <uses-permission android:name=\"android.permission.RECORD_AUDIO\" />\n" \
+          "  <uses-feature android:name=\"android.hardware.microphone\" android:required=\"false\" />"
+        when "vibrate"
+          "  <uses-permission android:name=\"android.permission.VIBRATE\" />"
+        when "internet"
+          "  <uses-permission android:name=\"android.permission.INTERNET\" />"
+        else
+          raise "unknown octo.yml permission: #{name} (known: notifications, camera, record_audio, vibrate, internet)"
+        end
+      end
+
+      private def find_sdk : String
+        [ENV["ANDROID_SDK"]?,
+         File.join(ENV["HOME"]? || ".", "Library", "Android", "sdk"),
+         File.join(ENV["HOME"]? || ".", "android-sdk")].compact
+          .find { |d| Dir.exists?(d) } ||
+          raise("Android SDK not found — set ANDROID_SDK or install to ~/Library/Android/sdk")
+      end
+
+      private def find_ndk : String
+        pinned = File.join(sdk_dir, "ndk", "25.2.9519653")
+        return pinned if Dir.exists?(pinned)
+        first = Dir[File.join(sdk_dir, "ndk", "*")].sort.first
+        first || raise("no NDK in #{sdk_dir}/ndk — install 25.2.9519653 (see ANDROID_SUPPORT_PLAN.md)")
+      end
+
+      # Prefer the version the block asks for, else the highest
+      # installed; build-tools 34 (aapt/zipalign/apksigner) and 35 (d8)
+      # both exist on this machine.
+      private def pick_build_tools(&block : String -> Bool) : String?
+        dirs = Dir[File.join(sdk_dir, "build-tools", "*")].sort
+        dirs.find { |d| yield File.basename(d) } || dirs.last?
+      end
+
+      private def host_tag : String
+        sys = Cmd.capture("uname", "-s").strip
+        sys == "Darwin" ? "darwin-x86_64" : "linux-x86_64"
+      end
+
+      private def aapt : String
+        File.join(build_tools, "aapt")
+      end
+
+      private def zipalign : String
+        File.join(build_tools, "zipalign")
+      end
+
+      private def apksigner : String
+        File.join(build_tools, "apksigner")
+      end
+    end
+
+    # `octo run android` — install + launch on a connected device, or
+    # boot an emulator when none is attached (first AVD, or
+    # OCTO_ANDROID_AVD to pick one).
+    class AndroidRunner
+      getter config : Config
+      getter project_dir : String
+      getter require_device : Bool
+
+      # require_device: `octo deploy android` — a LIVE phone must be
+      # attached, no emulator is booted as a fallback (adb counts an
+      # emulator as a device, so deploy would silently install there).
+      def initialize(@config : Config, @project_dir : String = Dir.current,
+                     @require_device : Bool = false)
+      end
+
+      def run(apk : String) : Nil
+        if require_device
+          raise "no Android PHONE connected (an emulator doesn't count for deploy) — plug the phone in, unlock it, enable USB debugging (see: #{adb} devices)" if physical_devices.empty?
+        else
+          ensure_device
+        end
+        Cmd.run(adb, "install", "-r", apk)
+        Cmd.log("launching #{config.id}/#{activity_name}")
+        Cmd.run(adb, "shell", "am", "start", "-n", "#{config.id}/#{activity_name}")
+        puts "logcat: #{adb} logcat -s egui_cr"
+      end
+
+      private def activity_name : String
+        "com.eguicr.ime.EguiCrActivity"
+      end
+
+      private def adb : String
+        path = File.join(sdk_dir, "platform-tools", "adb")
+        Cmd.executable(path) ? path : "adb"
+      end
+
+      private def sdk_dir : String
+        [ENV["ANDROID_SDK"]?,
+         File.join(ENV["HOME"]? || ".", "Library", "Android", "sdk"),
+         File.join(ENV["HOME"]? || ".", "android-sdk")].compact
+          .find { |d| Dir.exists?(d) } || "adb-default"
+      end
+
+      # A device/emulator in state "device" — or boot one. The emulator
+      # process is spawned detached (its window stays open); boot
+      # completion is polled via sys.boot_completed.
+      private def ensure_device : Nil
+        return unless connected_devices.empty?
+
+        emulator = File.join(sdk_dir, "emulator", "emulator")
+        avds = [] of String
+        io = IO::Memory.new
+        if Cmd.executable(emulator) &&
+           Process.run(emulator, ["-list-avds"], output: io).success?
+          avds = io.to_s.each_line.map(&.strip).reject(&.empty?).to_a
+        end
+        if avds.empty?
+          raise "no Android device connected and no AVD found — connect a device (#{adb} devices) or create an AVD (avdmanager)"
+        end
+        avd = ENV["OCTO_ANDROID_AVD"]? || avds.first
+        Cmd.log("no device connected — booting emulator #{avd}")
+        Process.new(emulator, ["-avd", avd])
+        Cmd.run(adb, "wait-for-device")
+        180.times do
+          booted = begin
+            Cmd.capture(adb, "shell", "getprop", "sys.boot_completed")
+          rescue
+            ""
+          end
+          break if booted.strip == "1"
+          sleep 1.seconds
+        end
+      end
+
+      private def connected_devices : Array(String)
+        devices_out = Cmd.capture(adb, "devices")
+        devices_out.each_line.skip(1).map(&.strip).select(&.ends_with?("device"))
+          .map(&.split('\t')[0]).to_a
+      end
+
+      # Serials starting with "emulator" are virtual transports
+      # (emulator-5554 etc.); a live phone has a hardware serial. Used
+      # by deploy to refuse the silent-emulator fallback.
+      private def physical_devices : Array(String)
+        connected_devices.reject(&.starts_with?("emulator"))
+      end
+    end
+  end
+end

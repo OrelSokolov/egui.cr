@@ -1,0 +1,101 @@
+# Process plumbing for the octo CLI (tools/octo.cr): every external
+# tool call (crystal, clang, aapt, adb, simctl, …) goes through here so
+# the builders stay one-liners and a failure aborts the build with a
+# real exit code. Deliberately stdlib-only — the CLI must build and run
+# without the native backend (no libegui_cr_sokol.a needed to build
+# bin/octo itself).
+#
+# Nothing in this tree is required by src/egui.cr: applications never
+# load the build tooling.
+
+module Egui
+  module Cmd
+    # Magenta ▶ line — the repo scripts' log style (build_android.sh).
+    def self.log(msg : String) : Nil
+      printf "\e[1;35m▶ %s\e[0m\n", msg
+    end
+
+    # Run to completion with inherited stdio (the user sees compiler
+    # diagnostics live). Raises on a non-zero exit.
+    def self.run(*cmd : String, cwd : String? = nil,
+                 env : Hash(String, String)? = nil, echo : Bool = true) : Nil
+      log(cmd.join(" ")) if echo
+      status = Process.run(cmd[0], cmd[1..], chdir: cwd, env: env)
+      unless status.success?
+        raise "command failed (exit #{status.exit_code}): #{cmd.join(" ")}"
+      end
+    end
+
+    # Array-args variant for commands assembled at runtime (splat call
+    # sites require literal tuples).
+    def self.run_args(cmd : String, args : Array(String),
+                      cwd : String? = nil,
+                      env : Hash(String, String)? = nil) : Nil
+      log(([cmd] + args).join(" "))
+      status = Process.run(cmd, args, chdir: cwd, env: env)
+      unless status.success?
+        raise "command failed (exit #{status.exit_code}): #{([cmd] + args).join(" ")}"
+      end
+    end
+
+    # Run to completion quietly; false on a non-zero exit (probing for
+    # emulators/keystores/… — never fatal).
+    def self.run?(*cmd : String, cwd : String? = nil,
+                  env : Hash(String, String)? = nil) : Bool
+      Process.run(cmd[0], cmd[1..], chdir: cwd, env: env).success?
+    end
+
+    # Capture stdout (stderr passes through). Raises on a non-zero exit.
+    def self.capture(*cmd : String, cwd : String? = nil) : String
+      out_io = IO::Memory.new
+      status = Process.run(cmd[0], cmd[1..], chdir: cwd, output: out_io)
+      unless status.success?
+        raise "command failed (exit #{status.exit_code}): #{cmd.join(" ")}"
+      end
+      out_io.to_s
+    end
+
+    # Locate an executable on PATH, plus the two brew prefixes (the
+    # agent shells often run without the user's PATH; /usr/bin/java on
+    # macOS is a stub that only errors at -version, so probe that too
+    # where it matters).
+    def self.which(bin : String) : String?
+      dirs = (ENV["PATH"]? || "").split(':')
+      dirs << "/opt/homebrew/bin" << "/usr/local/bin"
+      dirs.each do |d|
+        next if d.empty?
+        candidate = File.join(d, bin)
+        return candidate if executable(candidate)
+      end
+      nil
+    end
+
+    # The Crystal compiler: CRYSTAL env override, then PATH + the brew
+    # prefixes (agent shells often run without the user's PATH).
+    def self.crystal : String
+      ENV["CRYSTAL"]? || which("crystal") ||
+        raise "crystal not found — install Crystal or set CRYSTAL/PATH"
+    end
+
+    # File::Info.executable? — the non-deprecated 1.21 spelling
+    # (File.executable? warns).
+    def self.executable(path : String) : Bool
+      File::Info.executable?(path)
+    end
+
+    # True when `bin --version` actually works (macOS /usr/bin/java is
+    # a launcher stub that fails without a JDK).
+    def self.working?(bin : String) : Bool
+      path = which(bin) || return false
+      run?(path, "--version")
+    end
+
+    # Replace this process with `cmd` — used by `octo run desktop` so
+    # the app owns the terminal (Ctrl-C, stdio) directly.
+    def self.exec(cmd : String, args : Array(String) = [] of String,
+                  cwd : String? = nil) : Nil
+      path = which(cmd) || cmd
+      Process.exec(path, args, chdir: cwd)
+    end
+  end
+end

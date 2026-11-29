@@ -122,8 +122,14 @@ module Egui
         StyleProp.new("selection_fill", :color, label: "fill (handle)"),
         StyleProp.new("stroke", :color, label: "rail stroke"),
         StyleProp.new("fill", :color, label: "fill (filled rail)"),
+        # State-aware knob geometry (read from the :hover/:active bag in
+        # #render, animated by a `transition` in the same bag): a
+        # `slider:hover { handle_size: 10 }` rule grows the knob like the
+        # CSS pseudo-class it spells.
         StyleProp.new("handle_size", :number, label: "handle radius",
-          min: 0.0),
+          min: 0.0, states: true),
+        StyleProp.new("rail_height", :number, label: "rail height",
+          min: 0.0, states: true),
       ]
     end
 
@@ -234,17 +240,31 @@ module Egui
       # label climbs into the widget above and clips).
       response.paint_rect = outer
 
+      # State-aware knob geometry: `handle_size`/`rail_height` resolve
+      # through the :hover/:active bag (class chain + state overlay +
+      # per-element override — the same layers every key uses), and a
+      # `transition` in that bag animates the growth, so
+      # `slider:hover { handle_size: 10; rail_height: 6 }` grows the
+      # knob and the rail smoothly. Mapping and paint share ONE value —
+      # the pointer and the drawn knob must walk the same span.
+      state = response.active? ? "active" : response.hovered? ? "hover" : nil
+      sv = style_vars(ui, id, state)
+      handle_r = transition_scalar("handle_size",
+        sv.f64("handle_size", HANDLE_R), sv, ui, id)
+      rail_h = transition_scalar("rail_height",
+        sv.f64("rail_height", sp.slider_rail_width), sv, ui, id)
+
       new_value = @value
       if response.dragged? && (pos = ui.ctx.input.pointer_pos)
-        new_value = value_at(ui, rect, pos.x)
+        new_value = value_at(ui, rect, pos.x, handle_r)
       end
 
       # Paint: rail + handle circle at the value position.
       visuals = style.visuals
       rail_y = rect.center.y
       rail = Rect.from_min_size(
-        Pos2.new(rect.left, rail_y - sp.slider_rail_width / 2.0),
-        Vec2.new(rect.width, sp.slider_rail_width))
+        Pos2.new(rect.left, rail_y - rail_h / 2.0),
+        Vec2.new(rect.width, rail_h))
       # The rail is a groove, not a button: upstream fills it with the
       # noninteractive background, but light themes set button_weak ≈
       # panel_fill (macOS #FFF on #FFF) — the stroke color keeps the
@@ -252,7 +272,6 @@ module Egui
       rail_color = class_vars.color?("stroke") || visuals.button_stroke
       ui.painter.rect(rail, rail.height / 2.0, rail_color)
 
-      handle_r = class_vars.f64("handle_size", HANDLE_R)
       t = normalized(new_value)
       handle_x = rect.left + handle_r + t * (rect.width - 2 * handle_r)
 
@@ -270,8 +289,28 @@ module Egui
       handle_color = class_vars.color?("selection_fill") ||
                      visuals.selection_fill
       handle_color = visuals.fade_color(handle_color, 0.85) if response.hovered?
+      # The knob may outgrow the widget box (a hover-grown handle):
+      # paint it PAST the rect instead of clipping it away — open the
+      # painter's clip around the knob for the handle paint (the live
+      # frame), and fold the knob box into Ui#min_rect so auto-sizing
+      # parents reserve what is actually drawn. A knob the widget
+      # cannot contain warns once per widget: the layout is smaller
+      # than the handle its own rules styled. (The cache's replay
+      # re-clips to the ambient Ui clip — the SITE's clip decides
+      # whether the overflow shows on cached frames too.)
+      knob_box = Rect.from_min_size(
+        Pos2.new(handle_x - handle_r, rail_y - handle_r),
+        Vec2.new(2 * handle_r, 2 * handle_r))
+      unless outer.min.x <= knob_box.min.x && outer.max.x >= knob_box.max.x &&
+             outer.min.y <= knob_box.min.y && outer.max.y >= knob_box.max.y
+        warn_knob_exceeds(id, knob_box, outer)
+        ui.min_rect = ui.min_rect.union(knob_box)
+      end
+      saved_clip = ui.painter.clip
+      ui.painter.clip = saved_clip.union(knob_box)
       paint_handle(ui.painter, @handle,
         Pos2.new(handle_x, rail_y), handle_r, handle_color)
+      ui.painter.clip = saved_clip
 
       # Focus ring as a CAPSULE (the `border-radius: 9999px` pill
       # idiom — painter.rect clamps to min(w,h)/2): the slider spans
@@ -316,6 +355,21 @@ module Egui
     TICK_LEN = 5.0
     # Handle radius (half the rect edge / the pentagon's circumradius).
     HANDLE_R = 6.0
+
+    # One "knob exceeds the widget" warning per slider id per process:
+    # the hover easing sweeps the radius every frame, a per-frame print
+    # would spam the console.
+    @@knob_warned = {} of UInt64 => Bool
+
+    private def warn_knob_exceeds(id : Id, knob : Rect, outer : Rect) : Nil
+      return if @@knob_warned[id.value]?
+      @@knob_warned[id.value] = true
+      Log.warn "slider knob #{knob.width.round(1)}x" \
+               "#{knob.height.round(1)} exceeds widget " \
+               "#{outer.width.round(0)}x#{outer.height.round(0)} " \
+               "(превышен размер виджета, id=#{id.short_label}) — " \
+               "the knob paints past the widget rect"
+    end
 
     # The tick-mark row, resolved for painting: its part (inspector
     # meta + `slider.tick` cascade) and the cascade-read stroke length.
@@ -502,9 +556,11 @@ module Egui
     end
 
     # The inverse map, with SmartAim refinement around the pointer
-    # (upstream `Slider::slider_ui` + `best_in_range_f64`).
-    private def value_at(ui : Ui, rect : Rect, pointer_x : Float64) : Float64
-      handle_r = HANDLE_R
+    # (upstream `Slider::slider_ui` + `best_in_range_f64`). `handle_r`
+    # is the LIVE (state-aware, possibly hover-grown) knob radius — the
+    # mapping must walk the same span the drawn knob walks.
+    private def value_at(ui : Ui, rect : Rect, pointer_x : Float64,
+                         handle_r : Float64 = HANDLE_R) : Float64
       span = rect.width - 2 * handle_r
 
       if @quantized && (list = @values)

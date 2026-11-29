@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- egui.cr/octo — launcher icon colors. ic_launcher_background is the
+     adaptive-icon background layer (and the splash-screen icon tile on
+     Android 12+). Keep in sync with the legacy mipmap-*/ic_launcher.png
+     artwork (white "E" on #2196F3). -->
+<resources>
+    <color name="ic_launcher_background">#2196F3</color>
+</resources>

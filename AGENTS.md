@@ -11,3 +11,17 @@ seconds whether it works.
 
 Производительности дебаг сборок всегда хватает, не нужно собирать релиз при разработке и изменениях в репозитории,
 только для delivery клиенту затем, то есть в агентской работе почти НИКОГДА
+
+## octo (project CLI)
+
+Приложения на фреймворке собираются нативным инструментом `octo`
+(`rake build:cli` → `bin/octo`; логика — stdlib-only библиотека в
+`src/egui/cmd/`, её НЕ тянет `require "egui"` — приложения не грузят
+билд-тулинг): `octo create <name> --target phone|desktop` (шаблоны в
+`templates/`), `octo build desktop|android|ios`, `octo run …` (adb /
+simctl, бут эмулятора/симулятора при отсутствии). Платформенные ассеты
+(манифест, IME-мост, Info.plist, main.c) живут в
+`src/egui/cmd/assets/`; статика iOS — `etc/aarch64-apple-ios/`
+(`scripts/build_ios_deps.sh`). Изменения CLI — проверять сборкой
+`bin/octo` и тестовым проектом (`octo create` в tmp/), не скриптами.
+

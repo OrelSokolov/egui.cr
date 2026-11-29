@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- egui.cr/octo — iOS Info.plist template (simulator builds).
+     Substitution tokens (filled by Egui::Cmd::IosBuilder):
+       __BUNDLE_ID__  octo.yml id
+       __EXEC__       executable name (= octo.yml name)
+       __NAME__       octo.yml display_name
+       __VERSION__    octo.yml version
+     The scene/launch-screen keys are required by sokol_app's UIKit
+     backend (without them UIKit falls back to 320x480 legacy
+     geometry); _sapp_scene_delegate is sokol's own class. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>__BUNDLE_ID__</string>
+	<key>CFBundleExecutable</key>
+	<string>__EXEC__</string>
+	<key>CFBundleName</key>
+	<string>__NAME__</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>MinimumOSVersion</key>
+	<string>17.0</string>
+	<!-- Home-screen icon (no asset catalog in a hand-rolled bundle):
+	     the PNGs live at the bundle root, copied by IosBuilder. -->
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconFiles</key>
+			<array>
+				<string>AppIcon60x60@2x</string>
+				<string>AppIcon60x60@3x</string>
+			</array>
+		</dict>
+	</dict>
+	<!-- Without a launch-screen declaration iOS runs the app in legacy
+	     320x480 compatibility geometry. -->
+	<key>UILaunchScreen</key>
+	<dict/>
+	<!-- sokol_app's UIKit backend runs on a UIScene. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>SokolSceneConfiguration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>_sapp_scene_delegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+</dict>
+</plist>

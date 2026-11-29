@@ -214,7 +214,14 @@ module Egui
         "background"     => v.panel_fill.lerp(v.text_color, 0.035),
       })
 
-      # button
+      # button — NO `:hover`/`:active` background rules ON PURPOSE: a
+      # state without its own fill in the cascade derives one from the
+      # RESTING background (Visuals#state_fill — light themes darken,
+      # dark lighten, the modern-web brightness-shift idiom), so a
+      # class-rule/ecss `background` (mockup port) keeps its hue on
+      # hover instead of snapping to the theme gray. Themes that want
+      # an explicit hover color ship their own `button:hover` rule
+      # (macOS, WinXP) — that always beats the derivation.
       sheet.rule("button", StyleVars{
         "background"         => v.button_weak,
         "text_color"      => v.text_color,
@@ -223,8 +230,6 @@ module Egui
         "padding.bottom"  => 4.0,
         "padding.left"    => 8.0,
       })
-      sheet.rule("button:hover", StyleVars{"background" => v.button_hovered})
-      sheet.rule("button:active", StyleVars{"background" => v.button_active})
 
       # Mobile: touch-sized controls (see DefaultTheme::MOBILE_MAX —
       # taller padding + larger font give the ~44pt hit target).

@@ -153,6 +153,58 @@ module Egui
 
       @@targets = {} of Void* => SystemPorts::Tray::Implementation
 
+      # --- Main-thread marshaling (GCD main queue) ---
+
+      # AppKit surface calls are main-thread-only, but under the
+      # inverted macOS loop the produce side (app.update, and with it
+      # the tray adapter) runs on the "egui-a" worker thread while
+      # AppKit lives on the process main thread inside sapp_run.
+      # `on_main` marshals a block onto that thread: inline when the
+      # caller already IS the main thread (legacy loop, IMP callbacks,
+      # sapp teardown), otherwise through the main dispatch queue.
+      # The queue is FIFO, so create→add_item sequencing is preserved.
+      # Blocks are fire-and-forget — callers must not rely on side
+      # effects landing before the call returns (tray calls all return
+      # Nil, which is why the async hop is safe for them).
+      def on_main(&block : -> Nil) : Nil
+        if LibDispatch.pthread_main_np != 0
+          block.call
+          return
+        end
+        task = MainTask.new(block)
+        @@main_lock.synchronize { @@main_tasks << task }
+        queue = pointerof(LibDispatch.main_q).as(Void*)
+        LibDispatch.dispatch_async_f(queue, task.as(Void*), @@main_imp)
+      end
+
+      def forget_main_task(task : MainTask) : Nil
+        @@main_lock.synchronize { @@main_tasks.delete(task) }
+      end
+
+      # A block parked on the main dispatch queue. The registry entry
+      # keeps the closure alive across the hop — the C side of the
+      # queue is invisible to the GC.
+      class MainTask
+        def initialize(@block : -> Nil)
+        end
+
+        def call : Nil
+          begin
+            @block.call
+          rescue ex : Exception
+            # Runs inside AppKit's run loop: an escaped exception would
+            # abort the process, so report and keep the loop alive.
+            ex.inspect_with_backtrace(STDERR)
+          ensure
+            ObjC.forget_main_task(self)
+          end
+        end
+      end
+
+      @@main_lock = Thread::Mutex.new
+      @@main_tasks = [] of MainTask
+      @@main_imp : (Void*) -> = ->(ctx : Void*) { ctx.as(MainTask).call }
+
       # A message send through NSInvocation — for signatures the fixed
       # `objc_msgSend` declaration cannot express: float arguments,
       # 4+ arguments.
@@ -219,6 +271,18 @@ module Egui
           width : Float64
           height : Float64
         end
+      end
+
+      # GCD main-queue marshaling (`on_main`) plus the pthread
+      # main-thread test. All live in libSystem (dispatch is
+      # re-exported by it), so no link flags of their own are needed —
+      # LibObjC's -lobjc already carries the program's link flags.
+      # `dispatch_get_main_queue` is a header macro, not a symbol —
+      # the queue object itself is the `_dispatch_main_q` global.
+      lib LibDispatch
+        fun dispatch_async_f(queue : Void*, context : Void*, fn : (Void* ->))
+        fun pthread_main_np : Int32
+        $main_q = _dispatch_main_q : UInt8
       end
 
       # The single objc_msgSend declaration (see module docs). Pointer,

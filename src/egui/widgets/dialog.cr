@@ -3,8 +3,11 @@
 #
 # A CENTERED modal card: title, wrapping body text, and a row of up to
 # three flat TEXT buttons; everything below is dimmed by the scrim and
-# a tap on the scrim dismisses. This is the GENERAL version of
-# `AboutModal` (which is the fixed "About this app" page) — the same
+# a tap on the scrim dismisses. The card centers in the APP's screen
+# (`Context#app_screen_rect` — the window minus any open inspector
+# panel), so an inspector stays visible and clickable while the alert
+# is up. This is the GENERAL version of `AboutModal` (which is the
+# fixed "About this app" page) — the same
 # Context-level presenter pattern: the app keeps the open flag and
 # calls `#show(ctx)` every frame while open.
 #
@@ -73,7 +76,8 @@ module Egui
       ctx.memory.mark_modal
       root = Id.from("dialog/#{@id}")
       layer = LayerId.new(Order::Foreground, root)
-      screen = ctx.input.screen_rect
+      # The APP's screen, not the raw window — see the class comment.
+      screen = ctx.app_screen_rect
       v = ctx.style.visuals
       pad = ctx.style.spacing.window_padding
       gap = ctx.style.spacing.item_spacing.x

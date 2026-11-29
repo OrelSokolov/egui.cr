@@ -1661,17 +1661,35 @@ module Egui
     # primary stack's REAL variant faces (a missing variant degrades to
     # the base face — no emulation).
     #
+    # `anchor:` re-anchors `pos` BEFORE the command is emitted:
+    # :left (the default — the historic contract) keeps pos as the
+    # left-center, :center treats it as the text CENTER, :right as the
+    # right edge. The offset is resolved through the measure hook the
+    # Context installs (`#text_measurer`, Fonts#measure), so TextCmd
+    # and every backend keep the single left-center contract; without
+    # a hook a non-:left anchor degrades to :left.
+    #
     # The Ui's current default family (`#text_family`, nil = none) backs
     # up a nil `family:` argument — the EGUI_BENCH HUD tags its text
     # with its reserved family this way (see FrameBench).
     property text_family : String? = nil
 
+    # The Context-installed (String, size, family, bold, italic) → width
+    # hook `#text(anchor:)` resolves anchors through. Set once in
+    # Context#initialize; nil on a bare Painter (bench/tests).
+    property text_measurer : ((String, Float64, String?, Bool, Bool) -> Float64)?
+
     def text(pos : Pos2, text : String, size : Float64, color : Color32,
              family : String? = nil, bold : Bool = false,
              italic : Bool = false,
-             letter_spacing : Float64? = nil) : Nil
+             letter_spacing : Float64? = nil,
+             anchor : Symbol = :left) : Nil
       return if text.empty? # nothing to rasterize (Fonts#fit gave up)
       family = @text_family unless family
+      if anchor != :left && (measure = @text_measurer)
+        w = measure.call(text, size, family, bold, italic)
+        pos = Pos2.new(pos.x - (anchor == :center ? w / 2.0 : w), pos.y)
+      end
       add(TextCmd.new(@clip, pos, text, size, color, family, bold, italic,
         letter_spacing))
     end
@@ -1690,12 +1708,18 @@ module Egui
     # galley coordinates) BETWEEN the chips and the glyphs — an opaque
     # chip painted over the highlight is what made selected inline code
     # look unselectable.
+    #
+    # `letter_spacing` (CSS `letter-spacing`, px) forwards to every
+    # run's TextCmd AND the chip/underline width measurements, so the
+    # painted advance matches the galley that was laid out under
+    # `Fonts#with_letter_spacing`.
     def paint_galley(pos : Pos2, galley : Galley, fonts : Fonts,
                      default_color : Color32, family : String? = nil,
                      resolve : ((String?, Bool, Bool) -> Fonts)? = nil,
                      selection : Array(Tuple(Int32, Float64, Float64))? = nil,
                      selection_color : Color32? = nil,
-                     row_align : Symbol? = nil) : Nil
+                     row_align : Symbol? = nil,
+                     letter_spacing : Float64? = nil) : Nil
       # Cull rows outside the clip rect: a scrolled textarea with a
       # multi-megabyte galley must not tessellate (and rasterize) every
       # row of the buffer each frame — only the visible window. Rows
@@ -1726,7 +1750,9 @@ module Egui
           next unless (bg = run.background)
           run_fonts = resolve ? resolve.not_nil!.call(run.family, run.bold?, run.italic?) : fonts
           asc, desc = run_fonts.metrics_at(run.size)
-          w = run_fonts.measure(run.text, run.size).x
+          w = run_fonts.with_letter_spacing(letter_spacing || 0.0) do
+            run_fonts.measure(run.text, run.size).x
+          end
           pad_x = run.size * 0.4
           chip_h = {run.size * 1.4, row.height}.min
           # The chip centers on the run's em-box (baseline-derived) and
@@ -1761,15 +1787,19 @@ module Egui
           color = run.color || default_color
           run_family = run.family || family
           text(run_pos, run.text, run.size, color, run_family,
-            run.bold?, run.italic?)
+            run.bold?, run.italic?, letter_spacing)
           if run.underline?
-            w = run_fonts.measure(run.text, run.size).x
+            w = run_fonts.with_letter_spacing(letter_spacing || 0.0) do
+              run_fonts.measure(run.text, run.size).x
+            end
             underline_y = baseline + {1.5, run.size * 0.1}.max
             line(Pos2.new(run_pos.x, underline_y),
               Pos2.new(run_pos.x + w, underline_y), 1.0, color)
           end
           if run.strikethrough?
-            w = run_fonts.measure(run.text, run.size).x
+            w = run_fonts.with_letter_spacing(letter_spacing || 0.0) do
+              run_fonts.measure(run.text, run.size).x
+            end
             strike_y = baseline - run.size * 0.3
             line(Pos2.new(run_pos.x, strike_y),
               Pos2.new(run_pos.x + w, strike_y), 1.0, color)

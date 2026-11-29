@@ -338,7 +338,8 @@ describe Egui::SystemPorts do
       {% else %}
         ret = Egui::SystemPorts::Share.text("s", "body")
         ret.should be_true
-        Egui::SystemPorts::Clipboard.text.should contain("body")
+        # Clipboard.text is String | Nil — be_nil-safe for the matcher
+        Egui::SystemPorts::Clipboard.text.not_nil!.should contain("body")
       {% end %}
     end
   end

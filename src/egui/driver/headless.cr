@@ -59,7 +59,7 @@ module Egui
           Egui::Driver::Base.frame_scheduler_pass.try &.call
           crashed = false
           ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, time))
-          ctx.inspector.before_update if ctx.inspector_enabled?
+          ctx.pump_inspectors
           Egui::WindowFrame.show(ctx, @@title, @@chrome_style) if @@chrome_active
           begin
             app.update(ctx)
@@ -152,7 +152,7 @@ module Egui
           Egui::Mvc.pump_pass
           Egui::Driver::Base.frame_scheduler_pass.try &.call
           ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, time))
-          ctx.inspector.before_update if ctx.inspector_enabled?
+          ctx.pump_inspectors
           Egui::WindowFrame.show(ctx, @@title, @@chrome_style) if @@chrome_active
           begin
             app.update(ctx)

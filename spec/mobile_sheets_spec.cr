@@ -285,6 +285,52 @@ describe Egui::BottomSheet do
     hr.width.should eq 48.0
     hr.height.should eq 6.0
   end
+
+  it "confines to the app screen when an inspector panel is open" do
+    ctx = Egui::Context.new
+    # The driver's frame prologue: inspectors bite #available_rect
+    # before the app runs (Context#pump_inspectors). A 560-wide window
+    # with the pages inspector's 220 column open leaves a 340-wide app
+    # screen — the sheet must stay inside it, not span the window.
+    ctx.inspector_enabled = true
+    ctx.inspector.not_nil!.open = false
+    ctx.pages_inspector.open = true
+
+    sheet = Egui::BottomSheet.new(id: "insp")
+    sheet.open
+    dialog = Egui::Dialog.new(title: "t", body: "b", buttons: ["OK"],
+      id: "d_insp")
+    body = ->(ui : Egui::Ui) { ui.label("x") }
+
+    # The inspector footprints live in class-level Display chrome —
+    # close the panel and re-pump so later specs (display_spec) see a
+    # clean zero, whatever order the suite runs in.
+    begin
+      t = 0.016
+      10.times do
+        ctx.begin_frame(Egui::RawInput.new(SHEET_SCREEN, [] of Egui::Event, t))
+        ctx.pump_inspectors
+        sheet.show(ctx, &body)
+        dialog.show(ctx)
+        ctx.end_frame
+        t += 0.016
+      end
+
+      ctx.app_screen_rect.width.should be_close(180.0, 0.5)
+      sheet_rect = sheet.sheet_rect.not_nil!
+      sheet_rect.left.should be_close(SHEET_SCREEN.left, 0.5)
+      sheet_rect.right.should be_close(SHEET_SCREEN.right - 220.0, 0.5)
+      handle = sheet.handle_rect.not_nil!
+      handle.center.x.should be_close(sheet_rect.center.x, 0.5)
+
+      card = dialog.card_rect.not_nil!
+      card.center.x.should be_close(ctx.app_screen_rect.center.x, 0.5)
+      card.right.should be <= ctx.app_screen_rect.right
+    ensure
+      ctx.pages_inspector.open = false
+      ctx.pump_inspectors
+    end
+  end
 end
 
 describe Egui::PullToRefresh do

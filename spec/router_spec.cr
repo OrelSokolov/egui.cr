@@ -90,13 +90,13 @@ describe Egui::Router do
     r.navigate("main/settings")
     r.current.page_id.should eq("main/settings")
 
-    # Root is already in the journal — a JUMP home (no append): the
-    # settings entry stays ahead, reachable by forward.
+    # Navigating home appends root AGAIN (a revisit is a new visit):
+    # settings now sits BELOW, reachable by back — not forward.
     r.navigate("main/root")
     r.current.page_id.should eq("main/root")
-    r.can_back?.should be_false
-    r.can_forward?.should be_true
-    r.forward
+    r.can_back?.should be_true
+    r.can_forward?.should be_false
+    r.back
     r.current.page_id.should eq("main/settings")
     r.back
     r.current.should eq(Egui::Route.root)
@@ -104,12 +104,11 @@ describe Egui::Router do
     r.current.should eq(Egui::Route.root)
 
     # Idempotent: re-navigating the page the pointer sits on is a
-    # no-op (immediate-mode pages navigate every frame); a page
-    # already in the journal is a JUMP, not an append.
+    # no-op (immediate-mode pages navigate every frame).
     r.navigate("main/settings")
     r.navigate("main/settings")
     r.current.page_id.should eq("main/settings")
-    Egui::NavHistory.journal.size.should eq(2) # root + settings only
+    Egui::NavHistory.journal.size.should eq(2) # root + settings
 
     r.replace("main/confirm")
     r.current.page_id.should eq("main/confirm")
@@ -287,7 +286,7 @@ describe "router back/forward history" do
     r.can_forward?.should be_false
   end
 
-  it "nothing is ever cleared: a fresh navigate keeps the walked-back entries" do
+  it "a fresh navigate truncates the walked-back entries (browser semantics)" do
     ctx = Egui::Context.new
     r = ctx.router
     r.navigate("main/settings")
@@ -296,29 +295,47 @@ describe "router back/forward history" do
     r.back # → root
     r.can_forward?.should be_true
 
-    # A page already in the journal: a JUMP, no duplicate append —
-    # every back/forward step changes the visible page.
+    # A fresh navigate commits to a NEW branch: the forward entries
+    # (settings, help) die, the revisited page is a NEW journal
+    # entry — the journal records the walk order.
     r.navigate("main/help")
     r.current.page_id.should eq("main/help")
-    Egui::NavHistory.journal.size.should eq(3)
-    r.can_forward?.should be_false # pointer at the end again
+    Egui::NavHistory.journal.size.should eq(2) # root + help
+    r.can_forward?.should be_false
 
-    # A NEW page appends — the earlier entries stay (no clearing).
-    r.navigate("main/extra")
-    Egui::NavHistory.journal.size.should eq(4)
-    r.back
-    r.current.page_id.should eq("main/help")
-    r.back
-    r.current.page_id.should eq("main/settings")
+    # Back lands on the page the transition came FROM — root here.
     r.back
     r.current.should eq(Egui::Route.root)
     r.forward
-    r.forward
-    r.forward
-    r.current.page_id.should eq("main/extra")
+    r.current.page_id.should eq("main/help")
+
+    # A NEW page appends.
+    r.navigate("main/extra")
+    Egui::NavHistory.journal.size.should eq(3)
+    r.back
+    r.current.page_id.should eq("main/help")
   end
 
-  it "the journal is a ring of the last ROUTE_LIMIT distinct pages" do
+  it "back returns to the page the transition came from (the mock-app trace)" do
+    # index → add_device → back → splash: back from splash must land
+    # on index (the page splash was opened from), NOT add_device —
+    # the walked-back forward entries do not survive a fresh
+    # navigate.
+    ctx = Egui::Context.new
+    r = ctx.router
+    r.navigate("main/index")
+    r.navigate("main/add_device")
+    r.back
+    r.current.page_id.should eq("main/index")
+    r.navigate("main/splash")
+    r.current.page_id.should eq("main/splash")
+    Egui::NavHistory.journal.map(&.page_id)
+      .should eq(["main/root", "main/index", "main/splash"])
+    r.back
+    r.current.page_id.should eq("main/index")
+  end
+
+  it "the journal is a ring of the last ROUTE_LIMIT transitions" do
     ctx = Egui::Context.new
     r = ctx.router
     12.times { |i| r.navigate("main/p#{i}") }

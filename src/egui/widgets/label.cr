@@ -143,11 +143,13 @@ module Egui
       family = stated.str?("font_family") || base.str?("font_family") ||
                ui.style.font_family
       # Width terms only when the output depends on the width:
-      # wrapping labels and responsive-sized ones.
+      # wrapping labels, responsive-sized ones, and ellipsis-truncated
+      # nowrap labels (the cut point rides the available width).
       width_terms = @wrap != false ||
                     base.f64?("width") || base.str?("width") ||
                     base.f64?("min_width") || base.str?("min_width") ||
-                    base.f64?("max_width") || base.str?("max_width")
+                    base.f64?("max_width") || base.str?("max_width") ||
+                    base.str?("text_overflow") == "ellipsis"
       if width_terms
         ({"label", @rich.text, @rich.size, @rich.color, @rich.bold?,
          @rich.italic?, @rich.underline?, @rich.strikethrough?,
@@ -198,6 +200,15 @@ module Egui
       id = resolve_id(ui)
       class_vars = style_vars(ui, id)
       style = effective_style(ui, id, class_vars)
+      # CSS `letter-spacing` (px, may be negative): tracking between
+      # glyphs. Measurement and rasterization must agree — layout and
+      # the ellipsis fit run under `Fonts#with_letter_spacing`, the
+      # painted galley carries the value on every run's TextCmd.
+      tracking = class_vars.f64?("letter_spacing")
+      # CSS `text-overflow: ellipsis` + nowrap: truncate with "…"
+      # against the room the label owns (single-run labels — rich
+      # text clips, like before).
+      ellipsis = class_vars.str?("text_overflow") == "ellipsis"
       # CSS `padding` box (per-side, default 0 — an unpadded label keeps
       # its exact upstream sizing).
       pad = class_vars.box?("padding") || StyleBox.new
@@ -232,6 +243,9 @@ module Egui
         # stack they draw in the proportional font — retint them.
         runs = RichText.fade_code_runs(runs, style.visuals) if ui.ctx.mono_fonts.nil?
       end
+      # CSS `text-transform` / `font-style` reshape the runs (recase
+      # the text / route to the italic variant face).
+      runs = apply_text_css(runs, class_vars)
       # Runs may carry their own family (RichText#code — code blocks):
       # resolve those through ctx.fonts_for for BOTH measuring and
       # drawing; the base runs measure through the weight-resolved
@@ -256,7 +270,8 @@ module Egui
         if ui.layout.vertical?
           wrap = true
         elsif ui.wrap_x
-          natural = fonts.layout(runs, nil, resolve, @line_height).size.x
+          natural = layout_with_tracking(fonts, runs, nil, resolve,
+            tracking).size.x
           wrap = natural + pad.horizontal > ui.max_rect.width
         else
           wrap = false
@@ -274,7 +289,23 @@ module Egui
                                                       : available
       room = (wrap ? wrap_base : available) - pad.horizontal
       max_width = wrap && room > 0.0 ? room : nil
-      galley = fonts.layout(runs, max_width, resolve, @line_height)
+      # `text-overflow: ellipsis` on a nowrap label: cut the text (with
+      # "…") to the room it owns BEFORE layout — the galley then
+      # measures exactly what will be painted. Single-run labels only
+      # (rich text keeps the old clip behavior).
+      if ellipsis && !wrap && room > 0.0 && runs.size == 1 &&
+         (run = runs.first)
+        fitted = tracking ? fonts.with_letter_spacing(tracking) do
+          fonts.fit(run.text, run.size, room)
+        end : fonts.fit(run.text, run.size, room)
+        unless fitted == run.text
+          runs = [TextRun.new(fitted, run.size, run.color, run.underline?,
+            run.family, run.bold?, run.italic?, run.strikethrough?,
+            run.background)]
+        end
+      end
+      galley = layout_with_tracking(fonts, runs, max_width, resolve,
+        tracking)
 
       size = galley.size + Vec2.new(pad.horizontal, pad.vertical)
       # A :center/:right label is BLOCK-LEVEL in a vertical layout
@@ -335,14 +366,67 @@ module Egui
         Pos2.new(rect.min.x + pad.left + slack_x, text_top), galley.size)
       if @userselect
         paint_selectable(ui, response, id, content, galley, fonts,
-          face_family, style, align)
+          face_family, style, align, tracking)
       else
         ui.painter.paint_galley(content.min, galley, fonts,
           style.visuals.text_color, face_family, resolve, nil, nil,
-          align)
+          align, tracking)
       end
 
       response
+    end
+
+    # `Fonts#layout` under the CSS `letter-spacing` (nil/0 = the plain
+    # call): the stack's tracking folds into measurement, and the
+    # layout cache keys on it (Fonts#layout), so spaced and unspaced
+    # galleys never alias.
+    private def layout_with_tracking(fonts : Fonts, runs : Array(TextRun),
+                                     max_width : Float64?,
+                                     resolve : ((String?, Bool, Bool) -> Fonts)?,
+                                     tracking : Float64?) : Galley
+      if tracking && tracking != 0.0
+        fonts.with_letter_spacing(tracking) do
+          fonts.layout(runs, max_width, resolve, @line_height)
+        end
+      else
+        fonts.layout(runs, max_width, resolve, @line_height)
+      end
+    end
+
+    # CSS `text-transform` / `font_style` (stylesheet keys): recase the
+    # run text (`uppercase`/`lowercase`/`capitalize`) and/or force the
+    # italic variant face. Runs are immutable — rebuild the changed
+    # ones; preset runs (code) pass through the same map.
+    private def apply_text_css(runs : Array(TextRun),
+                               vars : StyleVars) : Array(TextRun)
+      transform = vars.str?("text_transform")
+      italic = vars.str?("font_style") == "italic"
+      return runs unless transform || italic
+      runs.map do |r|
+        text = css_case(r.text, transform)
+        if text == r.text && (!italic || r.italic?)
+          r
+        else
+          TextRun.new(text, r.size, r.color, r.underline?, r.family,
+            r.bold?, italic || r.italic?, r.strikethrough?, r.background)
+        end
+      end
+    end
+
+    # CSS `text-transform` case mapping. `capitalize` uppercases the
+    # first letter of each word and leaves the rest untouched (the
+    # standard's rule — `"fooBar"` → `"FooBar"`, unlike
+    # `String#capitalize`).
+    private def css_case(text : String, transform : String?) : String
+      case transform.try(&.downcase)
+      when "uppercase" then text.upcase
+      when "lowercase" then text.downcase
+      when "capitalize"
+        text.split(' ', remove_empty: true).map do |word|
+          word.empty? ? word : word[0...1].upcase + word[1..]
+        end.join(' ')
+      else text
+      end
     end
 
     # Text selection — the document-wide model (Context#text_selection):
@@ -355,7 +439,8 @@ module Egui
                                  rect : Rect, galley : Galley,
                                  fonts : Fonts, face_family : String?,
                                  style : Style,
-                                 align : Symbol? = nil) : Nil
+                                 align : Symbol? = nil,
+                                 tracking : Float64? = nil) : Nil
       ctx = ui.ctx
       # Run stacks for caret/selection geometry: x_at must measure
       # each run's slice through ITS stack (code blocks draw mono
@@ -378,18 +463,28 @@ module Egui
         resolve, align, flat, @rich.text, @rich.text.includes?('\n'))
 
       # Selection strips (index, x0, x1) — paint_galley lays them
-      # between backgrounds and glyphs.
+      # between backgrounds and glyphs. x_at measures with the same
+      # tracking the glyphs draw under, or the strips drift.
       segs = nil
       if (range = ctx.text_selection.range_for(id))
         sel_min, sel_max = range
         segs = [] of Tuple(Int32, Float64, Float64)
+        measure = ->(row_i : Int32, col : Int32) do
+          if tracking && tracking != 0.0
+            fonts.with_letter_spacing(tracking) do
+              galley.x_at(row_i, col, fonts, resolve)
+            end
+          else
+            galley.x_at(row_i, col, fonts, resolve)
+          end
+        end
         galley.rows.each_with_index do |row, i|
           row_start = row_starts[i]
           lo = {sel_min, row_start}.max
           hi = {sel_max, row_start + row.text.size}.min
           if lo < hi
-            segs << {i, galley.x_at(i, lo - row_start, fonts, resolve),
-                     galley.x_at(i, hi - row_start, fonts, resolve)}
+            segs << {i, measure.call(i, lo - row_start),
+                     measure.call(i, hi - row_start)}
           end
         end
         segs = nil if segs.empty?
@@ -417,7 +512,7 @@ module Egui
 
       visuals = style.visuals
       ui.painter.paint_galley(rect.min, galley, fonts, visuals.text_color,
-        face_family, resolve, segs, visuals.text_selection, align)
+        face_family, resolve, segs, visuals.text_selection, align, tracking)
     end
   end
 end

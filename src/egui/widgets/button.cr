@@ -61,6 +61,12 @@ module Egui
       props = StyleProps.buttonlike + StyleProps.sizable + [
         StyleProp.new("padding", :box),
         StyleProp.new("rounding", :number, fallback: 4.0, min: 0.0),
+        # CSS-transform-like zoom (state-aware, transition/spring
+        # animated — see #ui): the painted box and its content grow or
+        # shrink around the rect's center; the interact rect (hit area)
+        # keeps its logical size.
+        StyleProp.new("scale", :number, fallback: 1.0, min: 0.1,
+          states: true),
         StyleProp.new("bevel_light", :color, states: true),
         StyleProp.new("bevel_dark", :color, states: true),
         StyleProp.new("shadow.color", :color, states: true),
@@ -253,6 +259,26 @@ module Egui
       # `button:hover { stroke }` rule like CSS `style="…"`.
       state = response.active? ? "active" : response.hovered? ? "hover" : nil
       state_vars = Egui::Bench.span("Button#state") { style_vars(ui, id, state) }
+      # CSS-transform-like `scale` (state-aware, animated by a
+      # `transition`/spring in the same bag): everything PAINTED zooms
+      # around the rect's center — the background box, the icon box and
+      # the text position (glyphs keep their baked size). The interact
+      # rect (hit area) keeps its logical size, so a zoomed button never
+      # steals clicks from its neighbors.
+      scale = transition_scalar("scale", state_vars.f64("scale", 1.0),
+        state_vars, ui, id)
+      saved_clip = ui.painter.clip
+      if scale != 1.0
+        c = rect.center
+        hw = rect.width * scale / 2.0
+        hh = rect.height * scale / 2.0
+        box = Rect.new(Pos2.new(c.x - hw, c.y - hh), Pos2.new(c.x + hw, c.y + hh))
+        ui.painter.clip = saved_clip.expand(
+          {(rect.width * (scale - 1.0)).abs,
+           (rect.height * (scale - 1.0)).abs}.max / 2.0)
+      else
+        box = rect
+      end
       fill = Egui::Bench.span("Button#state") do
         background_color(ui, id, state,
           response.hovered?, response.active?)
@@ -269,20 +295,21 @@ module Egui
       # `button:active` rule swapping the two colors sinks the box.
       # The class `rounding` key replaces the hardcoded 4 px default;
       # the "capsule" keyword (ecss) gives the pill look at any size
-      # (`StyleVars#rounding_px`).
+      # (`StyleVars#rounding_px`). With a `scale` the rounding zooms
+      # with the box (a circle stays a circle).
       # The `shadow.*` keys (a CSS box-shadow, `StyleVars#shadow?`) draw
       # through the state overlay too: outset UNDER the fill, inset over
       # it — `button:active { shadow.inset }` is the bootstrap pressed
       # look.
-      rounding = @rounding ||
-                 state_vars.rounding_px("rounding", rect, 4.0)
+      rounding = (@rounding ||
+                  state_vars.rounding_px("rounding", rect, 4.0)) * scale
       # Per-corner rounding (CSS `border-radius: 0 8 16 2`): rides the
       # same key — nil keeps the uniform path (and the shadow below on
       # `rounding`, the largest fit corner).
-      corners = @rounding ? nil : state_vars.rounding_corners?("rounding", rect)
+      corners = @rounding ? nil : state_vars.rounding_corners?("rounding", box)
       shadow = state_vars.shadow?
       if shadow && !shadow.inset?
-        ui.painter.box_shadow(rect, shadow.color, blur: shadow.blur,
+        ui.painter.box_shadow(box, shadow.color, blur: shadow.blur,
           rounding: rounding, spread: shadow.spread, offset: shadow.offset)
       end
       bevel_light = state_vars.color?("bevel_light")
@@ -292,7 +319,7 @@ module Egui
       # built-in `#gradient(c1, c2)`: it is the explicit sheet value.
       # Not transition-animated in v1 — a state switch snaps.
       if (bg_grad = state_vars.gradient?("background-gradient"))
-        ui.painter.rect(rect, rounding: rounding, gradient: bg_grad,
+        ui.painter.rect(box, rounding: rounding, gradient: bg_grad,
           stroke_color: stroke_color, stroke_width: 1.0,
           stroke_sides: sides, corners: corners)
       # The legacy vertical gradient — the second stop has two sources:
@@ -304,7 +331,7 @@ module Egui
       # out for every gradient button; the built-in also yields to the
       # plain state fill while pressed).
       elsif (bg2 = state_vars.color?("background2"))
-        ui.painter.rect(rect, rounding: rounding, fill: fill, fill2: bg2,
+        ui.painter.rect(box, rounding: rounding, fill: fill, fill2: bg2,
           stroke_color: stroke_color, stroke_width: 1.0,
           stroke_sides: sides, corners: corners)
       elsif (grad = @gradient) && !response.active?
@@ -312,28 +339,28 @@ module Egui
               ui.ctx.id_style_state_vars(id, state)
                 .try(&.color?("background"))
         top = own ? fill : grad[0]
-        ui.painter.rect(rect, rounding: rounding, fill: top, fill2: grad[1],
+        ui.painter.rect(box, rounding: rounding, fill: top, fill2: grad[1],
           stroke_color: stroke_color, stroke_width: 1.0,
           stroke_sides: sides, corners: corners)
       elsif bevel_light && bevel_dark
-        ui.painter.rect(rect, rounding: rounding, fill: fill,
+        ui.painter.rect(box, rounding: rounding, fill: fill,
           corners: corners)
         # Raised bevel: light on the top/left, dark on the bottom/right.
-        ui.painter.line(rect.min + Vec2.new(0.0, 0.5),
-          Pos2.new(rect.max.x, rect.min.y + 0.5), 1.0, bevel_light)
-        ui.painter.line(rect.min + Vec2.new(0.5, 0.0),
-          Pos2.new(rect.min.x + 0.5, rect.max.y), 1.0, bevel_light)
-        ui.painter.line(Pos2.new(rect.max.x - 0.5, rect.min.y),
-          Pos2.new(rect.max.x - 0.5, rect.max.y), 1.0, bevel_dark)
-        ui.painter.line(Pos2.new(rect.min.x, rect.max.y - 0.5),
-          Pos2.new(rect.max.x, rect.max.y - 0.5), 1.0, bevel_dark)
+        ui.painter.line(box.min + Vec2.new(0.0, 0.5),
+          Pos2.new(box.max.x, box.min.y + 0.5), 1.0, bevel_light)
+        ui.painter.line(box.min + Vec2.new(0.5, 0.0),
+          Pos2.new(box.min.x + 0.5, box.max.y), 1.0, bevel_light)
+        ui.painter.line(Pos2.new(box.max.x - 0.5, box.min.y),
+          Pos2.new(box.max.x - 0.5, box.max.y), 1.0, bevel_dark)
+        ui.painter.line(Pos2.new(box.min.x, box.max.y - 0.5),
+          Pos2.new(box.max.x, box.max.y - 0.5), 1.0, bevel_dark)
       else
-        ui.painter.rect(rect, rounding: rounding, fill: fill,
+        ui.painter.rect(box, rounding: rounding, fill: fill,
           stroke_color: stroke_color, stroke_width: 1.0,
           stroke_sides: sides, corners: corners)
       end
       if shadow && shadow.inset?
-        ui.painter.box_shadow(rect, shadow.color, blur: shadow.blur,
+        ui.painter.box_shadow(box, shadow.color, blur: shadow.blur,
           rounding: rounding, spread: shadow.spread, offset: shadow.offset,
           inset: true)
       end
@@ -395,6 +422,21 @@ module Egui
           pos = Pos2.new(block_left + icon_h + gap, rect.center.y)
         end
       end
+      if scale != 1.0
+        # Content zooms around the rect's center with the box: the icon
+        # box grows (glyphs and boxes scale geometrically — an Svg
+        # re-rasterizes at any size), the text ANCHOR shifts but its
+        # galley keeps the baked glyph size.
+        c = rect.center
+        if (b = icon_box)
+          icon_box = Rect.from_min_size(
+            Pos2.new(c.x + (b.min.x - c.x) * scale,
+                     c.y + (b.min.y - c.y) * scale),
+            Vec2.new(b.width * scale, b.height * scale))
+        end
+        pos = Pos2.new(c.x + (pos.x - c.x) * scale,
+                       c.y + (pos.y - c.y) * scale)
+      end
       if (b = icon_box) && (tex = @image_texture) && !tex.zero?
         ui.painter.image(b, tex)
       elsif (b = icon_box) && (svg = @icon_svg)
@@ -410,6 +452,9 @@ module Egui
         style.visuals.text_color)
       ui.painter.text(pos, label, font_size, text_color,
         family: face_family, bold: face_bold)
+      # A `scale` zoom opened a wider clip so the grown box paints past
+      # the cell edge — close it back before anything else draws.
+      ui.painter.clip = saved_clip
 
       response.paint_focus_ring
       response

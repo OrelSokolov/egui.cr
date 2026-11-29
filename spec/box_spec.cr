@@ -76,6 +76,22 @@ describe "ui.box" do
     end
     scope.should eq("card")
   end
+
+  it "aspect-ratio transfers the flow width to the height (width: auto)" do
+    # A stretched block's `width: auto` fills its containing block —
+    # the region width is definite for the CSS aspect-ratio transfer,
+    # so a grid/flex thumb with no width at all renders square.
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule("thumb", Egui::StyleVars{"aspect_ratio" => 1.0})
+    outer = nil
+    ctx.begin_frame(Egui::RawInput.new(BOX_SCREEN, [] of Egui::Event, 0.016))
+    ctx.window("w") do |ui|
+      outer = ui.box(:column, style_class: "thumb") { |b| b.label("x") }
+    end
+    ctx.end_frame
+    o = outer.not_nil!
+    o.height.should be_close(o.width, 1.0)
+  end
 end
 
 describe "exml <box>" do
@@ -142,5 +158,27 @@ describe "exml <box>" do
     issues.join("\n").should contain "fill"
     issues.join("\n").should contain "padding"
     issues.join("\n").should contain "rounding"
+  end
+
+  it "lints flex-only attributes on a plain box" do
+    doc = Egui::Exml.parse(%(
+      <page id="p">
+        <box direction="column" align="center" justify="center" gap="8">
+          <label text="a"/>
+        </box>
+      </page>))
+    issues = Egui::Exml.validate(doc)
+    issues.join("\n").should contain %(align="center" is flex-only)
+    issues.join("\n").should contain %(justify="center" is flex-only)
+    issues.join("\n").should contain %(gap="8" is flex-only)
+  end
+
+  it "accepts flex-only attributes on a flex box" do
+    doc = Egui::Exml.parse(%(
+      <page id="p">
+        <box flex="true" direction="column" align="center"
+             justify="center" gap="8"><label text="a"/></box>
+      </page>))
+    Egui::Exml.validate(doc).should be_empty
   end
 end

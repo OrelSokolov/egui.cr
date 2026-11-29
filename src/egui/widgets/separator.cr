@@ -35,6 +35,7 @@ module Egui
 
     def ui(ui : Ui) : Response
       id = resolve_id(ui)
+      Egui::Phase.set "sep.style"
       style = effective_style(ui, id)
       vars = style_vars(ui, id, nil)
       # The hairline's THICKNESS is `stroke_width` (the old `width`
@@ -61,6 +62,7 @@ module Egui
       # longer has to span the full panel.
       size = styled_size(size, vars, ui, id)
 
+      Egui::Phase.set "sep.alloc"
       rect = ui.allocate_at_least(size)
       center = rect.center
       if ui.layout.horizontal?
@@ -70,9 +72,11 @@ module Egui
         p1 = Pos2.new(rect.left, center.y)
         p2 = Pos2.new(rect.right, center.y)
       end
+      Egui::Phase.set "sep.line"
       ui.painter.line(p1, p2, width,
         vars.color("separator_color", style.visuals.separator_color))
 
+      Egui::Phase.set "sep.interact"
       ui.interact(rect, id, Sense.none)
     end
   end

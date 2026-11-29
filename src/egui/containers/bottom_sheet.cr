@@ -1,8 +1,10 @@
 # Bottom sheet (Material 3 `ModalBottomSheet` / iOS detent sheet) —
 # Phase 4 of plans/todo/mobile_widgets.md (#13).
 #
-# A MODAL sheet anchored to the screen's bottom edge, full-width, over
-# a dimmed scrim. The app owns the open flag exactly like `AboutModal`
+# A MODAL sheet anchored to the bottom edge of the APP's screen
+# (`Context#app_screen_rect` — the window minus any open inspector
+# panel), full app-screen width, over a dimmed scrim. The app owns the
+# open flag exactly like `AboutModal`
 # — it creates one `BottomSheet`, calls `#show(ctx)` every frame while
 # open, and drops the flag when `#show` returns true (the frame a
 # dismissal FINISHED — see below).
@@ -129,7 +131,12 @@ module Egui
       ctx.memory.mark_modal
       root = Id.from("sheet/#{@id}")
       layer = LayerId.new(Order::Foreground, root)
-      screen = ctx.input.screen_rect
+      # The APP's screen, not the raw window: with an inspector panel
+      # open the window has grown by its footprint (BaseInspector's
+      # resize arithmetic), and the sheet must stay inside the app
+      # area — spanning the whole window would cover/dim the inspector
+      # and stretch the sheet's centered content past the app screen.
+      screen = ctx.app_screen_rect
       v = ctx.style.visuals
       pad = ctx.style.spacing.window_padding
       vars = ctx.stylesheet.resolve("bottom_sheet")
@@ -150,7 +157,7 @@ module Egui
         # anyway, so a frame-old rect is exactly what the finger saw
         # when it grabbed.
         card_prev = @sheet_rect || Rect.from_min_size(
-          Pos2.new(0.0, screen.bottom - ESTIMATE_H),
+          Pos2.new(screen.left, screen.bottom - ESTIMATE_H),
           Vec2.new(width, ESTIMATE_H))
         card_h = {card_prev.height, 1.0}.max
 
@@ -223,15 +230,16 @@ module Egui
         ctx.painter.rect(screen, 0.0, Color32.rgba(
           dim.r, dim.g, dim.b, (dim.a.to_f64 * t).round.to_i))
 
-        # Geometry: full width, content-driven height (capped by
-        # max_height_share), anchored to the bottom edge — the spring
-        # slides it up from below the screen (t < 1 leaves the sheet's
-        # bottom edge off-screen, which is the slide).
+        # Geometry: full app-screen width, content-driven height
+        # (capped by max_height_share), anchored to the bottom edge —
+        # the spring slides it up from below the screen (t < 1 leaves
+        # the sheet's bottom edge off-screen, which is the slide).
         prev_h = (ctx.memory.layer_sizes[root]? ||
                   Vec2.new(width, ESTIMATE_H)).y
         h = {prev_h, screen.height * vars.f64("max_height_share", 0.7)}.min
         y = screen.bottom - h * t
-        rect = Rect.from_min_size(Pos2.new(0.0, y), Vec2.new(width, h))
+        rect = Rect.from_min_size(Pos2.new(screen.left, y),
+          Vec2.new(width, h))
         @sheet_rect = rect
 
         # Shell: rounded TOP corners, square bottom — the rounded
@@ -252,7 +260,7 @@ module Egui
         if hh > 0.0
           hw = vars.f64("handle_width", 36.0)
           hrect = Rect.from_min_size(
-            Pos2.new(width / 2.0 - hw / 2.0,
+            Pos2.new(screen.left + width / 2.0 - hw / 2.0,
               rect.top + (HANDLE_ZONE - hh) / 2.0),
             Vec2.new(hw, hh))
           ctx.painter.rect(hrect, hh / 2.0,
@@ -265,7 +273,8 @@ module Egui
         # The body.
         ctx.memory.use_id(root)
         ui = Ui.new(ctx, root,
-          Rect.from_min_size(Pos2.new(pad.x, rect.top + HANDLE_ZONE),
+          Rect.from_min_size(
+            Pos2.new(screen.left + pad.x, rect.top + HANDLE_ZONE),
             Vec2.new(width - 2.0 * pad.x, 1e6)))
         ui.layer = layer
         ctx.painter.clip = rect

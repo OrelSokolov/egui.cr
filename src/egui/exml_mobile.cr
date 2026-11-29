@@ -157,7 +157,11 @@ end
 # fragment linter has no nesting table for custom tags — the tag stays
 # usable standalone).
 widget "screen-body" do |node, ui, ctx, rt, r|
-  ui.scroll_area { r.render_each(node, ui, ctx, rt) }
+  # The children go into the ScrollArea's INNER Ui (the block arg) —
+  # rendering them into the outer one leaves the scroller empty: no
+  # content size, no overflow, no scrolling (the page paints past the
+  # fold, clipped by the viewport).
+  ui.scroll_area { |inner| r.render_each(node, inner, ctx, rt) }
 end
 
 # ── bars and floaters ────────────────────────────────────────────────

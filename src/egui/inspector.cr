@@ -20,7 +20,9 @@
 #
 # Frame hooks (driven by the backend / Context#end_frame):
 #
-#   begin_frame → #before_update   (docked panel + F12 + pick detect)
+#   begin_frame → #before_update   (F12 + pick detect; the panel
+#                                  placement / window resize arithmetic
+#                                  is the shared BaseInspector behavior)
 #   app.update
 #   Context#end_frame → #after_update  (pick menu, dock menu, color
 #                                      popup, highlight) — after ALL
@@ -28,9 +30,13 @@
 #                                      panel included, so the pick
 #                                      decision sees every context menu
 #                                      the app opened this frame.
+#
+# The panel's appearance, layer, dock state and resize math live in
+# BaseInspector (base_inspector.cr) — the pages inspector
+# (pages_inspector.cr) inherits the same behavior.
 
 module Egui
-  class Inspector
+  class Inspector < BaseInspector
     # Everything the inspector needs to know about a widget that
     # interacted this frame — recorded from `Context#interact` (the
     # `current_widget` set by `Ui#add`).
@@ -134,14 +140,9 @@ module Egui
     # "iphone-15-pro-max" plus the dropdown arrow.
     TYPE_SEL_W   = 100.0
     DEVICE_SEL_W = 160.0
-    # The inspector panel rides its own layer ABOVE app windows (z=98
-    # vs Middle/windows z=50) — a debug tool must never be covered —
-    # but under its own popups (Foreground z=99: pick menu, color
-    # picker, export modal) and tooltips (z=100). Order::Middle keeps
-    # modals able to block it (the export modal dims the panel below
-    # itself like any other content).
-    INSPECTOR_LAYER = LayerId.new(Order::Middle, Id.from("inspector_panel"),
-      z: 98)
+    # The inspector panel rides its own layer above app windows —
+    # see BaseInspector::PANEL_Z and #layer; this class keeps only the
+    # HIGHLIGHT layer constants below.
     # The orange selection outline. It rides a layer ABOVE app windows
     # (z=50) so a selected widget is clearly marked, but BELOW the
     # inspector panel (z=98), popups/modals (99) and tooltips (100) —
@@ -159,8 +160,8 @@ module Egui
     # slot (who reads/writes it). The app attaches its runtime:
     # `ctx.inspector.store = rt`.
     property store : Egui::Exml::Runtime? = nil
-    property dock : Symbol                # :right | :bottom — where the panel lives
-    property? open : Bool
+    # dock / open live in BaseInspector (the shared panel behavior);
+    # closing here additionally drops the selection (see #open=).
     property? export_open : Bool
     property export_text : String
 
@@ -184,17 +185,12 @@ module Egui
     @color_target : ColorTarget?
     @color_anchor : Pos2
     @dock_rect : Rect    # last frame's dock-menu button rect (popup anchor)
-    # Free-window fit state (see #fit_free_window): the last applied
-    # (open, dock) key and the window size to restore on close.
-    @win_key : {Bool, Symbol}? = nil
-    @win_restore : {Int32, Int32}? = nil
 
     def initialize(@ctx : Context)
-      @open = true
+      super
       # Class tab by default: rules are the usual edit target, elements
       # only after an explicit pick (which flips the tab — see #selected=).
       @tab = :class
-      @dock = :right
       @export_open = false
       @export_text = ""
       @color_anchor = Pos2.zero
@@ -216,75 +212,37 @@ module Egui
       @meta[id] = WidgetMeta.new(id, widget, @ctx)
     end
 
-    # Before app.update: the panel must bite #available_rect first to
-    # hug its screen edge (right column or bottom strip), before the
-    # app's own panels take their share.
+    # Before app.update: F12 and the right-click pick detect are this
+    # inspector's own; the panel placement, chrome footprint and window
+    # re-fit are the shared BaseInspector behavior (`super`). The panel
+    # must bite #available_rect first (right column or bottom strip),
+    # before the app's own panels take their share.
     def before_update : Nil
       self.open = !@open if @ctx.input.consume_key(KeyCode::F12)
-      # The open panel rides BESIDE the emulated viewport, not on top of
-      # it: a FORCED-mode window grows by the panel's footprint (the
-      # right column bites width, the bottom strip height —
-      # Display#chrome_width= / #chrome_height=) so the app area keeps
-      # the mode's true size. Synced EVERY frame — F12, the dock-position
-      # pick and a live .ecss session (wider header, PANEL_W_SAVE) all
-      # re-fit the window the moment they change.
-      Display.chrome_width = @open && @dock == :right ? panel_width : 0.0
-      Display.chrome_height = @open && @dock == :bottom ? PANEL_H : 0.0
-      # An UNFORCED window does not belong to the emulation, so the
-      # footprint does not cover it — grow the real window on the
-      # panel's axis instead (see #fit_free_window).
-      fit_free_window
+      super
       if @ctx.input.secondary_pressed? && (pos = @ctx.input.secondary_pos) &&
          !(hits = @ctx.memory.widgets_at(pos)).empty?
         @pending_pick = {hits, pos}
       end
-      render_panel if @open
+    end
+
+    # --- the panel's identity / geometry (BaseInspector contract) -----
+
+    def panel_key : String
+      "inspector"
     end
 
     # The panel's column width: wider with a live .ecss session (the
     # header's extra «Сохранить» button).
-    private def panel_width : Float64
+    def panel_width : Float64
       @ctx.ecss ? PANEL_W_SAVE : PANEL_W
     end
 
-    # Grow the real window for the panel when the mode is NOT forced
-    # (a forced one grows through the Display footprint above): on every
-    # (open, dock) TRANSITION — not every frame, so a manual resize
-    # sticks while the panel is open — the window gains the panel's size
-    # along the dock axis (right → width, bottom → height), clamped to
-    # the screen when there is no room. Closing or re-docking restores
-    # the size the window had before the panel first grew it.
-    private def fit_free_window : Nil
-      return if Display.forced?
-      key = {@open, @dock}
-      return if key == @win_key
-      @win_key = key
-      return if SystemPorts::Window.fullscreen?
-      # The window's FRAME size (title bar included) — the units
-      # set_size speaks; the content-sized screen_rect would shrink the
-      # window by the title bar on every write. Headless / no port: the
-      # content rect is the only approximation available.
-      size = SystemPorts::Window.size || @ctx.input.screen_rect.size
-      return if size.x <= 0.0 || size.y <= 0.0
-      # A re-dock grows from the user's own size; closing lands back
-      # on it — restore first, then apply the new delta.
-      if (base = @win_restore)
-        SystemPorts::Window.set_size(base[0], base[1])
-        size = Vec2.new(base[0].to_f64, base[1].to_f64)
-      end
-      if @open
-        @win_restore = {size.x.round.to_i, size.y.round.to_i}
-        w = (size.x + (@dock == :right ? panel_width : 0.0)).round.to_i
-        h = (size.y + (@dock == :bottom ? PANEL_H : 0.0)).round.to_i
-        if (scr = SystemPorts::Screen.size) && scr.x > 0.0 && scr.y > 0.0
-          w = {w, scr.x.round.to_i}.min
-          h = {h, scr.y.round.to_i}.min
-        end
-        SystemPorts::Window.set_size(w, h)
-      else
-        @win_restore = nil
-      end
+    # The bottom strip height — PANEL_H (see the constant's comment).
+    def panel_height : Float64
+      PANEL_H
     end
+
 
     # After app.update — called from Context#end_frame once ALL app
     # content has rendered, including the DEFERRED central panel (a
@@ -387,6 +345,18 @@ module Egui
           inspect_widget(tid)
         end
       end
+      render_pages_entry(ui)
+    end
+
+    # The «Inspect Pages» row appended after the «Inspect …» picks at
+    # the bottom of both menus (the widget's own tail and the standalone
+    # pick menu): reveals the pages inspector's sidebar
+    # (pages_inspector.cr) — the app's registered pages as a tree.
+    private def render_pages_entry(ui : Ui) : Nil
+      ui.menu_item("Inspect Pages") do
+        @ctx.pages_inspector.open = true
+        @ctx.request_repaint
+      end
     end
 
     # One row per widget under the pick point, outermost first: the
@@ -404,6 +374,7 @@ module Egui
             inspect_widget(id)
           end
         end
+        render_pages_entry(ui)
       end
     end
 
@@ -520,39 +491,15 @@ module Egui
       p.clip = Rect.new(Pos2.new(-1e9, -1e9), Pos2.new(1e9, 1e9))
     end
 
-    # --- bottom panel ---------------------------------------------------------
+    # --- the panel's content (BaseInspector contract) --------------------
+    # The panel placement itself (DevTools fill, dock, layer, the
+    # bottom strip's scroll wrap) lives in BaseInspector#render_panel.
 
-    private def render_panel : Nil
-      # Chrome-DevTools look: a background DISTINCT from app panels —
-      # `panel_fill` blended 5.5% toward the text color reads slightly
-      # darker in light themes (#f8f9fa-ish) and slightly lighter in
-      # dark ones (#292a2d-ish), like the real DevTools dock.
-      v = @ctx.style.visuals
-      fill = v.fade_color(v.panel_fill, 0.055)
-      # With a live .ecss session the header carries one more button
-      # («Сохранить») — the column widens to fit it.
-      width = panel_width
-      if @dock == :right
-        # The right column: a top-down panel gets its own auto-scroll
-        # from Context#panel_ui, so the tab body needs no nested
-        # scroll_area — the overflow is the panel's business.
-        @ctx.side_panel(:right, "inspector", width: width,
-          layer: INSPECTOR_LAYER, fill: fill) do |ui|
-          render_header(ui)
-          render_tab_body(ui)
-        end
-      else
-        # The bottom strip is a single-row layout — the tab body wraps
-        # in its own scroll_area so the header rows stay pinned.
-        @ctx.bottom_panel("inspector", height: PANEL_H,
-          layer: INSPECTOR_LAYER, fill: fill) do |ui|
-          render_header(ui)
-          ui.scroll_area { |body| render_tab_body(body) }
-        end
-      end
-    end
-
-    private def render_tab_body(ui : Ui) : Nil
+    # The tab body below the header (the header itself is #render_header
+    # just below). In the bottom dock BaseInspector wraps this in the
+    # panel's scroll_area; in the right dock the panel's own auto-scroll
+    # takes the overflow.
+    def render_body(ui : Ui) : Nil
       case @tab
       when :class    then render_class_tab(ui)
       when :element  then render_element_tab(ui)
@@ -566,7 +513,7 @@ module Egui
     # then Export with the download icon, the settings dock menu, ✕ —
     # right-pinned through a spacer), then the Type and Device
     # emulation rows (selects — egui/display.cr), then the tab cells.
-    private def render_header(ui : Ui) : Nil
+    def render_header(ui : Ui) : Nil
       session = @ctx.ecss
       # Row 1 — the actions pinned to the panel's RIGHT edge: the
       # spacer eats the leftover width so the cluster's LAST item (✕)

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- egui.cr/octo — Android manifest template. Substitution tokens
+     (filled by Egui::Cmd::AndroidBuilder):
+       __PACKAGE__      octo.yml id (reversed-domain app id)
+       __LABEL__        octo.yml display_name
+       __VERSION_NAME__ octo.yml version
+       __PERMISSIONS__  <uses-permission>/<uses-feature> lines for the
+                        octo.yml permissions list
+       __DEBUGGABLE__   "true" for debug builds (run-as/logcat access —
+                        adb can push runtime assets into the app's
+                        sandbox), "false" for release
+     The activity/bootstrap cannot change: com.eguicr.ime.EguiCrActivity
+     is the IME bridge whose JNI symbols are mangled to the package, and
+     lib_name must stay egui_cr_android (System.loadLibrary in the
+     bridge hardcodes it). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="__PACKAGE__"
+    android:versionCode="1"
+    android:versionName="__VERSION_NAME__">
+
+  <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+
+  <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+__PERMISSIONS__
+  <application
+      android:allowBackup="false"
+      android:debuggable="__DEBUGGABLE__"
+      android:label="__LABEL__"
+      android:icon="@mipmap/ic_launcher">
+
+    <activity
+        android:name="com.eguicr.ime.EguiCrActivity"
+        android:label="__LABEL__"
+        android:exported="true"
+        android:configChanges="orientation|keyboardHidden|screenSize"
+        android:windowSoftInputMode="adjustResize">
+      <meta-data android:name="android.app.lib_name" android:value="egui_cr_android" />
+      <meta-data android:name="android.app.func_name" android:value="ANativeActivity_onCreate" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

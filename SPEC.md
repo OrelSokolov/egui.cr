@@ -326,9 +326,6 @@ Deviations (🔶):
 - `align-items: baseline` is approximated as bottom-alignment (the
   label center-line already covers the common text-row case).
 - Shrinking floors at 0, not min-content (no min-content pass).
-- An `auto`-basis child never grows past its natural size (CSS caps
-  content-based items at max-content — here natural IS max-content;
-  `basis: 0` + grow gives the `flex: 1` behavior).
 - In the html layer, `Grid`/`ScrollArea`-style `show` containers
   inside a flex div are not intercepted as items (widgets, `box` and
   `horizontal` are).
@@ -468,3 +465,24 @@ editing (a write bumps the version — 9.4 redraws the next frame; the
 «мёртвый тогл» debugger), computed slots read-only, and the first
 `Exml.last_issues` line mentioning each slot (who reads/writes it,
 per the 9.1 lint).
+
+### 9.9 Inspectors — `BaseInspector` + the pages inspector
+
+Every debug panel inherits `Egui::BaseInspector`
+(`ctx.inspector` — the element/style inspector; `ctx.pages_inspector`
+— the pages sidebar): the DevTools-styled panel on its own z=98 layer
+docked `:right`/`:bottom`, the resize arithmetic (a FORCED window
+grows by the SUM of the open panels' footprints —
+`Context#sync_inspector_chrome`; a free one grows/restores per panel
+on (open, dock) transitions), and the frame plumbing
+(`Context#pump_inspectors`, called by the drivers before app.update).
+A subclass declares `panel_key` / `panel_width` / `panel_height` /
+`render_header` / `render_body`.
+
+The pages inspector (hidden until invoked — no F12 default): a
+TreeView of the router's registered pages (`main` → one leaf per
+`Router#page_ids` entry, the current route selected; a click
+navigates). The «Inspect Pages» row rides at the bottom of the
+widget context menu next to the «Inspect …» picks. The panel renders
+BEFORE app.update, so its tree reads the last completed frame's
+registry (spec: spec/pages_inspector_spec.cr).

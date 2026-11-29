@@ -144,8 +144,8 @@ module Egui
       end
 
       # --- paint ------------------------------------------------------------
-      # Field: the TextEdit look (weak fill, 1px border; focused swaps
-      # to the selection stroke like TextEdit does). Column: two
+      # Field: the TextEdit look (window_fill field, 1px gray border —
+      # the browser-default input). Column: two
       # square Win95-beveled arrow buttons, the same rendering the
       # classic scrollbar uses — the field's right border doubles as
       # the divider between the two controls.
@@ -153,7 +153,7 @@ module Egui
       # TextEdit — same native NSTextField treatment).
       visuals = style.visuals
       focused = field_resp.has_focus?
-      bg = focused ? visuals.button_active : visuals.button_weak
+      bg = visuals.window_fill
       # Focus rides the outside ring alone — the bezel keeps its
       # plain border (native look). Border styling rides the style
       # bag: `stroke` color and per-side `stroke_width.*` overrides.

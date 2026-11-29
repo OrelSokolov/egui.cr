@@ -1,10 +1,10 @@
 require "spec"
 require "../src/egui"
 
-SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
+CORE_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
 
 def raw_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event, time : Float64 = 0.016)
-  raw = Egui::RawInput.new(SCREEN, events, time)
+  raw = Egui::RawInput.new(CORE_SCREEN, events, time)
   ctx.begin_frame(raw)
 end
 
@@ -1680,7 +1680,7 @@ describe "text edit (phase 4.5)" do
 
     # the field paints circles, never the buffer itself
     texts = ctx.painter.commands.select(Egui::TextCmd).map(&.text).join
-    texts.should contain("●●●●")
+    texts.should contain(Egui::TextEdit::MASK_CHAR * 4)
     texts.should_not contain("abcd")
 
     # click between the 2nd and 3rd circle: cursor lands at "ab|cd"
@@ -1705,7 +1705,7 @@ describe "text edit (phase 4.5)" do
     buffer.should eq("abXcd")
     draw.call([] of Egui::Event, 0.112)
     ctx.painter.commands.select(Egui::TextCmd).map(&.text).join
-      .should contain("●●●●●")
+      .should contain(Egui::TextEdit::MASK_CHAR * 5)
   end
 
   it "password mode clips the scrolled row to the inner rect, not the border" do
@@ -1729,7 +1729,7 @@ describe "text edit (phase 4.5)" do
 
     field = ctx.memory.widget_rects.values.first
     cmd = ctx.painter.commands.select(Egui::TextCmd)
-      .find { |c| c.text.includes?("●") }.not_nil!
+      .find { |c| c.text.includes?(Egui::TextEdit::MASK_CHAR) }.not_nil!
     # circles must cut at the content edge — never paint over the
     # padding/border zone (inset = button_padding + 2px border)
     inset = 10.0
@@ -2356,7 +2356,9 @@ describe "hsv conversions (phase 6)" do
 
     rect = draw.call([] of Egui::Event, 0.016)
     # click near the left edge of the square: saturation → ~0
-    left = Egui::Pos2.new(rect.left + 2.0, rect.top + 2.0)
+    # (the picker rect is inset by ColorPicker::PAD)
+    pad = Egui::ColorPicker::PAD
+    left = Egui::Pos2.new(rect.left + pad + 2.0, rect.top + pad + 2.0)
     draw.call([Egui::Event.pointer_moved(left),
       Egui::Event.pointer_pressed(left),
       Egui::Event.pointer_released(left)], 0.032)
@@ -2377,8 +2379,10 @@ describe "hsv conversions (phase 6)" do
       raw_frame(ctx, events, time)
       r = widget_ui(ctx).color_edit32(color) { |c| color = c }
       ctx.end_frame
-      # the SV square is the top 180x180 of the picker rect
-      Egui::Rect.from_min_size(r.rect.min, Egui::Vec2.new(180.0, 180.0))
+      # the SV square sits PAD inside the picker rect
+      pad = Egui::ColorPicker::PAD
+      Egui::Rect.from_min_size(
+        r.rect.min + Egui::Vec2.new(pad, pad), Egui::Vec2.new(180.0, 180.0))
     end
 
     square = draw.call([] of Egui::Event, 0.016)
@@ -2411,10 +2415,11 @@ describe "hsv conversions (phase 6)" do
     end
 
     rect = draw.call([] of Egui::Event, 0.016)
-    # alpha bar: below the square (180) + hue bar (6 + 16) + gap 6
-    bar_top = rect.top + 180.0 + 6.0 + 16.0 + 6.0
+    # alpha bar: PAD + the square (180) + hue bar (6 + 16) + gap 6
+    pad = Egui::ColorPicker::PAD
+    bar_top = rect.top + pad + 180.0 + 6.0 + 16.0 + 6.0
     # click near the left edge: alpha → ~0
-    left = Egui::Pos2.new(rect.left + 2.0, bar_top + 8.0)
+    left = Egui::Pos2.new(rect.left + pad + 2.0, bar_top + 8.0)
     draw.call([Egui::Event.pointer_moved(left),
       Egui::Event.pointer_pressed(left),
       Egui::Event.pointer_released(left)], 0.032)
@@ -2425,7 +2430,7 @@ describe "hsv conversions (phase 6)" do
     color.a.should be < 60 # nearly fully transparent
   end
 
-  it "shows the color name, hex and rgba readout below the swatch" do
+  it "shows the color name and editable hex/rgb/alpha fields" do
     ctx = Egui::Context.new
     color = Egui::Color32.rgb(255, 0, 0)
 
@@ -2434,15 +2439,254 @@ describe "hsv conversions (phase 6)" do
     ctx.end_frame
 
     texts = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
-    texts.should contain("Red")           # exact table match
-    texts.should contain("#FF0000")
-    texts.should contain("rgba(255, 0, 0, 255)")
+    texts.should contain("Red")          # exact table match
+    texts.should contain("#FF0000")      # hex field
+    texts.should contain("255")          # R channel field
+    texts.should contain("100%")         # alpha percent field
   end
 
   it "names off-table colors by nearest CSS match" do
     Egui::ColorPicker.color_name(Egui::Color32.rgb(250, 5, 10)).should eq("Red")
     Egui::ColorPicker.color_name(Egui::Color32.rgb(70, 140, 200)).should eq("Steel Blue")
     Egui::ColorPicker.color_name(Egui::Color32.rgb(250, 250, 250)).should eq("Mint Cream")
+  end
+end
+
+describe "color picker text parsing" do
+  it "parses hex #RGB, #RRGGBB and #RRGGBBAA" do
+    Egui::ColorPicker.parse_hex?("#f00").should eq(Egui::Color32.rgb(255, 0, 0))
+    Egui::ColorPicker.parse_hex?("#FF8000").should eq(Egui::Color32.rgb(255, 128, 0))
+    Egui::ColorPicker.parse_hex?("00ff0080").should eq(Egui::Color32.rgba(0, 255, 0, 128))
+    Egui::ColorPicker.parse_hex?("#XYZ").should be_nil
+    Egui::ColorPicker.parse_hex?("#12345").should be_nil
+    Egui::ColorPicker.parse_hex?("").should be_nil
+  end
+
+  it "validates rgb channels as integers 0..255" do
+    Egui::ColorPicker.parse_channel?("255").should eq(255)
+    Egui::ColorPicker.parse_channel?(" 12 ").should eq(12)
+    Egui::ColorPicker.parse_channel?("256").should be_nil
+    Egui::ColorPicker.parse_channel?("-1").should be_nil
+    Egui::ColorPicker.parse_channel?("abc").should be_nil
+  end
+
+  it "validates percents 0..100 (alpha field)" do
+    Egui::ColorPicker.parse_percent?("100%").should eq(1.0)
+    Egui::ColorPicker.parse_percent?("50").should eq(0.5)
+    Egui::ColorPicker.parse_percent?("12.5%").should eq(0.125)
+    Egui::ColorPicker.parse_percent?("150%").should be_nil
+    Egui::ColorPicker.parse_percent?("-5%").should be_nil
+    Egui::ColorPicker.parse_percent?("abc").should be_nil
+  end
+
+  it "typing a hex value in the readout field edits the color" do
+    ctx = Egui::Context.new
+    color = Egui::Color32.rgb(0, 0, 255)
+    # the picker with its fields is taller than widget_ui's 300pt
+    draw = ->(events : Array(Egui::Event), time : Float64) do
+      raw_frame(ctx, events, time)
+      ui = Egui::Ui.new(ctx, Egui::Id.from("spec"),
+        Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(300.0, 600.0)))
+      ui.color_edit32(color) { |c| color = c }
+      ctx.end_frame
+    end
+
+    draw.call([] of Egui::Event, 0.016)
+    # click the hex field (on its text position) — focus lands next frame
+    hex_cmd = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |t| t.text == "#0000FF" }.not_nil!
+    pos = hex_cmd.pos
+    draw.call([Egui::Event.pointer_moved(pos),
+      Egui::Event.pointer_pressed(pos),
+      Egui::Event.pointer_released(pos)], 0.032)
+    draw.call([] of Egui::Event, 0.040) # focus lands this frame
+    # select all, release the key (held modifiers block typing),
+    # then type over the selection
+    ctrl = Egui::Modifiers.new(ctrl: true)
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::A, modifiers: ctrl)], 0.048)
+    draw.call([Egui::Event.key_released(Egui::KeyCode::A)], 0.056)
+    draw.call([Egui::Event.text_input("#FF0000")], 0.064)
+
+    color.should eq(Egui::Color32.rgb(255, 0, 0))
+  end
+
+  it "typing a percent alpha edits only the alpha channel" do
+    ctx = Egui::Context.new
+    color = Egui::Color32.rgba(0, 0, 255, 255)
+
+    draw = ->(events : Array(Egui::Event), time : Float64) do
+      raw_frame(ctx, events, time)
+      ui = Egui::Ui.new(ctx, Egui::Id.from("spec"),
+        Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(300.0, 600.0)))
+      ui.color_edit32(color) { |c| color = c }
+      ctx.end_frame
+    end
+
+    draw.call([] of Egui::Event, 0.016)
+    alpha_cmd = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |t| t.text == "100%" }.not_nil!
+    pos = alpha_cmd.pos
+    draw.call([Egui::Event.pointer_moved(pos),
+      Egui::Event.pointer_pressed(pos),
+      Egui::Event.pointer_released(pos)], 0.032)
+    draw.call([] of Egui::Event, 0.040) # focus lands this frame
+    # the alpha is a NumberInput: typing seeds a fresh buffer (the
+    # "%" is a painted suffix, only digits land), Enter commits
+    draw.call([Egui::Event.text_input("50%")], 0.048)
+    color.should eq(Egui::Color32.rgba(0, 0, 255, 255)) # not yet — buffer
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::Enter)], 0.056)
+    color.should eq(Egui::Color32.rgba(0, 0, 255, 128))
+  end
+
+  it "the spin arrows step the R channel" do
+    ctx = Egui::Context.new
+    color = Egui::Color32.rgb(128, 0, 255)
+
+    draw = ->(events : Array(Egui::Event), time : Float64) do
+      raw_frame(ctx, events, time)
+      ui = Egui::Ui.new(ctx, Egui::Id.from("spec"),
+        Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(300.0, 600.0)))
+      ui.color_edit32(color) { |c| color = c }
+      ctx.end_frame
+    end
+
+    draw.call([] of Egui::Event, 0.016)
+    r_cmd = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |t| t.text == "128" }.not_nil!
+    pos = r_cmd.pos
+    draw.call([Egui::Event.pointer_moved(pos),
+      Egui::Event.pointer_pressed(pos),
+      Egui::Event.pointer_released(pos)], 0.032)
+    draw.call([] of Egui::Event, 0.040) # focus lands this frame
+    # Up steps immediately (Windows updown semantics) — no Enter
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::Up)], 0.048)
+    color.should eq(Egui::Color32.rgb(129, 0, 255))
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::Down)], 0.056)
+    draw.call([] of Egui::Event, 0.064)
+    color.should eq(Egui::Color32.rgb(128, 0, 255))
+  end
+
+  it "the mouse wheel over the fields steps the value" do
+    ctx = Egui::Context.new
+    color = Egui::Color32.rgb(128, 0, 255)
+
+    draw = ->(events : Array(Egui::Event), time : Float64) do
+      raw_frame(ctx, events, time)
+      ui = Egui::Ui.new(ctx, Egui::Id.from("spec"),
+        Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(300.0, 600.0)))
+      ui.color_edit32(color) { |c| color = c }
+      ctx.end_frame
+    end
+
+    draw.call([] of Egui::Event, 0.016)
+    r_cmd = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |t| t.text == "128" }.not_nil!
+    pos = r_cmd.pos
+    # hover the field (its scroll sink registered the previous frame),
+    # then wheel up — the field eats the delta and steps
+    draw.call([Egui::Event.pointer_moved(pos)], 0.032)
+    draw.call([Egui::Event.scroll(Egui::Vec2.new(0.0, 120.0))], 0.048)
+    color.should eq(Egui::Color32.rgb(129, 0, 255))
+
+    # wheel down steps back
+    draw.call([Egui::Event.scroll(Egui::Vec2.new(0.0, -120.0))], 0.064)
+    color.should eq(Egui::Color32.rgb(128, 0, 255))
+
+    # over the alpha field the wheel drives the percents (255 → 100%,
+    # one step down → 99%)
+    alpha_cmd = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |t| t.text == "100%" }.not_nil!
+    draw.call([Egui::Event.pointer_moved(alpha_cmd.pos)], 0.080)
+    draw.call([Egui::Event.scroll(Egui::Vec2.new(0.0, -120.0))], 0.096)
+    color.should eq(Egui::Color32.rgba(128, 0, 255, 252))
+  end
+
+  it "an invalid value keeps the color and blurs back to the formatted one" do
+    ctx = Egui::Context.new
+    color = Egui::Color32.rgb(0, 0, 255)
+
+    draw = ->(events : Array(Egui::Event), time : Float64) do
+      raw_frame(ctx, events, time)
+      ui = Egui::Ui.new(ctx, Egui::Id.from("spec"),
+        Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(300.0, 600.0)))
+      ui.color_edit32(color) { |c| color = c }
+      ctx.end_frame
+    end
+
+    draw.call([] of Egui::Event, 0.016)
+    hex_cmd = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |t| t.text == "#0000FF" }.not_nil!
+    pos = hex_cmd.pos
+    draw.call([Egui::Event.pointer_moved(pos),
+      Egui::Event.pointer_pressed(pos),
+      Egui::Event.pointer_released(pos)], 0.032)
+    draw.call([] of Egui::Event, 0.040) # focus lands this frame
+    ctrl = Egui::Modifiers.new(ctrl: true)
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::A, modifiers: ctrl)], 0.048)
+    draw.call([Egui::Event.key_released(Egui::KeyCode::A)], 0.056)
+    # "GG" is not a hex value — the color must not change
+    draw.call([Egui::Event.text_input("#GG")], 0.064)
+    color.should eq(Egui::Color32.rgb(0, 0, 255))
+
+    # blur: click far outside the field — the buffer drops and the
+    # formatted text returns a frame later
+    far = Egui::Pos2.new(400.0, 400.0)
+    draw.call([Egui::Event.pointer_moved(far),
+      Egui::Event.pointer_pressed(far),
+      Egui::Event.pointer_released(far)], 0.080)
+    draw.call([] of Egui::Event, 0.096)
+    draw.call([] of Egui::Event, 0.104)
+    texts = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+    texts.should contain("#0000FF")
+    texts.should_not contain("#GG")
+  end
+
+  it "Enter commits a valid hex, an invalid one stays editable" do
+    ctx = Egui::Context.new
+    color = Egui::Color32.rgb(0, 0, 255)
+
+    draw = ->(events : Array(Egui::Event), time : Float64) do
+      raw_frame(ctx, events, time)
+      ui = Egui::Ui.new(ctx, Egui::Id.from("spec"),
+        Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(300.0, 600.0)))
+      ui.color_edit32(color) { |c| color = c }
+      ctx.end_frame
+    end
+
+    draw.call([] of Egui::Event, 0.016)
+    hex_cmd = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |t| t.text == "#0000FF" }.not_nil!
+    pos = hex_cmd.pos
+    draw.call([Egui::Event.pointer_moved(pos),
+      Egui::Event.pointer_pressed(pos),
+      Egui::Event.pointer_released(pos)], 0.032)
+    draw.call([] of Egui::Event, 0.040) # focus lands this frame
+    ctrl = Egui::Modifiers.new(ctrl: true)
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::A, modifiers: ctrl)], 0.048)
+    draw.call([Egui::Event.key_released(Egui::KeyCode::A)], 0.056)
+
+    # an invalid value: Enter does NOT discard it — the text stays in
+    # the field, the color is untouched
+    draw.call([Egui::Event.text_input("#GG")], 0.064)
+    color.should eq(Egui::Color32.rgb(0, 0, 255))
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::Enter)], 0.072)
+    color.should eq(Egui::Color32.rgb(0, 0, 255))
+    draw.call([] of Egui::Event, 0.080)
+    ctx.painter.commands.select(Egui::TextCmd)
+      .map(&.text).should contain("#GG")
+
+    # fix the typo to a valid shorthand — Enter commits and the next
+    # frame shows the NORMALIZED 6-digit form of the new color
+    2.times do |i|
+      draw.call([Egui::Event.key_pressed(Egui::KeyCode::Backspace)], 0.088 + i * 0.008)
+    end
+    draw.call([Egui::Event.text_input("f00")], 0.104)
+    color.should eq(Egui::Color32.rgb(255, 0, 0))
+    draw.call([Egui::Event.key_pressed(Egui::KeyCode::Enter)], 0.112)
+    draw.call([] of Egui::Event, 0.120)
+    texts = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+    texts.should contain("#FF0000")
+    texts.should_not contain("#f00")
   end
 end
 
@@ -3402,17 +3646,55 @@ describe "DefaultTheme (default_theme.cr — all defaults in one place)" do
     # custom preset derived from the defaults
     custom = Egui::DefaultTheme.build("ocean", dark: true)
     custom.style.visuals.dark.should be_true
-    custom.sheet.selectors.should contain("button:hover")
+    custom.sheet.selectors.should contain("button")
+    # hover/active fills are DERIVED from the resting background
+    # (Visuals#state_fill), not pinned by state rules — the sheet
+    # ships no button:hover/:active background on purpose.
+    custom.sheet.selectors.should_not contain("button:hover")
+    custom.sheet.selectors.should_not contain("button:active")
   end
 
   it "ships class rules for every styled element" do
     sheet = Egui::Theme.dark.sheet
     {"sidebar", "sidebar.tab", "sidebar.tab:selected",
-     "button", "button:hover", "button:active"}.each do |sel|
+     "button"}.each do |sel|
       sheet.selectors.should contain(sel)
     end
     sheet.resolve("button")["background"]
       .should eq(Egui::Theme.dark.style.visuals.button_weak)
+  end
+
+  it "hover/active derive from the resting background; an explicit state rule wins" do
+    ctx = Egui::Context.new
+
+    # a class-rule (ecss/mockup-port style) background — no state rules
+    indigo = Egui::Color32.rgb(0x4f, 0x46, 0xe5)
+    ctx.stylesheet.rule("button", Egui::StyleVars{"background" => indigo})
+
+    center = nil
+    draw = ->(events : Array(Egui::Event), time : Float64) do
+      raw_frame(ctx, events: events, time: time)
+      center = widget_ui(ctx).button("OK").rect.center
+      ctx.end_frame
+      ctx.painter.commands.select(Egui::RectCmd)
+    end
+
+    # rest: the ported background verbatim
+    draw.call([] of Egui::Event, 0.016)
+      .find(&.fill.==(indigo)).should_not be_nil
+
+    # hover: the derived shift of the SAME hue, not the theme gray
+    hover_fill = ctx.style.visuals.state_fill(indigo, false)
+    draw.call([Egui::Event.pointer_moved(center.not_nil!)], 0.032)
+      .find(&.fill.==(hover_fill)).should_not be_nil
+    draw.call([Egui::Event.pointer_moved(center.not_nil!)], 0.032)
+      .find(&.fill.==(ctx.style.visuals.button_hovered)).should be_nil
+
+    # an explicit :hover rule beats the derivation
+    orange = Egui::Color32.rgb(255, 140, 0)
+    ctx.stylesheet.rule("button:hover", Egui::StyleVars{"background" => orange})
+    draw.call([Egui::Event.pointer_moved(center.not_nil!)], 0.048)
+      .find(&.fill.==(orange)).should_not be_nil
   end
 
   it "buttons restyle live through their class (padding box, hover fill)" do
@@ -3978,7 +4260,7 @@ describe "CalendarPicker" do
     # popup_rects is the window-clamped (visible) rect; the natural
     # measured height that drives next frame's flip lives in layer_sizes.
     natural = ctx.memory.layer_sizes[pop_id].not_nil!
-    natural.y.should be > SCREEN.bottom - button.bottom
+    natural.y.should be > CORE_SCREEN.bottom - button.bottom
 
     # next frame the calendar flips above the button, fully on screen
     draw.call([] of Egui::Event, 0.064)
@@ -4646,8 +4928,8 @@ describe "floating containers are constrained to the screen" do
 
     bg = ctx.painter.commands.select(Egui::RectCmd)
       .find { |c| c.fill == ctx.style.visuals.window_fill }.not_nil!
-    bg.rect.left.should be >= SCREEN.left
-    bg.rect.right.should be <= SCREEN.right
+    bg.rect.left.should be >= CORE_SCREEN.left
+    bg.rect.right.should be <= CORE_SCREEN.right
   end
 
   it "grip resize cannot grow the window past the screen edge" do
@@ -4672,8 +4954,8 @@ describe "floating containers are constrained to the screen" do
     draw.call([] of Egui::Event, 0.064)
 
     grown = ctx.memory.layer_sizes[win_id].not_nil!
-    grown.x.should be <= SCREEN.right - 24.0
-    grown.y.should be <= SCREEN.bottom - 24.0
+    grown.x.should be <= CORE_SCREEN.right - 24.0
+    grown.y.should be <= CORE_SCREEN.bottom - 24.0
   end
 
   it "a popup anchored at the right edge shifts left instead of shrinking" do
@@ -4688,10 +4970,10 @@ describe "floating containers are constrained to the screen" do
     ctx.end_frame
 
     rect = ctx.memory.popup_rects[pop_id].not_nil!
-    rect.right.should be <= SCREEN.right
+    rect.right.should be <= CORE_SCREEN.right
     # the anchor shifted left so the requested width fits — the popup
     # did not get squeezed against the edge
-    rect.left.should be_close(SCREEN.right - 220.0, 0.01)
+    rect.left.should be_close(CORE_SCREEN.right - 220.0, 0.01)
     avail.not_nil!.should be >= 220.0 - 2 * ctx.style.spacing.window_padding.x
   end
 
@@ -4888,8 +5170,8 @@ describe "floating containers are constrained to the screen" do
 
     tip = ctx.painter.commands.select(Egui::RectCmd)
       .find { |c| c.fill == ctx.style.visuals.window_fill }.not_nil!
-    tip.rect.right.should be <= SCREEN.right
-    tip.rect.bottom.should be <= SCREEN.bottom
+    tip.rect.right.should be <= CORE_SCREEN.right
+    tip.rect.bottom.should be <= CORE_SCREEN.bottom
   end
 end
 

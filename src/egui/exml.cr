@@ -300,6 +300,11 @@ module Egui
       # box
       getter box_row : Bool
       getter box_wrap : Bool
+      # label: the `wrap` attr mapped tri-state (see @label_wrap)
+      getter label_wrap : Bool?
+      # CSS `text-align` → the label's line alignment (`align` attr:
+      # "left"/"center"/"right")
+      getter label_align : Symbol?
       getter box_fill : Color32 | Gradient?
       getter box_stroke : Color32?
       getter box_rounding : Float64
@@ -312,6 +317,9 @@ module Egui
       getter box_justify : String?
       getter box_align : String?
       getter box_gap : Float64?
+      # CSS grid emulation (`<box flex="true" grid="3">`):
+      # grid-template-columns: repeat(N, 1fr)
+      getter box_grid : Int32
       getter box_width : String?
       getter box_height : String?
       # flex item (`<flex-item>`) — the per-child factors
@@ -396,6 +404,20 @@ module Egui
         @repeat_index_alias = @attrs["index"]?
         @box_row = @attrs["direction"]? == "row"
         @box_wrap = @attrs["wrap"]? != "false"
+        # `<label wrap="false">` — CSS `white-space: nowrap`: the text
+        # never breaks (a badge/chip keeps its single line). nil → the
+        # label's default (wrap on its own line against the width).
+        @label_wrap = case (w = @attrs["wrap"]?)
+                      when "false", "nowrap" then false
+                      when "true", "wrap"    then true
+                      else                         nil
+                      end
+        @label_align = case (a = @attrs["align"]?)
+                       when "center" then :center
+                       when "right"  then :right
+                       when "left"   then :left
+                       else               nil
+                       end
         @box_fill = Exml.parse_box_color(@attrs["fill"]?)
         # border stays a plain color — gradients are a fill concern
         @box_stroke = @attrs["border"]?.try { |b| Exml.parse_box_stroke(b) }
@@ -404,6 +426,7 @@ module Egui
         @box_class = @attrs["class"]?
         @box_flex = @attrs["flex"]? == "true"
         @box_justify = @attrs["justify"]?
+        @box_grid = @attrs["grid"]?.try(&.to_i?) || 0
         @box_align = @attrs["align"]?
         @box_gap = @attrs["gap"]?.try(&.to_f?)
         @box_width = @attrs["width"]?
@@ -2715,6 +2738,9 @@ module Egui
       # flex-only attrs (align/justify/gap) on a plain <box> — one warn
       # per node+attr, the render-time twin of the linter rule
       @warned_box_flex_only = Set(String).new
+      # extra <svg> children of a <button> (only the first is the
+      # icon — Button paints one leading glyph)
+      @warned_button_extra_svg = Set(String).new
       # Tag names registered through `#component` — their handlers
       # manage their own bind= contract (Component#bind_seed), so the
       # generic BoundRuntime wrap in #render_custom skips them.
@@ -2893,6 +2919,22 @@ module Egui
       # (dynamic fills — per-row cover gradients — and computed
       # extents/offsets); a static value keeps the parse-time field.
 
+      # CSS main-axis auto margins (`margin-top: auto` in a column
+      # flex, `margin-left: auto` in a row): carried by the child's
+      # ecss class as the string "auto" — Flex distributes the line's
+      # free space onto them (a sticky footer pins to the bottom).
+      private def main_margin_autos(node : Node, row : Bool,
+                                    ctx : Context) : Tuple(Bool, Bool)
+        return {false, false} unless node.kind.box?
+        cls = node.attrs["class"]?
+        return {false, false} unless cls
+        vars = ctx.stylesheet.resolve_chain(["*", cls])
+        {
+          vars.str?(row ? "margin.left" : "margin.top") == "auto",
+          vars.str?(row ? "margin.right" : "margin.bottom") == "auto",
+        }
+      end
+
       private def box_attr_fill(node : Node, rt : Runtime) : Color32 | Gradient?
         raw = node.attrs["fill"]?
         if raw && raw.includes?('{')
@@ -3053,6 +3095,7 @@ module Egui
               justify: Flex.parse_justify(node.box_justify),
               align: Flex.parse_cross_align(node.box_align),
               gap: node.box_gap.try { |g| Vec2.new(g, g) },
+              columns: node.box_grid,
               fill: box_fill, stroke: node.box_stroke,
               # rounding only when EXPLICIT: an unpainted flex wrapper
               # with a rounding must not rounded-clip its subtree (an
@@ -3073,7 +3116,16 @@ module Egui
                     c.children.each { |cc| render(cc, cell, ctx, rt) }
                   end
                 else
-                  f.child { |cell| render(c, cell, ctx, rt) }
+                  # CSS main-axis auto margins of the child (its ecss
+                  # class carries `margin.top/left…: auto`): Flex
+                  # distributes the line's free space onto them (a
+                  # sticky footer's `margin-top: auto` pins to the
+                  # container's bottom).
+                  msa, mea = main_margin_autos(c, node.box_row, ctx)
+                  f.child(margin_main_start_auto: msa,
+                    margin_main_end_auto: mea) do |cell|
+                    render(c, cell, ctx, rt)
+                  end
                 end
               end
             end
@@ -3102,7 +3154,17 @@ module Egui
               left: pos[:left], z: pos[:z],
               width: box_attr_len(node, rt, "width", node.box_width),
               height: box_attr_len(node, rt, "height", node.box_height)) do |b|
-              node.children.each { |c| render(c, b, ctx, rt) }
+              # CSS structural pseudo-classes: mark the boundary
+              # children before they render (Ui#box folds the
+              # :first-child/:last-child state layer in).
+              total = node.children.size
+              node.children.each_with_index do |c, i|
+                b.pending_first_child = (i == 0)
+                b.pending_last_child = (i == total - 1)
+                render(c, b, ctx, rt)
+                b.pending_first_child = false
+                b.pending_last_child = false
+              end
             end
           end
         in .flex_item?
@@ -3113,9 +3175,20 @@ module Egui
           ref_set(node, ui.heading(text_of(node, rt)))
         in .label?
           ctx.request_repaint if node.live
-          ref_set(node, ui.label(text_of(node, rt)))
+          ref_set(node, ui.label(text_of(node, rt),
+            wrap: node.label_wrap,
+            # CSS `text-align` — the label's line alignment inside its
+            # region (`.note-line { text-align: center }`).
+            align: node.label_align))
         in .button?
-          if ref_set(node, ui.button(text_of(node, rt, "?"), id: node.path)).clicked?
+          # The icon channel: `<button><svg …/></button>` (the HTML
+          # converter's `<a class="btn"><svg/> Text</a>`) — the FIRST
+          # svg child is the leading icon (`Button#icon`), sized by its
+          # width attr. `ui.button` would do for the text-only case,
+          # but the icon needs the Button instance.
+          button = Egui::Button.new(text_of(node, rt, "?"), id: node.path)
+          wire_button_icon(node, button)
+          if ref_set(node, ui.add(button)).clicked?
             # `type="submit"` inside a `<form>`: the click only fires
             # through a VALID form — a blocked attempt marks the form
             # attempted instead (fields reveal their `:invalid` state;
@@ -3825,6 +3898,25 @@ module Egui
       # The `text` attribute interpolated, "" when absent.
       private def text_of(node : Node, rt : Runtime, default = "") : String
         node.text_attr.try { |t| rt.interpolate(t) } || default
+      end
+
+      # `<svg>` children of a `<button>` — the icon channel: the FIRST
+      # svg child becomes the leading icon (`Button#icon`), sized by
+      # its `width` attr (Button#ui paints it square). Extra svg
+      # children warn once (a trailing icon is an explicit
+      # `#icon_trailing` channel, not markup-driven).
+      private def wire_button_icon(node : Node, btn : Egui::Button) : Nil
+        svgs = node.children.select { |c| c.name == "svg" }
+        return if svgs.empty?
+        if (svg = Egui::Exml.svg_of(svgs.first))
+          w = (svgs.first.attrs["width"]? || "24").to_f? || 24.0
+          btn.icon(svg).icon_size(w)
+        end
+        if svgs.size > 1 && !@warned_button_extra_svg.includes?(node.path)
+          @warned_button_extra_svg << node.path
+          STDERR.puts "exml: <button> #{svgs.size - 1} extra <svg> " \
+                      "children ignored at #{node.path}"
+        end
       end
 
       private def visible?(node : Node, rt : Runtime) : Bool

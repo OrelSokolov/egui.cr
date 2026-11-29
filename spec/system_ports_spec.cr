@@ -18,7 +18,10 @@ end
 
 class WindowRecorder < Egui::SystemPorts::Window::Implementation
   getter title = ""
-  getter size = {0, 0}
+  # recorded set_size calls — NOT an override of Implementation#size
+  # (Vec2?): redefining that breaks the whole-suite compile's virtual
+  # return type.
+  getter last_set_size = {0, 0}
   getter icon = Bytes.new(0)
   getter icon_size = {0, 0}
 
@@ -27,7 +30,7 @@ class WindowRecorder < Egui::SystemPorts::Window::Implementation
   end
 
   def set_size(width : Int32, height : Int32) : Nil
-    @size = {width, height}
+    @last_set_size = {width, height}
   end
 
   def set_icon(rgba : Bytes, width : Int32, height : Int32) : Nil
@@ -65,7 +68,7 @@ describe Egui::SystemPorts do
     px = Bytes[1, 2, 3, 255]
     Egui::SystemPorts::Window.set_icon(px, 1, 1)
     recorder.title.should eq("demo")
-    recorder.size.should eq({640, 480})
+    recorder.last_set_size.should eq({640, 480})
     recorder.icon.should eq(px)
     recorder.icon_size.should eq({1, 1})
   ensure

@@ -98,6 +98,21 @@ module Egui
     # read #mono_font, never this nullable property.
     property mono_fonts : Fonts? = nil
 
+    # The app's WINDOW title — what the driver got from
+    # `Egui.run(app, title: …)`. The router reads it to build the
+    # interactive title "App - Page" (see Router#sync_window_title);
+    # nil in headless runs that never went through a driver, and then
+    # the router leaves the platform title alone.
+    property app_title : String? = nil
+
+    # The BACK-exit hint (Android only): the system-toast text the
+    # driver shows on the FIRST BACK at the bottom of the route stack —
+    # the double-press-to-exit idiom (a second BACK within ~2s quits;
+    # see Sokol's BACK_EXIT_WINDOW). Apps localize it; nil opts out
+    # into the instant single-press quit.
+    property android_back_exit_hint : String? =
+      "Press back again to exit"
+
     # REAL variant faces of the primary stack — what bold/italic text
     # measures and draws through (`Sokol.select_fonts(bold:/italic:/`
     # `bold_italic:)`). Nil = the variant isn't installed: the text
@@ -306,9 +321,86 @@ module Egui
             @fonts # an unloadable family degrades to the primary
           end
         else
-          @fonts
+          # CSS font-family STACK (the HTML compat layer): a value may
+          # name several families — quoted or bare, comma separated —
+          # with the first resolvable name winning (CSS fallback
+          # semantics). Unknown single names keep the old behavior:
+          # the primary (a typo degrades, CSS vibes).
+          css_family_stack(family)
         end
       end
+    end
+
+    # CSS generic/alias family names → the engine's two slots,
+    # downcased (the stacks spell them variously: "-apple-system",
+    # "SF Pro Text", "Segoe UI", "ui-monospace"…). On every platform
+    # the primary stack IS the platform sans (SFNS on macOS, Segoe on
+    # Windows, Roboto/Noto elsewhere), so the sans aliases land on it;
+    # the mono aliases on the mono slot. An INSTALLED exact (or
+    # case-insensitive) match wins over the alias — see
+    # #css_family_stack; the alias is the last-resort fallback
+    # ("fallback наше все").
+    FONT_FAMILY_ALIASES = {
+      "-apple-system" => :primary, "system-ui" => :primary,
+      "ui-sans-serif" => :primary, "sans-serif" => :primary,
+      "sans" => :primary, "segoe ui" => :primary, "sf pro" => :primary,
+      "sf pro text" => :primary, "sf pro display" => :primary,
+      "sf pro icons" => :primary, "roboto" => :primary,
+      "helvetica" => :primary, "helvetica neue" => :primary,
+      "arial" => :primary, "inter" => :primary, "noto sans" => :primary,
+      "liberation sans" => :primary, "dejavu sans" => :primary,
+      "tahoma" => :primary, "verdana" => :primary, "ubuntu" => :primary,
+      "ui-serif" => :primary, "serif" => :primary,
+      "times new roman" => :primary, "georgia" => :primary,
+      "cursive" => :primary, "fantasy" => :primary,
+      "system" => :primary, "ui-system" => :primary,
+      "ui-monospace" => :mono, "monospace" => :mono, "mono" => :mono,
+      "sf mono" => :mono, "menlo" => :mono, "consolas" => :mono,
+      "courier" => :mono, "courier new" => :mono,
+      "liberation mono" => :mono, "dejavu sans mono" => :mono,
+      "noto sans mono" => :mono,
+    } of String => Symbol
+
+    # Resolve a CSS font-family list ("-apple-system, \"SF Pro
+    # Text\", Roboto, sans-serif"): per name, an exact registered
+    # stack, a case-insensitive registered/deferred match, then the
+    # alias table. First hit wins; nothing resolves → the primary (the
+    # CSS last-resort). A materializing deferred name caches into
+    # #font_families exactly like the exact path does.
+    private def css_family_stack(stack : String) : Fonts
+      stack.split(',') do |raw|
+        name = raw.strip
+        if (name.starts_with?('"') && name.ends_with?('"')) ||
+           (name.starts_with?('\'') && name.ends_with?('\''))
+          name = name[1...-1].strip
+        end
+        next if name.empty?
+        return mono_font if name == "monospace"
+        return @fonts if name == "system"
+        if (fonts = @font_families[name]?)
+          return fonts
+        elsif (paths = @deferred_font_paths[name]?)
+          real = @font_loader.try &.call(paths)
+          @deferred_font_paths.delete(name)
+          if real
+            @font_families[name] = real
+            return real
+          end
+        else
+          # Case-insensitive pass: CSS family matching is
+          # case-insensitive, and HTML stacks spell installed names
+          # in any case.
+          dn = name.downcase
+          if (hit = @font_families.find { |k, _| k.downcase == dn })
+            return hit[1]
+          elsif (dpaths = @deferred_font_paths.find { |k, _| k.downcase == dn })
+            return fonts_for_family(dpaths[0]) # exact-path materialization
+          elsif (slot = FONT_FAMILY_ALIASES[dn]?)
+            return slot == :mono ? mono_font : @fonts
+          end
+        end
+      end
+      @fonts
     end
 
     # The catalog of family names a `font_family` style key can be set
@@ -354,6 +446,17 @@ module Egui
     # the upstream ordering rule).
     getter available_rect : Rect
 
+    # The screen area the APP owns this frame: #available_rect as it
+    # stood right after the debug inspectors bit their panels — the
+    # full window minus any open inspector column/strip (and minus the
+    # safe area). App-level modal overlays (BottomSheet, Dialog) anchor
+    # here instead of the raw `#input.screen_rect`, so an open
+    # inspector is never dimmed, covered or click-blocked by a modal:
+    # the sheet spans the app's screen, not the window. Without
+    # #pump_inspectors (no inspector enabled, or a bare harness) it
+    # equals the plain screen minus the safe area.
+    getter app_screen_rect : Rect
+
     # Safe-area insets (see `SafeArea`): backends set them once per
     # frame from the OS (or on the fly when the device rotates); the
     # root region panels lay out against shrinks accordingly.
@@ -385,8 +488,13 @@ module Egui
     # The widget currently being run through `Ui#add` — recorded by
     # `Inspector#record_meta` in #interact when the inspector is on.
     @current_widget : Widget?
-    # The inspector (nil-ish until first enabled — lazily built).
+    # The inspector panels (nil-ish until first enabled — lazily
+    # built): the element/style inspector and the pages inspector.
+    # Shared appearance/resize behavior: `BaseInspector`
+    # (base_inspector.cr); the frame plumbing: #pump_inspectors /
+    # #sync_inspector_chrome.
     @inspector : Inspector?
+    @pages_inspector : PagesInspector?
     @inspector_enabled : Bool
     # Any popup opened this frame (app's own context menu etc.) — the
     # inspector yields to app menus when picking (see
@@ -403,6 +511,15 @@ module Egui
       @input = InputState.new(Rect.zero, nil, false, false, false,
         Vec2.zero, 0.0, 0.016)
       @painter = Painter.new
+      # The anchor resolver for Painter#text(anchor:): measure through
+      # the context's font stacks so a :center/:right anchor shifts pos
+      # at emit time (TextCmd and every backend keep the left-center
+      # contract — see Painter#text).
+      @painter.text_measurer = ->(text : String, size : Float64,
+                                   family : String?, bold : Bool,
+                                   italic : Bool) do
+        fonts_for(family, bold: bold, italic: italic).measure(text, size).x
+      end
       # Per-frame bump allocator, reset in #end_frame (see
       # frame_arena.cr — FPS_OPTIMIZATION.md §3, stage-1 foundation).
       @frame_arena = FrameArena.new
@@ -418,6 +535,7 @@ module Egui
       @repaint_outstanding = 0
       @frame_cache = {} of String => IdTypeMap::Cell
       @available_rect = Rect.zero
+      @app_screen_rect = Rect.zero
       @texture_cache = {} of String => UInt64
       @url_images = {} of String => Http::UrlImage
       @hotkeys = HotkeyMap.new
@@ -536,6 +654,11 @@ module Egui
           Pos2.new(raw.screen_rect.max.x - @safe_area.right,
             raw.screen_rect.max.y - @safe_area.bottom))
       end
+      # The app's screen starts as the whole (safe-area-adjusted)
+      # window; #pump_inspectors re-captures it after the inspector
+      # panels bite, so modal overlays never anchor to a raw window
+      # that an open inspector has grown (see #app_screen_rect).
+      @app_screen_rect = @available_rect
       # Media conditions match against the viewport (see
       # StyleSheet#viewport_width= / #viewport_height=).
       @theme.sheet.viewport_width = raw.screen_rect.width
@@ -856,15 +979,19 @@ module Egui
           false, false, false, false, false, Vec2.zero)
       end
       if (insp = @inspector) && @inspector_enabled
+        Egui::Phase.set "ctx.insp"
         insp.record_meta(id, @current_widget)
       end
+      Egui::Phase.set "ctx.mem"
       v = @memory.interact(id, rect, sense, layer, clip)
       # Subtree capture (Ui#cached_subtree): record the registration
       # so a hit can re-register it translated without running the
       # block. Deduped by id when the capture closes (last wins — the
       # later registration is the z-meaningful one).
+      Egui::Phase.set "ctx.ilog"
       @interact_log.try &.push(PaintCache::Interact.new(id, rect, sense,
         layer, clip))
+      Egui::Phase.set "ctx.resp"
       response = Response.new(self, id, rect, sense, v.hovered?, v.clicked?,
         v.click_count, v.pressed?, v.active?, v.dragged?, v.drag_started?,
         v.drag_stopped?, v.drag_delta)
@@ -1267,6 +1394,55 @@ module Egui
 
     def inspector? : Inspector?
       @inspector
+    end
+
+    # The pages inspector state (see `pages_inspector.cr`) — same lazy
+    # rule as #inspector; #pump_inspectors drives its panel.
+    def pages_inspector : PagesInspector
+      @pages_inspector ||= PagesInspector.new(self)
+    end
+
+    def pages_inspector? : PagesInspector?
+      @pages_inspector
+    end
+
+    # The drivers' pre-update inspector pump (was
+    # `ctx.inspector.before_update`): every enabled inspector panel
+    # bites #available_rect first — before the window chrome and the
+    # app's own panels — in registry order (the element inspector's
+    # right column before the pages sidebar).
+    def pump_inspectors : Nil
+      return unless @inspector_enabled
+      @inspector.try &.before_update
+      @pages_inspector.try &.before_update
+      # Capture the app's screen AFTER the panels bit: the remainder
+      # is what the app (and its modal overlays) owns this frame.
+      @app_screen_rect = @available_rect
+    end
+
+    # The SUM of every open inspector panel's footprint along its dock
+    # axis — what a FORCED (device-emulated) window grows by, so the
+    # app area keeps the mode's true size with any mix of panels open.
+    # Synced from BaseInspector#before_update every frame; Internal.
+    def sync_inspector_chrome : Nil
+      return unless @inspector_enabled
+      w = 0.0
+      h = 0.0
+      each_inspector do |i|
+        next unless i.open?
+        if i.dock == :right
+          w += i.panel_width
+        else
+          h += i.panel_height
+        end
+      end
+      Display.chrome_width = w
+      Display.chrome_height = h
+    end
+
+    private def each_inspector(& : BaseInspector ->) : Nil
+      @inspector.try { |i| yield i }
+      @pages_inspector.try { |i| yield i }
     end
 
     # Touch-first input (phone/tablet) — flips the stylesheet's
@@ -2226,8 +2402,8 @@ module Egui
       pad = style.spacing.window_padding
 
       # Normally panels ride the Background layer under everything;
-      # `layer` hoists a panel above it (the inspector panel rides a
-      # dedicated z=98 layer above app windows — see inspector.cr) —
+      # `layer` hoists a panel above it (the inspector panels ride a
+      # dedicated z=98 layer above app windows — see base_inspector.cr) —
       # paint AND interaction both follow the layer's z. The panel
       # borrows the painter: the caller's layer/clip come back on exit
       # (see #popup).

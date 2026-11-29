@@ -152,7 +152,14 @@ module Egui
       paths = [] of String
       paths << base if base
       if scope && !scope.empty? && part
-        scoped = "#{scope}.#{part}"
+        # The NEAREST scope segment pairs with the part ("a.b" +
+        # "label" → "b.label"): CSS descendant semantics — a nested
+        # element's class pairing is with its immediate container's
+        # class, at any depth. The full chain ("a.b.label") is
+        # deliberately NOT built: the dotted-path resolve merges every
+        # PREFIX's own class vars, so a label two boxes deep would
+        # inherit the outer box's padding/keys it never declared.
+        scoped = "#{scope.split('.').last}.#{part}"
         paths << scoped unless paths.includes?(scoped)
       end
       paths
@@ -205,10 +212,25 @@ module Egui
       # plans/responsive-mobile.md): `:hover` overlays read as the
       # base state, so a finger tap leaves no stuck highlight.
       state = nil if state == "hover" && ui.ctx.pointer_coarse?
-      bag = case paths.size
-            when 0 then StyleVars.new
-            when 1 then ui.ctx.stylesheet.resolve(paths.first, state)
-            else        ui.ctx.stylesheet.resolve_chain(paths, state)
+      # CSS `.tile:hover .tile-name`: a hovered scoped ancestor box
+      # (Ui#box with a `:hover` rule — ids ride the Ui) flips the
+      # whole subtree's state layer to `hover` — a containment-hover,
+      # like the browser's. Own interaction state (a hovered button)
+      # wins over the ambient one.
+      scope_hovered = false
+      if state.nil? && !ui.ctx.pointer_coarse? &&
+         !(ids = ui.scope_hover_ids).empty? &&
+         ids.any? { |i| ui.ctx.memory.box_hover?(i) }
+        scope_hovered = true
+      end
+      bag = if scope_hovered
+              ui.ctx.stylesheet.resolve_chain_hover(paths, ui.style_scope)
+            else
+              case paths.size
+              when 0 then StyleVars.new
+              when 1 then ui.ctx.stylesheet.resolve(paths.first, state)
+              else        ui.ctx.stylesheet.resolve_chain(paths, state)
+              end
             end
       bag = merge_element_override(ui.ctx, id, state, bag)
       apply_keyframes(bag, ui, id)
@@ -416,9 +438,33 @@ module Egui
       end
     end
 
+    # Whether the cascade's STATE layer (a `button:hover`-style
+    # rule, a media-gated state rule, or the inspector's state edit)
+    # defines `background` for this widget — the switch between "use
+    # the explicit state color" and "derive one from the resting
+    # fill" in #background_color.
+    private def state_layer_background?(ui : Ui, id : Id, state : String) : Bool
+      return true unless ui.ctx.id_style_state_vars(id, state)
+        .try(&.color?("background")).nil?
+      paths = class_paths(ui.style_scope)
+      return false if paths.empty?
+      !ui.ctx.stylesheet.chain_state_vars(paths, state)
+        .color?("background").nil?
+    end
+
     protected def background_color(ui : Ui, id : Id, state : String?,
                                    hovered : Bool, active : Bool) : Color32
       c = cascade_color?("background", ui, id, state)
+      # A state with NO background of its own in the cascade derives
+      # one from the RESTING fill (Visuals#state_fill) instead of
+      # snapping to a theme gray: an ecss-ported `background` keeps
+      # its hue on hover the way a modern web button's brightness
+      # shift does. An explicit `:hover`/`:active` rule (or the
+      # inspector's state edit) still wins verbatim — only the
+      # unstyled state derives.
+      if c && state && !state_layer_background?(ui, id, state)
+        c = ui.style.visuals.state_fill(c, active)
+      end
       target = c || ui.style.visuals.button_fill(hovered, active)
       # `transition`/`transition.background` animates the fill towards
       # its new cascade target (duration in ms; absent = snap). The

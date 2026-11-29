@@ -24,6 +24,10 @@ module Egui
   end
 
   class Ui
+    # The shared no-hover default of #scope_hover_ids (never mutated:
+    # Ui#box dups before appending).
+    SCOPE_HOVER_EMPTY = [] of Id
+
     getter ctx : Context
     getter id : Id
     getter max_rect : Rect
@@ -57,6 +61,20 @@ module Egui
     # inherits it (see #child_ui), so scoping is opt-in per container
     # and flows down the whole subtree.
     getter style_scope : String?
+    # Boxes whose hover gates this subtree's `:hover` state layer (CSS
+    # `.tile:hover .tile-name` — see Ui#box's hover sensing and
+    # Widget#vars_for): the box's CHILD-UI id of every ancestor box
+    # that declared a `:hover` rule. Inherited by child Ui's like
+    # #style_scope. The shared empty default keeps Ui allocation-free
+    # until a hover-scoping box actually appears.
+    property scope_hover_ids : Array(Id) = SCOPE_HOVER_EMPTY
+    # CSS structural pseudo-class markers (`:first-child` /
+    # `:last-child`): the DOM-walking renderer (exml/flex/html) sets
+    # these on the PARENT Ui right before the boundary child renders;
+    # `Ui#box` consumes them (into its cascade state) and clears —
+    # they never leak into the subtree (child Ui's start false).
+    property pending_last_child : Bool = false
+    property pending_first_child : Bool = false
     # CSS containing block for `position: absolute` descendants (see
     # Ui#box_positioning): the rect of the nearest positioned (`position:
     # relative|absolute|fixed`) ancestor box, inherited by child Ui's —
@@ -102,6 +120,16 @@ module Egui
     # has no free space to distribute. Set only by Flex's measure pass;
     # the real-pass cells stretch into their slots as before.
     property flex_item_measure : Bool = false
+
+    # This Ui is a flex item's REAL cell (Flex pass 2) whose slot is
+    # BIGGER than the measured natural size — i.e. the item actually
+    # grew or stretched. CSS: the slot IS the item's definite extent,
+    # so a box rendering into this cell treats the region as a
+    # definite height instead of the content-driven 1e6 (a nested flex
+    # then has a definite main axis and justify-content centers from
+    # the first frame). Slots never shrink below the natural size, so
+    # the bounded region can never squeeze content.
+    property flex_cell : Bool = false
 
     @child_counter : UInt64 = 0
     # read by the exml renderer's below-clip culling (extent records)
@@ -202,7 +230,7 @@ module Egui
     end
 
     # A stable, route-addressable widget id: this Ui's id + the name.
-    # When the router owes this page a focus fragment (`root/page#name`
+    # When the router owes this page a focus fragment (`main/page#name`
     # from `--page` or navigate) and `name` matches, the id is also
     # given keyboard focus right away — that is how deep links land on
     # a widget. Widgets opt in via their `focus_id:` parameter.
@@ -392,6 +420,7 @@ module Egui
       # disabled items) must still close their popup on click.
       child.menu_popup_key = @menu_popup_key
       child.set_style_scope(@style_scope)
+      child.scope_hover_ids = @scope_hover_ids
       child.pos_context = @pos_context
       child.flex_capture = @flex_capture
       child
@@ -574,6 +603,7 @@ module Egui
           end
           r = nil
           Egui::Bench.span("paintcache.replay") do
+            Egui::Phase.set "replay.alloc"
             rect = exact ? allocate_space(entry.size)
                          : allocate_at_least(entry.size)
             # Sub-rect interact (Response#paint_rect widgets): the hit
@@ -583,8 +613,10 @@ module Egui
               hit = Rect.new(
                 Pos2.new(rect.min.x + sr.min.x, rect.min.y + sr.min.y),
                 Pos2.new(rect.min.x + sr.max.x, rect.min.y + sr.max.y))
+              Egui::Phase.set "replay.interact"
               r = interact(hit, entry.id, entry.sense)
             else
+              Egui::Phase.set "replay.interact"
               r = interact(rect, entry.id, entry.sense)
             end
             # Fully outside the ambient clip → emit nothing, matching
@@ -594,7 +626,9 @@ module Egui
             clip = painter.clip
             outside = rect.max.x <= clip.min.x || rect.min.x >= clip.max.x ||
                       rect.max.y <= clip.min.y || rect.min.y >= clip.max.y
+            Egui::Phase.set "replay.emit"
             PaintCache.replay(entry, rect, painter) unless outside
+            Egui::Phase.set "replay.cache_replay"
             widget.cache_replay(self, r.not_nil!)
           end
           r.not_nil!
@@ -651,8 +685,20 @@ module Egui
       # run for this id makes the output time-dependent (skip); a
       # transform bracket churned during the span (skip); Mesh3D is
       # not replayable (skip).
+      #
+      # A transition RETARGET during the run also skips the store: the
+      # animation gate (#paint_cache_usable?) ran BEFORE the widget —
+      # the cells were settled then — but a state flip inside #ui
+      # retargets them, and the retarget frame paints the OLD value
+      # (the easing starts from it). Recording that transient as the
+      # NEW key's entry would replay it after the animation settles —
+      # the "hover glow snaps back" look. Real runs continue while the
+      # easing runs; the first SETTLED frame records the settled look.
+      retargeted = @ctx.memory.style_animations.owner_running?(
+        id, @ctx.input.time)
       bucket = nil
-      if !@ctx.memory.appear_anims.run?(id) &&
+      if !retargeted &&
+         !@ctx.memory.appear_anims.run?(id) &&
          painter.xform_epoch == epoch0 &&
          (b = painter.take_bucket(cmd0)) &&
          !b[0].any?(&.is_a?(Mesh3DCmd))
@@ -1203,7 +1249,7 @@ module Egui
 
     # egui `ui.text_edit_singleline(&mut String, hint)`: the block fires
     # with the new buffer whenever it changed this frame. `password:
-    # true` masks the display with circles (one per character).
+    # true` masks the display with bullets (one per character).
     # `leading_icon` draws an SVG inside the field's left padding (a
     # search lens). `required`/`pattern` are the HTML constraint
     # attributes — an invalid field resolves the `:invalid` state of
@@ -1622,8 +1668,9 @@ module Egui
     # window padding only when chrome is requested, else zero — a
     # plain div has no padding). `stroke_width` is a scalar or a
     # per-side `StyleBox` (`StyleBox.new(top: 1, left: 3)` — CSS
-    # `border-width`), `stroke_sides` additionally carries per-side
-    # colors (usually resolved from style keys by
+    # `border-width`; nil = take the class chain's `stroke_width`,
+    # 1.0 when neither sets it), `stroke_sides` additionally carries
+    # per-side colors (usually resolved from style keys by
     # `StyleVars#stroke_sides?`). `corners` carries the per-corner
     # CSS `border-radius: a b c d` shorthand (nil = uniform
     # `rounding`). `stroke_style` is CSS `border-style` — the uniform
@@ -1640,7 +1687,7 @@ module Egui
     def box(direction : Symbol = :column, wrap : Bool = true,
             fill : Color32 | Gradient? = nil, stroke : Color32? = nil,
             rounding : Float64 = 6.0, margin : Vec2? = nil,
-            stroke_width : Float64 | StyleBox = 1.0,
+            stroke_width : Float64 | StyleBox | Nil = nil,
             style_class : String? = nil,
             stroke_sides : StrokeSides? = nil,
             corners : CornerRadii? = nil,
@@ -1682,6 +1729,32 @@ module Egui
         end
         return Rect.zero
       end
+      # CSS chrome from the class chain — the HTML compat layer: a
+      # plain `div`/`<box class>` paints its background/border/rounding/
+      # padding straight out of the ECSS rule, like a browser div.
+      # Explicit arguments win, class keys fill what the arguments left
+      # unset. Resolved BEFORE the box-model math below (the per-side
+      # insets feed it), with the @keyframes overlay on top (boxes
+      # resolve their class chain directly — the widget-side overlay
+      # in Widget#vars_for never runs for them).
+      # CSS structural pseudo-classes (`:last-child` / `:first-child`):
+      # the caller (exml/flex/html — whoever iterates the DOM children)
+      # marks the boundary kids on this Ui BEFORE they render; the box
+      # consumes the flag here and folds the matching state layer into
+      # its own resolve (`.devsum:last-child { border-bottom: 0 }`
+      # kills the divider on the last row).
+      structural_state : String? = nil
+      if @pending_last_child
+        structural_state = "last-child"
+      elsif @pending_first_child
+        structural_state = "first-child"
+      end
+      @pending_last_child = @pending_first_child = false
+      size_vars = keyframe_box_vars(
+        @ctx.stylesheet.resolve_chain(style_chain_paths(style_class),
+          structural_state))
+      arg_chrome = !fill.nil? || !stroke.nil? || !stroke_sides.nil? ||
+                   !stroke_width.as?(StyleBox).nil?
       sides = stroke_sides ||
               (sw = stroke_width.as?(StyleBox)) && stroke.try do |c|
                 StrokeSides.new(
@@ -1692,11 +1765,83 @@ module Egui
               end
       # `fill` may be a full CSS-like gradient (`<box fill="linear-
       # gradient(…)">` / `#box(fill: …)`): it rides the RectCmd's
-      # gradient slot, the flat fill stays nil.
-      grad = fill.as?(Gradient)
-      flat_fill = fill.as?(Color32)
+      # gradient slot, the flat fill stays nil. A class `background`
+      # (flat) / `background-gradient` feeds the same slots.
+      grad = fill.as?(Gradient) || size_vars.gradient?("background-gradient")
+      flat_fill = fill.as?(Color32) || size_vars.color?("background")
+      stroke = stroke || size_vars.color?("stroke")
+      # The effective uniform border width: an explicit argument over
+      # the class chain's `stroke_width` (CSS border-width), 1.0 when
+      # neither carries it. The old non-nil ARGUMENT default (1.0)
+      # shadowed the class rule — the box always stroked 1.0.
+      eff_width = stroke_width.as?(Float64) ||
+                  size_vars.f64?("stroke_width") || 1.0
+      if (sc = stroke) && sides.nil?
+        sides = size_vars.stroke_sides?(sc, eff_width)
+      end
       painted = flat_fill || grad || stroke || sides
-      m = margin || (painted ? style.spacing.window_padding : Vec2.new(0.0, 0.0))
+      # A class `rounding` (CSS `border-radius`) beats the argument
+      # default; the per-corner shorthand resolves against the ambient
+      # region. `capsule` is the one spelling that needs the box's OWN
+      # short side — the painted rect exists only after the content
+      # runs, so the keyword defers to the paint sites below: resolving
+      # it here against the ambient region degenerates to 0 for an
+      # out-of-flow box in a flex cell (a `border-radius: 50%` pick
+      # badge rendered square exactly so).
+      capsule_rounding = corners.nil? && size_vars.str?("rounding") == "capsule"
+      if size_vars.has_key?("rounding") && !capsule_rounding
+        rounding = size_vars.rounding_px("rounding", @max_rect, rounding)
+      end
+      # CSS `width`/`height` (explicit argument or the box's class
+      # chain), resolved BEFORE the out-of-flow branch: a definite
+      # extent applies to absolutely positioned boxes too (CSS), and
+      # #placed_box sizes the box by it instead of hugging the content.
+      # The flow branch below consumes the same values.
+      definite_w = box_extent(width, :x) ||
+                   size_vars.length_px_in?("width", @max_rect, @ctx, :x)
+      definite_h = box_extent(height, :y) ||
+                   size_vars.length_px_in?("height", @max_rect, @ctx, :y)
+      # The CSS box model, per side: `padding` insets the painted rect;
+      # `margin.top/bottom` reserve flow space OUTSIDE it (unpainted —
+      # CSS margins sit outside the border, unlike the historical
+      # `margin` argument which behaves as padding); `margin.left`
+      # shifts the slot (the percent/negative carrier the
+      # indeterminate-bar @keyframes animate). An explicit `margin`
+      # (the XML `padding` attr path) wins; a class-chrome box defaults
+      # to no padding (a CSS div has none).
+      ml = mr = mt = mb = 0.0
+      if margin
+        ml = margin.x
+        mr = margin.x
+        mt = margin.y
+        mb = margin.y
+      elsif (pb = size_vars.box?("padding"))
+        ml = pb.left
+        mr = pb.right
+        mt = pb.top
+        mb = pb.bottom
+      elsif painted && arg_chrome
+        wpad = style.spacing.window_padding
+        ml = wpad.x
+        mr = wpad.x
+        mt = wpad.y
+        mb = wpad.y
+      end
+      # CSS class margins (separate from the historical `margin`
+      # ARGUMENT, which behaves as padding — the XML `padding` attr
+      # path): top/bottom reserve flow space OUTSIDE the painted rect,
+      # left shifts the slot. `margin.right` only shrinks
+      # `width: auto` boxes — a no-op in the block flow (the converter
+      # reports it).
+      mar_top = margin_len(size_vars, "margin.top", :y) || 0.0
+      mar_bottom = margin_len(size_vars, "margin.bottom", :y) || 0.0
+      ml_margin = margin_len(size_vars, "margin.left", :x) || 0.0
+      # CSS `margin.top`: the box (chrome and all) moves DOWN by the
+      # margin, the space above reserved in the flow — outside the
+      # painted rect, unlike padding. Up-flowing regions skip it.
+      if mar_top > 0.0 && !@layout.bottom_up?
+        @cursor = Pos2.new(@cursor.x, @cursor.y + mar_top)
+      end
       # CSS `position` (see #box_positioning): `absolute`/`fixed` take
       # the box out of the flow entirely (#placed_box); `relative`
       # shifts the in-flow rect (the `rel` offset threaded through the
@@ -1709,14 +1854,21 @@ module Egui
         bottom, left, z)
       if positioning.is_a?(BoxPlacement)
         return placed_box(positioning, direction, wrap, style_class,
-          flat_fill, grad, stroke, sides, rounding, corners, m,
-          stroke_width, shadow, stroke_style: stroke_style, &block)
+          flat_fill, grad, stroke, sides, rounding, corners,
+          Vec2.new({ml, mr}.max, {mt, mb}.max),
+          eff_width, shadow, stroke_style: stroke_style,
+          definite_w: definite_w, definite_h: definite_h,
+          capsule_rounding: capsule_rounding, &block)
       end
       rel = positioning || Vec2.zero
+      # A CSS `margin.left` rides the relative shift: the box moves
+      # sideways (negative pulls it left of the slot — the
+      # indeterminate bar slides out of its track) while the flow
+      # keeps reserving the original slot, siblings never move.
+      rel = rel + Vec2.new(ml_margin, 0.0) if ml_margin != 0.0
       # CSS `box-shadow`: explicit argument over the box's class chain
       # (the same resolve as `width`/`height` below — a `shadow.color`
       # rule on the box's class works without Crystal-side plumbing).
-      size_vars = @ctx.stylesheet.resolve_chain(style_chain_paths(style_class))
       sh = shadow || size_vars.shadow?
       # CSS `z-index` for FLOW boxes: a paint-order lift into a higher
       # painter layer — no layout change, the commands just draw after
@@ -1734,12 +1886,27 @@ module Egui
       sh_under = sh.try { |s| painter.add_noop unless s.inset? }
       bg_index = painter.add_noop
       sh_over = sh.try { |s| painter.add_noop if s.inset? }
+      # CSS `::before` / `::after` pseudo-elements (see
+      # #paint_pseudo_element): synthetic chrome boxes from the class
+      # chain's pseudo state layers — `::before` under the contents,
+      # `::after` over them (the switch knob, the selected thumb's
+      # overlay). Geometry resolves against `outer`, so the slots are
+      # reserved up front and back-patched later.
       # Rounded-clip bracket (see Painter#clip_apply): everything the
       # subtree paints is re-clipped to the box's ROUNDED outer rect
       # once it exists — scrolled/nested content cannot bleed past the
       # curved corners. Taken after the chrome slot so the background
-      # itself (which paints the shape) is not re-clipped.
+      # itself (which paints the shape) is not re-clipped, but BEFORE
+      # the `::before` slot: the pseudo element has no rounding of its
+      # own (`.thumb.sel::before { inset: 0 }` is a square), and CSS
+      # `overflow: hidden` + border-radius clips it to the owner's
+      # shape — without the bracket the selected thumb's veil paints
+      # square corners over the rounded tile.
       clip_from = painter.clip_mark
+      pseudo_paths = style_chain_paths(style_class)
+      pseudo_before = pseudo_element_vars(pseudo_paths, "before")
+      before_index = pseudo_before ? painter.add_noop : nil
+      pseudo_after = pseudo_element_vars(pseudo_paths, "after")
       row = direction == :row
 
       # A column box inline in a HORIZONTAL row participates in the
@@ -1775,39 +1942,64 @@ module Egui
         # regression: a chip that did not fit stayed a squeezed
         # multi-line column forever). Content that fits the remainder
         # renders identically — only the wrap bound widens.
-        {@max_rect.width - 2 * m.x, 0.0}.max
+        {@max_rect.width - ml - mr - ml_margin, 0.0}.max
       else
-        {@max_rect.right - @cursor.x - 2 * m.x, 0.0}.max
+        {@max_rect.right - @cursor.x - ml - mr - ml_margin, 0.0}.max
       end
-      # CSS `width`/`height` (explicit argument or the box's class
-      # chain): a definite extent instead of the flow remainder /
-      # content-driven 1e6 region. `%` resolves against this Ui's
-      # region (the flow containing block); `height` is what makes a
-      # column flex container's main axis definite (see Flex).
+      # CSS `width`/`height` — definite_w/definite_h are resolved above,
+      # before the out-of-flow branch (see there); here a definite
+      # extent replaces the flow remainder / content-driven 1e6 region.
+      # `%` resolves against this Ui's region (the flow containing
+      # block); `height` is what makes a column flex container's main
+      # axis definite (see Flex).
       # A definite width also stops the block stretch below (CSS: an
       # explicit `width` overrides `width: auto` = 100% of containing
       # block).
-      definite_w = box_extent(width, :x) ||
-                   size_vars.length_px_in?("width", @max_rect, @ctx, :x)
       w = definite_w || w
-      definite_h = box_extent(height, :y) ||
-                   size_vars.length_px_in?("height", @max_rect, @ctx, :y)
-      h = definite_h || 1e6
+      # CSS `aspect-ratio: W/H` (ecss key `aspect_ratio`, a plain
+      # number): the known definite axis implies the other one — a
+      # gallery thumb with `width: 100%` + `aspect-ratio: 1/1` is a
+      # square without spelling `height` out. With NEITHER axis
+      # definite, a stretched block's `width: auto` fills its
+      # containing block (the flow region — or a grid/flex cell slot,
+      # which #flex_cell declares a definite extent), so the region
+      # width carries the transfer: a CSS grid thumb with no width at
+      # all renders square. Measure cells (shrink-to-fit) and inline
+      # rows keep the natural size.
+      if (ar = size_vars.f64?("aspect_ratio")) && ar > 0.0
+        if definite_w && !definite_h
+          definite_h = definite_w / ar
+        elsif definite_h && !definite_w
+          definite_w = definite_h * ar
+        elsif !definite_w && !definite_h && !@flex_item_measure &&
+              !inline_row && @max_rect.width > 0.01 && @max_rect.width < 1e5
+          definite_w = @max_rect.width
+          definite_h = definite_w / ar
+        end
+      end
+      # A flex item's grown/stretched cell: the slot is the definite
+      # extent (see #flex_cell) — a nested flex gets a bounded main
+      # axis, so justify-content centers from the first frame. Slots
+      # never shrink below the natural size, so this can only bound
+      # the 1e6 region from above, never squeeze content.
+      h = definite_h ||
+          (flex_cell && !@layout.bottom_up? ?
+            {@max_rect.bottom - @cursor.y - mt - mb, 0.0}.max : 1e6)
       child =
         if @layout.bottom_up?
           if row
             # Up flow: the row hugs the flow line from ABOVE (#horizontal)
             row_ui = child_ui(Rect.new(
-              Pos2.new(@cursor.x + m.x + rel.x, @max_rect.min.y + rel.y),
-              Pos2.new(@cursor.x + m.x + w, @cursor.y - m.y)),
+              Pos2.new(@cursor.x + ml + rel.x, @max_rect.min.y + rel.y),
+              Pos2.new(@cursor.x + ml + w, @cursor.y - mt)),
               layout: Layout.left_to_right)
             row_ui.cross_up = true
-            row_ui.cursor = Pos2.new(@cursor.x + m.x + rel.x, @cursor.y - m.y + rel.y)
+            row_ui.cursor = Pos2.new(@cursor.x + ml + rel.x, @cursor.y - mt + rel.y)
             row_ui
           else
             child_ui(Rect.new(
-              Pos2.new(@cursor.x + m.x + rel.x, @cursor.y - m.y - 1e6 + rel.y),
-              Pos2.new(@cursor.x + m.x + w, @cursor.y - m.y)))
+              Pos2.new(@cursor.x + ml + rel.x, @cursor.y - mt - 1e6 + rel.y),
+              Pos2.new(@cursor.x + ml + w, @cursor.y - mt)))
           end
         else
           # A row inside a HORIZONTAL parent is a line-break block
@@ -1818,7 +2010,8 @@ module Egui
           else
             @cursor
           end
-          child_ui(Rect.from_min_size(origin + m + rel, Vec2.new(w, h)),
+          child_ui(Rect.from_min_size(origin + Vec2.new(ml, mt) + rel,
+            Vec2.new(w, h)),
             id: inline_id,
             layout: row ? Layout.left_to_right
               : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
@@ -1836,8 +2029,8 @@ module Egui
         box_pos_id = next_widget_id
         last_h = @ctx.memory.layer_sizes[box_pos_id]?.try(&.y) ||
                  Overlay::ESTIMATE.y
-        child.pos_context = Rect.from_min_size(child.max_rect.min - m,
-          Vec2.new(child.max_rect.width + 2 * m.x, last_h))
+        child.pos_context = Rect.from_min_size(child.max_rect.min - Vec2.new(ml, mt),
+          Vec2.new(child.max_rect.width + ml + mr, last_h))
         @ctx.memory.use_id(box_pos_id)
       end
 
@@ -1850,6 +2043,12 @@ module Egui
       # `transition.transform` lerp (Ui#css_transform_pop) rides the
       # same deferred slot.
       tf = css_transform_of(style_class, transform, transform_origin)
+      # CSS `opacity` (0..1): paint-only alpha on the whole subtree —
+      # the same transform bracket the appear transitions ride, with
+      # identity geometry (`.thumb svg { opacity: .55 }`).
+      box_opacity = size_vars.f64?("opacity")
+      box_opacity = nil if box_opacity && box_opacity >= 1.0
+      painter.push_transform(nil, 1.0, 1.0, 0.0, 0.0, box_opacity) if box_opacity
       # CSS `overflow` (`visible`/`hidden`): explicit argument over the
       # box's class chain. Controls the own-bracket skip below.
       ovf = overflow
@@ -1867,6 +2066,21 @@ module Egui
       painter.push_transform(nil, xf[:sx], xf[:sy], xf[:dx], xf[:dy],
         xf[:opacity]) if xf
       outer_rect : Rect? = nil
+      # CSS `.tile:hover .tile-name`: a box whose class carries a
+      # `:hover` state rule senses the pointer over its final rect and
+      # gates the `:hover` state layer of everything in its subtree.
+      # The rect exists only after the children run, so the verdict is
+      # written into Memory's NEXT-frame map (the #interaction_state
+      # previous-geometry pattern) while the id rides the child Ui for
+      # the descendants' state resolution (Widget#vars_for).
+      hover_sense_id : Id? = nil
+      if (hsc = style_class) && !@ctx.pointer_coarse? &&
+         @ctx.stylesheet.state_vars(hsc, "hover")
+        hover_sense_id = child.id
+        ids = child.scope_hover_ids.dup
+        ids << hover_sense_id
+        child.scope_hover_ids = ids
+      end
       begin
         if row
           child.wrap_x = wrap
@@ -1879,8 +2093,12 @@ module Egui
         else
           yield child
         end
+        # `::after` paints OVER the contents — its slot goes at the
+        # painter's END (after everything the subtree painted).
+        after_index = pseudo_after ? painter.add_noop : nil
 
-        outer = Rect.new(child.min_rect.min - m, child.min_rect.max + m)
+        outer = Rect.new(child.min_rect.min - Vec2.new(ml, mt),
+          child.min_rect.max + Vec2.new(mr, mb))
         # A DEFINITE size beats shrink-to-fit content (an EMPTY inline
         # box must still occupy width: 44 — CSS): enforce the explicit
         # extents BEFORE the band bookkeeping below — the row-height
@@ -1888,11 +2106,51 @@ module Egui
         # all see the final size, or the neighbors collide with the
         # (painted) box.
         if definite_w || definite_h
-          outer = Rect.from_min_size(outer.min,
-            Vec2.new(
-              {outer.width, definite_w.try { |v| v + 2 * m.x } || 0.0}.max,
-              {outer.height, definite_h.try { |v| v + 2 * m.y } || 0.0}.max))
+          # A DEFINITE size fixes the extent outright — CSS: the border
+          # box starts at the (margin-)shifted slot and is EXACTLY
+          # width/height + own insets; content that overflows or a
+          # margin-shifted child never resizes or drags a definite box
+          # (the indeterminate bar's -42%..100% margin slide rides on
+          # exactly this: the track stays 132 wide and clips the bar
+          # through `overflow: hidden`, which applies the bracket
+          # against THIS rect). Overflowing content still paints —
+          # past the rect, CSS `overflow: visible` semantics — the
+          # clip bracket catches it only when the rule says hidden.
+          # A definite size still beats shrink-to-fit content (an
+          # EMPTY inline box occupies width: 44 — CSS), so the band
+          # bookkeeping below sees the final size either way.
+          anchor = Pos2.new(@cursor.x + rel.x, @cursor.y + rel.y)
+          if definite_w
+            outer = Rect.from_min_size(
+              Pos2.new({outer.min.x, anchor.x}.max, outer.min.y),
+              Vec2.new(definite_w + ml + mr, outer.height))
+          end
+          if definite_h
+            # Inside a scroll region (`@v_overflow` — CSS overflow-y
+            # content) a definite height acts as its MINIMUM: the box
+            # must still cover children that overflow it, or the
+            # scroller's extent never sees them and the overflow below
+            # the fold becomes unreachable (CSS: the scrollable
+            # overflow region includes overflowing descendants). In a
+            # bounded region the definite size fixes the extent
+            # outright — the behavior below.
+            h = {@v_overflow ? outer.height : 0.0,
+                 definite_h + mt + mb}.max
+            outer = Rect.from_min_size(
+              Pos2.new(outer.min.x, {outer.min.y, anchor.y}.max),
+              Vec2.new(outer.width, h))
+          end
         end
+        if flex_cell && !@layout.bottom_up? && !inline_row
+          # The grown/stretched slot IS the box's extent (CSS): stretch
+          # the outer rect to the cell's content region so chrome (and
+          # the flex content's main axis) fills the slot.
+          outer = outer.union(child.max_rect)
+        end
+        # The flow rect — what the parent's bookkeeping sees. Equals the
+        # painted rect until the else branch below un-shifts a CSS
+        # `margin.left` (see there).
+        flow_rect = outer
         if inline_row
           # Inline shrink-to-fit: instead of the block fill (expanding
           # to max_rect's right edge — a vertical-flow contract, kept in
@@ -1941,7 +2199,31 @@ module Egui
             Pos2.new({outer.min.x, slot.x}.min, {outer.min.y, slot.y}.min),
             Pos2.new(stretch ? {outer.max.x, @max_rect.right}.max : outer.max.x,
               outer.max.y))
-          min_rect = @min_rect.union(outer)
+          # A CSS `margin.left` shift stays paint-only for the ANCESTORS
+          # too: the flow reserves the ORIGINAL slot, so the parent's
+          # bookkeeping (@min_rect → the parent's cover) and the cursor
+          # advance below see the box's margin box — the border rect
+          # with the left-margin shift undone — never the shifted
+          # rect. Otherwise the indeterminate bar's -42%..100% margin
+          # slide widens its auto-width track and every ancestor above
+          # it (only a definite-width track + `overflow: hidden` was
+          # safe before). The stretch fill edge (the region's right)
+          # was never shifted, so only the definite/hugged max side
+          # un-shifts.
+          if ml_margin != 0.0
+            flow_rect = Rect.new(
+              Pos2.new({outer.min.x - ml_margin, slot.x - ml_margin}.min,
+                outer.min.y),
+              Pos2.new(stretch ? {outer.max.x, @max_rect.right}.max
+                                : outer.max.x - ml_margin,
+                outer.max.y))
+          end
+          # The flow sees the MARGIN box (flow_rect — outer with the
+          # margin.left shift undone), never the shifted border rect:
+          # unioning `outer` here let the indeterminate bar's animated
+          # margin slide widen the parent's cover — the auto-width
+          # track and every ancestor above it grew with the segment.
+          min_rect = @min_rect.union(flow_rect)
           if row && @layout.horizontal?
             # A line-break row OWNS its line (the origin above broke to
             # a fresh one): the flow must continue BELOW the row —
@@ -1955,21 +2237,42 @@ module Egui
               Pos2.new(@max_rect.min.x,
                 outer.max.y + style.spacing.item_spacing.y)
           else
-            @cursor = @layout.advance(@cursor, outer.size,
+            @cursor = @layout.advance(@cursor, flow_rect.size,
               style.spacing.item_spacing)
+            # CSS `margin.bottom`: space below the box, outside the
+            # painted rect — the flow continues after it.
+            @cursor = Pos2.new(@cursor.x, @cursor.y + mar_bottom) if mar_bottom > 0.0
           end
           @min_rect = min_rect
         end
         @row_h = 0.0 if row && @layout.horizontal?
         # The relative box's measured size feeds next frame's
-        # containing block (the settle scheme above).
-        @ctx.memory.layer_sizes[box_pos_id] = outer.size if box_pos_id
+        # containing block (the settle scheme above). The flow rect —
+        # not the margin-shifted painted one — so an animated
+        # `margin.left` cannot oscillate the containing block.
+        @ctx.memory.layer_sizes[box_pos_id] = flow_rect.size if box_pos_id
 
+        if capsule_rounding
+          # `border-radius: capsule` against the box's own final rect
+          # (resolved here, not against the ambient region — see the
+          # resolve site above)
+          rounding = {outer.width, outer.height}.min / 2.0
+        end
         if painted
           painter.set(bg_index,
             RectCmd.new(painter.clip, outer, rounding, flat_fill, stroke,
-              stroke_width.as?(Float64) || 1.0, nil, sides, corners,
+              eff_width,
+              nil, sides, corners,
               gradient: grad, stroke_style: stroke_style))
+        end
+        # The pseudo-element rects — `::before` (under contents) and
+        # `::after` (over) — resolved against `outer` as the containing
+        # block, absolute offsets included.
+        if pseudo_before && (idx = before_index)
+          paint_pseudo_element(idx.not_nil!, pseudo_before.not_nil!, outer)
+        end
+        if pseudo_after && (idx = after_index)
+          paint_pseudo_element(idx.not_nil!, pseudo_after.not_nil!, outer)
         end
         if (s = sh)
           # The reserved slot on the right side of the fill (nil slot =
@@ -1979,8 +2282,27 @@ module Egui
             ShadowCmd.new(painter.shadow_bake_clip, outer, rounding, s.blur,
               s.spread, s.offset, s.color, s.inset?))
         end
+        # CSS `cursor` (HTML 1:1): a box with the class cursor —
+        # `.iconbtn { cursor: pointer }` — flips the OS pointer while
+        # it hovers the box, like a browser div. Buttons already do
+        # this via Response#on_hover_cursor; this covers the plain-box
+        # path (exml/html converts clickable divs to boxes).
+        if (icon = size_vars.cursor?) &&
+           (pos = @ctx.input.pointer_pos) && outer.contains?(pos)
+          @ctx.set_cursor_icon(icon)
+        end
+        # The hover verdict of a `:hover`-ruled box (see
+        # #hover_sense_id above): pointer inside the final rect (and
+        # the ambient clip — a scrolled-out box is not hoverable) —
+        # written for the NEXT frame's descendants.
+        if (hsid = hover_sense_id)
+          pos = @ctx.input.pointer_pos
+          hovered = !pos.nil? && outer.contains?(pos) && @clip.contains?(pos)
+          @ctx.memory.set_box_hover(hsid, hovered)
+        end
         outer_rect = outer
       ensure
+        painter.pop_transform(outer_rect.try(&.center) || @cursor) if box_opacity
         painter.pop_transform(outer_rect.try(&.center) || @cursor) if xf
         css_transform_pop(child, tf, outer_rect) if tf
       end
@@ -2014,6 +2336,90 @@ module Egui
     # keyed by the box's child-Ui id and marked used so end-frame
     # pruning keeps it while the box is emitted (a re-appearance after
     # the box was gone replays).
+    # @keyframes overlay for CONTAINER boxes: widgets overlay their
+    # class bags in `Widget#vars_for`, but a box resolves its class
+    # chain directly (#box) — an `animation:`-declaring box class plays
+    # its track over the resolved vars HERE (repaint keeps it ticking).
+    # The run is keyed by a fresh widget id, minted only on the
+    # animated path (plain boxes never pay a counter tick); stable
+    # frame to frame because the emit order is. Resolved bags are
+    # shared caches — the overlay merges into a COPY, never mutates.
+    private def keyframe_box_vars(vars : StyleVars) : StyleVars
+      return vars if @ctx.reduced_motion?
+      spec = Keyframes::Spec.from_vars(vars)
+      return vars unless spec
+      track = @ctx.stylesheet.keyframe_track?(spec.name)
+      return vars unless track && track.any?
+      id = next_widget_id
+      ev = @ctx.memory.keyframe_anims.evaluate(id, spec, @ctx.input.time)
+      @ctx.request_repaint if ev.running
+      return vars unless (prog = ev.progress)
+      overlay = track.vars_at(prog)
+      return vars if overlay.empty?
+      merged = StyleVars.new
+      merged.merge!(vars)
+      merged.merge!(overlay)
+      merged
+    end
+
+    # The merged pseudo-element vars for a box's class chain: the
+    # "before"/"after" state layers of every path, nothing else (a
+    # pseudo element has no base rule — every key comes from its
+    # `::before`/`::after` rules). nil when the chain defines none.
+    private def pseudo_element_vars(paths : Array(String),
+                                    state : String) : StyleVars?
+      bag = StyleVars.new
+      paths.each do |path|
+        bag.merge!(@ctx.stylesheet.resolve_state_layer(path, state))
+      end
+      bag.empty? ? nil : bag
+    end
+
+    # Paint one pseudo-element box — CSS `::before`/`::after`: a
+    # synthetic chrome rect absolutely positioned against `outer`
+    # (the owner box = the containing block). Offsets follow CSS per
+    # axis: BOTH sides set → stretch between them (`.thumb.sel::before
+    # { inset: 0 }` covers the whole thumb); left/top + width/height →
+    # the near-edge pin (the switch knob). `background` → fill,
+    # `rounding` (incl. `capsule` = `border-radius: 50%`), `stroke`.
+    private def paint_pseudo_element(index : Int32, vars : StyleVars,
+                                      outer : Rect) : Nil
+      bg = vars.color?("background")
+      stroke = vars.color?("stroke")
+      return unless bg || stroke
+      l = vars.length_px_in?("left", outer, @ctx, :x)
+      r = vars.length_px_in?("right", outer, @ctx, :x)
+      t = vars.length_px_in?("top", outer, @ctx, :y)
+      b = vars.length_px_in?("bottom", outer, @ctx, :y)
+      w = vars.length_px_in?("width", outer, @ctx, :x)
+      h = vars.length_px_in?("height", outer, @ctx, :y)
+      x0 = outer.min.x + (l || 0.0)
+      y0 = outer.min.y + (t || 0.0)
+      x1 = r ? outer.max.x - r : x0 + (w || 0.0)
+      y1 = b ? outer.max.y - b : y0 + (h || 0.0)
+      return if x1 - x0 <= 0.0 || y1 - y0 <= 0.0
+      rect = Rect.new(Pos2.new(x0, y0), Pos2.new(x1, y1))
+      rounding = vars.rounding_px("rounding", rect, 0.0)
+      painter.set(index,
+        RectCmd.new(painter.clip, rect, rounding, bg, stroke,
+          stroke ? (vars.f64?("stroke_width") || 1.0) : 0.0,
+          nil, nil, nil))
+    end
+
+    # One `margin.*` side resolved to points for the box-model math:
+    # numbers pass through, a StyleLength (`-42%`, `2rem`) resolves
+    # against this Ui's region (the CSS containing block). Negative
+    # values are legal — they shift, not clamp. nil = key unset.
+    private def margin_len(vars : StyleVars, key : String,
+                           axis : Symbol) : Float64?
+      case v = vars[key]?
+      when Float64     then v
+      when Int32       then v.to_f64
+      when StyleLength then v.resolve(self, axis)
+      else nil
+      end
+    end
+
     private def appear_transform(child : Ui, style_class : String?,
                                  appear : String | Symbol?,
                                  appear_delay : Float64?) : NamedTuple(sx: Float64, sy: Float64,
@@ -2093,7 +2499,7 @@ module Egui
     # contents: #box with column flow and the window padding default.
     def frame(fill : Color32? = nil, stroke : Color32? = nil,
               rounding : Float64 = 6.0, margin : Vec2? = nil,
-              stroke_width : Float64 | StyleBox = 1.0,
+              stroke_width : Float64 | StyleBox | Nil = nil,
               stroke_sides : StrokeSides? = nil, &block : Ui ->) : Rect
       box(:column, fill: fill, stroke: stroke, rounding: rounding,
         margin: margin || style.spacing.window_padding,
@@ -2190,9 +2596,10 @@ module Egui
              justify : Symbol? = nil, align : Symbol? = nil,
              align_content : Symbol? = nil,
              gap : Vec2 | Float64? = nil, id : String? = nil,
+             columns : Int32? = nil,
              fill : Color32 | Gradient? = nil, stroke : Color32? = nil,
              rounding : Float64 = 6.0, margin : Vec2? = nil,
-             stroke_width : Float64 | StyleBox = 1.0,
+             stroke_width : Float64 | StyleBox | Nil = nil,
              style_class : String? = nil,
              stroke_sides : StrokeSides? = nil,
              corners : CornerRadii? = nil,
@@ -2221,6 +2628,9 @@ module Egui
               else
                 (n = vars.f64?("gap")) ? Vec2.new(n, n) : Vec2.zero
               end
+      # CSS grid columns (`grid-template-columns: repeat(N, 1fr)`) —
+      # equal tracks, N per line (see Flex#columns).
+      f.columns = columns || vars.f64?("columns").try(&.round.to_i) || 0
       box(:column, wrap: false, fill: fill, stroke: stroke,
         rounding: rounding, margin: margin, stroke_width: stroke_width,
         style_class: style_class, stroke_sides: stroke_sides,
@@ -2245,17 +2655,16 @@ module Egui
       end
     end
 
-    # The class-chain paths a box's style resolves through (the same
-    # ladder #box_positioning and #flex build).
+    # The class-chain paths a box's style resolves through. A box
+    # resolves its OWN class only — the ambient style scope is for the
+    # WIDGETS inside it (".card.button" — Widget#class_paths), never
+    # for the box itself: resolve() merges every dotted prefix's own
+    # class vars, so a scoped path ("g1.g5") would leak the PARENT
+    # box's padding/background onto the child box, and a mechanically
+    # converted HTML div must not inherit its container's chrome (CSS
+    # classes do not cascade that way).
     private def style_chain_paths(style_class : String?) : Array(String)
-      paths = ["*"]
-      if (sc = style_class)
-        paths << sc
-        paths << "#{@style_scope}.#{sc}" if @style_scope
-      elsif (scope = @style_scope)
-        paths << scope
-      end
-      paths
+      style_class ? ["*", style_class] : ["*"]
     end
 
     # An explicit `width:`/`height:` box argument: a px number or a
@@ -2300,10 +2709,19 @@ module Egui
                            stroke_width : Float64 | StyleBox,
                            shadow : BoxShadowSpec? = nil,
                            stroke_style : Symbol = :solid,
+                           definite_w : Float64? = nil,
+                           definite_h : Float64? = nil,
+                           capsule_rounding : Bool = false,
                            &block : Ui ->) : Rect
       ctx = @ctx
       ctx.memory.use_id(placement.id)
-      size = ctx.memory.layer_sizes[placement.id]? || Overlay::ESTIMATE
+      # A definite CSS extent (explicit argument or class rule) pins
+      # the box's size outright — CSS width/height apply to absolutely
+      # positioned boxes; last frame's measured size only covers the
+      # axes the rule leaves auto.
+      measured = ctx.memory.layer_sizes[placement.id]?
+      size = Vec2.new(definite_w || measured.try(&.x) || Overlay::ESTIMATE.x,
+        definite_h || measured.try(&.y) || Overlay::ESTIMATE.y)
 
       cb = placement.containing
       x, x_edge =
@@ -2335,8 +2753,10 @@ module Egui
       stretch_x = !!(placement.left && placement.right)
       stretch_y = !!(placement.top && placement.bottom)
       content_min = Pos2.new(x + m.x, y + m.y)
-      content_w = {x_edge - m.x - content_min.x, 1.0}.max
-      content_h = stretch_y ? {y_edge - m.y - content_min.y, 1.0}.max : 1e6
+      content_w = definite_w ? {definite_w - 2 * m.x, 1.0}.max
+                             : {x_edge - m.x - content_min.x, 1.0}.max
+      content_h = definite_h ? {definite_h - 2 * m.y, 1.0}.max
+                             : (stretch_y ? {y_edge - m.y - content_min.y, 1.0}.max : 1e6)
 
       layer = placement.z ?
         LayerId.new(@layer.order, placement.id, z: placement.z.not_nil!) : @layer
@@ -2391,6 +2811,21 @@ module Egui
       if placement.top && placement.bottom
         outer = Rect.new(outer.min, Pos2.new(outer.max.x, y_edge))
       end
+      # A definite extent fixes the painted rect outright (CSS: the
+      # border box is EXACTLY width/height): the content may hug less
+      # (the 13×13 check glyph inside a 22×22 pick badge), the chrome
+      # still spans the full definite box.
+      if definite_w
+        outer = Rect.from_min_size(outer.min, Vec2.new(definite_w, outer.height))
+      end
+      if definite_h
+        outer = Rect.from_min_size(outer.min, Vec2.new(outer.width, definite_h))
+      end
+      if capsule_rounding
+        # `border-radius: capsule` against the box's own final rect (see
+        # the resolve site in #box)
+        rounding = {outer.width, outer.height}.min / 2.0
+      end
       painted = flat_fill || grad || stroke || sides
       if painted
         painter.set(bg_index,
@@ -2429,13 +2864,7 @@ module Egui
                                 bottom : Float64 | Int32 | String?,
                                 left : Float64 | Int32 | String?,
                                 z : Int32?) : BoxPlacement | Vec2 | Nil
-      paths = ["*"]
-      if (sc = style_class)
-        paths << sc
-        paths << "#{@style_scope}.#{sc}" if @style_scope
-      elsif (scope = @style_scope)
-        paths << scope
-      end
+      paths = style_chain_paths(style_class)
       vars = @ctx.stylesheet.resolve_chain(paths)
       pos = position.try(&.to_s) || vars.str?("position")
       return nil unless {"relative", "absolute", "fixed"}.includes?(pos)

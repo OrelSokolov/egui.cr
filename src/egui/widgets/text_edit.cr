@@ -20,7 +20,7 @@
 # range. The new buffer flows out through Response#widget_text.
 #
 # Password mode (`password: true`): the galley is laid out on a masked
-# copy of the text — one BLACK CIRCLE per character — so the field
+# copy of the text — one BULLET (MASK_CHAR) per character — so the field
 # shows circles instead of what was typed. Cursor, selection, edits
 # and clipboard keep operating on the real text. The masked galley
 # has exactly one circle per character, so display geometry and edit
@@ -33,9 +33,10 @@ module Egui
   class TextEdit
     include Widget
 
-    # U+25CF BLACK CIRCLE — present in every candidate UI font
-    # (DejaVu, Ubuntu, Roboto, Liberation, Segoe UI, Arial, SFNS).
-    MASK_CHAR = "●"
+    # U+2022 BULLET — present in the bundled Noto Sans cuts (U+25CF
+    # BLACK CIRCLE is NOT: app.cr installs assets/fonts via
+    # install_bundled_fonts, and a missing glyph renders tofu).
+    MASK_CHAR = "•"
 
     # Id seed for the "touched" validation flag (the user edited the
     # field or gave up focus at least once — when `:invalid` may show).
@@ -159,7 +160,7 @@ module Egui
       changed |= menu_changed
 
       # Password mode replaces every character with MASK_CHAR for
-      # display; the masked galley has exactly one circle per
+      # display; the masked galley has exactly one bullet per
       # character, so display geometry and edit state share the same
       # CHARACTER-COUNT space (see the header comment). The lambdas
       # clamp stray indexes so they never reach the string slices as
@@ -291,8 +292,9 @@ module Egui
         invalid &&= touched
       end
       # `text_edit` class keys (fill/stroke/rounding) fall back to the
-      # Visuals slots — a platform theme makes the field white with a
-      # gray border (macOS) without touching the default look. An
+      # browser's DEFAULT input look: window_fill field (white in the
+      # light theme), gray border, accent border on focus — so an
+      # unstyled field matches the HTML the markup came from. An
       # invalid-and-shown field resolves the `:invalid` state bag
       # instead (the default theme paints a danger stroke there).
       te_vars = invalid ? style_vars(ui, id, "invalid") : vars
@@ -306,8 +308,7 @@ module Egui
             "Please fill out this field" :
             "Please match the requested format")
       end
-      bg = te_vars.color?("fill") ||
-           (response.has_focus? ? visuals.button_active : visuals.button_weak)
+      bg = te_vars.color?("fill") || visuals.window_fill
       # `frame: false` (an embedded field — SelectBox's search entry):
       # the host owns the frame, the edit draws content only.
       if @frame

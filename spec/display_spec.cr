@@ -170,6 +170,35 @@ describe Egui::Display do
       Egui::SystemPorts::Window.use(window)
     end
   end
+
+  # The inspector's open right column rides beside the viewport: a
+  # forced window grows by the chrome width, so the app area keeps the
+  # mode's true size (the sync itself is BaseInspector#before_update /
+  # Context#sync_inspector_chrome — see inspector_panel_spec).
+  it "adds the inspector's chrome width to a forced window footprint" do
+    screen = Egui::SystemPorts::Screen.implementation
+    window = Egui::SystemPorts::Window.implementation
+
+    fake_screen = FitSpecScreen.new(Egui::Vec2.new(1000.0, 900.0), 2.0)
+    fake_window = FitSpecWindow.new
+
+    Egui::SystemPorts::Screen.use(fake_screen)
+    Egui::SystemPorts::Window.use(fake_window)
+    begin
+      Egui::Display.device = nil
+      Egui::Display.device_type = Egui::DeviceType::Phone # 360×760
+      fake_window.sizes.last.should eq({360, 760})
+      # The panel opens → the window grows by its width (360 + 430).
+      Egui::Display.chrome_width = 430.0
+      fake_window.sizes.last.should eq({790, 760})
+      # The panel closes → back to the emulated footprint.
+      Egui::Display.chrome_width = 0.0
+      fake_window.sizes.last.should eq({360, 760})
+    ensure
+      Egui::SystemPorts::Screen.use(screen)
+      Egui::SystemPorts::Window.use(window)
+    end
+  end
 end
 
 # Fakes for the fit-to-screen spec above: a screen reporting a fixed

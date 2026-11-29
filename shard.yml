@@ -64,8 +64,9 @@ development_dependencies:
 # Keys carry the bin/ class prefix (apps/, html/, clones/) — the same
 # subdirectory each rake build drops the binary into. `all:` carries
 # the shared spec — the native prebuild (runs ONCE per section, before
-# any binary is built) and the per-OS link flags; entries only
-# override main:.
+# any binary is built) and the per-OS link flags; an entry's own
+# prebuild/flags/link_flags REPLACE the shared ones (carat: own >
+# each > all).
 binaries:
   all:
     prebuild: rake build:native
@@ -122,3 +123,12 @@ binaries:
   # Crystal Component. Text-only tool: needs no windowing, but the
   # shared `all:` prebuild/link flags apply per the carat contract.
   apps/vue2velour:          {main: tools/vue2velour.cr}
+
+  # The project CLI (README "octo"). Top-level key — a CLI tool lands
+  # directly in carat's bin/ (on PATH), not in the GUI apps/ class.
+  # Stdlib-only: no native backend, so its own empty link_flags REPLACE
+  # the all: base (frameworks/the sokol archive would be dead weight —
+  # octo must build before/without rake build:native's output being
+  # linkable). The all: prebuild still runs once per section — shared
+  # with the GUI binaries that need it.
+  octo: {main: tools/octo.cr, link_flags: {"*": []}}

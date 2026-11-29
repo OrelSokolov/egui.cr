@@ -17,9 +17,14 @@
 # Differences from the positron donor: no `App.ensure_app` (sokol
 # already raised NSApplication), and clicks go through
 # `SystemPorts::Tray.enqueue_click` instead of a direct callback.
-# All calls must happen on the GUI thread — same thread sokol's
-# legacy macOS loop uses for frames, so calling from `update` is
-# safe, and menu actions fire between frames.
+# AppKit is main-thread-only, and under the inverted macOS loop the
+# produce side (app.update → the port's public API) runs on the
+# "egui-a" worker thread — so every public method marshals its
+# AppKit work onto the main thread via `ObjC.on_main` (inline when
+# the caller already is the main thread: legacy loop, IMP callbacks,
+# teardown). The dispatch queue is FIFO, keeping create→add_item
+# sequencing; menu actions fire between frames on the main thread
+# and only enqueue clicks from there.
 
 require "./objc"
 
@@ -52,6 +57,11 @@ module Egui
 
       def create(icon : Egui::SystemPorts::Tray::IconSource?,
                  title : String?, tooltip : String?) : Nil
+        ObjC.on_main { create_main(icon, title, tooltip) }
+      end
+
+      private def create_main(icon : Egui::SystemPorts::Tray::IconSource?,
+                              title : String?, tooltip : String?) : Nil
         ObjC.with_autorelease_pool do
           @status_bar = ObjC.send0(ObjC.cls("NSStatusBar"), ObjC.sel("systemStatusBar"))
           # NSVariableStatusItemLength (-1.0): float argument → NSInvocation.
@@ -90,6 +100,10 @@ module Egui
       end
 
       def set_icon(icon : Egui::SystemPorts::Tray::IconSource) : Nil
+        ObjC.on_main { set_icon_main(icon) }
+      end
+
+      private def set_icon_main(icon : Egui::SystemPorts::Tray::IconSource) : Nil
         if icon.ico?
           # ICO has no NSImage decoder — the caller should pass PNG/SVG.
           return
@@ -113,17 +127,29 @@ module Egui
       end
 
       def set_title(title : String) : Nil
+        ObjC.on_main { set_title_main(title) }
+      end
+
+      private def set_title_main(title : String) : Nil
         return unless status_item?
         ObjC.send1(button, ObjC.sel("setTitle:"), ObjC.nsstr(title))
         update_button_style
       end
 
       def set_tooltip(tooltip : String) : Nil
+        ObjC.on_main { set_tooltip_main(tooltip) }
+      end
+
+      private def set_tooltip_main(tooltip : String) : Nil
         return unless status_item?
         ObjC.send1(button, ObjC.sel("setToolTip:"), ObjC.nsstr(tooltip))
       end
 
       def add_item(item : Egui::SystemPorts::Tray::TrayItem) : Nil
+        ObjC.on_main { add_item_main(item) }
+      end
+
+      private def add_item_main(item : Egui::SystemPorts::Tray::TrayItem) : Nil
         return if item.separator?
 
         @items[item.id] = item.dup
@@ -147,6 +173,10 @@ module Egui
       end
 
       def add_separator(id : Int32) : Nil
+        ObjC.on_main { add_separator_main(id) }
+      end
+
+      private def add_separator_main(id : Int32) : Nil
         return unless menu_created?
         separator = ObjC.send0(ObjC.cls("NSMenuItem"), ObjC.sel("separatorItem"))
         ObjC.send1(separator, ObjC.sel("setTag:"), ObjC.int_arg(id))
@@ -155,6 +185,10 @@ module Egui
       end
 
       def remove_item(id : Int32) : Nil
+        ObjC.on_main { remove_item_main(id) }
+      end
+
+      private def remove_item_main(id : Int32) : Nil
         @items.delete(id)
         if (node = @nodes.delete(id)) && !node.null?
           owner = ObjC.send0(node, ObjC.sel("menu"))
@@ -163,30 +197,50 @@ module Egui
       end
 
       def show_item(id : Int32) : Nil
+        ObjC.on_main { show_item_main(id) }
+      end
+
+      private def show_item_main(id : Int32) : Nil
         if node = @nodes[id]?
           ObjC.send1(node, ObjC.sel("setHidden:"), ObjC.bool_arg(false))
         end
       end
 
       def hide_item(id : Int32) : Nil
+        ObjC.on_main { hide_item_main(id) }
+      end
+
+      private def hide_item_main(id : Int32) : Nil
         if node = @nodes[id]?
           ObjC.send1(node, ObjC.sel("setHidden:"), ObjC.bool_arg(true))
         end
       end
 
       def show : Nil
+        ObjC.on_main { show_main }
+      end
+
+      private def show_main : Nil
         if item = @status_item
           ObjC.send1(item, ObjC.sel("setVisible:"), ObjC.bool_arg(true)) if responds?(item, "setVisible:")
         end
       end
 
       def hide : Nil
+        ObjC.on_main { hide_main }
+      end
+
+      private def hide_main : Nil
         if item = @status_item
           ObjC.send1(item, ObjC.sel("setVisible:"), ObjC.bool_arg(false)) if responds?(item, "setVisible:")
         end
       end
 
       def quit : Nil
+        ObjC.on_main { quit_main }
+      end
+
+      private def quit_main : Nil
         if (bar = @status_bar) && (item = @status_item)
           ObjC.send1(bar, ObjC.sel("removeStatusItem:"), item)
           ObjC.send0(item, ObjC.sel("release"))
@@ -199,6 +253,9 @@ module Egui
       end
 
       # --- Internals ---
+
+      # IMP callback: invoked by AppKit's menu tracking on the main
+      # thread — no marshaling needed, it is already where it must be.
 
       protected def handle_action(sender : Void*) : Nil
         id = ObjC.send0_i(sender, ObjC.sel("tag")).to_i32

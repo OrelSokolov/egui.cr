@@ -267,15 +267,30 @@ module Egui
   # Ready-made declaration sets shared by several widgets (widgets
   # return their OWN array — treat the results as read-only).
   module StyleProps
-    # Text-carrying widgets: color + size + weight + family. `font_size`
-    # floors at 0 — a negative size is meaningless (the inspector
-    # clamps); `font_weight` is the CSS 100..900 ladder edited from a
-    # list (>= 600 synthesizes bold — see `Style#font_weight`).
+    # Text-carrying widgets: color + size + weight + family + the
+    # run-level CSS text properties (see `Label#ui` for the plumbing).
+    # `font_size` floors at 0 — a negative size is meaningless (the
+    # inspector clamps); `font_weight` is the CSS 100..900 ladder
+    # edited from a list (>= 600 synthesizes bold — see
+    # `Style#font_weight`).
     def self.textlike : Array(StyleProp)
       [StyleProp.new("text_color", :color),
        StyleProp.new("font_size", :number, min: 0.0),
        StyleProp.new("font_weight", :weight),
-       StyleProp.new("font_family", :string)]
+       StyleProp.new("font_family", :string),
+       # CSS `letter-spacing` (px, may be negative): extra tracking
+       # between glyphs — measurement and rasterization both fold it
+       # (`Fonts#letter_spacing` / `TextCmd`).
+       StyleProp.new("letter_spacing", :number),
+       # CSS `text-transform` (`uppercase`/`lowercase`/`capitalize`,
+       # default `none`): the text is recased before layout.
+       StyleProp.new("text_transform", :string),
+       # CSS `font-style` (`italic`; default `normal`): routes to the
+       # real italic variant face, like `RichText#italic`.
+       StyleProp.new("font_style", :string),
+       # CSS `text-overflow` (`ellipsis`; default `clip`): a nowrap
+       # label truncates with "…" against its available width.
+       StyleProp.new("text_overflow", :string)]
     end
 
     # Widgets painted as a filled box (buttons & friends). ONE CSS-like
@@ -383,6 +398,18 @@ module Egui
       case v = self[key]?
       when CornerRadii then v.fit(rect)
       else nil
+      end
+    end
+
+    # A CSS `cursor` keyword (`cursor: pointer`): parsed into the
+    # matching CursorIcon, nil for unknown names/absent key (typos
+    # degrade to the platform default). Boxes and widgets with the
+    # class set the OS cursor while the pointer is over them — the
+    # HTML 1:1 path (every clickable div in the mock).
+    def cursor?(key : String = "cursor") : CursorIcon?
+      case v = self[key]?
+      when String  then CursorIcon.parse?(v)
+      else              nil
       end
     end
 
@@ -911,6 +938,46 @@ module Egui
       bag
     end
 
+    # The scope-hover resolution (CSS `.tile:hover .tile-name`, any
+    # depth): the widget's own chain resolved with the `hover` state
+    # layer PLUS the hover overlays of every PREFIX of the accumulated
+    # style scope — a label two boxes deep under a hovered `.tile` box
+    # picks up the `tile:hover` rule although its class path only
+    # pairs with the NEAREST scope segment (see Widget#class_paths).
+    # Cached like #resolve_chain (the joined paths + scope form the
+    # key), so steady hover costs one hash read per widget.
+    def resolve_chain_hover(paths : Array(String), scope : String?) : StyleVars
+      key = {paths.join('\u0000') + '\u0000' + (scope || ""), "hover"}
+      if (cached = @resolved[key]?)
+        Egui::Bench.count("style.resolve.hit")
+        return cached
+      end
+      Egui::Bench.count("style.resolve.miss")
+      bag = StyleVars.new
+      paths.each { |path| bag.merge!(resolve(path, "hover")) }
+      if scope && !scope.empty?
+        ancestors(scope).each do |prefix|
+          if (cls = @classes[prefix]?) && (overlay = cls.states["hover"]?)
+            bag.merge!(overlay)
+          end
+        end
+        merge_media_state(bag, scope, "hover")
+      end
+      @resolved[key] = bag
+      bag
+    end
+
+    # The merged STATE layer of a whole class chain (every path's
+    # `:state` overlays, media-gated states included, NO class
+    # values) — the "did any state rule set this key" query behind
+    # the derived state fills (see Widget#background_color /
+    # Visuals#state_fill).
+    def chain_state_vars(paths : Array(String), state : String) : StyleVars
+      bag = StyleVars.new
+      paths.each { |path| bag.merge!(resolve_state_layer(path, state)) }
+      bag
+    end
+
     # The raw (unmerged) state overlay defined for one class+state —
     # the state layer of the cascade, applied on top of the class
     # layer but under widget `#style` overrides.
@@ -1122,15 +1189,28 @@ module Egui
       parts.each_with_index.map { |_, i| parts[0..i].join('.') }.to_a
     end
 
-    # "sidebar.tab:hover" → {"sidebar.tab", "hover"}.
-    # The ONE selector splitter of the cascade (the ecss `Doc`
-    # delegates here — no parallel implementation).
+    # "sidebar.tab:hover" → {"sidebar.tab", "hover"}; "sidebar::after"
+    # → {"sidebar", "after"} — a pseudo-ELEMENT state (the synthetic
+    # box `Ui#box` paints against its own rect — `.switch::after`'s
+    # knob); single-`:` spellings stay pseudo-class states
+    # (`:hover`, `:last-child`). The ONE selector splitter of the
+    # cascade (the ecss `Doc` delegates here — no parallel
+    # implementation).
+    #
+    # CSS-style leading dots (`.card`, `.card.label`, `.card:hover`) are
+    # accepted: the cascade keys classes WITHOUT the dot, so a
+    # CSS-shaped stylesheet loads unchanged. Inner dots stay — they are
+    # the scope separator (`card.label` = the label scoped to `card`).
     def self.split_selector(selector : String) : {String, String?}
-      if (i = selector.rindex(':'))
-        {selector[0...i], selector[(i + 1)..]}
+      if (i = selector.rindex("::"))
+        path, state = selector[0...i], selector[(i + 2)..]
+      elsif (i = selector.rindex(':'))
+        path, state = selector[0...i], selector[(i + 1)..]
       else
-        {selector, nil}
+        path, state = selector, nil
       end
+      path = path[1..] if path.starts_with?('.')
+      {path, state}
     end
 
     # --- @keyframes (plans/NativeHTML.md §7) --------------------------
@@ -1248,36 +1328,75 @@ module Egui
       end
 
       # nil when the rule declares no animation. The `animation`
-      # shorthand is "<name> <duration>" (name first, CSS order);
+      # shorthand speaks the CSS grammar — "<name> <duration>
+      # <easing> <delay> <iterations> <direction> <fill-mode>
+      # <play-state>", tokens in any order (times pair up as duration
+      # then delay, keywords match by name, the first unmatched token
+      # names the track); `animation: none` declares NO animation.
       # `animation.<key>` entries refine and override it.
+      DIRECTIONS = {"normal", "reverse", "alternate", "alternate-reverse"}
+      EASINGS    = {"linear", "ease", "ease-in", "ease-out", "ease-in-out",
+                    "step-start", "step-end"}
+
       def self.from_vars(vars : StyleVars) : Spec?
+        if (sh = vars.str?("animation")) && sh.strip == "none"
+          return nil
+        end
         name = vars.str?("animation.name")
         duration = duration_of(vars["animation.duration"]?)
+        delay = duration_of(vars["animation.delay"]?)
+        iterations : Float64? = nil
+        direction : String? = nil
+        easing : String? = vars.str?("animation.easing")
+        paused = vars.str?("animation.play_state") == "paused"
         if (shorthand = vars.str?("animation"))
-          tokens = shorthand.split
-          name = tokens[0]? unless tokens.empty?
-          if (d = parse_duration(tokens[1]?))
-            duration = d
+          times = [] of Float64
+          shorthand.split.each do |tok|
+            if (d = parse_duration(tok))
+              times << d
+            elsif tok == "infinite"
+              iterations = -1.0
+            elsif tok.matches?(/^\d+(\.\d+)?$/)
+              iterations = tok.to_f64
+            elsif DIRECTIONS.includes?(tok)
+              direction = tok
+            elsif EASINGS.includes?(tok)
+              easing = tok
+            elsif tok == "paused"
+              paused = true
+            elsif tok == "running"
+              paused = false
+            elsif {"none", "forwards", "backwards", "both"}.includes?(tok)
+              # fill-mode keywords — fill-mode is "none" here, skipped
+            elsif name.nil? || name.empty?
+              name = tok
+            end
           end
+          duration = times[0]? || duration
+          delay = times[1]? || delay
         end
         return nil if name.nil? || name.empty?
-        iterations = -1.0
-        unless (v = vars["animation.iterations"]?).is_a?(String) &&
-               v == "infinite"
-          iterations = case v = vars["animation.iterations"]?
-                       when String then v.to_f64? || 1.0
-                       when Float64 then v
-                       when Int32 then v.to_f64
-                       else 1.0
-                       end
+        it = iterations
+        if it.nil?
+          v = vars["animation.iterations"]?
+          it = if v.is_a?(String) && v == "infinite"
+                 -1.0
+               else
+                 case v
+                 when String then v.to_f64? || 1.0
+                 when Float64 then v
+                 when Int32 then v.to_f64
+                 else 1.0
+                 end
+               end
         end
         new(name,
           (duration || 0.0) / 1000.0,
-          (duration_of(vars["animation.delay"]?) || 0.0) / 1000.0,
-          iterations,
-          vars.str?("animation.direction") || "normal",
-          vars.str?("animation.play_state") == "paused",
-          vars.str?("animation.easing"))
+          (delay || 0.0) / 1000.0,
+          it,
+          direction || vars.str?("animation.direction") || "normal",
+          paused,
+          easing)
       end
 
       # "300ms"/"2s"/"300" → milliseconds; nil when absent/unknown.
@@ -1312,6 +1431,15 @@ module Egui
       when {Color32, Color32} then a.lerp(b, u)
       when {Float64, Float64} then a + (b - a) * u
       when {Int32, Int32}     then (a + (b - a) * u).round.to_i32
+      when {StyleLength, StyleLength}
+        # Unit lengths lerp numerically, unit kept ("-42%" → "100%"
+        # animates through every percent in between — the
+        # indeterminate-bar margin carrier). Mixed units stay discrete.
+        if a.unit == b.unit
+          StyleLength.new(a.value + (b.value - a.value) * u, a.unit)
+        else
+          u < 0.5 ? a : b
+        end
       when {CornerRadii, CornerRadii}
         # Per-corner rounding lerps corner-wise (a `rounding` key
         # animating between two border-radius shorthands).

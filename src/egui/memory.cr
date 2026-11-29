@@ -329,6 +329,13 @@ module Egui
       @prv_order = [] of Int32
       @used_ids = Set(Id).new
       @geo_version = 1
+      # CSS `.tile:hover .tile-name` — hover verdicts of scoped BOXES
+      # (Ui#box with a `:hover` rule on its class): written during the
+      # box's tail (the rect exists only after the children ran), read
+      # the NEXT frame by the descendants' state resolution — the same
+      # previous-frame geometry pattern #interaction_state uses.
+      @box_hovers = {} of Id => Bool
+      @box_hovers_next = {} of Id => Bool
       @rects_view = {} of Id => Rect
       @rects_view_at = 0
       @prev_rects_view = {} of Id => Rect
@@ -574,6 +581,12 @@ module Egui
         end
       end
       compact_slots if @slot_free.size > @slot_ids.size // 2
+      # Rotate the box-hover verdicts: what the boxes wrote during this
+      # frame's tails becomes what the descendants read next frame.
+      # Boxes with a `:hover` rule rewrite their entry every frame
+      # they render, so the swap also prunes boxes that vanished.
+      @box_hovers = @box_hovers_next
+      @box_hovers_next = {} of Id => Bool
       # Prune per-widget state of widgets that no longer exist (egui
       # `Memory::end_pass(used_ids)`).
       @data.keep_only(@used_ids)
@@ -598,6 +611,22 @@ module Egui
 
     def modal_open? : Bool
       @modal_open
+    end
+
+    # CSS `.tile:hover .tile-name`: the hover verdict of a scoped box
+    # (Ui#box with a `:hover` rule), read by the state resolution of
+    # every widget in its subtree. Previous-frame geometry, like
+    # #interaction_state — the box's rect exists only after its
+    # children ran.
+    def box_hover?(id : Id) : Bool
+      @box_hovers[id]? || false
+    end
+
+    # The writer (Ui#box tail): `hovered` is the pointer-in-rect
+    # verdict against this frame's final rect; it lands in the
+    # readable map at the next #end_frame.
+    def set_box_hover(id : Id, hovered : Bool) : Nil
+      @box_hovers_next[id] = hovered
     end
 
     # The state string ("hover"/"active"/nil) a widget's cascade will
@@ -733,6 +762,7 @@ module Egui
       # minted the same id and fight over state. Record, don't crash.
       # One hash op (id → slot) instead of the eight the Hash model
       # paid (seen/used sets + four inserts + the duplicate probe).
+      Egui::Phase.set "mem.slot"
       i = ensure_slot(id)
       if @cur_stamp[i] == @geo_gen
         @duplicate_ids << id unless @duplicate_ids.includes?(id)
@@ -765,6 +795,8 @@ module Egui
 
       pos = @pointer_pos
       # Hover needs no strictly-higher layer under the pointer
+      Egui::Phase.set "mem.hover"
+      hovered = false
       # (@hover_top_z): rect containment alone would mark the button
       # under a popup as hovered too. When nothing interactive was under
       # the pointer last frame (fresh widget, empty frame), keep the

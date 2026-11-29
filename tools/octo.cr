@@ -1,0 +1,153 @@
+#!/usr/bin/env crystal
+# octo — the egui.cr project CLI: scaffolding and cross-platform
+# builds without crosspack. The command logic lives in the framework
+# (src/egui/cmd/*, a stdlib-only library — nothing here pulls the
+# native backend in); this file is just the entry point.
+#
+#   octo create <name> [--target phone|desktop]   new project from a template
+#   octo build [desktop|android|ios] [--release]  build the octo.yml project
+#   octo run [desktop|android|ios] [--release]    build + install + launch
+#   octo deploy <android|iphone|vagrant>          release build onto LIVE hardware
+#   octo installer <android|ios|macos|…>          shippable signed artifacts
+#
+# build/run default to desktop. android: APK on the connected device
+# (or a booted emulator — one is started when none is attached).
+# ios: simulator .app. deploy = real phone (release build, no emulator
+# fallback); installer = signed, hand-to-a-user artifacts (release
+# keystore / .ipa; desktop packagers are planned). See docs in each
+# src/egui/cmd/*.cr module.
+
+require "../src/egui/cmd/shell"
+require "../src/egui/cmd/config"
+require "../src/egui/cmd/builder"
+require "../src/egui/cmd/android"
+require "../src/egui/cmd/ios"
+require "../src/egui/cmd/create"
+require "../src/egui/cmd/deploy"
+require "../src/egui/cmd/installer"
+
+module Egui
+  module Cmd
+    USAGE = <<-TEXT
+      octo — egui.cr project CLI
+
+        octo create <name> [--target phone|desktop]   scaffold a project
+        octo build [desktop|android|ios] [--release]  build for a platform
+        octo run [desktop|android|ios] [--release]    build, install, launch
+        octo deploy <android|iphone|vagrant>          release onto live hardware
+        octo installer <android|ios|macos|debian|…>   signed installable artifact
+
+      create defaults to --target desktop. build/run default to
+      desktop; android installs on the connected device (boots an
+      emulator when none is attached), ios runs in the simulator.
+      deploy targets a LIVE phone (release build; no emulator fallback
+      — vagrant/VM targets are a planned stub). installer always signs:
+      android uses the release keystore (OCTO_ANDROID_KEYSTORE /
+      _ALIAS / _KEYSTORE_PASS), ios packs a development-signed .ipa
+      (OCTO_IOS_IDENTITY / OCTO_IOS_PROFILE); desktop packagers
+      (windows/macos/debian/arch/…) are planned.
+      Platform overrides: OCTO_ANDROID_AVD (emulator image),
+      OCTO_IOS_SIMULATOR (simulator name), OCTO_IOS_CRYSTAL.
+    TEXT
+
+    def self.main(argv : Array(String)) : Nil
+      command = argv.shift? || usage
+      case command
+      when "create"    then create_cmd(argv)
+      when "build"     then build_cmd(argv)
+      when "run"       then run_cmd(argv)
+      when "deploy"    then deploy_cmd(argv)
+      when "installer" then installer_cmd(argv)
+      when "help", "--help", "-h" then puts USAGE
+      else
+        STDERR.puts "unknown command: #{command}\n\n#{USAGE}"
+        exit 1
+      end
+    rescue e : Exception
+      STDERR.puts "error: #{e.message}"
+      exit 1
+    end
+
+    private def self.create_cmd(argv : Array(String)) : Nil
+      name = argv.shift? || raise "usage: octo create <name> [--target phone|desktop]"
+      target = "desktop"
+      rest = [] of String
+      while (arg = argv.shift?)
+        case arg
+        when "--target", "-t" then target = argv.shift? || raise "--target needs a value (phone|desktop)"
+        else rest << arg
+        end
+      end
+      raise "unexpected extra args: #{rest.join(" ")}" unless rest.empty?
+      dest = Create.create(name, target)
+      puts "created: #{dest}"
+      puts "  cd #{name}"
+      puts "  octo build && octo run"
+    end
+
+    # Shared argv parsing for build/run: [platform] [--release|--debug]
+    private def self.platform_and_flags(argv : Array(String)) : {String, Bool}
+      platform = "desktop"
+      release = false
+      while (arg = argv.shift?)
+        case arg
+        when "desktop", "android", "ios", "host" then platform = arg == "host" ? "desktop" : arg
+        when "--release" then release = true
+        when "--debug"   then release = false
+        else raise "unknown option: #{arg}"
+        end
+      end
+      {platform, release}
+    end
+
+    private def self.build_cmd(argv : Array(String)) : Nil
+      platform, release = platform_and_flags(argv)
+      config = Config.load
+      artifact = case platform
+                 when "desktop" then HostBuilder.new(config, release).build
+                 when "android" then AndroidBuilder.new(config, release).build
+                 when "ios"     then IosBuilder.new(config, release).build
+                 else raise "unreachable"
+                 end
+      puts "built: #{artifact}"
+    end
+
+    private def self.run_cmd(argv : Array(String)) : Nil
+      platform, release = platform_and_flags(argv)
+      config = Config.load
+      case platform
+      when "desktop"
+        artifact = HostBuilder.new(config, release).build
+        Cmd.log("running #{artifact}")
+        Cmd.exec(artifact)
+      when "android"
+        artifact = AndroidBuilder.new(config, release).build
+        AndroidRunner.new(config).run(artifact)
+      when "ios"
+        artifact = IosBuilder.new(config, release).build
+        IosRunner.new(config).run(artifact)
+      end
+    end
+
+    # deploy <platform> [flags] — argv[0] is the platform (it is not
+    # optional, unlike build/run which default to desktop).
+    private def self.deploy_cmd(argv : Array(String)) : Nil
+      platform = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant>"
+      config = Config.load
+      Deploy.deploy(platform, argv, config)
+    end
+
+    private def self.installer_cmd(argv : Array(String)) : Nil
+      platform = argv.shift? || raise "usage: octo installer <android|ios|macos|…>"
+      config = Config.load
+      Installer.install(platform, config)
+    end
+
+    private def self.usage : Nil
+      puts USAGE
+      exit 1
+    end
+  end
+end
+
+Egui::Cmd.main(ARGV)

@@ -618,6 +618,22 @@ void egui_cr_android_vibrate(int style, int ms) {
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
+// BACK-exit hint (the driver's double-press-to-exit arbitration): a
+// plain system toast — "press back again to exit". duration: 0 short
+// / 1 long (Toast.LENGTH_*). Fire-and-forget.
+void egui_cr_android_toast(const char* text, int duration) {
+    JNIEnv* env = sh_sys_env();
+    if (!env) return;
+    jclass cls = sh_act_class(env);
+    jstring jt = sh_utf8_to_jstr(env, text);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "toast",
+        "(Ljava/lang/String;I)V") : NULL;
+    if (m && jt) (*env)->CallStaticVoidMethod(env, cls, m, jt,
+                                              (jint)duration);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (jt) (*env)->DeleteLocalRef(env, jt);
+}
+
 // Share (SystemPorts::Share): ACTION_SEND text/plain chooser. Returns
 // 1 when the intent was dispatched.
 int egui_cr_android_share(const char* subject, const char* text) {
@@ -12072,6 +12088,30 @@ int egui_cr_ios_open_url(const char* url) {
     return 1;
 }
 
+// --- Idle display-link pause --------------------------------------------
+// GLKViewController.paused stops the CADisplayLink-driven drawRect
+// train entirely. Without it every idle tick still runs GLKView's
+// _display: resolve+blit — in the SIMULATOR that blit is software, so
+// a static screen pins a whole core. Pausing only stops the drawing:
+// the CAEAGLLayer keeps the last presented frame on screen, touches
+// keep arriving (UIKit delivers them independent of the display link —
+// the Crystal event callback unpauses), and egui_cr_ios_wake is the
+// any-thread doorbell for completions landing outside the frame loop
+// (msgbox answers, orientation reports, repaint requests).
+#include <dispatch/dispatch.h> // dispatch_async wake (main queue)
+
+void egui_cr_ios_pause(int v) {
+    if (nil == _sapp.ios.view_ctrl) return;
+    _sapp.ios.view_ctrl.paused = (v != 0);
+}
+
+void egui_cr_ios_wake(void) {
+    if (nil == _sapp.ios.view_ctrl) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (nil != _sapp.ios.view_ctrl) _sapp.ios.view_ctrl.paused = NO;
+    });
+}
+
 static int sh_msgbox_answer = 0; // 0 none yet, 1 OK, 2 Cancel
 
 // Present an alert over sokol's view controller. With confirm the box
@@ -12087,6 +12127,7 @@ void egui_cr_ios_msgbox(const char* title, const char* msg, int confirm) {
                   preferredStyle:UIAlertControllerStyleAlert];
     void (^ok)(UIAlertAction*) = ^(UIAlertAction* _unused) {
         (void)_unused; sh_msgbox_answer = 1;
+        egui_cr_ios_wake(); // deliver on the next frame, not the next touch
     };
     [alert addAction:[UIAlertAction actionWithTitle:@"OK"
                                               style:UIAlertActionStyleDefault
@@ -12096,6 +12137,7 @@ void egui_cr_ios_msgbox(const char* title, const char* msg, int confirm) {
                                                   style:UIAlertActionStyleCancel
                                                 handler:^(UIAlertAction* _unused) {
                                                     (void)_unused; sh_msgbox_answer = 2;
+                                                    egui_cr_ios_wake();
                                                 }]];
     }
     [_sapp.ios.view_ctrl presentViewController:alert animated:YES completion:nil];
@@ -12154,6 +12196,10 @@ void egui_cr_ios_orientation_watch(void) {
                     return; // FaceUp/Down/Unknown — keep the last value
             }
             NSLog(@"[egui] rot: device face %ld", (long)o);
+            // Wake the (possibly paused) frame loop: the recorded
+            // orientation only reaches Crystal through Ios.pump, which
+            // runs in a frame.
+            egui_cr_ios_wake();
             // Ask the scene to follow the device. DEFERRED out of the
             // callout: UIKit delivers this notification from INSIDE its
             // animated scene-settings diff (-[UIDevice setOrientation:

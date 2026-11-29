@@ -1459,6 +1459,8 @@ the default, no pan/zoom and no reset pill:")
   end
 end
 
+{% unless env("EGUI_EMBEDDED") %}
 Egui.run(GalleryApp.new, title: "egui-cr — widget gallery",
   width: 900, height: 700,
   icon: {rgba: ICON_64_RGBA, width: 64, height: 64}, inspector: :hidden)
+{% end %}

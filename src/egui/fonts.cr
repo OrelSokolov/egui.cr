@@ -155,9 +155,11 @@ module Egui
       getter? bold : Bool
       getter? italic : Bool
       getter line_height : Float64?
+      getter letter_spacing : Float64
 
       def initialize(@text, @size, @max_width, @color, @underline,
-                     @family, @bold, @italic, @line_height)
+                     @family, @bold, @italic, @line_height,
+                     @letter_spacing = 0.0)
       end
     end
 
@@ -180,8 +182,10 @@ module Egui
       getter runs_hash : UInt64
       getter max_width : Float64?
       getter line_height : Float64?
+      getter letter_spacing : Float64
 
-      def initialize(@runs_hash, @max_width, @line_height)
+      def initialize(@runs_hash, @max_width, @line_height,
+                     @letter_spacing = 0.0)
       end
     end
 
@@ -235,7 +239,8 @@ module Egui
       if runs.size == 1
         run = runs.first
         key = LayoutKey.new(run.text, run.size, max_width, run.color,
-          run.underline?, run.family, run.bold?, run.italic?, line_height)
+          run.underline?, run.family, run.bold?, run.italic?, line_height,
+          @letter_spacing)
         if (entry = @layout_cache[key]?)
           entry.last_used = @layout_gen
           Egui::Bench.count("fonts.layout.hit")
@@ -274,7 +279,10 @@ module Egui
     # The whole run list folded into one hash: per-run value fields plus
     # the identity of the font stack each run measures through (nil
     # family resolves through `self`; a re-materialized stack changes
-    # identity and misses — its metrics may differ).
+    # identity and misses — its metrics may differ). The stack's current
+    # `letter_spacing` rides the key too: `Fonts#with_letter_spacing`
+    # mutates the SAME stack object, so identity alone can't tell a
+    # spaced layout from an unspaced one.
     private def multi_run_key(runs : Array(TextRun), max_width : Float64?,
                               line_height : Float64?,
                               resolve : ((String?, Bool, Bool) -> Fonts)?) : MultiLayoutKey
@@ -286,7 +294,7 @@ module Egui
               stack.object_id}.hash
         h = (h ^ rh) &* 0x100000001b3
       end
-      MultiLayoutKey.new(h, max_width, line_height)
+      MultiLayoutKey.new(h, max_width, line_height, @letter_spacing)
     end
 
     # Estimated heap cost of a cached galley (Boehm, 16-byte blocks):

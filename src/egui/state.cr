@@ -164,6 +164,10 @@ module Egui
     @lock_kb_next : Bool
     @text : Bool
     @text_next : Bool
+    # @id_next_frame was set by an explicit #request this frame (vs the
+    # focused widget's implicit #keep_alive): a real request survives
+    # #clear — see #clear.
+    @requested_next : Bool
 
     def initialize
       @id = nil
@@ -177,6 +181,7 @@ module Egui
       @lock_kb_next = false
       @text = false
       @text_next = false
+      @requested_next = false
       # #clear was called since the last begin_frame — #keep_alive must
       # not resurrect the focus it dropped (a surrender beats the
       # dead-man's-switch interest re-request in the SAME frame).
@@ -187,6 +192,7 @@ module Egui
       @id_previous_frame = @id
       @id = @id_next_frame
       @id_next_frame = nil
+      @requested_next = false
       @surrendered = false
       @lock_h = @lock_h_next
       @lock_v = @lock_v_next
@@ -200,6 +206,7 @@ module Egui
 
     def request(id : Id) : Nil
       @id_next_frame = id
+      @requested_next = true
       @surrendered = false # an explicit request outvotes a surrender
     end
 
@@ -211,6 +218,17 @@ module Egui
     end
 
     def clear : Nil
+      # An explicit same-frame #request outvotes the surrender (the
+      # comment in #request only held when the request came AFTER the
+      # clear). The classic frame: tapping another text field requests
+      # focus there during update, then the old field's
+      # clicked-elsewhere pass — or end_frame's central click-outside
+      # rule, which runs after every widget — clears. In the common
+      # case the pending id is just the cleared widget's keep-alive and
+      # MUST be dropped; clobbering a real request instead drops focus
+      # for one frame — on Android that's a visible soft-keyboard
+      # hide→show flicker between adjacent fields.
+      return if @requested_next
       @id_next_frame = nil
       @surrendered = true
     end

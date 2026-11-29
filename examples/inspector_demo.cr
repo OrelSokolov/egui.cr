@@ -8,6 +8,8 @@
 #   base state plus :hover/:active overlays.
 # F12 toggles the panel. The Spinner at the bottom is the honest
 # "no stylable properties" case.
+# «Inspect Pages» в том же меню открывает сайдбар со списком страниц
+# приложения (examples/pages_inspector_demo.cr — routed-демо).
 
 require "../src/egui/driver_selector"
 

@@ -212,6 +212,18 @@ module Egui
       end
     end
 
+    # The derived state fill for a background the cascade leaves
+    # state-less: hovered/active shift the RESTING color — light
+    # themes darken (Tailwind's 600→700 step, Bootstrap's
+    # `darken(7.5%)`), dark themes lighten (500→400) — computed from
+    # the current fill the way CSS `filter: brightness()`/`color-mix`
+    # recolors a button without a hardcoded `:hover` color. A widget
+    # whose sheet DOES define a `:hover`/`:active` background uses
+    # that verbatim (see Widget#background_color).
+    def state_fill(base : Color32, active : Bool) : Color32
+      strong_color(base, active ? 0.18 : 0.08)
+    end
+
     # Deep copy (all fields are value types) — see `Spacing#clone`.
     def clone : Visuals
       other = Visuals.new

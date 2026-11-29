@@ -6,11 +6,11 @@
 require "spec"
 require "../src/egui"
 
-EXTRAS_SCREEN = Egui::Rect.from_min_size(
+RESPONSIVE_SCREEN = Egui::Rect.from_min_size(
   Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
 
 private def extras_frame(ctx : Egui::Context,
-                         screen : Egui::Rect = EXTRAS_SCREEN,
+                         screen : Egui::Rect = RESPONSIVE_SCREEN,
                          &app : Egui::Context ->)
   raw = Egui::RawInput.new(screen, [] of Egui::Event, 0.016)
   ctx.begin_frame(raw)
@@ -110,15 +110,15 @@ describe "safe area" do
     extras_frame(ctx) { |_c| }
     ctx.safe_area = Egui::SafeArea.new(top: 10.0)
     extras_frame(ctx) { |_c| }
-    ctx.available_rect.min.y.should eq(EXTRAS_SCREEN.min.y + 10.0)
+    ctx.available_rect.min.y.should eq(RESPONSIVE_SCREEN.min.y + 10.0)
 
     # A reported backend inset (the OS detector on phones) overrides
     # whatever was set manually — the OS is the authority.
-    raw = Egui::RawInput.new(EXTRAS_SCREEN, [] of Egui::Event, 0.032,
+    raw = Egui::RawInput.new(RESPONSIVE_SCREEN, [] of Egui::Event, 0.032,
       Egui::SafeArea.new(top: 44.0, bottom: 34.0))
     ctx.begin_frame(raw)
-    ctx.available_rect.min.y.should eq(EXTRAS_SCREEN.min.y + 44.0)
-    ctx.available_rect.max.y.should eq(EXTRAS_SCREEN.max.y - 34.0)
+    ctx.available_rect.min.y.should eq(RESPONSIVE_SCREEN.min.y + 44.0)
+    ctx.available_rect.max.y.should eq(RESPONSIVE_SCREEN.max.y - 34.0)
     ctx.end_frame
   end
 
@@ -250,7 +250,7 @@ private record TinyHit, rect : Egui::Rect, pressed : Bool,
 private def tiny_hit_frame(ctx : Egui::Context,
                            events : Array(Egui::Event) = [] of Egui::Event) : TinyHit
   state : TinyHit? = nil
-  ctx.begin_frame(Egui::RawInput.new(EXTRAS_SCREEN, events, 0.016))
+  ctx.begin_frame(Egui::RawInput.new(RESPONSIVE_SCREEN, events, 0.016))
   ctx.central_panel do |ui|
     resp = ui.add(Egui::Button.new("ok"))
     state = TinyHit.new(resp.rect, resp.pressed?, resp.clicked?)
@@ -266,7 +266,7 @@ describe "OS prefs and hit-target floor" do
 
     touch = Egui::Event.pointer_moved(Egui::Pos2.new(10.0, 10.0),
       from_touch: true)
-    ctx.begin_frame(Egui::RawInput.new(EXTRAS_SCREEN, [touch], 0.016))
+    ctx.begin_frame(Egui::RawInput.new(RESPONSIVE_SCREEN, [touch], 0.016))
     ctx.end_frame
     ctx.pointer_coarse?.should be_true
 
@@ -278,7 +278,7 @@ describe "OS prefs and hit-target floor" do
   it "raw font_scale / reduced_motion override the manual setters" do
     ctx = Egui::Context.new
     ctx.font_scale = 0.8
-    raw = Egui::RawInput.new(EXTRAS_SCREEN, [] of Egui::Event, 0.016,
+    raw = Egui::RawInput.new(RESPONSIVE_SCREEN, [] of Egui::Event, 0.016,
       font_scale: 1.3, reduced_motion: true)
     ctx.begin_frame(raw)
     ctx.font_scale.should eq 1.3

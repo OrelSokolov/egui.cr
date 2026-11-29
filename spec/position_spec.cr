@@ -19,6 +19,23 @@ def position_frame(ctx : Egui::Context, &app : Egui::Context ->)
   ctx.end_frame
 end
 
+# The mock2 gallery pick badge as a class rule: an absolutely
+# positioned 22×22 capsule box (regression fixture for the class
+# extents / capsule-rounding specs at the bottom of this file).
+def pick_ctx : Egui::Context
+  ctx = Egui::Context.new
+  ctx.stylesheet.rule("pick", Egui::StyleVars{
+    "position"   => "absolute",
+    "top"        => 6.0,
+    "right"      => 6.0,
+    "width"      => 22.0,
+    "height"     => 22.0,
+    "rounding"   => "capsule",
+    "background" => Egui::Color32.rgb(0x4F, 0x46, 0xE5),
+  })
+  ctx
+end
+
 describe "Ui#box position" do
   it "absolute does not advance the parent flow" do
     ctx = Egui::Context.new
@@ -169,5 +186,43 @@ describe "position through styles" do
     r = rect.not_nil!
     r.left.should be_close(20.0, 0.5)
     r.top.should be_close(10.0, 0.5)
+  end
+end
+
+describe "position with class extents" do
+  # Regression (mock2 gallery pick badge): an absolutely positioned
+  # box must honor the class `width`/`height` (CSS applies definite
+  # extents to out-of-flow boxes; #placed_box used to hug the content,
+  # rendering the 22×22 badge at the 13×13 check-glyph size) and the
+  # `capsule` rounding keyword must resolve against the box's OWN
+  # short side — resolving it against the ambient flow region
+  # degenerated to 0 for an out-of-flow child, painting a square.
+  it "absolute honors the class width/height over the content hug" do
+    ctx = pick_ctx
+    rect = nil
+    position_frame(ctx) do |c|
+      c.window("w") do |ui|
+        rect = ui.box(:row, style_class: "pick") { |b| b.label(" ") }
+      end
+    end
+    r = rect.not_nil!
+    r.width.should be_close(22.0, 0.5)
+    r.height.should be_close(22.0, 0.5)
+  end
+
+  it "absolute capsule rounding resolves against the box's own rect" do
+    ctx = pick_ctx
+    position_frame(ctx) do |c|
+      c.window("w") do |ui|
+        ui.box(:row, style_class: "pick") { |b| b.label(" ") }
+      end
+    end
+    cmd = ctx.painter.commands.find do |cc|
+      cc.is_a?(Egui::RectCmd) && (f = cc.as(Egui::RectCmd).fill) &&
+        f.r == 0x4F && f.g == 0x46 && f.b == 0xE5
+    end
+    cmd.should_not be_nil
+    rc = cmd.not_nil!.as(Egui::RectCmd)
+    rc.rounding.should be_close(11.0, 0.5) # half the 22px short side
   end
 end
