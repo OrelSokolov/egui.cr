@@ -1,5 +1,24 @@
 # AGENTS.md
 
+## Project plans: Taskdown
+
+Plans live in `plans/*.tasks.md` in the Taskdown format
+(spec: `~/myshards/TASKDOWN.md`, parser/validator CLI:
+`~/myshards/taskdown`). Rules in short:
+
+- Milestone (h1): `# >M1< Name`; task (h1): `# {todo|feature} >M1-T02< Title`;
+  subtask (h2+): same grammar, nesting = hierarchy.
+- Statuses (first tag, forward-only): `todo → doing → review → done|failed`,
+  `dropped`. Terminal statuses are never edited back; a failed task gets a
+  NEW task with `retry-of: >ID<`.
+- Metadata lists right after a task header: `depends:` / `retry-of:` with
+  `>M<n>-T<n><` references. IDs are flat, permanent, never reused.
+- `- [ ]` checkboxes are FORBIDDEN; free headings without `{}` are body text.
+
+Validate before committing plan changes:
+`~/myshards/taskdown validate plans` (exit 1 on errors).
+GUI board: `rake build:dev[tasksdown] && ./bin/apps/tasksdown`.
+
 ## Verification of GUI changes
 
 If a change to egui.cr (widgets, overlays, animations, anything visual)

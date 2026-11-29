@@ -1124,6 +1124,9 @@ static void egui_cr_pkt_vt(float x, float y, float u, float v, unsigned r,
 static void egui_cr_pkt_mesh3d(const float* mvp, int blend, int prim,
                                int x, int y, int w, int h, int count,
                                const unsigned char* verts);
+static void egui_cr_pkt_shader(uint32_t id, float x, float y, float w,
+                               float h, float cx, float cy, float cw,
+                               float ch, const float* u, int ucount);
 static void egui_cr_pkt_sdf(uint32_t view, const float* clip4,
                             const float* instances, int count,
                             int stencil);
@@ -1229,6 +1232,12 @@ static void egui_cr_pkt_mesh3d(const float* mvp, int blend, int prim,
                                const unsigned char* verts) {
     (void)mvp; (void)blend; (void)prim; (void)x; (void)y; (void)w; (void)h;
     (void)count; (void)verts;
+}
+static void egui_cr_pkt_shader(uint32_t id, float x, float y, float w,
+                               float h, float cx, float cy, float cw,
+                               float ch, const float* u, int ucount) {
+    (void)id; (void)x; (void)y; (void)w; (void)h; (void)cx; (void)cy;
+    (void)cw; (void)ch; (void)u; (void)ucount;
 }
 static void egui_cr_pkt_sdf(uint32_t view, const float* clip4,
                             const float* instances, int count,
@@ -5676,6 +5685,38 @@ static int g_sdf_layer; // layer of the sgl segment being recorded
 static float* g_sdf_arena;
 static int g_sdf_arena_n, g_sdf_arena_cap;
 
+// Custom runtime-GLSL shader quads (full section after the video
+// pipeline): the state must be visible HERE — sh_sdf_reset drains
+// destroy requests on the render thread's frame start.
+#define SH_CSH_MAX 16
+#define SH_CSH_UFLOATS 36 // 9 vec4s: res+time plus 8 app vec4s
+typedef struct {
+    char* body;      // owned GLSL source (immutable after create)
+    sg_shader shd;   // render thread, lazily materialized
+    sg_pipeline pip;
+    int state;       // 0 pending, 1 ready, -1 failed
+    int usize;       // fs uniform block bytes actually declared
+} sh_csh_t;
+static sh_csh_t g_csh[SH_CSH_MAX];
+static uint32_t g_csh_dead[SH_CSH_MAX]; // destroy requests (dedup by id)
+static int g_csh_dead_n;
+static float* g_csh_arena; // uniform copies, direct path (grow-only)
+static int g_csh_arena_n, g_csh_arena_cap;
+static sg_buffer g_csh_quad; // unit quad, pos+uv interleaved (shared)
+
+static sh_csh_t* sh_csh_get(uint32_t id) {
+    if (id == 0 || id > SH_CSH_MAX) return NULL;
+    sh_csh_t* c = &g_csh[id - 1];
+    return c->body ? c : NULL;
+}
+
+static char* sh_csh_strdup(const char* s) {
+    size_t n = strlen(s) + 1;
+    char* d = (char*)malloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+
 // Rounded-clip bracket state — declared with the pipeline twins above.
 
 // Swap the CURRENT base pipeline when a bracket opens/closes. The
@@ -5696,6 +5737,19 @@ static void sh_sdf_reset(void) {
     g_sdf_layer = 0;
     g_sdf_arena_n = 0;
     g_clip_on = 0;
+    // Custom-shader destroy requests drain here (render thread, frame
+    // start): the slot's pipeline is dead before any new quad can be
+    // stashed, and every frame that still drew it has presented.
+    g_csh_arena_n = 0;
+    for (int i = 0; i < g_csh_dead_n; i++) {
+        sh_csh_t* c = sh_csh_get(g_csh_dead[i]);
+        if (!c) continue;
+        if (c->pip.id) sg_destroy_pipeline(c->pip);
+        if (c->shd.id) sg_destroy_shader(c->shd);
+        free(c->body);
+        memset(c, 0, sizeof *c);
+    }
+    g_csh_dead_n = 0;
     // Start each frame on a fresh ring slot: sokol rewinds append_pos
     // per frame per buffer, but the GPU may still be reading the
     // previous frame's appends — rotation keeps the frames apart.
@@ -6197,6 +6251,325 @@ void egui_cr_video_frame_cvpixelbuffer(uint32_t id, const void* cvb,
 #endif
 }
 
+// ---- custom runtime-GLSL shader quads --------------------------------------
+//
+// App-authored fragment shaders painted as UI quads: the GLSL source is
+// registered up front (egui_cr_shader_create — the body rides a slot,
+// the pipeline is materialized lazily on the RENDER thread, where sg_*
+// is legal), then painted per frame (egui_cr_shader_quad) like an
+// ImageCmd — the rect/clip ride the same deferred sgl-layer interleave
+// as the SDF batches and the video quads, so z-order with the
+// surrounding UI is exact. Only GL/GLES3 compile runtime GLSL; the
+// Vulkan backend answers 0 on create (it ships SPIR-V only — a custom
+// shader would need a baked blob per shader, see `rake shaders`).
+//
+// The fragment source is a complete GLSL unit written ON TOP of a fixed
+// prelude (define main() and helpers as usual):
+//   in vec2 v_uv;              // 0..1 across the quad
+//   uniform vec4 u_p0..u_p8;   // u_p0 = (res.x, res.y, time, -), rest app
+//   #define u_res u_p0.xy  /  #define u_time u_p0.z   (aliases provided)
+//   out vec4 frag_color;       // straight alpha; the pipeline blends
+//                              // SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+// The app's main() is renamed to sh_main() and called from a wrapper
+// whose never-taken branch sums u_p0..u_p8: GL drivers strip unused
+// uniforms and sokol logs GL_UNIFORMBLOCK_NAME_NOT_FOUND for every
+// registered-but-missing name — the keep-alive read keeps all nine
+// live no matter which the shader uses.
+// (Slot state/globals live with the deferred-SDF declarations above —
+// sh_sdf_reset drains destroys at frame start.)
+
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+// Prelude the app source is compiled on top of — plain named uniforms
+// (sokol's GL backend locates them per glsl_uniforms entry, exactly
+// like the sdf-mask shader's u_rect/u_radii/u_mparam).
+static char* sh_csh_build_fs(const char* body) {
+    static const char* pre =
+#if defined(SOKOL_GLCORE)
+        "#version 410 core\n"
+#else
+        "#version 300 es\n"
+        "precision highp float;\n"
+#endif
+        "uniform vec4 u_p0;\n"
+        "uniform vec4 u_p1;\n"
+        "uniform vec4 u_p2;\n"
+        "uniform vec4 u_p3;\n"
+        "uniform vec4 u_p4;\n"
+        "uniform vec4 u_p5;\n"
+        "uniform vec4 u_p6;\n"
+        "uniform vec4 u_p7;\n"
+        "uniform vec4 u_p8;\n"
+        "#define u_res u_p0.xy\n"
+        "#define u_time u_p0.z\n"
+        "layout(location = 0) in vec2 v_uv;\n"
+        "layout(location = 0) out vec4 frag_color;\n"
+        "#define main sh_main\n"; // wrapper main() comes after the body
+    static const char* post =
+        "\n#undef main\n" // newline first: the body may not end with one
+        "void main() {\n"
+        "    sh_main();\n"
+        // varyings are unknowable at compile time — no driver can fold
+        // this branch away, unlike a condition on frag_color's alpha
+        "    if (v_uv.x < -1.0) frag_color = frag_color + u_p0 +\n"
+        "        u_p1 + u_p2 + u_p3 + u_p4 + u_p5 + u_p6 + u_p7 + u_p8;\n"
+        "}\n";
+    size_t n = strlen(pre) + strlen(body) + strlen(post) + 2;
+    char* src = (char*)malloc(n);
+    if (!src) return NULL;
+    snprintf(src, n, "%s%s%s", pre, body, post);
+    return src;
+}
+
+// Render thread: compile + create the pipeline for a slot (once).
+static void sh_csh_materialize(sh_csh_t* c) {
+    if (c->state) return;
+    if (!sh_gl_ok()) return; // retry next frame
+    char* fs = sh_csh_build_fs(c->body);
+    if (!fs) { c->state = -1; return; }
+    if (getenv("SH_CSH_DEBUG")) {
+        fprintf(stderr, "[csh] fs source (%d bytes):\n%s\n",
+                (int)strlen(fs), fs);
+    }
+    static const char* vs =
+#if defined(SOKOL_GLCORE)
+        "#version 410 core\n"
+#else
+        "#version 300 es\n"
+        "precision highp float;\n"
+#endif
+        "layout(location = 0) in vec2 position;\n"
+        "layout(location = 1) in vec2 texcoord0;\n"
+        "uniform mat4 u_mvp;\n"
+        "layout(location = 0) out vec2 v_uv;\n"
+        "void main() {\n"
+        "    v_uv = texcoord0;\n"
+        "    gl_Position = u_mvp * vec4(position, 0.0, 1.0);\n"
+        "}\n";
+    sg_shader_desc sd;
+    memset(&sd, 0, sizeof sd);
+    sd.attrs[0].glsl_name = "position";
+    sd.attrs[0].base_type = SG_SHADERATTRBASETYPE_FLOAT;
+    sd.attrs[1].glsl_name = "texcoord0";
+    sd.attrs[1].base_type = SG_SHADERATTRBASETYPE_FLOAT;
+    sd.vertex_func.source = vs;
+    sd.fragment_func.source = fs;
+    sd.uniform_blocks[0].stage = SG_SHADERSTAGE_VERTEX;
+    sd.uniform_blocks[0].size = 64;
+    sd.uniform_blocks[0].glsl_uniforms[0].glsl_name = "u_mvp";
+    sd.uniform_blocks[0].glsl_uniforms[0].type = SG_UNIFORMTYPE_MAT4;
+    sd.uniform_blocks[1].stage = SG_SHADERSTAGE_FRAGMENT;
+    // Dense registration of all 9 vec4s (offsets 0..144): sokol's GL
+    // backend walks glsl_uniforms[] until the first INVALID entry, so
+    // holes would silently truncate the block — and array_count has no
+    // default. Unused-name warnings don't exist anyway: sh_csh_build_fs
+    // wraps main() with a keep-alive read of u_p0..u_p8, so the GLSL
+    // compiler never strips any of them.
+    sd.uniform_blocks[1].size = SH_CSH_UFLOATS * 4;
+    for (int i = 0; i < 9; i++) {
+        char name[8];
+        snprintf(name, sizeof name, "u_p%d", i);
+        sd.uniform_blocks[1].glsl_uniforms[i].glsl_name =
+            sh_csh_strdup(name); // lives as long as the shader
+        sd.uniform_blocks[1].glsl_uniforms[i].type = SG_UNIFORMTYPE_FLOAT4;
+        sd.uniform_blocks[1].glsl_uniforms[i].array_count = 1;
+    }
+    c->usize = SH_CSH_UFLOATS * 4;
+    sd.label = "egui-cr-csh-shader";
+    c->shd = sg_make_shader(&sd);
+    free(fs);
+    if (c->shd.id == 0) { c->state = -1; return; }
+    sg_swapchain sc = sglue_swapchain();
+    sg_pipeline_desc pd;
+    memset(&pd, 0, sizeof pd);
+    pd.shader = c->shd;
+    pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
+    pd.layout.attrs[1].format = SG_VERTEXFORMAT_FLOAT2;
+    pd.index_type = SG_INDEXTYPE_NONE;
+    pd.sample_count = sc.sample_count;
+    pd.depth.pixel_format = sc.depth_format;
+    pd.colors[0].pixel_format = sc.color_format;
+    pd.colors[0].blend.enabled = true;
+    pd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+    pd.colors[0].blend.dst_factor_rgb =
+        SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    pd.colors[0].blend.src_factor_alpha = SG_BLENDFACTOR_ONE;
+    pd.colors[0].blend.dst_factor_alpha =
+        SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    pd.label = "egui-cr-csh-pipeline";
+    c->pip = sg_make_pipeline(&pd);
+    c->state = c->pip.id ? 1 : -1;
+}
+
+static void sh_csh_quad_ensure(void) {
+    if (g_csh_quad.id) return;
+    // unit quad, two CCW triangles over the unit square; uv mirrors pos
+    // (the rect placement happens in the mvp, not here)
+    struct { float pos[2], uv[2]; } q[6] = {
+        {{0.0f, 0.0f}, {0.0f, 0.0f}},
+        {{1.0f, 0.0f}, {1.0f, 0.0f}},
+        {{0.0f, 1.0f}, {0.0f, 1.0f}},
+        {{0.0f, 1.0f}, {0.0f, 1.0f}},
+        {{1.0f, 1.0f}, {1.0f, 1.0f}},
+        {{1.0f, 0.0f}, {1.0f, 0.0f}},
+    };
+    g_csh_quad = sg_make_buffer(&(sg_buffer_desc){
+        .size = sizeof q,
+        .usage = {.vertex_buffer = true, .immutable = true},
+        .data = {.ptr = q, .size = sizeof q},
+        .label = "egui-cr-csh-quad",
+    });
+}
+#endif // GL runtime shaders
+
+// Stash one custom-shader quad at the current sgl layer (see
+// sh_clip_stash). Geometry/clip in POINTS; uniforms are 36 floats —
+// copied into the frame arena on the direct path (`copy`), or ride the
+// packet op stream until the replay's draw phase (copy=0).
+static void sh_csh_stash(int apply_clip, float x, float y, float w,
+                         float h, float cx, float cy, float cw,
+                         float ch, uint32_t id, const float* u,
+                         int copy) {
+    if (!sh_csh_get(id)) return;
+    if (g_sdf_segs_n >= SH_SDF_MAX_SEGS) return; // drop, keep drawing
+    const float* src = u;
+    if (copy) {
+        int need = g_csh_arena_n + SH_CSH_UFLOATS;
+        if (need > g_csh_arena_cap) {
+            int ncap = g_csh_arena_cap ? g_csh_arena_cap : 256;
+            while (ncap < need) ncap *= 2;
+            float* na = (float*)realloc(g_csh_arena,
+                                        (size_t)ncap * sizeof(float));
+            if (!na) return;
+            g_csh_arena = na;
+            g_csh_arena_cap = ncap;
+        }
+        src = g_csh_arena + g_csh_arena_n;
+        memcpy((void*)src, u, SH_CSH_UFLOATS * sizeof(float));
+        g_csh_arena_n += SH_CSH_UFLOATS;
+    }
+    sh_sdf_seg_t* s = &g_sdf_segs[g_sdf_segs_n++];
+    memset(s, 0, sizeof *s);
+    s->layer = g_sdf_layer;
+    s->apply_clip = apply_clip;
+    s->kind = 4; // custom shader quad
+    s->cx = cx; s->cy = cy; s->cw = cw; s->ch = ch;
+    s->rtl = x; s->rtr = y; s->rbr = w; s->rbl = h;
+    s->view = id;
+    s->inst = src;
+    sgl_layer(++g_sdf_layer);
+}
+
+// Draw one stashed custom-shader quad (draw phase, render thread).
+// Geometry in POINTS — the same ortho the video quad places itself with.
+static void sh_draw_csh(const sh_sdf_seg_t* s, float w_pts, float h_pts) {
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+    sh_csh_t* c = sh_csh_get(s->view);
+    if (!c) return;
+    if (w_pts <= 0.0f || h_pts <= 0.0f) return;
+    sh_csh_materialize(c);
+    sh_csh_quad_ensure();
+    if (c->state != 1 || !g_csh_quad.id) return;
+    float ppp = (float)g_fb_w / w_pts;
+    if (s->apply_clip) {
+        float cx = s->cx * ppp, cy = s->cy * ppp;
+        float cw = s->cw * ppp, ch = s->ch * ppp;
+        if (!(cw >= 0.0f && ch >= 0.0f &&
+              cw <= (float)g_fb_w && ch <= (float)g_fb_h)) {
+            cx = 0.0f; cy = 0.0f;
+            cw = (float)g_fb_w; ch = (float)g_fb_h;
+        }
+        sg_apply_scissor_rectf(cx, cy, cw, ch, true);
+    }
+    // quad: unit corners (buffer), placed by the mvp: points→clip ortho
+    // scaled onto the rect — the video quad's exact math
+    float x = s->rtl, y = s->rtr, rw = s->rbr, rh = s->rbl;
+    float mvp[16];
+    memset(mvp, 0, sizeof mvp);
+    mvp[0] = 2.0f * rw / w_pts;
+    mvp[5] = -2.0f * rh / h_pts;
+    mvp[10] = -1.0f;
+    mvp[12] = 2.0f * x / w_pts - 1.0f;
+    mvp[13] = 1.0f - 2.0f * y / h_pts;
+    mvp[15] = 1.0f;
+    sg_range u0 = {.ptr = mvp, .size = sizeof mvp};
+    sg_range u1 = {.ptr = (void*)s->inst,
+                   .size = (size_t)(c->usize > 0 ? c->usize
+                                                 : SH_CSH_UFLOATS * 4)};
+    sg_bindings b;
+    memset(&b, 0, sizeof b);
+    b.vertex_buffers[0] = g_csh_quad;
+    sg_apply_pipeline(c->pip);
+    sg_apply_uniforms(0, &u0);
+    sg_apply_uniforms(1, &u1);
+    sg_apply_bindings(&b);
+    sg_draw(0, 6, 1);
+#endif
+}
+
+// Register a custom fragment shader (A thread). `body` is a complete
+// GLSL unit on top of the prelude (see the section comment). Returns a
+// shader id (0 = failure / unsupported backend).
+uint32_t egui_cr_shader_create(const char* body) {
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+    if (!body || !*body) return 0;
+    SH_LAZY_LOCK();
+    uint32_t id = 0;
+    for (int i = 0; i < SH_CSH_MAX; i++) {
+        if (!g_csh[i].body) {
+            g_csh[i].body = sh_csh_strdup(body);
+            if (g_csh[i].body) {
+                g_csh[i].state = 0;
+                id = (uint32_t)(i + 1);
+            }
+            break;
+        }
+    }
+    SH_LAZY_UNLOCK();
+    return id;
+#else
+    (void)body;
+    return 0;
+#endif
+}
+
+// Release a shader (post-pass like video destroy): the slot is drained
+// on the render thread's next frame start (sh_sdf_reset), after any
+// frame still drawing it has presented.
+void egui_cr_shader_destroy(uint32_t id) {
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+    SH_LAZY_LOCK();
+    if (sh_csh_get(id)) {
+        int seen = 0;
+        for (int i = 0; i < g_csh_dead_n; i++)
+            if (g_csh_dead[i] == id) seen = 1;
+        if (!seen && g_csh_dead_n < SH_CSH_MAX) g_csh_dead[g_csh_dead_n++] = id;
+    }
+    SH_LAZY_UNLOCK();
+#endif
+}
+
+// Paint one quad of a registered shader (A thread; points, like every
+// painter op). Rect/clip semantics match the video quad: 0×0 clip =
+// ambient (full pass).
+void egui_cr_shader_quad(uint32_t id, float x, float y, float w, float h,
+                         float cx, float cy, float cw, float ch,
+                         const float* u, int ucount) {
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+    if (!sh_csh_get(id)) return;
+    float u36[SH_CSH_UFLOATS];
+    memset(u36, 0, sizeof u36);
+    if (u && ucount > 0) {
+        int n = ucount < SH_CSH_UFLOATS ? ucount : SH_CSH_UFLOATS;
+        memcpy(u36, u, (size_t)n * sizeof(float));
+    }
+    if (!sh_run_direct()) {
+        egui_cr_pkt_shader(id, x, y, w, h, cx, cy, cw, ch, u36, ucount);
+        return;
+    }
+    sh_csh_stash(1, x, y, w, h, cx, cy, cw, ch, id, u36, 1);
+#endif
+}
+
 
 // Draw one mask/unmask instance: the SDF rounded-rect quad with the
 // color mask off and stencil REPLACE — the bracket the content
@@ -6300,6 +6673,10 @@ static void sh_sdf_frame(float w_pts, float h_pts) {
                 continue;
             }
 #endif
+            if (s->kind == 4) {
+                sh_draw_csh(s, w_pts, h_pts);
+                continue;
+            }
             if (s->kind)
                 sh_draw_seg_mask(s, w_pts, h_pts);
             else {
@@ -9266,7 +9643,7 @@ enum {
     SH_OP_TEX_OFF, SH_OP_BEGIN, SH_OP_END, SH_OP_V, SH_OP_VT,
     SH_OP_MESH3D, SH_OP_SDF, SH_OP_CLIP_MASK, SH_OP_CLIP_UNMASK,
     SH_OP_XFORM, SH_OP_XFORM_POP, SH_OP_TEXT,
-    SH_OP_SCROLL_BEGIN, SH_OP_SCROLL_END, SH_OP_VIDEO,
+    SH_OP_SCROLL_BEGIN, SH_OP_SCROLL_END, SH_OP_VIDEO, SH_OP_SHADER,
 };
 
 // One composited scroll layer: rides the packet, indexed by
@@ -9341,6 +9718,27 @@ static void sh_push_words(const uint32_t* w, int n) {
 
 static uint32_t sh_f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
 static float sh_u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
+
+// Custom-shader quad op: [tag, id, x, y, w, h, cx, cy, cw, ch] + 36
+// uniform float words riding the stream (draw phase consumes them).
+static void egui_cr_pkt_shader(uint32_t id, float x, float y, float w,
+                               float h, float cx, float cy, float cw,
+                               float ch, const float* u, int ucount) {
+    float u36[SH_CSH_UFLOATS];
+    memset(u36, 0, sizeof u36);
+    if (u && ucount > 0) {
+        int n = ucount < SH_CSH_UFLOATS ? ucount : SH_CSH_UFLOATS;
+        memcpy(u36, u, (size_t)n * sizeof(float));
+    }
+    uint32_t o[10 + SH_CSH_UFLOATS];
+    o[0] = SH_OP_SHADER;
+    o[1] = id;
+    o[2] = sh_f2u(x); o[3] = sh_f2u(y); o[4] = sh_f2u(w); o[5] = sh_f2u(h);
+    o[6] = sh_f2u(cx); o[7] = sh_f2u(cy); o[8] = sh_f2u(cw); o[9] = sh_f2u(ch);
+    for (int i = 0; i < SH_CSH_UFLOATS; i++)
+        o[10 + i] = sh_f2u(u36[i]);
+    sh_push_words(o, 10 + SH_CSH_UFLOATS);
+}
 
 // Queue a texture delta into the current build (allocating it if no
 // frame is open — ops ride the next publish). Pre-ops coalesce per id:
@@ -10788,6 +11186,23 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
 #else
             (void)vid; (void)apply_clip; (void)rot;
 #endif
+            break;
+        }
+        case SH_OP_SHADER: {
+            uint32_t id = op[0];
+            float vx = sh_u2f(op[1]), vy = sh_u2f(op[2]);
+            float vw2 = sh_u2f(op[3]), vh2 = sh_u2f(op[4]);
+            float cx = sh_u2f(op[5]), cy = sh_u2f(op[6]);
+            float cw = sh_u2f(op[7]), ch = sh_u2f(op[8]);
+            op += 9;
+            if (scr_n > 0) { // composited scroll: translate like geometry
+                vx -= scr_dx; vy -= scr_dy;
+                cx -= scr_dx; cy -= scr_dy;
+            }
+            int apply_clip = cw > 0.0f && ch > 0.0f;
+            sh_csh_stash(apply_clip, vx, vy, vw2, vh2,
+                         cx, cy, cw, ch, id, (const float*)op, 0);
+            op += SH_CSH_UFLOATS;
             break;
         }
         case SH_OP_SCROLL_BEGIN: {

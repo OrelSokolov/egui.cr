@@ -47,11 +47,12 @@ BIN_APPS   = %w[
   counter_reactive chat chat_100k notepad notepad_with_exml borderless
   splash terminal win_properties_demo video inspector_demo icons_browser
   svg_rasterizer paint system_monitor markdown formulas
-  crystal3d rounded_window tableview text_input ios_demo multitouch_demo
+  crystal3d rounded_window evil_eye tableview text_input ios_demo multitouch_demo
   responsive_demo camera device_api audio remote_image tray voice_echo
   wizard lottie_crystal hello_exml stress_scroll search1m crash_demo
   logs_viewer mobile_gallery mobile_gallery_exml ios_settings ios_settings_exml
   egui_scroll fullscreen_demo android_modal back_forward_demo tv_demo
+  tasksdown cosmic_planet
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase

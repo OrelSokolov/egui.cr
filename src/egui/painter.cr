@@ -750,6 +750,37 @@ module Egui
     end
   end
 
+  # One quad painted by a custom GPU fragment shader (see
+  # ShaderRegistry / shaders.cr): `id` comes from `ctx.shaders.create`,
+  # `uniforms` is up to 36 floats packed as 9 vec4s (u_p0..u_p8) — the
+  # app supplies every float itself, including res/time in u_p0. Rect in
+  # points; drawn with straight-alpha blending at the rect's exact
+  # z-order in the command stream.
+  struct ShaderCmd
+    getter clip : Rect
+    getter rect : Rect
+    getter id : UInt64
+    getter uniforms : Array(Float32)
+
+    def initialize(@clip : Rect, @rect : Rect, @id : UInt64,
+                   @uniforms : Array(Float32))
+    end
+
+    def with_clip(clip : Rect, clip_corners : CornerRadii?) : self
+      # rounded clips on shader quads are not wired (scissor only)
+      ShaderCmd.new(clip, @rect, @id, @uniforms)
+    end
+
+    # Shader-side placement (mvp from the rect) — no transform brackets.
+    def xform : Affine2?
+      nil
+    end
+
+    def clip_corners : CornerRadii?
+      nil
+    end
+  end
+
   # CSS `box-shadow` (no upstream egui counterpart — upstream
   # `epaint::Shadow` has no inset and lives in the tessellator's
   # feathering instead): a blurred band around (outset) or inside
@@ -837,7 +868,7 @@ module Egui
     end
   end
 
-  alias PaintCmd = RectCmd | TextCmd | CircleCmd | LineCmd | TriCmd | ArcCmd | ImageCmd | VideoCmd | ShadowCmd | Mesh3DCmd | ScrollBracketCmd | NoopCmd
+  alias PaintCmd = RectCmd | TextCmd | CircleCmd | LineCmd | TriCmd | ArcCmd | ImageCmd | VideoCmd | ShadowCmd | Mesh3DCmd | ScrollBracketCmd | ShaderCmd | NoopCmd
 
   class Painter
     # A bracketed subtree transform (plans/NATIVE_HTML_DEMO.md §3.2):
@@ -1029,6 +1060,8 @@ module Egui
             fade(cmd.tint), cmd.nearest?, cmd.clip_corners, merged)
         when VideoCmd
           VideoCmd.new(cmd.clip, cmd.rect, cmd.texture_id, cmd.rot)
+        when ShaderCmd
+          ShaderCmd.new(cmd.clip, cmd.rect, cmd.id, cmd.uniforms)
         when ShadowCmd
           ShadowCmd.new(cmd.clip, cmd.rect, cmd.rounding, cmd.blur,
             cmd.spread, cmd.offset, fade(cmd.color), cmd.inset?,
@@ -1087,6 +1120,8 @@ module Egui
             cmd.texture_id, fade(cmd.tint), cmd.nearest?, cmd.clip_corners)
         when VideoCmd
           VideoCmd.new(cmd.clip, scale_rect(cmd.rect), cmd.texture_id, cmd.rot)
+        when ShaderCmd
+          ShaderCmd.new(cmd.clip, scale_rect(cmd.rect), cmd.id, cmd.uniforms)
         when ShadowCmd
           ShadowCmd.new(cmd.clip, scale_rect(cmd.rect), cmd.rounding * k,
             cmd.blur * k, cmd.spread * k,
@@ -1279,6 +1314,7 @@ module Egui
       when ArcCmd      then cmd.clip
       when ImageCmd    then cmd.clip
       when VideoCmd    then cmd.clip
+      when ShaderCmd   then cmd.clip
       when ShadowCmd   then cmd.clip
       when Mesh3DCmd   then cmd.clip
       when ScrollBracketCmd then Rect.infinite
@@ -1305,9 +1341,13 @@ module Egui
 
     def add(cmd : PaintCmd) : Int32
       cmd = emit_xform(cmd) unless @xforms.empty?
-      # A 3D mesh owns its mvp — it cannot ride a scroll bracket's
-      # present-time translate (see #scroll_begin).
-      @scroll_mesh3d = true if cmd.is_a?(Mesh3DCmd) && @scroll_bracket >= 0
+      # A 3D mesh owns its mvp, and a shader quad carries per-frame
+      # uniforms — neither can ride a scroll bracket's present-time
+      # replay (see #scroll_begin).
+      if @scroll_bracket >= 0 &&
+         (cmd.is_a?(Mesh3DCmd) || cmd.is_a?(ShaderCmd))
+        @scroll_mesh3d = true
+      end
       @commands << cmd
       @layers << @layer
       @commands.size - 1
@@ -1852,6 +1892,14 @@ module Egui
     # 90/270).
     def video(rect : Rect, texture_id : UInt64, rot : Int32 = 0) : Nil
       add(VideoCmd.new(@clip, rect, texture_id, rot))
+    end
+
+    # One custom GPU shader quad — see `ShaderCmd`. `id` comes from
+    # `ctx.shaders.create`; `uniforms` packs up to 36 floats (9 vec4s,
+    # u_p0..u_p8 — res/time in u_p0 are the app's job).
+    def shader(rect : Rect, id : UInt64,
+               uniforms : Array(Float32) = [] of Float32) : Nil
+      add(ShaderCmd.new(@clip, rect, id, uniforms))
     end
 
     # One batched 3D mesh — see `Mesh3DCmd`. `data` is packed SoA

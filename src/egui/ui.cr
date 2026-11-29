@@ -684,7 +684,8 @@ module Egui
       # Storeability gates, unchanged in spirit: an appear-animation
       # run for this id makes the output time-dependent (skip); a
       # transform bracket churned during the span (skip); Mesh3D is
-      # not replayable (skip).
+      # not replayable (skip); a ShaderCmd carries per-frame uniforms
+      # (skip — a replay would freeze its animation).
       #
       # A transition RETARGET during the run also skips the store: the
       # animation gate (#paint_cache_usable?) ran BEFORE the widget —
@@ -701,7 +702,7 @@ module Egui
          !@ctx.memory.appear_anims.run?(id) &&
          painter.xform_epoch == epoch0 &&
          (b = painter.take_bucket(cmd0)) &&
-         !b[0].any?(&.is_a?(Mesh3DCmd))
+         !b[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
         bucket = b
       end
       if outside
@@ -848,12 +849,13 @@ module Egui
       painter.mark_dirty(@min_rect) if min_rect = @min_rect
       # Store only fully clip-contained, transform-stable, mesh-free
       # captures — the leaf-capture rules (see #paint_cache_add).
+      # ShaderCmd is excluded too (per-frame uniforms — same reason).
       if painter.xform_epoch == epoch0 &&
          (mr = @min_rect) &&
          clip0.min.x <= mr.min.x && clip0.max.x >= mr.max.x &&
          clip0.min.y <= mr.min.y && clip0.max.y >= mr.max.y &&
          (bucket = painter.take_bucket(cmd0)) &&
-         !bucket[0].any?(&.is_a?(Mesh3DCmd))
+         !bucket[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
         # Dedupe the interactions by id, LAST registration wins (the
         # later one carries the z-meaningful geometry).
         dedup = {} of UInt64 => PaintCache::Interact

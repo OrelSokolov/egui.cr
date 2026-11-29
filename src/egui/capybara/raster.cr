@@ -54,6 +54,8 @@ module Egui
           in VideoCmd   then # no-op: GPU video quad (dmabuf/NV12 planes)
             # samples sg stream images — no CPU twin in the headless raster.
           in Mesh3DCmd  then # no-op: 3D content has no CPU path (yet)
+          in ShaderCmd  then # no-op: custom GPU shaders have no CPU raster
+            # path (see shaders.cr)
           in ScrollBracketCmd then # no-op: composited scroll is a backend
             # present-time concern (see ScrollBracketCmd); the CPU raster
             # paints the bracket's content at its baked offset.

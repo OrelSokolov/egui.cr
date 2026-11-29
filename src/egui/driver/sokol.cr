@@ -435,6 +435,12 @@ lib LibEguiCr
   fun pkt_video = egui_cr_pkt_video(x : Float32, y : Float32, w : Float32,
     h : Float32, cx : Float32, cy : Float32, cw : Float32, ch : Float32,
     vid : UInt32, rot : Int32)
+  # custom runtime-GLSL shader quads (GL shim section — see shaders.cr)
+  fun shader_create = egui_cr_shader_create(body : UInt8*) : UInt32
+  fun shader_destroy = egui_cr_shader_destroy(id : UInt32)
+  fun shader_quad = egui_cr_shader_quad(id : UInt32, x : Float32, y : Float32,
+    w : Float32, h : Float32, cx : Float32, cy : Float32, cw : Float32,
+    ch : Float32, u : Float32*, ucount : Int32)
   fun sgl_bind_texture = egui_cr_sgl_texture(view_id : UInt32)
   fun sgl_bind_texture_nearest = egui_cr_sgl_texture_nearest(view_id : UInt32)
   fun sgl_enable_texture = egui_cr_sgl_enable_texture
@@ -2371,6 +2377,7 @@ module Egui
           register_deferred_font(name, [path])
         end
         app.ctx.textures = SokolTextureRegistry.new
+        app.ctx.shaders = SokolShaderRegistry.new
       end
 
       # Default font-backend chain, shared by on_init, examples and
@@ -3720,6 +3727,8 @@ module Egui
           paint_image(cmd)
         when Egui::VideoCmd
           paint_video(cmd)
+        when Egui::ShaderCmd
+          paint_shader(cmd)
         when Egui::Mesh3DCmd
           paint_mesh3d(cmd)
         when Egui::ScrollBracketCmd
@@ -4172,6 +4181,25 @@ module Egui
           c.min.x.to_f32, c.min.y.to_f32,
           c.width.to_f32, c.height.to_f32,
           cmd.texture_id.to_u32!, cmd.rot)
+      end
+
+      # Custom GPU shader quad: same rect/clip flow as the video quad —
+      # points ride the opstream, the shim stashes an sgl-layer segment
+      # and draws it through the shader's lazily-compiled pipeline.
+      # Uniform floats pack as 9 vec4s; `create` returning 0 (Vulkan,
+      # empty body) draws nothing.
+      def self.paint_shader(cmd : Egui::ShaderCmd) : Nil
+        return if cmd.id.zero?
+        r = cmd.rect
+        c = cmd.clip
+        u = cmd.uniforms
+        LibEguiCr.shader_quad(cmd.id.to_u32!,
+          r.min.x.to_f32, r.min.y.to_f32,
+          r.width.to_f32, r.height.to_f32,
+          c.min.x.to_f32, c.min.y.to_f32,
+          c.width.to_f32, c.height.to_f32,
+          (u.empty? ? Pointer(Float32).null : u.to_unsafe),
+          u.size.clamp(0, 36))
       end
 
       # One batched 3D mesh (Viewport3D): clip to the widget's rect,
@@ -5377,6 +5405,24 @@ module Egui
           @streams.delete(id)
           @frame_updated.delete(id)
           LibEguiCr.destroy_texture(id.to_u32!)
+        end
+      end
+
+      # Custom GPU fragment shaders via the shim's runtime-GLSL section
+      # (GL builds only — Vulkan answers 0 and nothing draws).
+      class SokolShaderRegistry < Egui::ShaderRegistry
+        def graphical? : Bool
+          true
+        end
+
+        def create(body : String) : UInt64
+          id = LibEguiCr.shader_create(body.to_unsafe).to_u64
+          id
+        end
+
+        def destroy(id : UInt64) : Nil
+          return if id.zero?
+          LibEguiCr.shader_destroy(id.to_u32!)
         end
       end
 
