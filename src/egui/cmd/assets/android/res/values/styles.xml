@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- egui.cr/octo — base app theme (API < 31). No action bar: the GL
+     surface owns the whole window. The API 31+ overlay (values-v31)
+     adds the SplashScreen attributes on the same style name. -->
+<resources>
+    <style name="EguiCrTheme" parent="@android:style/Theme.Material.NoActionBar">
+    </style>
+</resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- egui.cr/octo — Android 12+ system splash screen customization
+     (https://developer.android.com/develop/ui/views/launch/splash-screen):
+     white background in the tone of the app's first screen + the white
+     "E" in a blue circle (windowSplashScreenIconBackgroundColor). Without
+     this the system derives the splash icon from the launcher icon, and
+     on some OEM builds (MIUI/HyperOS) that shows as an upscaled bitmap.
+     Base style: values/styles.xml (same name). -->
+<resources>
+    <style name="EguiCrTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowSplashScreenBackground">#FFFFFF</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_e</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/ic_launcher_background</item>
+    </style>
+</resources>

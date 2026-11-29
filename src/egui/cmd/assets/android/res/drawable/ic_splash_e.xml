@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- egui.cr/octo — the splash-screen icon (android:windowSplashScreen-
+     AnimatedIcon): white "E" sized for the icon-with-background form
+     (content within the 2/3 circle, 44x52 on the 108dp canvas), so the
+     glyph reads large inside the blue circle painted by
+     windowSplashScreenIconBackgroundColor. Vector = crisp at any scale. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,28 h44 v12 h-32 v8 h26 v12 h-26 v8 h32 v12 h-44 z" />
+</vector>

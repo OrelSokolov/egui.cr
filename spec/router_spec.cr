@@ -613,9 +613,10 @@ describe "router back/forward history" do
       [Egui::Event.pointer_moved(Egui::Pos2.new(30.0, 500.0), from_touch: true)])
     ctx.router.current.page_id.should eq("main/settings")
 
-    # Cross the commit distance horizontally → back.
+    # Cross the commit distance horizontally → back. The threshold is
+    # width-derived (800/8 = 100 points), so dx=115 commits.
     routed_app(ctx, ran,
-      [Egui::Event.pointer_moved(Egui::Pos2.new(90.0, 310.0), from_touch: true)])
+      [Egui::Event.pointer_moved(Egui::Pos2.new(120.0, 310.0), from_touch: true)])
     ctx.router.current.should eq(Egui::Route.root)
 
     # A mouse drag from the edge is NOT a gesture — nothing latched.

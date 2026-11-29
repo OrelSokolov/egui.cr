@@ -26,7 +26,8 @@ __PERMISSIONS__
       android:allowBackup="false"
       android:debuggable="__DEBUGGABLE__"
       android:label="__LABEL__"
-      android:icon="@mipmap/ic_launcher">
+      android:icon="@mipmap/ic_launcher"
+      android:theme="@style/EguiCrTheme">
 
     <activity
         android:name="com.eguicr.ime.EguiCrActivity"
