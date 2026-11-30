@@ -11,7 +11,9 @@
 # per-user /var/folders/… tree). Binding is the atomic claim: a second
 # copy that finds the socket LIVE sends "focus" plus its ARGV lines to
 # the first copy and exits — before any window/audio/camera init, so
-# the driver calls #acquire at the very top of run.
+# the driver calls #acquire at the very top of run. The refused copy
+# prints an error to stderr before it exits (Egui::Log.error — the
+# driver-side message; the module itself stays a silent primitive).
 #
 # Crash safety: a socket file survives its owner (the OS does not reap
 # it), so #acquire probes an existing file and removes it when nobody
@@ -84,31 +86,51 @@ module Egui
     end
 
     # Serve the bus: the first copy accepts "focus" (+ optional ARGV
-    # lines) messages from later launches. Spawns a fiber; call once
-    # after a successful #acquire. The handler side effects (window
-    # raise through the driver's command mailbox, args stash) are
-    # safe from any thread.
+    # lines) messages from later launches. The handler side effects
+    # (window raise through the driver's command mailbox, args stash)
+    # are safe from any thread. Call once after a successful #acquire.
+    #
+    # WHERE the loop runs matters as much as the loop itself. On the
+    # Linux/Win32 detached loop (and headless specs) the plain spawn
+    # suffices: A runs on the main thread and the default scheduler
+    # spins between frames. On macOS the loop is INVERTED — AppKit
+    # parks the main thread inside sapp_run for the whole app
+    # lifetime, so the default execution context's scheduler never
+    # turns again and a fiber spawned here would sleep forever: the
+    # bus never answers, the second copy's "focus" evaporates, the
+    # window never raises. A dedicated Concurrent context owns its
+    # worker thread, alive independently of the parked main one (the
+    # run_detached_mac precedent — a raw Thread.new would die on its
+    # first evented read under the EC runtime).
     def self.listen : Nil
       server = @@server
       return unless server
 
-      spawn do
-        loop do
-          client = server.accept? || break
+      {% if flag?(:execution_context) %}
+        Fiber::ExecutionContext::Concurrent.new("egui-si").spawn do
+          accept_loop(server)
+        end
+      {% else %}
+        spawn { accept_loop(server) }
+      {% end %}
+    end
+
+    private def self.accept_loop(server : UNIXServer) : Nil
+      loop do
+        client = server.accept? || break
+        begin
+          client.read_timeout = 2.seconds
+          lines = [] of String
+          while (line = client.gets.try(&.strip))
+            break if line.empty? # blank line = end of message
+            lines << line
+          end
+          client.close
+          handle(lines) unless lines.empty?
+        rescue
           begin
-            client.read_timeout = 2.seconds
-            lines = [] of String
-            while (line = client.gets.try(&.strip))
-              break if line.empty? # blank line = end of message
-              lines << line
-            end
             client.close
-            handle(lines) unless lines.empty?
           rescue
-            begin
-              client.close
-            rescue
-            end
           end
         end
       end

@@ -1412,7 +1412,7 @@ module Egui
         # runs copies side by side). `true` keys the lock on the title;
         # pass a String for an explicit app id (two apps sharing a
         # default title would collide). A second copy forwards "focus" +
-        # its ARGV to the first and exits 0.
+        # its ARGV to the first, prints an error to stderr and exits 0.
         si = single_instance
         si = false if ENV["EGUI_NO_SINGLE_INSTANCE"]? == "1"
         if si
@@ -1422,6 +1422,7 @@ module Egui
                     end
           unless Egui::SingleInstance.acquire(app_id)
             Egui::SingleInstance.forward(app_id, ARGV)
+            Egui::Log.error "single-instance: '#{app_id}' is already running — focused the existing window, exiting"
             exit 0
           end
           Egui::SingleInstance.listen
