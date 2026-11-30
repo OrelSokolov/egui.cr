@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- M3 drag handle: 32×4dp pill, onSurfaceVariant #49454F. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+  <solid android:color="#49454F" />
+  <corners android:radius="2dp" />
+</shape>

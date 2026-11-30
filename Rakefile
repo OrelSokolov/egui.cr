@@ -675,6 +675,7 @@ IOS_RUN_SCRIPTS = {
   "responsive_demo" => "tmp/ios/responsive/build.sh",
   "camera"          => "tmp/ios/camera/build.sh",
   "device_api"      => "tmp/ios/device_api/build.sh",
+  "fps"             => "tmp/ios/fps/build.sh",
   "openfiledialog"  => "tmp/ios/phase4/build_ofd.sh",
   "context_menu"    => "tmp/ios/phase4/build_contextmenu.sh",
 }.freeze
@@ -682,7 +683,7 @@ IOS_RUN_SCRIPTS = {
 # Android examples run through the shared APK pipeline; the ones that
 # require "egui/driver/audio" additionally link the shard's Android
 # object (lib/minaudio, `rake build:android` there — see its README).
-ANDROID_RUN_EXAMPLES   = %w[android_demo multitouch_demo camera device_api audio voice_echo android_modal tv_demo openfiledialog context_menu].freeze
+ANDROID_RUN_EXAMPLES   = %w[android_demo multitouch_demo camera device_api audio voice_echo android_modal tv_demo inputs_oracle fps openfiledialog context_menu].freeze
 ANDROID_AUDIO_EXAMPLES = %w[device_api audio voice_echo].freeze
 # Vendor objects every APK link needs: the sokol shim built for GLES3
 # (on Android it owns ANativeActivity_onCreate itself — sokol_app's
