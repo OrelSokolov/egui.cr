@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+  <defs>
+    <radialGradient id="body" cx="50%" cy="22%" r="90%">
+      <stop offset="0%" stop-color="#2b0a3d"/>
+      <stop offset="45%" stop-color="#12041f"/>
+      <stop offset="100%" stop-color="#05010a"/>
+    </radialGradient>
+    <linearGradient id="tent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1a0526"/>
+      <stop offset="100%" stop-color="#030108"/>
+    </linearGradient>
+    <radialGradient id="fire" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff1a00"/>
+      <stop offset="60%" stop-color="#c70f00"/>
+      <stop offset="100%" stop-color="#7a0500"/>
+    </radialGradient>
+    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="10" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3"/>
+    </filter>
+  </defs>
+
+  <!-- whip tentacles raised, thorned -->
+  <g fill="url(#tent)">
+    <path d="M150 470 C 62 425 22 330 48 228 C 56 196 84 178 106 198 C 90 210 82 232 86 260 L 100 252 L 96 286 C 104 352 136 414 196 446 Z"/>
+    <path d="M650 470 C 738 425 778 330 752 228 C 744 196 716 178 694 198 C 710 210 718 232 714 260 L 700 252 L 704 286 C 696 352 664 414 604 446 Z"/>
+    <!-- thorns on whips -->
+    <path d="M60 330 L 30 318 L 58 302 Z"/>
+    <path d="M76 250 L 50 232 L 82 224 Z"/>
+    <path d="M740 330 L 770 318 L 742 302 Z"/>
+    <path d="M724 250 L 750 232 L 718 224 Z"/>
+  </g>
+
+  <!-- mantle -->
+  <path fill="url(#body)" d="M400 52
+    C 476 62 552 100 598 164
+    L 656 112 L 632 206
+    C 666 268 674 350 648 428
+    C 604 480 502 506 400 506
+    C 298 506 196 480 152 428
+    C 126 350 134 268 168 206
+    L 144 112 L 202 164
+    C 248 100 324 62 400 52 Z"/>
+
+  <!-- blood rim light on mantle edges -->
+  <path fill="none" stroke="#8f0d0d" stroke-width="5" stroke-linecap="round" opacity="0.6" filter="url(#soft)"
+        d="M628 220 C 656 276 662 348 642 414"/>
+  <path fill="none" stroke="#8f0d0d" stroke-width="5" stroke-linecap="round" opacity="0.6" filter="url(#soft)"
+        d="M172 220 C 144 276 138 348 158 414"/>
+  <path fill="none" stroke="#5c0a0a" stroke-width="4" stroke-linecap="round" opacity="0.5" filter="url(#soft)"
+        d="M330 84 C 380 70 430 70 478 86"/>
+
+  <!-- scars -->
+  <g stroke="#3d0a12" stroke-width="5" stroke-linecap="round" opacity="0.9">
+    <path d="M300 150 L 330 210"/>
+    <path d="M316 144 L 344 200"/>
+    <path d="M520 150 L 494 204"/>
+  </g>
+
+  <!-- lower tentacles: ragged, curling claws -->
+  <g fill="url(#tent)">
+    <path d="M238 458 C 146 496 84 568 78 662 C 74 728 128 778 196 754 C 150 750 114 716 118 666 L 100 676 L 118 640 C 126 584 184 524 264 492 Z"/>
+    <path d="M562 458 C 654 496 716 568 722 662 C 726 728 672 778 604 754 C 650 750 686 716 682 666 L 700 676 L 682 640 C 674 584 616 524 536 492 Z"/>
+    <path d="M298 490 C 246 562 226 646 260 728 C 276 768 324 790 366 772 C 322 764 294 736 290 694 L 272 702 L 292 668 C 288 606 308 552 344 502 Z"/>
+    <path d="M502 490 C 554 562 574 646 540 728 C 524 768 476 790 434 772 C 478 764 506 736 510 694 L 528 702 L 508 668 C 512 606 492 552 456 502 Z"/>
+    <path d="M358 500 C 336 574 342 648 380 708 C 396 734 428 744 456 728 C 424 720 400 700 392 664 L 376 672 L 392 640 C 382 592 388 548 404 506 Z"/>
+    <path d="M442 500 C 464 574 458 648 420 708 C 404 734 372 744 344 728 C 376 720 400 700 408 664 L 424 672 L 408 640 C 418 592 412 548 396 506 Z"/>
+  </g>
+
+  <!-- thorn spikes along lower tentacles -->
+  <g fill="#0a0312">
+    <path d="M118 600 L 88 588 L 116 572 Z"/>
+    <path d="M130 700 L 102 692 L 126 672 Z"/>
+    <path d="M682 600 L 712 588 L 684 572 Z"/>
+    <path d="M670 700 L 698 692 L 674 672 Z"/>
+    <path d="M270 620 L 244 604 L 272 592 Z"/>
+    <path d="M530 620 L 556 604 L 528 592 Z"/>
+  </g>
+
+  <!-- suckers: sickly pale -->
+  <g fill="#5e3a4d" opacity="0.85">
+    <circle cx="150" cy="552" r="8"/>
+    <circle cx="132" cy="646" r="6"/>
+    <circle cx="150" cy="720" r="5"/>
+    <circle cx="650" cy="552" r="8"/>
+    <circle cx="668" cy="646" r="6"/>
+    <circle cx="650" cy="720" r="5"/>
+  </g>
+
+  <!-- jagged brows cutting down over the eyes -->
+  <path fill="#020005" d="M126 254 L 300 306 L 292 240 L 262 256 L 240 224 L 208 240 L 178 200 L 150 216 Z"/>
+  <path fill="#020005" d="M674 254 L 500 306 L 508 240 L 538 256 L 560 224 L 592 240 L 622 200 L 650 216 Z"/>
+  <path fill="#a11212" opacity="0.7" filter="url(#soft)" d="M140 252 L 292 298 L 290 282 L 146 234 Z"/>
+  <path fill="#a11212" opacity="0.7" filter="url(#soft)" d="M660 252 L 508 298 L 510 282 L 654 234 Z"/>
+
+  <!-- face: O C T O — burning letters -->
+  <g filter="url(#glow)">
+    <ellipse cx="216" cy="342" rx="52" ry="66" transform="rotate(-14 216 342)"
+             fill="none" stroke="url(#fire)" stroke-width="20"/>
+    <ellipse cx="584" cy="342" rx="52" ry="66" transform="rotate(14 584 342)"
+             fill="none" stroke="url(#fire)" stroke-width="20"/>
+    <path d="M 392 376 A 42 42 0 1 1 392 308"
+          fill="none" stroke="url(#fire)" stroke-width="17" stroke-linecap="round"/>
+    <path d="M 422 302 L 488 302 M 455 302 L 455 382"
+          fill="none" stroke="url(#fire)" stroke-width="17" stroke-linecap="round"/>
+  </g>
+
+  <!-- hollow slit pupils -->
+  <ellipse cx="216" cy="342" rx="10" ry="34" transform="rotate(-14 216 342)" fill="#000000"/>
+  <ellipse cx="584" cy="342" rx="10" ry="34" transform="rotate(14 584 342)" fill="#000000"/>
+
+  <!-- blood tears dripping from the eyes -->
+  <g fill="#a11212" filter="url(#soft)">
+    <path d="M196 402 C 192 430 190 452 196 470 C 202 452 200 430 196 402 Z"/>
+    <circle cx="196" cy="482" r="5"/>
+    <path d="M604 402 C 600 430 598 452 604 470 C 610 452 608 430 604 402 Z"/>
+    <circle cx="604" cy="486" r="5"/>
+  </g>
+
+  <!-- jagged maw under the letters -->
+  <path fill="#020005" d="M300 442 L 340 470 L 360 448 L 385 476 L 400 452 L 415 476 L 440 448 L 460 470 L 500 442 L 480 486 L 320 486 Z"/>
+  <g fill="#d8cfc0">
+    <path d="M330 452 L 344 452 L 337 478 Z"/>
+    <path d="M368 456 L 382 456 L 375 484 Z"/>
+    <path d="M418 456 L 432 456 L 425 484 Z"/>
+    <path d="M456 452 L 470 452 L 463 478 Z"/>
+  </g>
+</svg>
