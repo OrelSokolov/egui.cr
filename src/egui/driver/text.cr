@@ -202,6 +202,12 @@ module Egui
       SHAPE_CACHE_MAX      = 4096
       @shape_cache = {} of {String, Int32, Int32} => ShapeRun
 
+      # Codepoints already reported missing from this stack (see
+      # #warn_missing_glyph): a label re-measured every frame must
+      # not re-spam the log, so the dedupe is per codepoint per
+      # process, not per shape-cache miss.
+      @warned_missing = Set(Int32).new
+
       private def shape_run(text : String, size : Float64) : ShapeRun
         key = {text, size_key(size), size_key(@letter_spacing)}
         if (run = @shape_cache[key]?)
@@ -224,6 +230,7 @@ module Egui
         prev = 0
         text.each_char_with_index do |ch, idx|
           gid = glyph_index(ch.ord)
+          warn_missing_glyph(ch) if gid == 0
           pen += kern_at(prev, gid, size) if prev > 0
           pen += letter_spacing if idx > 0
           g = glyph(gid, size) # bakes on first sight
@@ -239,6 +246,29 @@ module Egui
           @shape_cache[key] = run
         end
         run
+      end
+
+      # A codepoint with no glyph anywhere in this stack (gid 0 =
+      # .notdef) draws a blank box or nothing at all — and used to
+      # fail silently. Warn ONCE per codepoint (deduped through
+      # @warned_missing), naming the char we tried to render — the
+      # character itself and its U+ codepoint — and the font it was
+      # missing from. This is the shaping seam: both backends
+      # (Crystal chain, C-FFI FreeType) and both consumers (measure
+      # and paint) shape every run through #shape_run, so one hook
+      # reports them all.
+      private def warn_missing_glyph(ch : Char) : Nil
+        return if @warned_missing.includes?(ch.ord)
+        @warned_missing << ch.ord
+        Egui::Log.warn "no glyph for #{ch.inspect} (U+#{"%04X" % ch.ord}) " \
+                       "in #{font_label} — rendered as .notdef"
+      end
+
+      # What the missing-glyph warning names this stack by: the
+      # primary face's file (both backends' from_system builders set
+      # source_path), or the class when no file is known.
+      protected def font_label : String
+        (path = source_path) ? File.basename(path) : self.class.name
       end
 
       # Memoized kerning in front of the backend FFI: kerning is a

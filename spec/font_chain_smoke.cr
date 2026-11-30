@@ -15,6 +15,17 @@ def check(cond : Bool, what : String) : Nil
   FAILED << what unless cond
 end
 
+# The missing-glyph warning, exercised through the repo-bundled
+# NotoSans (portable — no DejaVu needed): shaping a codepoint the
+# whole chain lacks logs ONE stderr line naming the char and the
+# font, and the dedupe keeps a re-measure of the same text quiet.
+noto = Egui::Driver::CrystalFonts.from_system(
+  ["#{__DIR__}/../assets/fonts/NotoSans-Regular.ttf"])
+if noto
+  noto.measure("中", 16.0)   # → one warning on stderr
+  noto.measure("中中中", 16.0) # same codepoint again: nothing
+end
+
 unless File.exists?(SANS) && File.exists?(MONO)
   puts "SKIP: DejaVu fonts not installed"
   exit 0

@@ -120,6 +120,14 @@ module Egui
         end
       end
 
+      # The missing-glyph warning names the WHOLE chain (primary +
+      # fallback faces), since the codepoint was missing from every
+      # one of them — not just the primary.
+      protected def font_label : String
+        @face_paths.empty? ? super
+          : @face_paths.map { |p| File.basename(p) }.join(", ")
+      end
+
       # {ascender, descender} in px (descender negative) of the PRIMARY
       # face, cached per size — computed linearly from the font units
       # exactly like FreetypeFonts.

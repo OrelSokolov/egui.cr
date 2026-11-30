@@ -60,7 +60,7 @@ BIN_HTML   = %w[
   flex_demo transform_showcase
 ]
 BIN_CLONES = %w[theme_gallery music_exml music_gen music_widgets_manual]
-BIN_DBG    = %w[resize_dbg]
+BIN_DBG    = %w[resize_dbg glyph_dbg]
 BIN_DIR    = (BIN_APPS.product(["apps"]) + BIN_HTML.product(["html"]) +
               BIN_CLONES.product(["clones"]) + BIN_DBG.product(["dbg"])).to_h
 EXAMPLES   = BIN_APPS + BIN_HTML + BIN_CLONES + BIN_DBG
