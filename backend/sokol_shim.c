@@ -1430,6 +1430,8 @@ static void sh_post_window_minimize(void);
 static void sh_post_window_maximize(void);
 static void sh_post_window_restore(void);
 static void sh_post_window_focus(void);
+static void sh_post_window_hide(void);
+static void sh_post_window_show(void);
 static void sh_post_screen_size(int* w, int* h);
 static int sh_post_window_position_get(int* x, int* y);
 static int sh_post_window_size_get(int* w, int* h);
@@ -2617,6 +2619,34 @@ float egui_cr_keyboard_height(void) {
 }
 #endif
 
+// ---- close-to-tray ------------------------------------------------------------
+// While a tray icon is live (SystemPorts::Tray), the window-close
+// request hides the window instead of quitting: the process and every
+// piece of app state survive, the tray menu's Show entry brings the
+// window back. The interception must live here in C: sapp_cancel_quit()
+// only works SYNCHRONOUSLY inside the event callback, while
+// QUIT_REQUESTED is being delivered — by the time Crystal's produce
+// loop drains the event ring, windowShouldClose / WM_CLOSE / the X11
+// quit pump have already ordered the teardown. The event still lands
+// in the ring (type QUIT_REQUESTED); Crystal reads it as "the window
+// was hidden by close" (its gate mirrors g_hide_on_close).
+// The flag is written on the sokol loop thread only — the setter rides
+// the A→R command mailbox on the detached loop, direct on the legacy
+// single-thread loop — so the plain int needs no locking.
+static int g_hide_on_close = 0;
+void egui_cr_window_hide(void); // platform sections / stubs below
+
+// Swallow the pending quit and hide the window; returns 1 when it did.
+// Runs inside the sokol event callback — the loop thread — so the
+// platform hide takes the direct path (AppKit included).
+static int sh_intercept_close(const sapp_event* ev) {
+    if (ev->type != SAPP_EVENTTYPE_QUIT_REQUESTED) return 0;
+    if (!g_hide_on_close) return 0;
+    sapp_cancel_quit();
+    egui_cr_window_hide();
+    return 1;
+}
+
 static void sh_event_cb(const sapp_event* ev) {
 #if defined(SH_IOS)
     if (ev->type >= SAPP_EVENTTYPE_TOUCHES_BEGAN &&
@@ -2651,6 +2681,10 @@ static void sh_event_cb(const sapp_event* ev) {
     g_mac_mx = ev->mouse_x;
     g_mac_my = ev->mouse_y;
 #endif
+    // Close-to-tray: swallow the pending quit (the tray is live) and
+    // hide the window; the forwarded event then reads as "window was
+    // hidden", not "the app is quitting".
+    sh_intercept_close(ev);
     g_event((int)ev->type, ev->mouse_x, ev->mouse_y, ev->scroll_x, ev->scroll_y,
             ev->modifiers, (unsigned)ev->mouse_button,
             (unsigned)ev->key_code, ev->char_code);
@@ -8063,6 +8097,23 @@ void egui_cr_window_focus(void) {
     XFlush(dpy);
 }
 
+// Close-to-tray pair: hide = unmap (drops the taskbar entry; the WM
+// keeps the window and all its state), show = remap + activate (the
+// same footsteps as focus above).
+void egui_cr_window_hide(void) {
+    if (!sh_run_direct()) { sh_post_window_hide(); return; }
+    Display* dpy = (Display*)sapp_x11_get_display();
+    Window win = (Window)sapp_x11_get_window();
+    if (!dpy || !win) return;
+    XUnmapWindow(dpy, win);
+    XFlush(dpy);
+}
+
+void egui_cr_window_show(void) {
+    if (!sh_run_direct()) { sh_post_window_show(); return; }
+    egui_cr_window_focus();
+}
+
 void egui_cr_screen_size(int* w, int* h) {
     if (!sh_run_direct()) { sh_post_screen_size(w, h); return; }
     Display* dpy = (Display*)sapp_x11_get_display();
@@ -8134,12 +8185,24 @@ void egui_cr_window_focus(void) {
     HWND hwnd = (HWND)sapp_win32_get_hwnd();
     if (!hwnd) return;
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE);
     SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE);
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
+}
+
+// Close-to-tray pair: SW_HIDE removes the taskbar entry and keeps the
+// window (and its message pump) alive; SW_SHOW + foreground restores.
+void egui_cr_window_hide(void) {
+    if (!sh_run_direct()) { sh_post_window_hide(); return; }
+    ShowWindow((HWND)sapp_win32_get_hwnd(), SW_HIDE);
+}
+void egui_cr_window_show(void) {
+    if (!sh_run_direct()) { sh_post_window_show(); return; }
+    egui_cr_window_focus();
 }
 
 void egui_cr_screen_size(int* w, int* h) {
@@ -8235,8 +8298,28 @@ void egui_cr_window_focus(void) {
     if (!sh_run_direct()) { sh_post_window_focus(); return; }
     NSWindow* win = sh_mac_window();
     if (!win) return;
+    // The app may sit close-to-tray-hidden (NSApp hide): unhide first,
+    // a hidden app's window cannot come forward.
+    if ([NSApp isHidden]) [NSApp unhide:nil];
     if ([win isMiniaturized]) [win deminiaturize:nil];
     [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+// Close-to-tray pair. Hide is NSApp-level, not orderOut: a hidden app
+// comes back from a DOCK CLICK (sokol has no applicationShouldHandle-
+// Reopen, an ordered-out window would stay invisible forever), and the
+// status item stays interactive — the whole point of the tray. Show =
+// unhide + key window front.
+void egui_cr_window_hide(void) {
+    if (!sh_run_direct()) { sh_post_window_hide(); return; }
+    [NSApp hide:nil];
+}
+void egui_cr_window_show(void) {
+    if (!sh_run_direct()) { sh_post_window_show(); return; }
+    NSWindow* win = sh_mac_window();
+    [NSApp unhide:nil];
+    if (win) [win makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
 
@@ -8259,6 +8342,8 @@ void egui_cr_window_minimize(void) {}
 void egui_cr_window_maximize(void) {}
 void egui_cr_window_restore(void) {}
 void egui_cr_window_focus(void) {}
+void egui_cr_window_hide(void) {}
+void egui_cr_window_show(void) {}
 void egui_cr_screen_size(int* w, int* h) { *w = 0; *h = 0; }
 
 #endif
@@ -9514,6 +9599,10 @@ static void sh_rt_event_cb(const sapp_event* ev) {
         sh_wake_a(SH_WAKE_EVENTS);
         return;
     }
+    // Close-to-tray (see sh_intercept_close): must run HERE, in the
+    // callback, while sapp_cancel_quit can still act — draining the
+    // ring later would find the window already gone.
+    sh_intercept_close(ev);
     // Stamp interactive resizes (R thread): frame_cb runs after event
     // processing in the same tick, and sh_rt_frame uses the stamp to
     // wait for A's real-size packet — see the resize draw-sync there.
@@ -9575,7 +9664,9 @@ typedef enum {
     SH_CMD_MINIMIZE, SH_CMD_MAXIMIZE, SH_CMD_RESTORE, SH_CMD_TOGGLE_FS,
     SH_CMD_DRAG, SH_CMD_RESIZE, SH_CMD_SHAPE, SH_CMD_CURSOR,
     SH_CMD_CURSOR_IMG, SH_CMD_TITLE, SH_CMD_CLIP_SET, SH_CMD_CLEAR_COLOR,
-    SH_CMD_QUIT, SH_CMD_CENTER, SH_CMD_FOCUS,
+    SH_CMD_QUIT, SH_CMD_CENTER, SH_CMD_FOCUS, SH_CMD_HIDE, SH_CMD_SHOW,
+    // close-to-tray policy flag (see g_hide_on_close)
+    SH_CMD_HIDE_ON_CLOSE,
     // synchronous (condvar reply)
     SH_CMD_CLIP_GET, SH_CMD_WIN_POS_GET, SH_CMD_SCREEN_SIZE,
     SH_CMD_WIN_SIZE_GET,
@@ -9711,6 +9802,9 @@ static void sh_cmd_exec(sh_cmd_t* c) {
     case SH_CMD_MAXIMIZE:     egui_cr_window_maximize(); break;
     case SH_CMD_RESTORE:      egui_cr_window_restore(); break;
     case SH_CMD_FOCUS:        egui_cr_window_focus(); break;
+    case SH_CMD_HIDE:         egui_cr_window_hide(); break;
+    case SH_CMD_SHOW:         egui_cr_window_show(); break;
+    case SH_CMD_HIDE_ON_CLOSE: g_hide_on_close = c->a; break;
     case SH_CMD_TOGGLE_FS:    sapp_toggle_fullscreen(); break;
     case SH_CMD_DRAG:         egui_cr_window_drag_start(); break;
     case SH_CMD_RESIZE:       egui_cr_window_resize_start(c->a); break;
@@ -12140,6 +12234,12 @@ void sh_post_window_restore(void) {
 void sh_post_window_focus(void) {
     sh_cmd_post_async(SH_CMD_FOCUS, 0, 0, 0, 0, 0.f, NULL, 0);
 }
+void sh_post_window_hide(void) {
+    sh_cmd_post_async(SH_CMD_HIDE, 0, 0, 0, 0, 0.f, NULL, 0);
+}
+void sh_post_window_show(void) {
+    sh_cmd_post_async(SH_CMD_SHOW, 0, 0, 0, 0, 0.f, NULL, 0);
+}
 void sh_post_screen_size(int* w, int* h) {
     sh_cmd_t cmd;
     memset(&cmd, 0, sizeof cmd);
@@ -12330,6 +12430,16 @@ int egui_cr_fullscreen_q_rt(void) {
 void egui_cr_request_quit(void) {
     if (sh_run_direct()) { sapp_quit(); return; }
     sh_cmd_post_async(SH_CMD_QUIT, 0, 0, 0, 0, 0.f, NULL, 0);
+}
+
+// Close-to-tray policy flag (SystemPorts::Tray.hide_on_close, synced by
+// the driver each frame): 1 = the window-close request hides the window
+// instead of quitting. Rides the mailbox on the detached loop so the
+// flag is written on the sokol loop thread — the only thread that reads
+// it (the event callbacks' quit interception, see g_hide_on_close).
+void egui_cr_set_hide_on_close(int flag) {
+    if (sh_run_direct()) { g_hide_on_close = flag; return; }
+    sh_cmd_post_async(SH_CMD_HIDE_ON_CLOSE, flag, 0, 0, 0, 0.f, NULL, 0);
 }
 
 #endif // _SAPP_LINUX || _SAPP_WIN32
@@ -12536,6 +12646,10 @@ void egui_cr_request_quit(void) {
     sapp_quit();
 #endif
 }
+
+// No tray surface on the mobile backends — the close-to-tray policy
+// flag is a no-op there (the QUIT_REQUESTED event never fires either).
+void egui_cr_set_hide_on_close(int flag) { (void)flag; }
 
 #if defined(SH_IOS)
 // ---------------------------------------------------------------------------

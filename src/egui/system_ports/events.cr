@@ -21,7 +21,7 @@ module Egui
   module SystemPorts
     module Events
       # Every system event kind. New kinds: a record + one more member.
-      alias Event = RotationChanged | FullscreenChanged
+      alias Event = RotationChanged | FullscreenChanged | VisibilityChanged
 
       # The window/device orientation changed (device rotation, a
       # foldable unfolding, the desktop window crossing the square
@@ -36,6 +36,15 @@ module Egui
       # it when its per-frame poll of the live mode first differs from
       # the recorded one, whatever the trigger was.
       record FullscreenChanged, fullscreen : Bool
+
+      # The window was hidden or shown — close-to-tray's notification
+      # channel. `hidden` is the NEW state — also readable as state via
+      # SystemPorts::Window.hidden?. Raised when the intercepted close
+      # hides the window (the tray is live), and when the window
+      # reappears (a Show tray item, a dock/taskbar click — the driver
+      # clears the hidden flag on the FOCUSED event, a hidden window
+      # cannot be focused).
+      record VisibilityChanged, hidden : Bool
 
       # Producer side — ANY thread. Native bridges (Android.pump,
       # Ios.pump, the sokol driver) report here; the optional handler

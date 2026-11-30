@@ -41,6 +41,19 @@ class WindowRecorder < Egui::SystemPorts::Window::Implementation
     @icon = rgba
     @icon_size = {width, height}
   end
+
+  getter hidden = false
+  getter shown = false
+
+  def hide : Nil
+    @hidden = true
+    @shown = false
+  end
+
+  def show : Nil
+    @shown = true
+    @hidden = false
+  end
 end
 
 describe Egui::SystemPorts do
@@ -104,6 +117,34 @@ describe Egui::SystemPorts do
     events = Egui::SystemPorts::Events.take
     found = events.any? do |e|
       e.is_a?(Egui::SystemPorts::Events::FullscreenChanged) && e.fullscreen
+    end
+    found.should be_true
+  end
+
+  it "hide/show delegate to the implementation and record the hidden state" do
+    recorder = WindowRecorder.new
+    Egui::SystemPorts::Window.use(recorder)
+    Egui::SystemPorts::Window.hidden?.should be_false
+    Egui::SystemPorts::Window.hide
+    recorder.hidden.should be_true
+    Egui::SystemPorts::Window.hidden?.should be_true
+    Egui::SystemPorts::Window.show
+    recorder.shown.should be_true
+    Egui::SystemPorts::Window.hidden?.should be_false
+    # backend reports (the sokol driver's quit interception) land here
+    Egui::SystemPorts::Window.hidden = true
+    Egui::SystemPorts::Window.hidden?.should be_true
+  ensure
+    Egui::SystemPorts::Window.use(Egui::SystemPorts::Window::Implementation.new)
+    Egui::SystemPorts::Window.hidden = false
+  end
+
+  it "VisibilityChanged drains through Events.take" do
+    Egui::SystemPorts::Events.enqueue(
+      Egui::SystemPorts::Events::VisibilityChanged.new(true))
+    events = Egui::SystemPorts::Events.take
+    found = events.any? do |e|
+      e.is_a?(Egui::SystemPorts::Events::VisibilityChanged) && e.hidden
     end
     found.should be_true
   end
@@ -353,6 +394,21 @@ describe Egui::SystemPorts::Tray do
   it "default implementation is a headless no-op and unsupported" do
     Egui::SystemPorts::Tray.supported?.should be_false
     Egui::SystemPorts::Tray.create # must not raise
+  end
+
+  it "close-to-tray gate: active? tracks create/quit, hide_on_close defaults on" do
+    Egui::SystemPorts::Tray.quit # reset state leaked by earlier specs
+    Egui::SystemPorts::Tray.hide_on_close?.should be_true
+    Egui::SystemPorts::Tray.active?.should be_false
+    Egui::SystemPorts::Tray.create
+    Egui::SystemPorts::Tray.active?.should be_true
+    Egui::SystemPorts::Tray.quit
+    Egui::SystemPorts::Tray.active?.should be_false
+    Egui::SystemPorts::Tray.hide_on_close = false
+    Egui::SystemPorts::Tray.hide_on_close?.should be_false
+  ensure
+    Egui::SystemPorts::Tray.hide_on_close = true
+    Egui::SystemPorts::Tray.quit
   end
 
   it "enqueue_click queues ids, fires the handler, take_clicks drains" do

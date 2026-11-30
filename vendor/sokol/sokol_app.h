@@ -6417,7 +6417,16 @@ _SOKOL_PRIVATE void _sapp_macos_frame(void) {
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
     _SOKOL_UNUSED(sender);
-    return YES;
+    /* egui-cr patch (close-to-tray): while the app sits hidden in the
+       tray (the quit request was cancelled), AppKit's delayed
+       "terminate after last window closed" check fires whenever a
+       transient window — a status-item menu, e.g. — closes while no
+       VISIBLE windows remain, and would silently kill the app on any
+       tray-menu interaction. Only a REAL quit answers YES: both the
+       uncancelled window close (windowShouldClose sets quit_ordered
+       before the window actually closes) and sapp_quit() leave it set,
+       so the normal exit paths are unchanged. */
+    return _sapp.quit_ordered ? YES : NO;
 }
 
 - (void)applicationWillTerminate:(NSNotification*)notification {

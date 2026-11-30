@@ -10,6 +10,12 @@
 # "egui/driver/tray_linux"`); other platforms keep the no-op default
 # (`supported?` false).
 #
+# Close-to-tray: while a tray icon is live (#active?), the window's
+# close button HIDES the window instead of quitting (see
+# #hide_on_close= — the sokol driver syncs the gate into
+# backend/sokol_shim.c, which intercepts sokol's QUIT_REQUESTED with
+# sapp_cancel_quit). The real exit stays SystemPorts::Quit.quit!.
+#
 # Clicks arrive between frames — from the native menu tracker on the
 # GUI thread (macOS) or from the tray's GTK thread (Linux) — so the
 # queue is mutex-guarded. Two consumption styles, pick one:
@@ -33,9 +39,39 @@ module Egui
         implementation.supported?
       end
 
+      # Whether a tray icon has been created (and not since quit) —
+      # the "tray is enabled" half of the close-to-tray gate below.
+      def self.active? : Bool
+        @@created
+      end
+
+      # Close-to-tray policy: while a tray icon is live (a platform
+      # surface AND #create called), the window's close button HIDES
+      # the window instead of quitting — the process, fibers and every
+      # piece of app state survive, the tray menu's Show entry (or a
+      # dock/taskbar click) brings the window back. The sokol driver
+      # syncs the effective flag into the shim every frame
+      # (#sync_hide_on_close); the interception itself is synchronous
+      # C-side (sapp_cancel_quit inside QUIT_REQUESTED — see
+      # backend/sokol_shim.c). Opt out with `hide_on_close = false`;
+      # the real exit is always SystemPorts::Quit.quit! (a hard quit
+      # that bypasses the interception). Default on: a tray-icon app
+      # that dies on close would lose the whole point of the tray.
+      def self.hide_on_close=(flag : Bool) : Bool
+        @@hide_on_close = flag
+      end
+
+      def self.hide_on_close? : Bool
+        @@hide_on_close
+      end
+
+      @@hide_on_close = true
+      @@created = false
+
       # Create the tray icon. Call from `update` (the GUI thread).
       def self.create(icon : IconSource? = nil, title : String? = nil,
                       tooltip : String? = nil) : Nil
+        @@created = true
         implementation.create(icon, title, tooltip)
       end
 
@@ -94,6 +130,7 @@ module Egui
       # Remove the tray icon and release native resources (called by
       # the backend's cleanup path).
       def self.quit : Nil
+        @@created = false
         implementation.quit
       end
 

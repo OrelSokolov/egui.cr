@@ -10,6 +10,14 @@
 # Items to try: plain, checkable (model toggles, menu shows the new
 # state on the next open), a separator, a submenu (parent added
 # BEFORE its children), a dynamically re-titled item and Quit.
+#
+# Close-to-tray: while the tray icon is live the window's CLOSE
+# BUTTON hides the window instead of quitting (Tray.hide_on_close,
+# default on) — the process, this counter and every piece of state
+# survive. The "Показать окно" item (or a dock/taskbar click) brings
+# it back; "Выход" is the real exit. Watch the menu item retitle
+# itself through the VisibilityChanged event when you close the
+# window with the traffic lights / WM button.
 
 require "../src/egui/driver_selector"
 
@@ -19,7 +27,7 @@ require "../src/egui/driver_selector"
 {% end %}
 
 class TrayApp < Egui::App
-  ID_SHOW    = 1
+  ID_WINDOW  = 1
   ID_TOGGLE  = 2
   ID_SEP     = 3
   ID_SUBMENU = 10
@@ -41,7 +49,7 @@ class TrayApp < Egui::App
         bytes = File.read("#{__DIR__}/../assets/icon.png").to_slice
         tray.create(Egui::SystemPorts::Tray::IconSource.png(bytes),
           tooltip: "egui-cr tray demo")
-        tray.add_item(ID_SHOW, "Показать счётчик кликов")
+        tray.add_item(ID_WINDOW, "Скрыть окно")
         tray.add_item(ID_TOGGLE, "Тумблер", checkable: true, checked: @toggled)
         tray.add_separator(ID_SEP)
         tray.add_item(ID_SUBMENU, "Подменю →")
@@ -53,11 +61,28 @@ class TrayApp < Egui::App
       end
     end
 
+    # System events: the intercepted close enqueues VisibilityChanged
+    # (the window hid to tray) — retitle the toggle item to match.
+    Egui::SystemPorts::Events.take.each do |event|
+      if event.is_a?(Egui::SystemPorts::Events::VisibilityChanged)
+        @last = event.hidden ? "окно спрятано в трей (закрытие)" : "окно вернулось"
+        Egui::SystemPorts::Tray.add_item(ID_WINDOW,
+          event.hidden ? "Показать окно" : "Скрыть окно")
+      end
+    end
+
     # Drain menu activations (they fire between frames, possibly on
     # the tray thread — the queue is mutex-guarded).
     Egui::SystemPorts::Tray.take_clicks.each do |id|
       case id
-      when ID_SHOW    then @last = "клик: показать (#{@rename_count})"
+      when ID_WINDOW
+        if Egui::SystemPorts::Window.hidden?
+          Egui::SystemPorts::Window.show
+          Egui::SystemPorts::Tray.add_item(ID_WINDOW, "Скрыть окно")
+        else
+          Egui::SystemPorts::Window.hide
+          Egui::SystemPorts::Tray.add_item(ID_WINDOW, "Показать окно")
+        end
       when ID_TOGGLE  then @toggled = !@toggled
       when ID_SUB_A   then @last = "клик: подменю A"
       when ID_SUB_B   then @last = "клик: подменю B"
@@ -75,6 +100,7 @@ class TrayApp < Egui::App
       if Egui::SystemPorts::Tray.supported?
         ui.heading("Системный трей")
         ui.label("иконка в трее — клик открывает меню")
+        ui.label("закрытие окна прячет его в трей (не выходит)")
         ui.separator
         ui.label("последнее действие: #{@last}")
         ui.label("тумблер из меню: #{@toggled ? "вкл" : "выкл"}")

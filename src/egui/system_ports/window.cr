@@ -1,11 +1,12 @@
 # System port Window: cross-platform window management — title, size,
-# position, minimize/maximize/restore, fullscreen, icon.
+# position, minimize/maximize/restore, fullscreen, icon, hide/show
+# (the close-to-tray pair — see SystemPorts::Tray.hide_on_close).
 #
 # Title and fullscreen delegate to sokol_app directly; resize/move/
-# minimize/maximize/icon go through backend/sokol_shim.c (X11 core
-# protocol + _NET_WM_STATE, Win32; the icon is Win32-only there —
-# elsewhere it is a no-op). The default implementation is a headless
-# no-op; the backend installs the real one.
+# minimize/maximize/icon/hide/show go through backend/sokol_shim.c
+# (X11 core protocol + _NET_WM_STATE, Win32, AppKit on macOS). The
+# default implementation is a headless no-op; the backend installs the
+# real one.
 
 module Egui
   module SystemPorts
@@ -59,6 +60,40 @@ module Egui
       def self.focus : Nil
         implementation.focus
       end
+
+      # Hide the window without quitting — the close-to-tray primitive
+      # (X11 unmap / Win32 SW_HIDE / macOS NSApp hide). The process,
+      # the run loop and all app state keep going; #show (or a
+      # dock/taskbar click) brings the window back. The close-to-tray
+      # path (Tray.hide_on_close) lands here after the shim swallowed
+      # the quit. The default (headless) implementation is a no-op.
+      def self.hide : Nil
+        implementation.hide
+        @@hidden = true
+      end
+
+      # Show the window again after #hide and give it focus. The
+      # default (headless) implementation is a no-op.
+      def self.show : Nil
+        implementation.show
+        @@hidden = false
+      end
+
+      # Whether the window is currently hidden (the close-to-tray
+      # state). Nil-safe like #fullscreen?: before any report it
+      # answers false.
+      def self.hidden? : Bool
+        @@hidden == true
+      end
+
+      # Record a hidden report (called by the backend: the sokol
+      # driver translating the intercepted close, or #hide/#show
+      # themselves).
+      def self.hidden=(flag : Bool) : Nil
+        @@hidden = flag
+      end
+
+      @@hidden : Bool? = nil
 
       def self.toggle_fullscreen : Nil
         implementation.toggle_fullscreen
@@ -207,6 +242,12 @@ module Egui
         end
 
         def focus : Nil
+        end
+
+        def hide : Nil
+        end
+
+        def show : Nil
         end
 
         def toggle_fullscreen : Nil

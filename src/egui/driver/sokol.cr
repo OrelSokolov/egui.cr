@@ -278,6 +278,11 @@ lib LibEguiCr
   fun window_maximize = egui_cr_window_maximize
   fun window_restore = egui_cr_window_restore
   fun window_focus = egui_cr_window_focus
+  fun window_hide = egui_cr_window_hide
+  fun window_show = egui_cr_window_show
+  # Close-to-tray policy flag (backend/sokol_shim.c g_hide_on_close):
+  # 1 = QUIT_REQUESTED hides the window instead of quitting.
+  fun set_hide_on_close = egui_cr_set_hide_on_close(flag : Int32)
   fun screen_size = egui_cr_screen_size(w : Int32*, h : Int32*)
   fun set_window_icon = egui_cr_set_window_icon(rgba : UInt8*, w : Int32, h : Int32)
 
@@ -505,6 +510,11 @@ module Egui
       # most 1 fps instead of every vsync tick.
       @@focused = true # optimistic default until the first focus event
       @@iconified = false
+      # Close-to-tray state: the window was hidden by the intercepted
+      # close (QUIT_REQUESTED with the tray gate on). Cleared by an
+      # explicit Window.show or a FOCUSED event (a hidden window cannot
+      # be focused — dock/taskbar restores land there).
+      @@window_hidden = false
       # Wall clock of the last actually-painted frame — the legacy loop's
       # 1 fps unfocused gate (see on_frame). Nil until the first frame.
       @@last_frame_done : Time::Instant? = nil
@@ -1100,6 +1110,18 @@ module Egui
           LibEguiCr.window_focus
         end
 
+        # Close-to-tray pair (X11 unmap / Win32 SW_HIDE / macOS NSApp
+        # hide — see backend/sokol_shim.c). The core port records the
+        # hidden state; the sokol driver's quit interception lands in
+        # the same C entry point.
+        def hide : Nil
+          LibEguiCr.window_hide
+        end
+
+        def show : Nil
+          LibEguiCr.window_show
+        end
+
         def toggle_fullscreen : Nil
           LibEguiCr.toggle_fullscreen
         end
@@ -1275,6 +1297,7 @@ module Egui
       RESTORED      = 16
       FOCUSED       = 17
       UNFOCUSED     = 18
+      QUIT_REQUESTED = 21
       FILES_DROPPED = 23
       # The shim's synthesized pinch-zoom event (backend/sokol_shim.c,
       # SH_EVENT_PINCH) — not a sapp_event_type value. mx/my = centroid
@@ -2166,6 +2189,10 @@ module Egui
           # never polls the mode: the legacy path's per-frame sync is the
           # only wiring, and it doesn't run here.
           sync_fullscreen
+          # Close-to-tray flag sync (same per-frame slot): the shim's
+          # quit interception must see the tray gate before the user
+          # ever clicks close.
+          sync_hide_on_close
 
           Egui::Phase.set "begin_frame"
           bt = Time.instant
@@ -2874,6 +2901,16 @@ module Egui
           sync_orientation
         when FOCUSED
           @@focused = true
+          # A hidden window cannot hold focus — FOCUSED means the window
+          # is back on screen (a dock/taskbar click after close-to-tray,
+          # on paths that bypass Window.show). Clear the recorded state
+          # and notify, exactly like an explicit #show.
+          if @@window_hidden
+            @@window_hidden = false
+            Egui::SystemPorts::Window.hidden = false
+            Egui::SystemPorts::Events.enqueue(
+              Egui::SystemPorts::Events::VisibilityChanged.new(false))
+          end
           # no-op otherwise — the IME state was reset on the matching
           # UNFOCUSED
         when UNFOCUSED
@@ -2895,6 +2932,20 @@ module Egui
           @@iconified = true
         when RESTORED
           @@iconified = false
+        when QUIT_REQUESTED
+          # Close-to-tray: the shim swallowed the quit and hid the
+          # window SYNCHRONOUSLY in the event callback (sapp_cancel_
+          # quit only works there — see sh_intercept_close) when the
+          # tray gate is on; this drained event is then the "window
+          # was hidden" notification, not a quitting app's last gasp.
+          # Without the tray the app is exiting anyway — nothing to
+          # record.
+          if hide_on_close_effective?
+            @@window_hidden = true
+            Egui::SystemPorts::Window.hidden = true
+            Egui::SystemPorts::Events.enqueue(
+              Egui::SystemPorts::Events::VisibilityChanged.new(true))
+          end
         end
       end
 
@@ -2938,6 +2989,35 @@ module Egui
       end
 
       @@last_fullscreen : Bool? = nil
+
+      # The effective close-to-tray gate — the same predicate the shim
+      # applies when QUIT_REQUESTED arrives. Polled, not event-driven:
+      # the tray icon can be created/torn down at any frame, from
+      # update, on either loop.
+      private def self.hide_on_close_effective? : Bool
+        Egui::SystemPorts::Tray.hide_on_close? &&
+          Egui::SystemPorts::Tray.supported? &&
+          Egui::SystemPorts::Tray.active?
+      end
+
+      # Sync the close-to-tray policy into the shim (g_hide_on_close):
+      # the flag must be in place BEFORE the user clicks close, and it
+      # rides the A→R mailbox on the detached loop (the shim's event
+      # callback reads it on the loop thread). Cached — the write only
+      # happens on transitions. Desktop-only C call: mobile backends
+      # have no tray and no quit interception, and their prebuilt
+      # egui_cr_sokol archives may predate the symbol (same caveat as
+      # egui_cr_android_dpi_scale above).
+      private def self.sync_hide_on_close : Nil
+        flag = hide_on_close_effective?
+        return if @@hide_on_close_synced == flag
+        @@hide_on_close_synced = flag
+        {% if (flag?(:darwin) && !flag?(:ios)) || flag?(:win32) || flag?(:linux) %}
+          LibEguiCr.set_hide_on_close(flag ? 1 : 0)
+        {% end %}
+      end
+
+      @@hide_on_close_synced = false
 
       # Frame entry (sapp's frame_cb / the detached produce path): the
       # @@in_frame guard behind Driver::Base#gui_context? wraps the
@@ -3211,6 +3291,9 @@ module Egui
         # mode changed in already reads the new Window.fullscreen? and
         # carries the FullscreenChanged event into update.
         sync_fullscreen
+        # Close-to-tray flag sync (same per-frame slot — see
+        # produce_frame's twin).
+        sync_hide_on_close
         delivered = Egui::SystemPorts::AsyncDialogs.take_delivered +
                     Egui::Http.take_delivered +
                     Egui::Mvc.take_delivered
