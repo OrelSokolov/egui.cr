@@ -2524,24 +2524,33 @@ module Egui
       # The repo-bundled faces (assets/fonts — Noto Sans, SIL OFL) as
       # the app's primary stack with REAL variant faces: SemiBold
       # serves every CSS font_weight >= 600, the oblique cuts the
-      # italic runs. The engine never emulates a weight — without an
-      # installed bold face the whole UI renders one cut (the plain
-      # system scan on macOS picks a lone SFNS.ttf). One line an app
-      # calls BEFORE #run (on_init and the headless shots both pick a
-      # pre-selected stack up first). A missing regular file keeps the
-      # driver's default system-scan stack; a missing variant degrades
-      # to the base face (see #select_fonts).
+      # italic runs. NotoSansSymbols2 rides every stack as a FALLBACK
+      # face (the chain scan in CrystalFonts/FreetypeFonts): the text
+      # faces cover Latin/Cyrillic/Greek but none of the geometric
+      # shapes the widgets draw — tree/collapsing arrows ▾ U+25BE /
+      # ▸ U+25B8, ✓, ° — which used to render as .notdef. The engine
+      # never emulates a weight — without an installed bold face the
+      # whole UI renders one cut (the plain system scan on macOS picks
+      # a lone SFNS.ttf). One line an app calls BEFORE #run (on_init
+      # and the headless shots both pick a pre-selected stack up
+      # first). A missing regular file keeps the driver's default
+      # system-scan stack; a missing variant or symbols file degrades
+      # to the base/text-only faces (see #select_fonts).
       def self.install_bundled_fonts : Nil
         dir = File.expand_path("../../../assets/fonts", __DIR__)
-        regular = fonts_from_system([File.join(dir, "NotoSans-Regular.ttf")])
+        symbols = File.join(dir, "NotoSansSymbols2-Regular.ttf")
+        regular = fonts_from_system(
+          [File.join(dir, "NotoSans-Regular.ttf"), symbols])
         unless regular
           STDERR.puts "egui-cr: assets/fonts/NotoSans-Regular.ttf not found — keeping the system font"
           return
         end
-        bold = fonts_from_system([File.join(dir, "NotoSans-SemiBold.ttf")])
-        italic = fonts_from_system([File.join(dir, "NotoSans-Italic.ttf")])
+        bold = fonts_from_system(
+          [File.join(dir, "NotoSans-SemiBold.ttf"), symbols])
+        italic = fonts_from_system(
+          [File.join(dir, "NotoSans-Italic.ttf"), symbols])
         bold_italic = fonts_from_system(
-          [File.join(dir, "NotoSans-SemiBoldItalic.ttf")])
+          [File.join(dir, "NotoSans-SemiBoldItalic.ttf"), symbols])
         select_fonts(regular, bold: bold, italic: italic,
                      bold_italic: bold_italic)
       end

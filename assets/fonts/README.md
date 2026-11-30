@@ -6,10 +6,14 @@
 | `NotoSans-SemiBold.ttf` | [noto-fonts](https://github.com/googlefonts/noto-fonts) (hinted) | SIL OFL 1.1 |
 | `NotoSans-Italic.ttf` | [noto-fonts](https://github.com/googlefonts/noto-fonts) (hinted) | SIL OFL 1.1 |
 | `NotoSans-SemiBoldItalic.ttf` | [noto-fonts](https://github.com/googlefonts/noto-fonts) (hinted) | SIL OFL 1.1 |
+| `NotoSansSymbols2-Regular.ttf` | [noto-fonts](https://github.com/googlefonts/noto-fonts) (hinted) | SIL OFL 1.1 |
 | `LiberationMono-Regular.ttf` | [liberation-fonts 2.1.5](https://github.com/liberationfonts/liberation-fonts) | SIL OFL 1.1 |
 
 Both loaded by `examples/markdown.cr` at startup; the example falls
-back to system faces when the files are removed.
+back to system faces when the files are removed. The Noto Sans cuts +
+`NotoSansSymbols2` are also what `Sokol.install_bundled_fonts` chains
+into an app's stacks: the text faces carry Latin/Cyrillic/Greek, the
+Symbols2 fallback fills the geometric shapes widgets draw (▾ ▸ ✓).
 
 # MathJax TeX fonts (formulas example)
 

@@ -26,13 +26,28 @@ if noto
   noto.measure("中中中", 16.0) # same codepoint again: nothing
 end
 
-unless File.exists?(SANS) && File.exists?(MONO)
-  puts "SKIP: DejaVu fonts not installed"
-  exit 0
+# The install_bundled_fonts chain — NotoSans + NotoSansSymbols2, the
+# repo-bundled faces (portable too): the text faces lack the arrows
+# tree_view/collapsing_header draw, the symbols fallback fills them.
+fonts_dir = "#{__DIR__}/../assets/fonts"
+bundled = Egui::Driver::CrystalFonts.from_system(
+  ["#{fonts_dir}/NotoSans-Regular.ttf",
+   "#{fonts_dir}/NotoSansSymbols2-Regular.ttf"])
+if bundled
+  check(bundled.glyph_index('▾'.ord) != 0 && bundled.glyph_index('▸'.ord) != 0,
+    "bundled chain covers the tree/collapsing arrows ▾ U+25BE / ▸ U+25B8")
+  arrow = bundled.glyph(bundled.glyph_index('▾'.ord), 16.0)
+  check(arrow.w > 0 && arrow.h > 0, "a fallback arrow bakes into the atlas")
+  check(bundled.glyph_index('中'.ord) == 0,
+    "a codepoint no bundled face covers is notdef")
+  check(bundled.measure("handgloves", 14.0) ==
+        noto.not_nil!.measure("handgloves", 14.0),
+    "primary-face text measures identically to a single-font load")
 end
 
-fonts = Egui::Driver::CrystalFonts.from_system([SANS, MONO, "/nonexistent.ttf"])
-check(!fonts.nil? && fonts.not_nil!.loaded?, "chain loads (missing files skipped)")
+if File.exists?(SANS) && File.exists?(MONO)
+  fonts = Egui::Driver::CrystalFonts.from_system([SANS, MONO, "/nonexistent.ttf"])
+  check(!fonts.nil? && fonts.not_nil!.loaded?, "chain loads (missing files skipped)")
 
 if fonts
   stride = Egui::Driver::CrystalFonts::STRIDE
@@ -57,6 +72,9 @@ if fonts
 
   check(fonts.kern_px(stride + m, m, 16.0) == 0.0,
     "cross-face pairs never kern")
+end
+else
+  puts "SKIP: DejaVu fonts not installed"
 end
 
 puts FAILED.empty? ? "OK: font fallback chain" : "#{FAILED.size} failure(s)"

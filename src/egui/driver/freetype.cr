@@ -147,9 +147,21 @@ module Egui
       {% end %}
     end
 
+    # FONT FALLBACK CHAIN — the same scheme as the Crystal twin
+    # (crystalfonts.cr): #from_system loads EVERY loadable path (the
+    # first is the primary face; later ones are fallbacks),
+    # #glyph_index scans the chain per codepoint, and composite glyph
+    # ids pack the face index above the local gid (STRIDE), so dev
+    # builds with the C accelerator resolve fallbacks exactly like the
+    # release build's pure-Crystal backend. Metrics come from the
+    # primary face; every face bakes at the same EM ppem for `size`.
     class FreetypeFonts < AtlasFonts
+      STRIDE = CrystalFonts::STRIDE
+
       def self.from_system(paths : Array(String),
                            atlas : GlyphAtlas? = nil) : FreetypeFonts?
+        datas = [] of String
+        loaded = [] of String
         paths.each do |path|
           next unless File.exists?(path)
           # raw_read (not File.read): a blocking-IO pool read here would
@@ -157,73 +169,109 @@ module Egui
           # pool thread and crash AppKit (see Fonts.raw_read).
           data = Egui::SystemPorts::Fonts.raw_read(path)
           next if data.nil?
-          font = new(data, atlas)
-          if font.loaded?
-            font.source_path = path
-            return font
-          end
+          datas << data
+          loaded << path
         end
-        nil
+        return nil if datas.empty?
+        font = new(datas, atlas)
+        if font.loaded?
+          font.face_paths.concat(loaded)
+          font.source_path = loaded.first?
+          font
+        end
       end
 
       @library : Void*
-      @face : LibFreetype::FaceRec*
-      @upem : Float64 = 0.0
-      @asc : Float64 = 0.0
-      @desc : Float64 = 0.0  # negative, font units
-      @size_set : Int32 = -1 # size_key of the face's current size
+      @faces : Array(LibFreetype::FaceRec*) = [] of LibFreetype::FaceRec*
+      @datas : Array(String) = [] of String # the face buffers, outliving them
+      @upem : Array(Float64) = [] of Float64
+      @asc : Array(Float64) = [] of Float64
+      @desc : Array(Float64) = [] of Float64 # negative, font units
+      @size_set : Array(Int32) = [] of Int32 # size_key per face
       @glyph_ids = {} of Int32 => Int32
       @kerns = {} of {Int32, Int32, Int32} => Float64
       @metrics = {} of Int32 => {Float64, Float64}
+      # Source path per face (diagnostics; empty for direct `new` calls).
+      getter face_paths : Array(String) = [] of String
 
-      def initialize(@font_data : String, atlas : GlyphAtlas? = nil)
+      # FT_New_Memory_Face does not copy the buffer: every data string is
+      # held by an instance field (@datas), so it outlives its face.
+      def initialize(datas : Array(String), atlas : GlyphAtlas? = nil)
         super(atlas)
         @library = Pointer(Void).null
-        @face = Pointer(LibFreetype::FaceRec).null
         ft_lib = uninitialized Void*
         if LibFreetype.init_free_type(pointerof(ft_lib)) == 0
           @library = ft_lib
-          # FT_New_Memory_Face does not copy the buffer: @font_data must
-          # outlive the face (instance field, so it does).
-          face = uninitialized LibFreetype::FaceRec*
-          if LibFreetype.new_memory_face(@library, @font_data.to_unsafe,
-                                         Driver.ft_long(@font_data.bytesize),
-                                         Driver.ft_long(0), pointerof(face)) == 0
-            @face = face
+          datas.each do |data|
+            @datas << data
+            face = uninitialized LibFreetype::FaceRec*
+            if LibFreetype.new_memory_face(@library, data.to_unsafe,
+                                           Driver.ft_long(data.bytesize),
+                                           Driver.ft_long(0), pointerof(face)) == 0
+              @faces << face
+              @upem << face.value.units_per_em.to_f64
+              @asc << face.value.ascender.to_f64
+              @desc << face.value.descender.to_f64
+              @size_set << -1
+            else
+              # An unparseable face is skipped — a mixed list keeps the
+              # faces that work (same contract as CrystalFonts).
+              @datas.pop
+            end
           end
-        end
-        if loaded?
-          @upem = @face.value.units_per_em.to_f64
-          @asc = @face.value.ascender.to_f64
-          @desc = @face.value.descender.to_f64
         end
       end
 
       def loaded? : Bool
-        !@face.null?
+        !@faces.empty?
       end
 
+      # The chain scan: the first face with a glyph for `codepoint`
+      # wins (composite gid); 0 = missing everywhere (notdef).
       def glyph_index(codepoint : Int32) : Int32
-        @glyph_ids[codepoint] ||= LibFreetype.get_char_index(@face, codepoint.to_u32).to_i32
+        @glyph_ids[codepoint] ||= begin
+          gid = 0
+          @faces.each_with_index do |face, i|
+            local = LibFreetype.get_char_index(face, codepoint.to_u32).to_i32
+            if local != 0
+              gid = i * STRIDE + local
+              break
+            end
+          end
+          gid
+        end
       end
 
-      # {ascender, descender} in px (descender negative), cached per size.
-      # Computed linearly from the font units вЂ” the same convention as
-      # CrystalFonts (size px of EM) вЂ” because FT's scaled metrics are
+      # The missing-glyph warning names the WHOLE chain (primary +
+      # fallback faces) — not just the primary (same as CrystalFonts).
+      protected def font_label : String
+        @face_paths.empty? ? super
+          : @face_paths.map { |p| File.basename(p) }.join(", ")
+      end
+
+      # {ascender, descender} in px (descender negative) of the PRIMARY
+      # face, cached per size. Computed linearly from the font units — the same convention as
+      # CrystalFonts (size px of EM) — because FT's scaled metrics are
       # rounded to whole pixels (DejaVu: 13/-4 = 17px at size 16), which
       # would shift widget layout.
       def metrics_at(size : Float64) : {Float64, Float64}
         @metrics[size_key(size)] ||= begin
-          scale = size / @upem
-          {@asc * scale, @desc * scale}
+          scale = size / @upem[0]
+          {@asc[0] * scale, @desc[0] * scale}
         end
       end
 
+      # Only pairs from the SAME face kern — cross-face pairs (a symbol
+      # after a letter) take zero (same as CrystalFonts).
       def kern_px(prev_gid : Int32, gid : Int32, size : Float64) : Float64
+        pi = prev_gid // STRIDE
+        gi = gid // STRIDE
+        return 0.0 if pi != gi || pi >= @faces.size
         @kerns[{prev_gid, gid, size_key(size)}] ||= begin
-          set_size(size)
+          set_size(size, pi)
           vec = uninitialized LibFreetype::Vector
-          if LibFreetype.get_kerning(@face, prev_gid.to_u32, gid.to_u32,
+          if LibFreetype.get_kerning(@faces[pi], (prev_gid % STRIDE).to_u32,
+                                     (gid % STRIDE).to_u32,
                                      LibFreetype::FT_KERNING_DEFAULT,
                                      pointerof(vec)) == 0
             vec.x / 64.0
@@ -236,13 +284,15 @@ module Egui
       # --- AtlasFonts: rasterize via FreeType ----------------------------------
 
       def build_glyph(gid : Int32, size : Float64) : Glyph
-        set_size(size)
-        if LibFreetype.load_glyph(@face, gid.to_u32,
+        i = {gid // STRIDE, @faces.size - 1}.min
+        face = @faces[i]
+        set_size(size, i)
+        if LibFreetype.load_glyph(face, (gid % STRIDE).to_u32,
                                   LibFreetype::FT_LOAD_DEFAULT |
                                   LibFreetype::FT_LOAD_RENDER) != 0
           return Glyph.new(0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 0.0)
         end
-        slot = @face.value.glyph
+        slot = face.value.glyph
         adv = slot.value.advance.x.to_f64 / 64.0
         bmp = slot.value.bitmap
         w, h = bmp.width, bmp.rows
@@ -280,18 +330,19 @@ module Egui
         end
       end
 
-      # Set the face's (stateful) size for every call that depends on it.
-      private def set_size(size : Float64) : Nil
+      # Set the face's (stateful) size for every call that depends on
+      # it — per face, since the chain interleaves them.
+      private def set_size(size : Float64, face_i : Int32) : Nil
         key = size_key(size)
-        return if @size_set == key
+        return if @size_set[face_i] == key
         req = LibFreetype::SizeRequestRec.new
         req.type = LibFreetype::FT_SIZE_REQUEST_TYPE_NOMINAL
         req.width = 0_i64
         req.height = Driver.ft_long(size * 64.0) # 26.6; NOMINAL = EM ppem
         req.hori_resolution = 0_u32 # 0 = default 72 dpi в†’ pixels
         req.vert_resolution = 0_u32
-        LibFreetype.request_size(@face, pointerof(req))
-        @size_set = key
+        LibFreetype.request_size(@faces[face_i], pointerof(req))
+        @size_set[face_i] = key
       end
     end
   end
