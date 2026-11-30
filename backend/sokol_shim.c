@@ -4188,7 +4188,17 @@ static const char SH_SDF_FS[] =
     "    }\n"
     "    float aa = 1.0;\n"
     "    float cov;\n"
-    "#if SDF_EDGE_AA\n"
+    "#if defined(SDF_MASK_EDGE)\n"
+    // Stencil-mask twin (the rounded-clip bracket): write STRICTLY
+    // inside the shape — the pixel-center hard edge. The smoothstep
+    // band would extend the write ~1px OUTSIDE the rounded rect: at
+    // large radii an invisible 1px overshoot, at CSS-small radii
+    // (2pt on a 4pt-tall track) the band covers the whole corner arc
+    // and the rounded clip degenerates to a sharp rect. The visible
+    // cut edge keeps its AA from the content's own rendering; the
+    // stencil itself is binary, so a band buys nothing here.
+    "    cov = d > 0.0 ? 0.0 : 1.0;\n"
+    "#elif SDF_EDGE_AA\n"
     "    cov = 1.0 - smoothstep(-aa, aa, d);\n"
     "#else\n"
     // Hard edges under MSAA: the FS runs PER SAMPLE (sample shading is
@@ -4393,7 +4403,17 @@ static const char SH_SDF_FS[] =
     "    }\n"
     "    float aa = 1.0;\n"
     "    float cov;\n"
-    "#if SDF_EDGE_AA\n"
+    "#if defined(SDF_MASK_EDGE)\n"
+    // Stencil-mask twin (the rounded-clip bracket): write STRICTLY
+    // inside the shape — the pixel-center hard edge. The smoothstep
+    // band would extend the write ~1px OUTSIDE the rounded rect: at
+    // large radii an invisible 1px overshoot, at CSS-small radii
+    // (2pt on a 4pt-tall track) the band covers the whole corner arc
+    // and the rounded clip degenerates to a sharp rect. The visible
+    // cut edge keeps its AA from the content's own rendering; the
+    // stencil itself is binary, so a band buys nothing here.
+    "    cov = d > 0.0 ? 0.0 : 1.0;\n"
+    "#elif SDF_EDGE_AA\n"
     "    cov = 1.0 - smoothstep(-aa, aa, d);\n"
     "#else\n"
     // Hard edges under MSAA: the FS runs PER SAMPLE (sample shading is
@@ -4498,7 +4518,10 @@ static void sh_sdf_ensure(void) {
     // buffer, so bracket edges never touch the update-once ring. Always
     // SDF_EDGE_AA 1 (its own smoothstep AA): the bracket draws in BOTH
     // render modes, so its look must not depend on the SDF mode.
-    snprintf(fs_src, sizeof fs_src, "%.*s\n#define SDF_EDGE_AA 1\n%s",
+    // SDF_MASK_EDGE hardens that AA into a pixel-center edge: the
+    // stencil write must not spill past the shape (see the FS).
+    snprintf(fs_src, sizeof fs_src,
+             "%.*s\n#define SDF_EDGE_AA 1\n#define SDF_MASK_EDGE 1\n%s",
              (int)(nl - fs), fs, nl + 1);
     memset(&sd, 0, sizeof sd);
     sd.vertex_func.source = SH_SDF_MASK_VS;
@@ -6755,6 +6778,18 @@ static void sh_sdf_frame(float w_pts, float h_pts) {
     // created — without this a first frame without segments would
     // leave g_sdf_state at 0 forever and GL would never clip.
     sh_sdf_ensure();
+    if (getenv("EGUI_CLIP_DEBUG")) {
+        static int frames_seen = 0;
+        // print the first 5 frames: frame 1 is pre-resolve, later ones
+        // must show mask_state=1 (the ensure above just ran)
+        if (frames_seen < 5) {
+            fprintf(stderr,
+                    "[clip/frame %d] stencil_ok=%d mask_state=%d sdf_state=%d segs=%d\n",
+                    frames_seen, (int)sh_stencil_ok(), (int)g_mask_state,
+                    (int)g_sdf_state, g_sdf_segs_n);
+        }
+        frames_seen++;
+    }
     // g_sdf_layer > 0 without stashed batches = the bench overlay's
     // layer (sh_bench_overlay) — the layer walk below must still run,
     // plain sgl_draw() would only draw layer 0.
@@ -6812,22 +6847,14 @@ void egui_cr_clip_mask(float x, float y, float w, float h,
     if (dbg < 0) {
         dbg = getenv("EGUI_CLIP_DEBUG") ? 1 : 0;
         if (dbg) {
-#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
-            GLint sbits = -1;
-            // macOS gl3.h is legacy-free and omits this enum (Linux gl.h
-            // has it) — define the standard GL value when missing.
-#ifndef GL_STENCIL_BITS
-#define GL_STENCIL_BITS 0x0D57
-#endif
-            glGetIntegerv(GL_STENCIL_BITS, &sbits);
-            fprintf(stderr,
-                    "[clip] stencil_ok=%d depth_fmt=%d stencil_bits=%d\n",
-                    (int)sh_stencil_ok(), (int)sapp_depth_format(), sbits);
-#else
-            fprintf(stderr,
-                    "[clip] stencil_ok=%d depth_fmt=%d stencil_bits=n/a\n",
-                    (int)sh_stencil_ok(), (int)sapp_depth_format());
-#endif
+            // No glGetIntegerv here: the first bracket may open on a
+            // fiber without the GL context current (the packet-emission
+            // thread) — a contextless GL query segfaults. sh_stencil_ok
+            // and the swapchain format are plain sokol state, safe from
+            // any thread; the mask pipeline state tells the story.
+            fprintf(stderr, "[clip] stencil_ok=%d depth_fmt=%d mask_state=%d\n",
+                    (int)sh_stencil_ok(), (int)sapp_depth_format(),
+                    (int)g_mask_state);
         }
     }
     if (w <= 0.0f || h <= 0.0f) return;
@@ -6853,6 +6880,18 @@ void egui_cr_clip_mask(float x, float y, float w, float h,
 }
 
 void egui_cr_clip_unmask(float x, float y, float w, float h, float ppp) {
+    // debug: state at bracket END — by now the mask pipelines had every
+    // chance to resolve (direct path ensured them in clip_mask; the
+    // render thread resolves per frame on the packet path)
+    if (getenv("EGUI_CLIP_DEBUG")) {
+        static int once = 0;
+        if (!once) {
+            once = 1;
+            fprintf(stderr, "[clip/unmask] stencil_ok=%d depth_fmt=%d mask_state=%d direct=%d\n",
+                    (int)sh_stencil_ok(), (int)sapp_depth_format(),
+                    (int)g_mask_state, (int)sh_run_direct());
+        }
+    }
     if (w <= 0.0f || h <= 0.0f) return;
     if (!sh_run_direct()) {
         // Same unconditional emit — a gated unmask would leave a
@@ -11257,6 +11296,16 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
             // The mask draws through its own uniform-fed pipeline —
             // the bracket's modelview does NOT reach it, so inside a
             // scroll bracket the bbox is translated by hand.
+            if (getenv("EGUI_CLIP_DEBUG")) {
+                static int rp_once = 0;
+                if (!rp_once) {
+                    rp_once = 1;
+                    fprintf(stderr,
+                            "[clip/replay] stencil_ok=%d depth_fmt=%d mask_state=%d sdf_state=%d\n",
+                            (int)sh_stencil_ok(), (int)sapp_depth_format(),
+                            (int)g_mask_state, (int)g_sdf_state);
+                }
+            }
             float x = sh_u2f(op[0]), y = sh_u2f(op[1]);
             float w = sh_u2f(op[2]), h = sh_u2f(op[3]);
             float rtl = sh_u2f(op[4]), rtr = sh_u2f(op[5]);
