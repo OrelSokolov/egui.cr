@@ -554,7 +554,10 @@ module Egui
       # detached loop forwards to the render-thread doorbell.
       class Handle < Egui::Driver::Base
         def run : Nil
-          Sokol.run(Sokol.app.not_nil!)
+          # Re-entry into the loop (contract #run): this process already
+          # owns the single-instance slot — re-gating would probe its own
+          # live socket, read "another copy" and exit.
+          Sokol.run(Sokol.app.not_nil!, single_instance: false)
         end
 
         def stop : Nil
@@ -1398,16 +1401,21 @@ module Egui
                    chrome_style : WindowFrame::Style = WindowFrame::Style::Windows,
                    inspector : Symbol = :off,
                    vsync : Bool = true,
-                   single_instance : Bool | String = false) : Nil
+                   single_instance : Bool | String = true) : Nil
         # Android stage log: breadcrumbs for `adb logcat -s egui_cr`.
         {% if flag?(:android) %} egui_android_log("run: entered") {% end %}
         # Single-instance gate (egui/single_instance.cr) — FIRST, before
         # any display/fonts/GL init: a second copy must exit before it
-        # opens a window, grabs the camera or spins audio. `true` keys
-        # the lock on the title; pass a String for an explicit app id
-        # (two apps sharing a default title would collide). A second
-        # copy forwards "focus" + its ARGV to the first and exits 0.
-        if si = single_instance
+        # opens a window, grabs the camera or spins audio. ON by default:
+        # `single_instance: false` opts out explicitly (EGUI_NO_SINGLE_
+        # INSTANCE=1 does the same from the environment — tooling that
+        # runs copies side by side). `true` keys the lock on the title;
+        # pass a String for an explicit app id (two apps sharing a
+        # default title would collide). A second copy forwards "focus" +
+        # its ARGV to the first and exits 0.
+        si = single_instance
+        si = false if ENV["EGUI_NO_SINGLE_INSTANCE"]? == "1"
+        if si
           app_id = case si
                     when String then si
                     else             title

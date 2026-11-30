@@ -66,7 +66,10 @@ at_exit do |code, ex|
   begin
     Egui.run(Egui::CrashReportApp.new(ex),
       title: "egui-cr — crash report",
-      width: 680, height: 520)
+      width: 680, height: 520,
+      # The report window is not "a second copy" — never gate it (the
+      # crashing app may still own its slot when this at_exit fires).
+      single_instance: false)
   rescue
     # The report window itself failed (no GL, torn driver state) —
     # the runtime already printed the exception to STDERR.

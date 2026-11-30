@@ -88,7 +88,9 @@ asset-reload в paint.
 
 Второй инстанс приложения активирует первый. Реализовано не lock-
 file'ом, а positron'овской схемой `deep_links` (один сокет = замок +
-шина): `Egui.run(…, single_instance: true)` биндит per-user
+шина): гейт включён ПО УМОЛЧАНИЮ (`Driver::Sokol.run` вызывает acquire
+с ключом на title; `single_instance: false` или
+`EGUI_NO_SINGLE_INSTANCE=1` отключают явно) и биндит per-user
 `egui-<id>.sock` (`src/egui/single_instance.cr`); вторая копия шлёт
 первой `focus` + свой ARGV и молча выходит за ~15 мс (до открытия
 окна/камеры/аудио), первая поднимает окно

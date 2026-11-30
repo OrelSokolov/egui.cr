@@ -2,7 +2,9 @@
 # the BUS (the positron.cr deep-links scheme, minus its URL plugin
 # plumbing).
 #
-#   Egui.run(app, title: "MyApp", single_instance: true)
+#   Egui.run(app, title: "MyApp")       # gate ON by default
+#   Egui.run(app, title: "MyApp", single_instance: false)  # explicit opt-out
+#   EGUI_NO_SINGLE_INSTANCE=1           # env opt-out (tooling, A/B probes)
 #
 # The first copy binds egui-<id>.sock — $XDG_RUNTIME_DIR (Linux),
 # %LOCALAPPDATA% (Win32, AF_UNIX on Win10+), $TMPDIR (macOS, the
