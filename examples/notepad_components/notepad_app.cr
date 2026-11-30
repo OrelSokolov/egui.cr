@@ -166,7 +166,7 @@ class NotepadApp < Egui::App
       @confirm_open = true
       @pending_id = pending["id"].as_i64
       @pending_title = pending["title"].as_s
-      ctx.router.navigate("root/confirm-close")
+      redirect_to ctx, "root/confirm-close"
     elsif !has_pending && @confirm_open
       @confirm_open = false
       ctx.router.back
@@ -383,7 +383,7 @@ class NotepadApp < Egui::App
     send("POST", "/app/quit") if ctx.consume_action(ACTION_QUIT)
     next_tab if ctx.consume_action(ACTION_NEXT_TAB)
     previous_tab if ctx.consume_action(ACTION_PREV_TAB)
-    ctx.router.navigate("root/settings") if ctx.consume_action(ACTION_SETTINGS)
+    redirect_to ctx, "root/settings" if ctx.consume_action(ACTION_SETTINGS)
   end
 
   # Tab cycling (Ctrl+Tab / Ctrl+Shift+Tab): optimistic local switch +

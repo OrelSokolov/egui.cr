@@ -60,7 +60,8 @@
 #                                            before the action fires
 #   menubar                                 ctx.menu_bar section
 #   menu     label                          one menu_button dropdown
-#   item     label, on_click, hint?         menu row (hint = hotkey)
+#   item     label, on_click, hint?, href?   menu row (hint = hotkey;
+#                                            href routes the click)
 #   central  id?                            ctx.central_panel
 #   statusbar id?                           ctx.bottom_panel
 #   row | column                           inline layout
@@ -69,8 +70,10 @@
 #                                          validity; button type="submit"
 #                                          gates on_click on all of them
 #   heading | label   text, if?/unless?, live?   live → request_repaint
-#   button   text, on_click, if?/unless?, type? (type="submit" inside a
-#            <form>: fires only through a valid form)
+#   button   text, on_click, if?/unless?, type?, href? (type="submit"
+#            inside a <form>: fires only through a valid form;
+#            href="main/page" routes the click — a transitions-table
+#            edge, see Egui::Redirects)
 #   slider   bind, min, max, on_change?
 #   checkbox bind, text, on_change?
 #   progress bind, text?
@@ -2843,6 +2846,15 @@ module Egui
           @key_memo.clear
           @key_names.clear
         end
+        # The markup-edge scan runs on the FIRST frame too (a fresh
+        # document's version is 0 — same as @doc_version's start, so
+        # the memo guard above never fires for it): nil = never
+        # scanned. Hot reload rescans (a removed href's edge stays
+        # declared — conservative, see #scan_markup_edges).
+        if doc.version != @markup_version
+          @markup_version = doc.version
+          scan_markup_edges(doc)
+        end
         # Last frame's markup hotkeys lapse; visible nodes re-bind
         # theirs during the walk (bind_hotkey below)
         @markup_hotkeys.each { |hk| ctx.hotkeys.unbind(hk) }
@@ -2870,6 +2882,26 @@ module Egui
           end
         end
         ctx.request_repaint if rt.total_writes != writes_before
+      end
+
+      # The exml half of the redirects table: every LITERAL `href=`
+      # in the document declares a transition edge (see
+      # Egui::Redirects). Called once per document version from
+      # #render_routes_body — before Context#end_frame runs the
+      # dead-page lint, so the markup edges are in place for it.
+      # Declare-only: a hot reload that REMOVES an href leaves the
+      # old edge behind (conservative — can only under-report dead
+      # pages, never invent them).
+      private def scan_markup_edges(doc : Document) : Nil
+        doc.pages.each { |page| scan_markup_edges_of(page) }
+      end
+
+      private def scan_markup_edges_of(node : Node) : Nil
+        if (href = node.attrs["href"]?) && !href.includes?('{') &&
+           (route = Route.parse(href))
+          Egui::Redirects.declare_markup(route.page_id)
+        end
+        node.children.each { |c| scan_markup_edges_of(c) }
       end
 
       # Page body: layout sections (menubar/central/statusbar) go to
@@ -2985,6 +3017,11 @@ module Egui
               m.menu_item(rt.interpolate(item.label_attr || "?"),
                 hotkey: item.hint_attr.try { |h| rt.interpolate(h) }) do
                 fire_named(item.on_click, rt)
+                # `href=` on a menu row — the same markup-declared
+                # transition as a button's (see Egui::Redirects).
+                if (href = item.attrs["href"]?) && (router = ctx.router?)
+                  router.route_to(rt.interpolate(href))
+                end
               end
             end
           end
@@ -3203,6 +3240,15 @@ module Egui
               end
             else
               fire_named(node.on_click, rt)
+            end
+            # `href="main/settings"` — the markup-declared transition
+            # (the exml half of the redirects table, see
+            # Egui::Redirects): a click moves the router after the
+            # named action. Router-less apps (no ctx.routes) ignore
+            # it. An interpolated href navigates too — it just cannot
+            # be declared statically, so it cross-check-warns once.
+            if (href = node.attrs["href"]?) && (router = ctx.router?)
+              router.route_to(rt.interpolate(href))
             end
           end
         in .separator?
@@ -3440,6 +3486,9 @@ module Egui
       @key_memo = {} of String => KeyMemo
       @key_names = {} of String => Array(String)
       @doc_version = 0u64
+      # The document version whose href= edges were last scanned
+      # (nil = never — see #render_routes_body).
+      @markup_version : UInt64? = nil
 
       private def custom_subtree_key(node : Node, ui : Ui, ctx : Context,
                                      rt : Runtime) : UInt64?

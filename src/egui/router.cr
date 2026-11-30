@@ -26,6 +26,15 @@
 #     end
 #   end
 #
+# App code NAVIGATES through the `redirect_to` macro (see
+# egui/redirects.cr) — the one public door to the stack. It expands to
+# Router#route_to and registers the literal address in the compile-time
+# redirects table, which the dead-page lint (Egui::Redirects) reads to
+# flag declared pages nothing can ever reach. A bare `router.navigate`
+# no longer exists — bypassing the table is a compile error. Dynamic
+# (computed) addresses use Router#route_to directly and pay a one-time
+# "undeclared transition" runtime warning.
+#
 # A `page` is a full-window opaque Egui::Page replacing everything
 # below it in the stack; a `modal` is ALSO a page — an addressable
 # overlay route rendered as the semi-transparent scrim + centered
@@ -36,7 +45,7 @@
 # app state): every page transition truncates the entries above the
 # pointer and appends to a ring of the last NavHistory::ROUTE_LIMIT
 # routes — browser semantics (back keeps the forward entries
-# reachable, a fresh navigate commits to a new branch); #back and
+# reachable, a fresh route_to commits to a new branch); #back and
 # #forward walk the pointer. MODALS ARE NOT JOURNAL ENTRIES: showing
 # a modal
 # never touches the journal, #back with a modal on top just dismisses
@@ -68,7 +77,7 @@
 #
 # Navigation can be frozen: `ctx.router.lock` (or the CLI pair
 # `--page main/settings --lock`) pins the current route on screen
-# forever — every stack mutation (navigate/back/replace, including a
+# forever — every stack mutation (route_to/back/replace, including a
 # page that "auto-completes" by navigating away) becomes a soft
 # warning, and the page keeps rendering. The same lock covers exml
 # slot navigation (the renderer freezes the standard `page`/`tab`
@@ -159,7 +168,7 @@ module Egui
     # modal overlays). The router keeps only per-frame and
     # gesture-local state here.
     # Page ids ever registered as modal (r.modal) — modals are
-    # persistent knowledge, not per-frame: #navigate classifies its
+    # persistent knowledge, not per-frame: #route_to classifies its
     # target through this even before the first frame declared it.
     @known_modals : Set(String) = Set(String).new
     # A touch pan started in a screen edge zone: (start pos, from the
@@ -179,7 +188,7 @@ module Egui
     # trackpad swipe off — until the scroll-consumption plumbing lets
     # the router know a widget already took the deltas.
     property? trackpad_swipe : Bool = true
-    # The route whose #fragment still owes a focus (set by navigate,
+    # The route whose #fragment still owes a focus (set by route_to,
     # cleared when a widget with a matching focus_id takes it).
     @pending : Route?
     # The fragment of the page being rendered RIGHT NOW (nil while no
@@ -221,13 +230,13 @@ module Egui
 
     # --- navigation lock -------------------------------------------------
 
-    # Freeze the route stack: while locked, #navigate, #back and
+    # Freeze the route stack: while locked, #route_to, #back and
     # #replace are soft no-ops (one warning per call), so the app
     # stays on #current forever. Everything that moves the stack
     # funnels through those three methods — the page back button, the
     # modal scrim click, modal buttons, CLI --page deep links — so one
     # guard covers them all. A page that "auto-completes" by calling
-    # navigate keeps rendering instead of leaving.
+    # a navigating page keeps rendering instead of leaving.
     def lock : Nil
       @locked = true
     end
@@ -241,6 +250,12 @@ module Egui
       @locked
     end
 
+    # App code never calls this directly — it is the expansion target
+    # of the `redirect_to` macro (the one public navigation door; see
+    # egui/redirects.cr). Framework internals (the CLI --page deep
+    # link, the pages inspector) pass `internal: true` to skip the
+    # undeclared-transition cross-check.
+    #
     # Push an address ("main/settings#theme"). A MODAL target (a page
     # registered through r.modal) rides as an overlay without
     # touching the journal — modals are not navigation. A page
@@ -252,12 +267,13 @@ module Egui
     # Navigating to a page closes the open overlays. The fragment
     # (if any) is armed to focus a `focus_id:`-named widget on the
     # page. Unparsable addresses are a soft warning, nothing changes.
-    def navigate(address : String) : Nil
-      return lock_warn("navigate(#{address})") if @locked
+    def route_to(address : String, *, internal : Bool = false) : Nil
+      return lock_warn("route_to(#{address})") if @locked
       unless (route = Route.parse(address))
         warn_once("page not found: #{address}")
         return
       end
+      Redirects.note_transition(route.page_id) unless internal
       from = NavHistory.current
       if @known_modals.includes?(route.page_id)
         NavHistory.show_modal(route)
@@ -447,7 +463,7 @@ module Egui
         render_not_found(base)
       end
 
-      # Snapshot: a modal's buttons may navigate (router.back) while
+      # Snapshot: a modal's buttons may move the stack (router.back) while
       # this loop is still rendering the overlays above the base.
       NavHistory.modals.each do |route|
         if (d = @decls[route.page_id]?) && d.modal?
@@ -757,6 +773,12 @@ module Egui
       r.begin_frame
       yield r
       r.render
+    end
+
+    # Delegate for the `redirect_to` macro — the macro's target may be
+    # a Context or a Router, both spell `route_to` (see egui/redirects.cr).
+    def route_to(address : String) : Nil
+      router.route_to(address)
     end
   end
 end

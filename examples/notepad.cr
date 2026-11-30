@@ -51,7 +51,10 @@ argv.each_with_index do |arg, i|
 end
 app = NotepadApp.new(files, theme)
 if (route = cli[:route])
-  app.ctx.router.navigate(route)
+  # App-side --page deep link: an entry page, not a transition —
+  # route_to straight (Egui::Redirects.note_entry).
+  Egui::Route.parse(route).try { |r| Egui::Redirects.note_entry(r) }
+  app.ctx.router.route_to(route, internal: true)
 end
 # --lock: pin the opened page on screen (Egui::Router#lock).
 app.ctx.router.lock if cli[:lock]

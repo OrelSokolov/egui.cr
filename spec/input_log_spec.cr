@@ -74,7 +74,7 @@ describe Egui::InputLog do
       end
       ctx.end_frame
     end
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
     routed_page.call(ctx, [] of Egui::Event)
     pos = center.not_nil!
     # press, then release — the click lands on the routed page

@@ -1476,10 +1476,12 @@ module Egui
         # Framework CLI: pull --page out of ARGV (in place, so the app's
         # own file/flag parsing still works) and deep-link the router.
         # Validation is soft — an unknown page renders the "Page not
-        # found" warning page (see Egui::Router).
+        # found" warning page (see Egui::Router). The deep link is an
+        # ENTRY page for the dead-page lint (Egui::Redirects).
         cli = Egui::CLI.parse(ARGV)
         if (route = cli[:route])
-          app.ctx.router.navigate(route)
+          Route.parse(route).try { |parsed| Redirects.note_entry(parsed) }
+          app.ctx.router.route_to(route, internal: true)
         end
         # --lock: freeze the route stack (with --page: right after the
         # deep link) — the current page stays on screen forever,

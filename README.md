@@ -468,8 +468,10 @@ end
 ```
 
 - `r.page` — a full-window opaque page (an `Egui::Page`); the round
-  back button pops the route stack (`router.navigate` / `back` /
-  `replace` from code, menus, hotkeys).
+  back button pops the route stack (`redirect_to` from code — the one
+  public navigation door, it registers the transition in the
+  compile-time redirects table; `router.route_to` / `back` /
+  `replace` stay internal), menus, hotkeys.
 - `r.modal` — a modal is just a page: an addressable overlay route
   rendered as the semi-transparent scrim + centered card over the base
   page, blocking input below it. No back button — the scrim IS the
@@ -477,6 +479,13 @@ end
   (clicks on the card itself never do).
 - Pages are declared every frame, immediate-mode style; the router
   renders the current stack when the `ctx.routes` block ends.
+- exml markup navigates too: `<button href="main/settings"/>` (and
+  `<item href=…/>` menu rows) route the click — href targets are
+  scanned statically into the same transitions table.
+- Dead pages are linted at startup: a declared page no
+  `redirect_to`/`href=` can ever reach (and not an entry) is reported
+  to STDERR — one line per page, never a crash
+  (`Egui::Redirects`, src/egui/redirects.cr).
 - `--page main/settings#search` on the command line opens the app
   straight at a page — and lands keyboard focus on the widget created
   with `focus_id: "search"` (`text_edit_singleline`, `TextEdit`,

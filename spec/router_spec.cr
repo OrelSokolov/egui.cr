@@ -1,5 +1,5 @@
 # Router specs: the page-based app architecture — Route parsing
-# (window/page#fragment), the navigate/back stack, per-frame page
+# (window/page#fragment), the route_to/back stack, per-frame page
 # declaration through ctx.routes, the soft "page not found" warning
 # page, modal pages (addressable overlays rendered over the base
 # page) and the --page fragment landing keyboard focus.
@@ -87,12 +87,12 @@ describe Egui::Router do
     r = ctx.router
     r.current.should eq(Egui::Route.root)
 
-    r.navigate("main/settings")
+    r.route_to("main/settings")
     r.current.page_id.should eq("main/settings")
 
     # Navigating home appends root AGAIN (a revisit is a new visit):
     # settings now sits BELOW, reachable by back — not forward.
-    r.navigate("main/root")
+    r.route_to("main/root")
     r.current.page_id.should eq("main/root")
     r.can_back?.should be_true
     r.can_forward?.should be_false
@@ -105,8 +105,8 @@ describe Egui::Router do
 
     # Idempotent: re-navigating the page the pointer sits on is a
     # no-op (immediate-mode pages navigate every frame).
-    r.navigate("main/settings")
-    r.navigate("main/settings")
+    r.route_to("main/settings")
+    r.route_to("main/settings")
     r.current.page_id.should eq("main/settings")
     Egui::NavHistory.journal.size.should eq(2) # root + settings
 
@@ -116,8 +116,8 @@ describe Egui::Router do
 
   it "soft-warns and ignores unparsable addresses" do
     ctx = Egui::Context.new
-    ctx.router.navigate("win2/nope")
-    ctx.router.navigate("a/b/c")
+    ctx.router.route_to("win2/nope")
+    ctx.router.route_to("a/b/c")
     ctx.router.current.should eq(Egui::Route.root)
   end
 
@@ -127,7 +127,7 @@ describe Egui::Router do
     routed_app(ctx, ran) # first frame at main/root
     ran.keys.should eq(["root"])
 
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
     ran.clear
     routed_app(ctx, ran)
     ran.keys.should eq(["settings"])
@@ -138,7 +138,7 @@ describe Egui::Router do
   it "renders the base page under a modal route and dims it (modal = page)" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
-    ctx.router.navigate("main/confirm")
+    ctx.router.route_to("main/confirm")
     routed_app(ctx, ran)
     ran.keys.should contain("root")
     ran.keys.should contain("confirm")
@@ -158,7 +158,7 @@ describe Egui::Router do
 
   it "the page back button pops the stack" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
     ran = {} of String => Bool
     routed_app(ctx, ran)
 
@@ -175,7 +175,7 @@ describe Egui::Router do
 
   it "an unknown page renders the soft not-found page" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/void")
+    ctx.router.route_to("main/void")
     ran = {} of String => Bool
     routed_app(ctx, ran)
     ran.should be_empty # no app page ran
@@ -190,7 +190,7 @@ describe Egui::Router do
 
   it "a #fragment lands keyboard focus on the focus_id widget" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/settings#search")
+    ctx.router.route_to("main/settings#search")
     ran = {} of String => Bool
     routed_app(ctx, ran) # focus.request latches — current from next frame
     routed_app(ctx, ran)
@@ -203,7 +203,7 @@ describe Egui::Router do
 
   it "a fragment for another page does not focus this page's widget" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/confirm#search") # no focus_id in the modal
+    ctx.router.route_to("main/confirm#search") # no focus_id in the modal
     ran = {} of String => Bool
     routed_app(ctx, ran)
     id = Egui::Id.from("page/settings")
@@ -213,7 +213,7 @@ describe Egui::Router do
 
   it "the modal scrim IS the back: a click outside the card pops it" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/confirm")
+    ctx.router.route_to("main/confirm")
     ran = {} of String => Bool
     routed_app(ctx, ran) # frame 1: sizes the card, modal latches
 
@@ -226,7 +226,7 @@ describe Egui::Router do
 
   it "a click ON the modal card does not pop the route" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/confirm")
+    ctx.router.route_to("main/confirm")
     ran = {} of String => Bool
     routed_app(ctx, ran)
 
@@ -238,7 +238,7 @@ describe Egui::Router do
 
   it "an app that never declares routes leaves the router idle" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/anything")
+    ctx.router.route_to("main/anything")
     ctx.begin_frame(Egui::RawInput.new(ROUTER_SCREEN, [] of Egui::Event, 0.016))
     ctx.end_frame # no ctx.routes — nothing renders, nothing raises
     ctx.available_rect.height.should be > 0.0
@@ -274,8 +274,8 @@ describe "router back/forward history" do
     r.can_back?.should be_false
     r.can_forward?.should be_false
 
-    r.navigate("main/settings")
-    r.navigate("main/help")
+    r.route_to("main/settings")
+    r.route_to("main/help")
     r.back
     r.current.page_id.should eq("main/settings")
     r.can_back?.should be_true
@@ -289,8 +289,8 @@ describe "router back/forward history" do
   it "a fresh navigate truncates the walked-back entries (browser semantics)" do
     ctx = Egui::Context.new
     r = ctx.router
-    r.navigate("main/settings")
-    r.navigate("main/help")
+    r.route_to("main/settings")
+    r.route_to("main/help")
     r.back # → settings
     r.back # → root
     r.can_forward?.should be_true
@@ -298,7 +298,7 @@ describe "router back/forward history" do
     # A fresh navigate commits to a NEW branch: the forward entries
     # (settings, help) die, the revisited page is a NEW journal
     # entry — the journal records the walk order.
-    r.navigate("main/help")
+    r.route_to("main/help")
     r.current.page_id.should eq("main/help")
     Egui::NavHistory.journal.size.should eq(2) # root + help
     r.can_forward?.should be_false
@@ -310,7 +310,7 @@ describe "router back/forward history" do
     r.current.page_id.should eq("main/help")
 
     # A NEW page appends.
-    r.navigate("main/extra")
+    r.route_to("main/extra")
     Egui::NavHistory.journal.size.should eq(3)
     r.back
     r.current.page_id.should eq("main/help")
@@ -323,11 +323,11 @@ describe "router back/forward history" do
     # navigate.
     ctx = Egui::Context.new
     r = ctx.router
-    r.navigate("main/index")
-    r.navigate("main/add_device")
+    r.route_to("main/index")
+    r.route_to("main/add_device")
     r.back
     r.current.page_id.should eq("main/index")
-    r.navigate("main/splash")
+    r.route_to("main/splash")
     r.current.page_id.should eq("main/splash")
     Egui::NavHistory.journal.map(&.page_id)
       .should eq(["main/root", "main/index", "main/splash"])
@@ -338,7 +338,7 @@ describe "router back/forward history" do
   it "the journal is a ring of the last ROUTE_LIMIT transitions" do
     ctx = Egui::Context.new
     r = ctx.router
-    12.times { |i| r.navigate("main/p#{i}") }
+    12.times { |i| r.route_to("main/p#{i}") }
     Egui::NavHistory.journal.size.should eq(Egui::NavHistory::ROUTE_LIMIT)
     # The root shifted out — back walks exactly LIMIT-1 steps.
     steps = 0
@@ -359,8 +359,8 @@ describe "router back/forward history" do
     ran = {} of String => Bool
     routed_app(ctx, ran) # frame 1: the app registers main/confirm as modal
 
-    ctx.router.navigate("main/settings")
-    ctx.router.navigate("main/confirm")
+    ctx.router.route_to("main/settings")
+    ctx.router.route_to("main/confirm")
     ctx.router.current.page_id.should eq("main/confirm")
 
     ctx.router.back # dismisses the dialog — no forward entry appears
@@ -368,8 +368,8 @@ describe "router back/forward history" do
     ctx.router.can_forward?.should be_false
 
     # Navigating to a page from a dialog closes the dialog.
-    ctx.router.navigate("main/confirm")
-    ctx.router.navigate("main/help")
+    ctx.router.route_to("main/confirm")
+    ctx.router.route_to("main/help")
     ctx.router.current.page_id.should eq("main/help")
     ctx.router.back
     ctx.router.current.page_id.should eq("main/settings")
@@ -381,7 +381,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     anywhere = Egui::Pos2.new(400.0, 300.0)
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(anywhere, :extra1),
@@ -397,7 +397,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/confirm")
+    ctx.router.route_to("main/confirm")
 
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(Egui::Pos2.new(400.0, 300.0), :extra1)])
     ctx.router.current.page_id.should eq("main/root")
@@ -408,7 +408,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     alt = Egui::Modifiers.new(alt: true)
     routed_app(ctx, ran, [Egui::Event.key_pressed(Egui::KeyCode::Left, alt)])
@@ -421,7 +421,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     # Natural scrolling: fingers LEFT (the user's "swipe left = back"
     # convention) → positive scroll.x, GESTURE phase (fingers on the
@@ -455,8 +455,8 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
-    ctx.router.navigate("main/help")
+    ctx.router.route_to("main/settings")
+    ctx.router.route_to("main/help")
 
     # A back swipe commits…
     routed_app(ctx, ran,
@@ -483,7 +483,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     # A precise but y-dominant stream (scrolling) — no navigation.
     5.times do
@@ -512,7 +512,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     disc = ->do
       ctx.painter.commands.select(Egui::CircleCmd)
@@ -545,7 +545,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     # 50 points of slow drag (below the 80-point commit), then the
     # fingers lift — past the toss distance (40 pt) it navigates.
@@ -563,7 +563,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     # 15 points in ONE frame — above the flick velocity: commits
     # immediately, though the accumulated distance is far below the
@@ -578,7 +578,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     # Eight 9-point frames (below the flick velocity — a deliberate
     # slow drag) with a y-dominant blip between the first two: the
@@ -602,7 +602,7 @@ describe "router back/forward history" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
 
     start = Egui::Pos2.new(5.0, 300.0) # inside the left edge zone
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
@@ -620,7 +620,7 @@ describe "router back/forward history" do
     ctx.router.current.should eq(Egui::Route.root)
 
     # A mouse drag from the edge is NOT a gesture — nothing latched.
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(start)])
     routed_app(ctx, ran, [Egui::Event.pointer_moved(Egui::Pos2.new(200.0, 310.0))])
     ctx.router.current.page_id.should eq("main/settings")
@@ -661,12 +661,12 @@ end
 describe "router navigation lock" do
   it "lock freezes the stack: navigate/back/replace are soft no-ops" do
     ctx = Egui::Context.new
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
     ctx.router.current.page_id.should eq("main/settings")
 
     ctx.router.lock
     ctx.router.locked?.should be_true
-    ctx.router.navigate("main/confirm")
+    ctx.router.route_to("main/confirm")
     ctx.router.back
     ctx.router.replace("main/root")
     ctx.router.current.page_id.should eq("main/settings")

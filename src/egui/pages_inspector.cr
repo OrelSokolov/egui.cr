@@ -86,7 +86,7 @@ module Egui
             parts.map { |p| p[1]? || "" }.sort.uniq.each do |page|
               sub.leaf(page, selected: "#{win}/#{page}" == current,
                 icon: Icon.from_file(:lucide, :file, tint: fg)) do
-                router.not_nil!.navigate("#{win}/#{page}")
+                router.not_nil!.route_to("#{win}/#{page}", internal: true)
               end
             end
           end

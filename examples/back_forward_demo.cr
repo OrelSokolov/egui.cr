@@ -34,7 +34,7 @@ class BackForwardApp < Egui::App
         ui.label("Модалка не попадает в историю: back её закрывает.")
         ui.separator
         if ui.button("Start → page1").clicked?
-          router.navigate("main/page1")
+          redirect_to router, "main/page1"
         end
       end
 
@@ -69,10 +69,12 @@ class BackForwardApp < Egui::App
         router.back
       end
       if h.button("Next → #{next_page}").clicked?
-        router.navigate("main/#{next_page}")
+        # Динамический адрес — осознанный обход таблицы переходов
+        # (redirect_to требует литерал; здесь будет один runtime-warn).
+        router.route_to("main/#{next_page}")
       end
       if h.button("Модалка").clicked?
-        router.navigate("main/confirm")
+        redirect_to router, "main/confirm"
       end
     end
 
@@ -81,11 +83,12 @@ class BackForwardApp < Egui::App
     ui.horizontal do |h|
       PAGES.each_with_index do |page, i|
         if h.button(page).clicked?
-          router.navigate("main/#{page}")
+          # Динамический адрес — обход таблицы (как выше, runtime-warn).
+          router.route_to("main/#{page}")
         end
       end
       if h.button("root").clicked?
-        router.navigate("main/root")
+        redirect_to router, "main/root"
       end
     end
 

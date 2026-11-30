@@ -65,7 +65,7 @@ describe "interactive window title" do
     i18n_app(ctx, "Hello")
     ctx.router.window_title.should eq("Hello") # root: no suffix
 
-    ctx.router.navigate("main/settings")
+    ctx.router.route_to("main/settings")
     i18n_frame(ctx)
     ctx.router.window_title.should eq("Hello - Settings")
 
@@ -81,7 +81,7 @@ describe "interactive window title" do
     i18n_app(ctx, "Hello")
     ctx.router.window_title.should eq("Hello")
 
-    ctx.router.navigate("main/about")
+    ctx.router.route_to("main/about")
     i18n_frame(ctx)
     ctx.router.window_title.should eq("Hello - About")
     Egui::I18n.reset
@@ -91,7 +91,7 @@ describe "interactive window title" do
     Egui::I18n.reset
     ctx = Egui::Context.new
     i18n_app(ctx, "Hello")
-    ctx.router.navigate("main/about") # no title:, no I18n entry
+    ctx.router.route_to("main/about") # no title:, no I18n entry
     i18n_frame(ctx)
     ctx.router.window_title.should eq("Hello")
 
@@ -100,7 +100,7 @@ describe "interactive window title" do
     ctx2 = Egui::Context.new
     i18n_app(ctx2, nil)
     ctx2.router.window_title.should be_nil
-    ctx2.router.navigate("main/settings")
+    ctx2.router.route_to("main/settings")
     i18n_frame(ctx2)
     ctx2.router.window_title.should be_nil
   end

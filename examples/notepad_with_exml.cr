@@ -209,7 +209,7 @@ class NotepadExmlApp < Egui::App
     a["quit"]       = ->{ quit_flow }
     a["next_tab"]   = ->{ next_tab }
     a["prev_tab"]   = ->{ previous_tab }
-    a["settings"]   = ->{ ctx.router.navigate("root/settings") }
+    a["settings"]   = ->{ redirect_to ctx, "root/settings" }
     a["toggle_fps"] = ->{ @show_fps = !@show_fps }
     # The active document's buffer is a store slot; the textarea's
     # on_change writes it and fires here.
@@ -321,7 +321,7 @@ class NotepadExmlApp < Egui::App
     quit_flow if ctx.consume_action(ACTION_QUIT)
     next_tab if ctx.consume_action(ACTION_NEXT_TAB)
     previous_tab if ctx.consume_action(ACTION_PREV_TAB)
-    ctx.router.navigate("root/settings") if ctx.consume_action(ACTION_SETTINGS)
+    redirect_to ctx, "root/settings" if ctx.consume_action(ACTION_SETTINGS)
   end
 
   private def next_tab : Nil
@@ -341,7 +341,7 @@ class NotepadExmlApp < Egui::App
     else
       @quitting = true
       @pending_close = dirty.first
-      ctx.router.navigate("root/confirm-close")
+      redirect_to ctx, "root/confirm-close"
     end
   end
 
@@ -352,7 +352,7 @@ class NotepadExmlApp < Egui::App
       Egui::SystemPorts::Quit.quit!
     else
       @pending_close = dirty.first
-      ctx.router.navigate("root/confirm-close")
+      redirect_to ctx, "root/confirm-close"
     end
   end
 
@@ -481,7 +481,7 @@ class NotepadExmlApp < Egui::App
     return if @pending_close # a confirmation is already on screen
     if doc.dirty?
       @pending_close = doc
-      ctx.router.navigate("root/confirm-close")
+      redirect_to ctx, "root/confirm-close"
     else
       do_close(doc)
     end
@@ -544,7 +544,10 @@ argv.each_with_index do |arg, i|
 end
 app = NotepadExmlApp.new(files, theme)
 if (route = cli[:route])
-  app.ctx.router.navigate(route)
+  # App-side --page deep link: an entry page, not a transition —
+  # route_to straight (Egui::Redirects.note_entry).
+  Egui::Route.parse(route).try { |r| Egui::Redirects.note_entry(r) }
+  app.ctx.router.route_to(route, internal: true)
 end
 # --lock: pin the opened page on screen (Egui::Router#lock).
 app.ctx.router.lock if cli[:lock]

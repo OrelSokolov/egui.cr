@@ -819,6 +819,13 @@ module Egui
     end
 
     def end_frame : Array(PaintCmd)
+      # The dead-page lint's frame tick (egui/redirects.cr): installs
+      # the baked redirects table on the first call and reports dead
+      # pages once, after the first routed frame. A macro call — it
+      # reads Egui::REDIRECTS_TABLE HERE because every driver analyzes
+      # `app.update` before `end_frame` in the same body, so the whole
+      # app's redirect_to sites have registered by this expansion.
+      redirects_frame_check(self)
       # The central panel is DEFERRED: it renders here, after update
       # has declared every other panel, so it always gets the true
       # remainder of #available_rect — a bottom panel declared after

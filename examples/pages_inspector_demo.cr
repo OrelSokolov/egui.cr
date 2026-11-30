@@ -19,7 +19,7 @@ class PagesInspectorDemoApp < Egui::App
         ui.label("Правый клик → «Inspect Pages» — сайдбар со списком страниц.")
         ui.separator
         if ui.button("Настройки", id: "go_settings").clicked?
-          ctx.router.navigate("main/settings")
+          redirect_to ctx, "main/settings"
         end
       end
       r.page "main/settings", title: "Settings" do |ui|
