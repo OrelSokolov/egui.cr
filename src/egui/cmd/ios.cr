@@ -96,7 +96,7 @@ module Egui
         end
 
         # 3) link — the phase-4 shape: main.c bootstrap + app.o +
-        #    shims + static runtimes + the UIKit/OpenGLES frameworks
+        #    shims + static runtimes + the UIKit/Metal frameworks
         exec_path = File.join(app_dir, config.name)
         deps = File.join(framework_dir, "etc",
                          device ? "aarch64-apple-ios-device" : "aarch64-apple-ios")
@@ -109,7 +109,7 @@ module Egui
                 File.join(deps, "libgc.a"), File.join(deps, "libpcre2-8.a"),
                 "-liconv", "-lz",
                 "-framework", "UIKit", "-framework", "Foundation",
-                "-framework", "OpenGLES", "-framework", "GLKit",
+                "-framework", "Metal",
                 "-framework", "QuartzCore", "-framework", "CoreGraphics",
                 "-framework", "UniformTypeIdentifiers",
                 "-framework", "UserNotifications",

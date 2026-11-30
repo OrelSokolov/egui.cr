@@ -13,12 +13,16 @@
 
 // Platform backends:
 // - Apple: iOS (simulator + device) uses sokol_app's UIKit backend with
-//   OpenGLES 3 (GLKit/EAGL); everything window-manager-ish (AppKit
-//   NSWindow/NSCursor) is macOS-only, the SH_IOS branches below fall
-//   back to the same no-op stubs the "other backends" path provides.
-//   macOS renders through NSOpenGL (SOKOL_GLCORE) or, with
-//   BACKEND=metal (see METAL.md), through CAMetalLayer (SOKOL_METAL,
-//   -D'd by the Rakefile — never define it here, GL is the default).
+//   METAL (CAMetalLayer + CADisplayLink). The simulator's GLES/EAGL
+//   translation stack is deprecated and software-presented (6 fps on a
+//   trivial app, Xcode 27/iOS 26.5 sim), while Metal maps to the host
+//   GPU — the same path SwiftUI takes (60 fps). Everything
+//   window-manager-ish (AppKit NSWindow/NSCursor) is macOS-only, the
+//   SH_IOS branches below fall back to the same no-op stubs the "other
+//   backends" path provides. macOS renders through NSOpenGL
+//   (SOKOL_GLCORE) or, with BACKEND=metal (see METAL.md), through
+//   CAMetalLayer (SOKOL_METAL, -D'd by the Rakefile — never define it
+//   here, GL is the default).
 // - Android: sokol_app owns ANativeActivity_onCreate and calls sokol_main()
 //   synchronously on the activity thread; SOKOL_NO_ENTRY/sapp_run are not
 //   supported there (sokol_app.h:1158). The desc registered by Crystal's
@@ -26,7 +30,7 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
-#define SOKOL_GLES3
+#define SOKOL_METAL
 #define SH_IOS 1
 #elif !defined(SOKOL_METAL)
 #define SOKOL_GLCORE
@@ -45,7 +49,10 @@
 
 #if defined(SOKOL_VULKAN)
 #define SH_VIDEO_ZC 1
-#elif defined(SOKOL_METAL) && defined(__APPLE__)
+// iOS stays out for now: its GLES3 build had no SH_VIDEO at all, and the
+// MTL zero-copy section below is written against the macOS video stack —
+// enabling it on iOS is a separate step, not part of the Metal port.
+#elif defined(SOKOL_METAL) && defined(__APPLE__) && !defined(SH_IOS)
 #define SH_VIDEO_MTL 1
 #elif defined(SOKOL_GLCORE) && defined(__APPLE__)
 #define SH_VIDEO_NV12 1
@@ -1857,8 +1864,18 @@ static void sh_ios_sync_dims(void) {
     if (w <= 0 || h <= 0) return;
     _sapp.window_width = w;
     _sapp.window_height = h;
+#if defined(SOKOL_METAL)
+    // The drawable lives on the CAMetalLayer: its drawableSize is the
+    // pixel truth once bound (vendor's _sapp_ios_update_dimensions keeps
+    // it at the view bounds — the egui-cr patch there reads them too, so
+    // both sides agree and the swapchain does not thrash on rotation).
+    const CGSize ds = _sapp.mtl.layer.drawableSize;
+    int fw = _sapp_roundf_gzero(ds.width);
+    int fh = _sapp_roundf_gzero(ds.height);
+#else
     int fw = _sapp.ios.view.drawableWidth;
     int fh = _sapp.ios.view.drawableHeight;
+#endif
     if (fw <= 0 || fh <= 0) { // drawable not (re)bound yet — project it
         fw = _sapp_roundf_gzero(w * _sapp.dpi_scale);
         fh = _sapp_roundf_gzero(h * _sapp.dpi_scale);
@@ -2684,10 +2701,13 @@ void egui_cr_sapp_run(cr_init_cb init, cr_frame_cb frame, cr_event_cb event,
      * compositor's present feedback (bisects swap stalls under
      * XWayland). */
     if (getenv("EGUI_NOVSYNC")) swap_interval = 0;
-#if defined(SOKOL_METAL) && !defined(SH_IOS)
+#if defined(SOKOL_METAL)
     // Metal's frame driver divides the display-link rate by swap_interval
-    // (sokol_app _sapp_macos_mtl_start_display_link) — 0 would divide by
-    // zero. Uncapped goes through the layer's displaySyncEnabled instead.
+    // (sokol_app _sapp_macos_mtl_start_display_link / the iOS twin in
+    // _sapp_ios_mtl_start_display_link) — 0 would divide by zero.
+    // Uncapped on macOS goes through the layer's displaySyncEnabled
+    // instead; iOS has no such layer knob, so vsync-off is simply not
+    // honored there.
     g_mtl_no_vsync = (swap_interval == 0);
     if (swap_interval < 1) swap_interval = 1;
 #endif
@@ -3126,6 +3146,10 @@ static bool sh_mtl_grab_rgba(int w, int h, unsigned char* topdown_rgba) {
 static void sh_shot_legacy(void) {
 #if defined(SOKOL_VULKAN)
     return; // no GL entry points on the Vulkan backend (debug tool only)
+#elif defined(SOKOL_METAL) && defined(SH_IOS)
+    return; // iOS Metal: the layer is framebufferOnly — no CPU-readable
+            // drawable, the capture paths stay off (EGUI_SHOT crashed on
+            // the GLES3 path anyway; debug tooling, see METAL.md)
 #elif defined(SOKOL_METAL) && defined(__APPLE__) && !defined(SH_IOS)
     static const char* dir;
     static int idx;
@@ -3270,14 +3294,17 @@ void egui_cr_begin_pass(int w, int h) {
     // Refresh from the live dpi scale every frame.
     float d = egui_cr_dpi_scale();
     if (d > 0.0f) g_pkt_ppp = d;
-#if defined(SH_IOS)
-    // sgl_draw() leaves GL_SCISSOR_TEST enabled with the frame's last
-    // clip rect, and on the GLES3 backend the pass clear respects the
-    // scissor — the backdrop then only clears inside that stale rect
-    // (everything outside keeps the drawable's previous content, which
-    // shows up as black background and "ghost" trails of earlier
-    // frames). Reset the scissor to the full pass before sg_begin_pass.
-    glDisable(GL_SCISSOR_TEST);
+#if defined(SH_IOS) && !defined(SOKOL_METAL)
+    // sgl_draw() leaves the scissor box at the frame's last clip rect,
+    // and on the GLES3 backend the pass clear respects the scissor —
+    // the backdrop then only clears inside that stale rect (black
+    // background / "ghost" trails). _sg_gl_begin_pass resets the box
+    // to the full pass itself, but only AFTER this point: pre-reset it
+    // here too. NOTE: the GL_SCISSOR_TEST stays ENABLED — sokol only
+    // enables it once at sg_setup (nothing re-enables it per pass), so
+    // a glDisable here would silently kill scissoring for the ENTIRE
+    // frame (the iOS "fills paint outside the clip" bug). Metal's pass
+    // clear does not read the GL scissor — nothing to do there.
     glScissor(0, 0, w, h);
 #endif
     sg_pass pass = {
@@ -11583,7 +11610,9 @@ static double sh_now(void) {
 // buffer and stashed; Crystal polls it on its next frame, PNG-encodes
 // (Capybara::PNG), writes the file and quits. Both render paths hook in
 // right after sg_commit (direct end_pass / detached replay tick).
-#if !defined(SOKOL_VULKAN)
+// iOS Metal: no CPU-readable drawable (the layer is framebufferOnly) —
+// the request functions degrade to no-op stubs there, like Vulkan.
+#if !defined(SOKOL_VULKAN) && !(defined(SOKOL_METAL) && defined(SH_IOS))
 #define SH_SHOT_AT_DEFAULT 1.0
 static char* g_shot_path;
 static sh_atom_i sh_shot_state; // 0 idle, 1 requested, 2 ready, 3 taken
@@ -12619,27 +12648,41 @@ int egui_cr_ios_open_url(const char* url) {
 }
 
 // --- Idle display-link pause --------------------------------------------
-// GLKViewController.paused stops the CADisplayLink-driven drawRect
-// train entirely. Without it every idle tick still runs GLKView's
-// _display: resolve+blit — in the SIMULATOR that blit is software, so
-// a static screen pins a whole core. Pausing only stops the drawing:
-// the CAEAGLLayer keeps the last presented frame on screen, touches
-// keep arriving (UIKit delivers them independent of the display link —
-// the Crystal event callback unpauses), and egui_cr_ios_wake is the
-// any-thread doorbell for completions landing outside the frame loop
-// (msgbox answers, orientation reports, repaint requests).
+// Stops the frame train entirely while idle. GLES3: GLKViewController.
+// paused halts the drawRect ticks. Metal: the CADisplayLink itself is
+// paused (sokol runs it on the main run loop, target _sapp.ios.view).
+// Without the pause every idle tick still presents — in the SIMULATOR
+// that path was software, so a static screen pinned a whole core.
+// Pausing only stops the drawing: the layer keeps the last presented
+// frame on screen, touches keep arriving (UIKit delivers them
+// independent of the display link — the Crystal event callback
+// unpauses), and egui_cr_ios_wake is the any-thread doorbell for
+// completions landing outside the frame loop (msgbox answers,
+// orientation reports, repaint requests).
 #include <dispatch/dispatch.h> // dispatch_async wake (main queue)
 
 void egui_cr_ios_pause(int v) {
+#if defined(SOKOL_METAL)
+    if (nil == _sapp.mtl.display_link) return;
+    _sapp.mtl.display_link.paused = (v != 0);
+#else
     if (nil == _sapp.ios.view_ctrl) return;
     _sapp.ios.view_ctrl.paused = (v != 0);
+#endif
 }
 
 void egui_cr_ios_wake(void) {
+#if defined(SOKOL_METAL)
+    if (nil == _sapp.mtl.display_link) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (nil != _sapp.mtl.display_link) _sapp.mtl.display_link.paused = NO;
+    });
+#else
     if (nil == _sapp.ios.view_ctrl) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (nil != _sapp.ios.view_ctrl) _sapp.ios.view_ctrl.paused = NO;
     });
+#endif
 }
 
 static int sh_msgbox_answer = 0; // 0 none yet, 1 OK, 2 Cancel

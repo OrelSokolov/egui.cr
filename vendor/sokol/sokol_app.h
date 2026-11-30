@@ -7171,6 +7171,22 @@ _SOKOL_PRIVATE void _sapp_ios_touch_event(sapp_event_type type, NSSet<UITouch *>
 
 _SOKOL_PRIVATE void _sapp_ios_update_dimensions(void) {
     CGRect screen_rect = _sapp.ios.window.windowScene.screen.bounds;
+    #if defined(SOKOL_METAL)
+    /* egui-cr patch: UIScreen.bounds never rotates (portrait-fixed), but
+       the VIEW bounds do — deriving the Metal drawable from the screen
+       would reset it to portrait every frame after a rotation while the
+       shim's sh_ios_sync_dims puts it back to the rotated view size,
+       thrashing _sapp_mtl_swapchain_resize (msaa/depth realloc) each
+       tick. The view bounds are the same source sh_ios_sync_dims reads,
+       so both sides agree; GLES3 keeps the screen rect (GLKView manages
+       its own drawable, the shim overrides the reported dims). */
+    if (nil != _sapp.ios.view) {
+        const CGRect view_rect = _sapp.ios.view.bounds;
+        if (view_rect.size.width > 0.0f && view_rect.size.height > 0.0f) {
+            screen_rect = view_rect;
+        }
+    }
+    #endif
     _sapp.window_width = _sapp_roundf_gzero(screen_rect.size.width);
     _sapp.window_height = _sapp_roundf_gzero(screen_rect.size.height);
     #if defined(SOKOL_METAL)
@@ -11720,6 +11736,13 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* saved_state, size
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    /* egui-cr: the loop thread runs the Crystal runtime; deep call
+     * chains (boot → sync/IO) entering Java via JNI overflowed the
+     * bionic ~1MB pthread default — ART throws java.lang.
+     * StackOverflowError on the JNI entry, every system call fails
+     * until the stack happens to be shallower. 16MB virtual (lazy
+     * pages) matches what Crystal expects for a main fiber. */
+    pthread_attr_setstacksize(&attr, 16 * 1024 * 1024);
     pthread_create(&_sapp.android.pt.thread, &attr, _sapp_android_loop, 0);
     pthread_attr_destroy(&attr);
 

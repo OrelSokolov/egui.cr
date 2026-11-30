@@ -29,11 +29,14 @@ require "../capybara/png" # --screenshot PNG encode
   # TEMP DIAGNOSTIC (phase 3): logcat breadcrumbs through the boot path.
   @[Link("log")]
   lib LibEguiCrDbg
-    fun __android_log_print(prio : Int32, tag : UInt8*, text : UInt8*) : Int32
+    # varargs C function: fmt must be a literal — a dynamic message goes
+    # through "%s" (a raw pass would printf-interpret any %XX inside,
+    # e.g. the %3A/%2F of a SAF document id turn into float garbage).
+    fun __android_log_print(prio : Int32, tag : UInt8*, fmt : UInt8*, ...) : Int32
   end
 
   def egui_android_log(msg)
-    LibEguiCrDbg.__android_log_print(4, "egui_cr", msg)
+    LibEguiCrDbg.__android_log_print(4, "egui_cr", "%s", msg)
   end
 {% end %}
 
@@ -3183,6 +3186,18 @@ module Egui
         # no-op) unless backend/pty was required, and a no-op under the
         # detached loop where the scheduler runs naturally.
         Egui::Driver::Base.frame_scheduler_pass.try &.call
+        {% if flag?(:android) %}
+          # Android stays on the legacy loop (sokol owns the event
+          # loop), so bounded per-frame passes here are the ONLY time
+          # the Crystal scheduler AND its event loop run. The pumps
+          # above are inflight-gated — a fiber parked on a socket
+          # (FTP-сервер, discovery, redis) with nothing in flight
+          # would never wake. One unconditional bounded pass per frame
+          # lets the event loop poll IO/timers and resume such fibers.
+          select
+          when timeout(1.millisecond)
+          end
+        {% end %}
         # Fullscreen state sync — before begin_frame, so the frame the
         # mode changed in already reads the new Window.fullscreen? and
         # carries the FullscreenChanged event into update.
@@ -3216,6 +3231,13 @@ module Egui
         set_stack_scales
         fb_w = LibEguiCr.sapp_width
         fb_h = LibEguiCr.sapp_height
+        # SDF per-instance clips flip Y through the framebuffer height
+        # (sdf_slot) — this frame path (iOS/Android/Win32-Linux sapp
+        # loops) must refresh it just like the detached produce loop
+        # does, or the glyph/fill batch clips against a stale 1.0 and
+        # discards everything (EGUI_SDF=1 on iOS rendered a black
+        # screen).
+        @@sdf_fb_h = fb_h.to_f64
 
         app = @@app.not_nil!
         # Raster caches (Svg textures — the font-atlas analogue) bake

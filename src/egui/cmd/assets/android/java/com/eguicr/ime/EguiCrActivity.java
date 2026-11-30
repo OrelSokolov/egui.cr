@@ -883,6 +883,9 @@ public class EguiCrActivity extends NativeActivity {
     // PHASE_CLIENT_VIEW_SERVED. Retry a few times; onWindowFocusChanged
     // below is the other recovery point.
     private void tryShow() {
+        // hideInternal may have dropped the editor between the show
+        // request and this (posted) retry — a stale retry must not NPE.
+        if (edit == null) return;
         InputMethodManager imm =
             (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         boolean f = edit.requestFocus();
@@ -935,7 +938,16 @@ public class EguiCrActivity extends NativeActivity {
         InputMethodManager imm =
             (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
-        edit.clearFocus();
+        // Don't just clearFocus: an editor that lost view focus NEVER
+        // takes it back on this ROM (every canTakeFocus() condition
+        // checks out yet requestFocus() refuses — see the tryShow
+        // replace-dance), so the NEXT show would burn ~0.5 s of 250 ms
+        // retries. Drop the poisoned editor outright: the next
+        // showInternal creates a fresh one, and a fresh editor takes
+        // focus instantly (the first show after launch always does).
+        ViewGroup decor = (ViewGroup) getWindow().getDecorView();
+        decor.removeView(edit);
+        edit = null;
     }
 
     // The editor the IMM binds to. A plain View (not TextView): all state
