@@ -49,6 +49,16 @@ class RoundedClipApp < Egui::App
             40.times { |i| scroll.label("row #{i}") }
           end
         end
+      when :square
+        # CSS `overflow: hidden` on a ZERO-radius box: a child wider
+        # than the box paints past the rect by default (overflow:
+        # visible ambient); the rect-only bracket must cut it at the
+        # box edge — nothing curve-shaped to lean on.
+        ui.box(rounding: 0.0, fill: GREEN, overflow: :hidden,
+            margin: Egui::Vec2.new(0.0, 0.0)) do |b|
+          rect = b.allocate_space(Egui::Vec2.new(400.0, 200.0))
+          b.painter.rect(rect, 0.0, RED)
+        end
       end
     end
   end
@@ -140,6 +150,31 @@ describe "rounded subtree clip" do
     corner = px_at(raster, (r.min.x + 3).to_i, (r.min.y + 3).to_i)
     corner.r.should be < 80
     corner.g.should be < 80
+  end
+
+  it "clips a zero-radius overflow: hidden box to the plain rect" do
+    t = clip_session(:square)
+    t.step
+    chrome = chrome_cmd(t.commands, GREEN).should_not be_nil
+    content = t.commands.select(Egui::RectCmd)
+      .find { |c| c.fill == RED }.should_not be_nil
+    # Rect-only bracket: no corner radii, the clip cut at the box's
+    # outer rect.
+    content.clip_corners.should be_nil
+    content.clip.intersects?(chrome.rect).should be_true
+    content.clip.max.x.should be <= chrome.rect.max.x + 1e-9
+    content.clip.min.x.should be >= chrome.rect.min.x - 1e-9
+    # The chrome itself is not re-clipped (the mark follows its slot).
+    chrome.clip_corners.should be_nil
+    # Pixels: just right of the box edge the red plate is gone — the
+    # window backdrop, not the bleeding content.
+    raster = render_commands(t.commands)
+    r = chrome.rect
+    cy = ((r.min.y + r.max.y) / 2).to_i
+    mid = px_at(raster, ((r.min.x + r.max.x) / 2).to_i, cy)
+    mid.r.should be > 200
+    right = px_at(raster, (r.max.x + 5).to_i, cy)
+    right.r.should be < 80
   end
 
   it "clips scroll content scrolled under the corners" do

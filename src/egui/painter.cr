@@ -1269,6 +1269,27 @@ module Egui
       end
     end
 
+    # Rect-only sibling of #clip_apply: CSS `overflow: hidden` with a
+    # ZERO border radius still clips — to the plain rect (the rounded
+    # bracket above degenerates to nothing without radii). The
+    # subtree's commands are re-clipped to `rect` as a scissor;
+    # rounded-clip corners a command already carries (an ancestor's
+    # curve) survive, fitted to the tighter clip. The popup/tooltip
+    # layer split is #clip_apply's, verbatim.
+    def clip_apply_rect(mark : Tuple(Int32, Int32), rect : Rect) : Nil
+      start, layer = mark
+      (start...@commands.size).each do |i|
+        z = @layers[i]
+        next unless z == layer || (z > layer && z < POPUP_LAYER_Z)
+        cmd = @commands[i]
+        next if cmd.is_a?(NoopCmd)
+        clip = cmd_clip(cmd)
+        next unless clip.intersects?(rect)
+        merged = cmd_clip_corners(cmd).try(&.fit(clip.intersect(rect)))
+        @commands[i] = cmd.with_clip(clip.intersect(rect), merged)
+      end
+    end
+
     private def cmd_clip(cmd : PaintCmd) : Rect
       case cmd
       when RectCmd     then cmd.clip

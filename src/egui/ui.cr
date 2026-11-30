@@ -2323,10 +2323,22 @@ module Egui
       # all: an invisible layout container (no fill/stroke, the default
       # rounding 6.0) has no rounded edge to clip against — browser
       # overflow: visible semantics for plain wrappers.
+      #
+      # An EXPLICIT `overflow: hidden` with a zero radius (or on an
+      # unpainted box) is the CSS contract the rounded bracket does not
+      # reach: the browser clips to the plain rect — so does the
+      # rect-only sibling (the indeterminate bar's square track must
+      # not let the bar bleed past its ends). The hidden branch of the
+      # rounded gate above carries no `painted`/`tf` conditions; the
+      # rect sibling mirrors that — only the curve is out of the game.
       radii = corners || CornerRadii.uniform(rounding)
       own_clip = painted && radii.max > 0.0 &&
                  (ovf == :hidden ? true : tf.nil? && ovf != :visible)
-      painter.clip_apply(clip_from, outer_rect.not_nil!, radii) if own_clip
+      if own_clip
+        painter.clip_apply(clip_from, outer_rect.not_nil!, radii)
+      elsif ovf == :hidden
+        painter.clip_apply_rect(clip_from, outer_rect.not_nil!)
+      end
       painter.layer = prev_layer if lift
       outer_rect.not_nil!
     end
@@ -2843,9 +2855,17 @@ module Egui
             s.spread, s.offset, s.color, s.inset?))
       end
       # Same rounded-subtree clip as #box (the absolute variant's
-      # children ride `layer`; the mark recorded it).
+      # children ride `layer`; the mark recorded it) — plus the CSS
+      # zero-radius `overflow: hidden` contract: the class chain's
+      # explicit hidden with no radii clips to the plain rect (#box's
+      # rect-only sibling; the explicit `overflow:` ARGUMENT stays a
+      # flow-box feature — #placed_box has no such parameter).
       radii = corners || CornerRadii.uniform(rounding)
-      painter.clip_apply(clip_from, outer, radii) if radii.max > 0.0
+      if radii.max > 0.0
+        painter.clip_apply(clip_from, outer, radii)
+      elsif (v = size_vars.str?("overflow")) == "hidden"
+        painter.clip_apply_rect(clip_from, outer)
+      end
       ctx.memory.layer_sizes[placement.id] = outer.size
       outer
     end
