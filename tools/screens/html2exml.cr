@@ -2224,6 +2224,21 @@ frag_files.each do |path|
   parts = rest.split(".")
   i = by_id[parts[0]]?
   abort "фрагмент #{name} без дефолтного фрагмента экрана #{parts[0]}" unless i
+  # state-слово вне словаря egui.cr (STATE_WORDS): exml-парсер отвергнет
+  # <state-…>-ветку (unknown state branch) — пропускаем фрагмент с
+  # warning, сломанную разметку не эмитим. Экранное состояние выглядит
+  # как parts.size==2 без дефиза в parts[1] (дефиз — это "pos-имя"
+  # дефолтного фрагмента виджета), виджетное — как parts.size==3
+  word = if parts.size == 3
+           parts[2]
+         elsif parts.size == 2 && !parts[1].includes?("-")
+           parts[1]
+         end
+  if word && !STATE_WORDS.includes?(word)
+    STDERR.puts "  · #{name}: состояние «#{word}» вне словаря STATE_WORDS " \
+                "(#{STATE_WORDS.join('/')}) — фрагмент пропущен"
+    next
+  end
   if parts.size == 2 && STATE_WORDS.includes?(parts[1])
     groups[i].states << {parts[1], path}
   else
