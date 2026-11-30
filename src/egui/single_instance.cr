@@ -90,34 +90,48 @@ module Egui
     # (window raise through the driver's command mailbox, args stash)
     # are safe from any thread. Call once after a successful #acquire.
     #
-    # WHERE the loop runs matters as much as the loop itself. On the
-    # Linux/Win32 detached loop (and headless specs) the plain spawn
-    # suffices: A runs on the main thread and the default scheduler
-    # spins between frames. On macOS the loop is INVERTED — AppKit
-    # parks the main thread inside sapp_run for the whole app
-    # lifetime, so the default execution context's scheduler never
-    # turns again and a fiber spawned here would sleep forever: the
-    # bus never answers, the second copy's "focus" evaporates, the
-    # window never raises. A dedicated Concurrent context owns its
-    # worker thread, alive independently of the parked main one (the
+    # WHERE the loop runs matters as much as the loop itself. When the
+    # driver parks the MAIN thread inside sapp_run for the app's whole
+    # lifetime — every macOS loop flavor (the inverted detached loop,
+    # the legacy one) and Linux/Win32's EGUI_RENDER_THREAD=0 legacy
+    # fallback — the DEFAULT execution context's scheduler never turns
+    # again, and a plain-spawned fiber here sleeps forever: the bus
+    # never answers, the second copy's "focus" evaporates, the window
+    # never raises. A dedicated Concurrent context owns its worker
+    # thread, alive independently of the parked main one (the
     # run_detached_mac precedent — a raw Thread.new would die on its
-    # first evented read under the EC runtime).
+    # first evented read under the EC runtime; Concurrent itself needs
+    # no compile flag in a default Crystal build, only preview_mt/
+    # without_mt conflict with it). The detached Linux/Win32 loop (the
+    # default there) runs A — and the scheduler — on the main thread,
+    # so the plain spawn stays. One lazily-created context is reused
+    # across #listen calls (specs): no thread churn.
+    @@listener_ctx : Fiber::ExecutionContext::Concurrent? = nil
+
     def self.listen : Nil
       server = @@server
       return unless server
 
-      {% if flag?(:execution_context) %}
-        Fiber::ExecutionContext::Concurrent.new("egui-si").spawn do
-          accept_loop(server)
-        end
-      {% else %}
+      parked_main = {% if flag?(:darwin) && !flag?(:ios) %}
+                     true
+                   {% else %}
+                     ENV["EGUI_RENDER_THREAD"]? == "0"
+                   {% end %}
+      if parked_main
+        ctx = @@listener_ctx ||= Fiber::ExecutionContext::Concurrent.new("egui-si")
+        ctx.spawn { accept_loop(server) }
+      else
         spawn { accept_loop(server) }
-      {% end %}
+      end
     end
 
     private def self.accept_loop(server : UNIXServer) : Nil
       loop do
-        client = server.accept? || break
+        client = begin
+          server.accept? || break
+        rescue
+          break # closed under us (release): the bus is done
+        end
         begin
           client.read_timeout = 2.seconds
           lines = [] of String
