@@ -17,7 +17,9 @@ API=33
 TRIPLE=aarch64-linux-android
 # 32-bit Android TV (armeabi-v7a: MiTV etc.): ARCH_OVERRIDE=armeabi-v7a
 # switches the triple and the lib dir; deps must exist in etc/armeabi-v7a.
-if [ -n "$ARCH_OVERRIDE" ] && [ "$ARCH_OVERRIDE" != "arm64-v8a" ]; then
+# ${ARCH_OVERRIDE:-} — set -u would abort on an unset var (rake runs this
+# without a shell profile).
+if [ -n "${ARCH_OVERRIDE:-}" ] && [ "$ARCH_OVERRIDE" != "arm64-v8a" ]; then
   TRIPLE=armv7a-linux-androideabi
 fi
 LIB=egui_cr_android

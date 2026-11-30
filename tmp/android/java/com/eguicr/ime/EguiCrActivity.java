@@ -28,7 +28,9 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.net.Uri;
+import android.provider.DocumentsContract;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -42,9 +44,11 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -116,6 +120,26 @@ public class EguiCrActivity extends NativeActivity {
         } catch (Exception e) {
             android.util.Log.i("egui_cr", "vibrate failed: " + e);
         }
+    }
+
+    // BACK-exit hint (the driver's double-press-to-exit arbitration):
+    // a plain system toast with the "press back again to exit" text.
+    // duration: 0 short / 1 long. Toast needs a looper thread, hence
+    // the hop to the UI thread like the notification port.
+    public static void toast(final String text, final int duration) {
+        final EguiCrActivity a = instance;
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Toast.makeText(a, text,
+                        duration != 0 ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT
+                    ).show();
+                } catch (Exception e) {
+                    android.util.Log.i("egui_cr", "toast failed: " + e);
+                }
+            }
+        });
     }
 
     // Audio route diagnostics (SystemPorts::Audio): the "play() said
@@ -404,7 +428,10 @@ public class EguiCrActivity extends NativeActivity {
     // storage is unavailable (e.g. no external volume).
     public static String sysDir(int which) {
         EguiCrActivity a = instance;
-        if (a == null) return null;
+        if (a == null) {
+            android.util.Log.i("egui_cr", "sysDir(" + which + "): instance null");
+            return null;
+        }
         try {
             switch (which) {
                 case 0: return a.getFilesDir().getAbsolutePath();
@@ -416,7 +443,10 @@ public class EguiCrActivity extends NativeActivity {
                 case 6: return extDir(a, Environment.DIRECTORY_MUSIC);
                 case 7: return extDir(a, Environment.DIRECTORY_MOVIES);
             }
-        } catch (Exception e) { return null; }
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "sysDir(" + which + ") failed: " + e);
+            return null;
+        }
         return null;
     }
 
@@ -484,6 +514,21 @@ public class EguiCrActivity extends NativeActivity {
                 uri = sb.length() > 0 ? sb.toString() : null;
             } else if (data.getData() != null) {
                 uri = data.getData().toString();
+                // Storage proxy: persist the grant for single picks (tree /
+                // save / open) so the content URI stays usable after a
+                // process restart. Clip-item picks stay transient — the
+                // persistable-grant slots are limited and multi-open reads
+                // happen right away.
+                try {
+                    getContentResolver().takePersistableUriPermission(
+                            Uri.parse(uri),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Exception e) {
+                    // best effort: some providers refuse — but a lost grant
+                    // kills the tree after a restart, so leave a trail.
+                    android.util.Log.i("egui_cr", "persistable grant failed: " + e);
+                }
             }
         }
         nativeSafResult(seq, uri != null ? 1 : 0, uri);
@@ -508,6 +553,221 @@ public class EguiCrActivity extends NativeActivity {
             return new String(bo.toByteArray(), 0, total, StandardCharsets.UTF_8);
         } catch (Exception e) {
             android.util.Log.i("egui_cr", "readUriText failed: " + e);
+            return null;
+        }
+    }
+
+    // SAF tree VFS (SystemPorts::Storage) — the proxy behind PickFolderDialog
+    // results. Scoped storage gives an app no writable POSIX paths outside
+    // its own dirs, so every access to a picked folder goes through these
+    // ContentResolver/DocumentsContract operations on document URIs. Wire
+    // formats are tab/newline joined, parsed on the Crystal side:
+    //
+    //   treeRoot(treeUri)              root DOCUMENT uri of a tree pick
+    //   treeList(dirUri)  → "name\tD|F\tsize\tmtime\turi" per line
+    //                       ("" = empty dir, null = query failed)
+    //   treeStat(uri)     → "D|F\tsize\tmtime", or null
+    //   treeRead(uri, offset, len) → byte[]; zero-length = EOF, null = error
+    //   treeWrite(uri, bytes, append) → boolean
+    //   treeCreate(parentUri, name, mime) → new document uri, or null
+    //   treeDelete(uri)   → boolean
+    //   treeRename(uri, newDisplayName) → new uri, or null (unsupported)
+    //
+    // All uri arguments are tree-scoped DOCUMENT uris (treeRoot converts the
+    // picker's tree uri once); docIdOf tolerates a raw tree uri, whose last
+    // path segment is the tree's root document id.
+    private static String docIdOf(Uri u) {
+        java.util.List<String> seg = u.getPathSegments();
+        return seg.isEmpty() ? null : seg.get(seg.size() - 1);
+    }
+
+    private static Uri docUriOf(Uri u) {
+        String docId = docIdOf(u);
+        return docId == null ? null : DocumentsContract.buildDocumentUriUsingTree(u, docId);
+    }
+
+    public static String treeRoot(String treeUri) {
+        try {
+            Uri doc = docUriOf(Uri.parse(treeUri));
+            return doc == null ? null : doc.toString();
+        } catch (Exception e) { return null; }
+    }
+
+    public static String treeStat(String uri) {
+        EguiCrActivity a = instance;
+        if (a == null) {
+            android.util.Log.i("egui_cr", "treeStat: instance null");
+            return null;
+        }
+        try {
+            Uri doc = docUriOf(Uri.parse(uri));
+            if (doc == null) {
+                android.util.Log.i("egui_cr", "treeStat: no doc id in " + uri);
+                return null;
+            }
+            Cursor c = a.getContentResolver().query(doc, new String[]{
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null, null, null);
+            if (c == null) {
+                android.util.Log.i("egui_cr", "treeStat: null cursor for " + uri);
+                return null;
+            }
+            try {
+                if (!c.moveToFirst()) {
+                    android.util.Log.i("egui_cr", "treeStat: no row for " + uri);
+                    return null;
+                }
+                boolean dir = DocumentsContract.Document.MIME_TYPE_DIR
+                        .equals(c.getString(0));
+                return (dir ? "D" : "F") + "\t" + c.getLong(1) + "\t"
+                        + (c.getLong(2) / 1000L)
+                        + "\t" + (c.isNull(3) ? "" : c.getString(3));
+            } finally { c.close(); }
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "treeStat failed: " + e);
+            return null;
+        }
+    }
+
+    public static String treeList(String dirUri) {
+        EguiCrActivity a = instance;
+        if (a == null) {
+            android.util.Log.i("egui_cr", "treeList: instance null");
+            return null;
+        }
+        try {
+            Uri u = Uri.parse(dirUri);
+            if (docIdOf(u) == null) {
+                android.util.Log.i("egui_cr", "treeList: no doc id in " + dirUri);
+                return null;
+            }
+            Uri children = DocumentsContract
+                    .buildChildDocumentsUriUsingTree(u, docIdOf(u));
+            Cursor c = a.getContentResolver().query(children, new String[]{
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID},
+                    null, null, null);
+            if (c == null) {
+                android.util.Log.i("egui_cr", "treeList: null cursor for " + dirUri);
+                return null;
+            }
+            StringBuilder sb = new StringBuilder();
+            try {
+                while (c.moveToNext()) {
+                    String name = c.getString(0);
+                    String docId = c.getString(4);
+                    if (name == null || docId == null) continue;
+                    boolean dir = DocumentsContract.Document.MIME_TYPE_DIR
+                            .equals(c.getString(1));
+                    Uri doc = DocumentsContract.buildDocumentUriUsingTree(u, docId);
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(name.replace('\t', ' ').replace('\n', ' '))
+                      .append('\t').append(dir ? 'D' : 'F')
+                      .append('\t').append(c.getLong(2))
+                      .append('\t').append(c.getLong(3) / 1000L)
+                      .append('\t').append(doc.toString());
+                }
+            } finally { c.close(); }
+            if (sb.length() == 0)
+                android.util.Log.i("egui_cr", "treeList: 0 children for " + dirUri);
+            return sb.toString();
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "treeList failed: " + e);
+            return null;
+        }
+    }
+
+    public static byte[] treeRead(String uri, long offset, int len) {
+        EguiCrActivity a = instance;
+        if (a == null || len <= 0) return null;
+        try {
+            InputStream in = a.getContentResolver().openInputStream(Uri.parse(uri));
+            if (in == null) return null;
+            try {
+                long skipped = 0;
+                while (skipped < offset) {
+                    long n = in.skip(offset - skipped);
+                    if (n <= 0) break;
+                    skipped += n;
+                }
+                if (skipped < offset) return new byte[0]; // EOF before offset
+                ByteArrayOutputStream bo = new ByteArrayOutputStream(
+                        Math.min(len, 64 * 1024));
+                byte[] buf = new byte[Math.min(len, 64 * 1024)];
+                int total = 0, n;
+                while (total < len && (n = in.read(buf, 0,
+                        Math.min(buf.length, len - total))) > 0) {
+                    bo.write(buf, 0, n);
+                    total += n;
+                }
+                return bo.toByteArray();
+            } finally { in.close(); }
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "treeRead failed: " + e);
+            return null;
+        }
+    }
+
+    public static boolean treeWrite(String uri, byte[] data, boolean append) {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            OutputStream out = a.getContentResolver().openOutputStream(
+                    Uri.parse(uri), append ? "wa" : "w");
+            if (out == null) return false;
+            try {
+                out.write(data);
+                out.flush();
+                return true;
+            } finally { out.close(); }
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "treeWrite failed: " + e);
+            return false;
+        }
+    }
+
+    public static String treeCreate(String parentUri, String name, String mime) {
+        EguiCrActivity a = instance;
+        if (a == null) return null;
+        try {
+            Uri parent = docUriOf(Uri.parse(parentUri));
+            if (parent == null) return null;
+            Uri doc = DocumentsContract.createDocument(
+                    a.getContentResolver(), parent, mime, name);
+            return doc == null ? null : doc.toString();
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "treeCreate failed: " + e);
+            return null;
+        }
+    }
+
+    public static boolean treeDelete(String uri) {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            return DocumentsContract.deleteDocument(
+                    a.getContentResolver(), docUriOf(Uri.parse(uri)));
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "treeDelete failed: " + e);
+            return false;
+        }
+    }
+
+    public static String treeRename(String uri, String name) {
+        EguiCrActivity a = instance;
+        if (a == null) return null;
+        try {
+            Uri doc = DocumentsContract.renameDocument(
+                    a.getContentResolver(), docUriOf(Uri.parse(uri)), name);
+            return doc == null ? null : doc.toString();
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "treeRename failed: " + e);
             return null;
         }
     }
@@ -588,6 +848,13 @@ public class EguiCrActivity extends NativeActivity {
     private int pendingKind = KIND_PLAIN, pendingAction = ACTION_DONE;
 
     private void showInternal(int kind, int action) {
+        // Compare BEFORE overwriting the pending profile: switching
+        // fields while the editor view stays focused (the keyboard
+        // never hid between the two fields) never re-queries
+        // onCreateInputConnection, so the IME would keep serving the
+        // previous field's input type (letters for a number field) —
+        // restart the input on a profile change.
+        boolean profileChanged = kind != pendingKind || action != pendingAction;
         pendingKind = kind;
         pendingAction = action;
         if (edit == null) {
@@ -600,6 +867,13 @@ public class EguiCrActivity extends NativeActivity {
         edit.setField(kind, action);
         keyboardWanted = true;
         showRetries = 0;
+        if (profileChanged) {
+            InputMethodManager imm = (InputMethodManager)
+                getSystemService(Context.INPUT_METHOD_SERVICE);
+            imm.restartInput(edit);
+            android.util.Log.i("egui_cr", "ime: restartInput kind=" + kind
+                + " action=" + action);
+        }
         tryShow();
     }
 
@@ -609,13 +883,21 @@ public class EguiCrActivity extends NativeActivity {
     // PHASE_CLIENT_VIEW_SERVED. Retry a few times; onWindowFocusChanged
     // below is the other recovery point.
     private void tryShow() {
+        // hideInternal may have dropped the editor between the show
+        // request and this (posted) retry — a stale retry must not NPE.
+        if (edit == null) return;
         InputMethodManager imm =
             (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         boolean f = edit.requestFocus();
-        if (!f && showRetries == 2) {
-            // The editor view's focus state went stale across the window
-            // focus loss (every canTakeFocus() condition checks out yet
-            // requestFocus() refuses) — a fresh view takes it back.
+        if (!f) {
+            // An editor that lost its view focus (hideInternal's
+            // clearFocus) NEVER takes it back on this ROM: every
+            // canTakeFocus() condition checks out yet requestFocus()
+            // refuses — permanently, not transiently (logcat: every
+            // post-hide show failed twice at 250ms and only the old
+            // retry=2 view replacement succeeded). Replace the editor
+            // IMMEDIATELY instead of burning two 250ms retries — that
+            // dance was the visible ~0.5-1s tap→keyboard lag.
             ViewGroup decor = (ViewGroup) getWindow().getDecorView();
             decor.removeView(edit);
             edit = new DummyEdit(this);
@@ -656,7 +938,16 @@ public class EguiCrActivity extends NativeActivity {
         InputMethodManager imm =
             (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
-        edit.clearFocus();
+        // Don't just clearFocus: an editor that lost view focus NEVER
+        // takes it back on this ROM (every canTakeFocus() condition
+        // checks out yet requestFocus() refuses — see the tryShow
+        // replace-dance), so the NEXT show would burn ~0.5 s of 250 ms
+        // retries. Drop the poisoned editor outright: the next
+        // showInternal creates a fresh one, and a fresh editor takes
+        // focus instantly (the first show after launch always does).
+        ViewGroup decor = (ViewGroup) getWindow().getDecorView();
+        decor.removeView(edit);
+        edit = null;
     }
 
     // The editor the IMM binds to. A plain View (not TextView): all state

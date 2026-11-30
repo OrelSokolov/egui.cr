@@ -16,15 +16,15 @@
 
   <application
       android:allowBackup="false"
-      android:label="egui-cr"
+      android:label="Inputs Oracle"
       android:icon="@mipmap/ic_launcher">
 
     <activity
         android:name="com.eguicr.ime.EguiCrActivity"
-        android:label="egui-cr"
+        android:label="Inputs Oracle"
         android:exported="true"
         android:configChanges="orientation|keyboardHidden|screenSize"
-        android:windowSoftInputMode="adjustResize">
+        android:windowSoftInputMode="adjustNothing">
       <meta-data android:name="android.app.lib_name" android:value="egui_cr_android" />
       <meta-data android:name="android.app.func_name" android:value="ANativeActivity_onCreate" />
       <intent-filter>
