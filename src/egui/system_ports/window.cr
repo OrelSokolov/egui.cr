@@ -50,6 +50,16 @@ module Egui
         implementation.restore
       end
 
+      # Bring the window to the front and give it keyboard focus
+      # (un-minimizing it first): the single-instance gate's "focus"
+      # message lands here when a second copy launches. X11
+      # _NET_ACTIVE_WINDOW, Win32 SetForegroundWindow, macOS
+      # makeKeyAndOrderFront. The default (headless) implementation
+      # is a no-op.
+      def self.focus : Nil
+        implementation.focus
+      end
+
       def self.toggle_fullscreen : Nil
         implementation.toggle_fullscreen
       end
@@ -194,6 +204,9 @@ module Egui
         end
 
         def restore : Nil
+        end
+
+        def focus : Nil
         end
 
         def toggle_fullscreen : Nil

@@ -162,6 +162,7 @@ require "./egui/capybara"
 require "./egui/crash_report"
 require "./egui/input_log"
 require "./egui/selftest"
+require "./egui/single_instance"
 
 # Global renderer selection (the NOOP twins of the font/SVG
 # renderers): EGUI_NOFONTS=1 swaps every font stack the app/backend

@@ -1,0 +1,183 @@
+# Single-instance gate: a per-user UNIX-socket is both the LOCK and
+# the BUS (the positron.cr deep-links scheme, minus its URL plugin
+# plumbing).
+#
+#   Egui.run(app, title: "MyApp", single_instance: true)
+#
+# The first copy binds egui-<id>.sock — $XDG_RUNTIME_DIR (Linux),
+# %LOCALAPPDATA% (Win32, AF_UNIX on Win10+), $TMPDIR (macOS, the
+# per-user /var/folders/… tree). Binding is the atomic claim: a second
+# copy that finds the socket LIVE sends "focus" plus its ARGV lines to
+# the first copy and exits — before any window/audio/camera init, so
+# the driver calls #acquire at the very top of run.
+#
+# Crash safety: a socket file survives its owner (the OS does not reap
+# it), so #acquire probes an existing file and removes it when nobody
+# answers — a crashed instance never locks the app out. Bind failures
+# fail OPEN (warning, first instance): the feature must never block
+# the app.
+#
+# The first copy's listener fiber (#listen) raises the window
+# (SystemPorts::Window.focus — driver no-op headless) and parks the
+# forwarded args in #take_second_launch_args for the app to poll in
+# #update. Android/iOS skip the gate entirely: the OS itself enforces
+# one app instance.
+
+require "socket"
+
+lib LibC
+  fun getuid : UInt32
+end
+
+module Egui
+  module SingleInstance
+    @@server : UNIXServer? = nil
+    @@app_id : String? = nil
+    @@args : Array(String)? = nil
+
+    # True when this process owns the instance slot: either it just
+    # bound the socket, or the platform needs no gate (mobile). Call
+    # once, before the driver builds anything; a false return means
+    # "another copy is live — forward and exit".
+    def self.acquire(app_id : String) : Bool
+      @@app_id = app_id
+      path = socket_path(app_id)
+      return true unless path
+
+      if File.exists?(path)
+        return false if socket_alive?(path)
+        # Stale: the owner died without cleanup. Nobody answers the
+        # probe — the file is a corpse, safe to unlink.
+        begin
+          File.delete(path)
+        rescue
+        end
+      end
+
+      @@server = UNIXServer.new(path)
+      true
+    rescue ex
+      Egui::Log.warn "single-instance: lock unavailable (#{ex.message}) — continuing"
+      true
+    end
+
+    # Release the slot (specs; apps never need this — the OS probe
+    # handles a dead owner). Idempotent.
+    def self.release : Nil
+      if (id = @@app_id) && (path = socket_path(id))
+        begin
+          File.delete(path)
+        rescue
+        end
+      end
+      if (server = @@server)
+        begin
+          server.close
+        rescue
+        end
+      end
+      @@server = nil
+      @@app_id = nil
+      @@args = nil
+    end
+
+    # Serve the bus: the first copy accepts "focus" (+ optional ARGV
+    # lines) messages from later launches. Spawns a fiber; call once
+    # after a successful #acquire. The handler side effects (window
+    # raise through the driver's command mailbox, args stash) are
+    # safe from any thread.
+    def self.listen : Nil
+      server = @@server
+      return unless server
+
+      spawn do
+        loop do
+          client = server.accept? || break
+          begin
+            client.read_timeout = 2.seconds
+            lines = [] of String
+            while (line = client.gets.try(&.strip))
+              break if line.empty? # blank line = end of message
+              lines << line
+            end
+            client.close
+            handle(lines) unless lines.empty?
+          rescue
+            begin
+              client.close
+            rescue
+            end
+          end
+        end
+      end
+    end
+
+    # Args the most recent second copy forwarded, nil when none yet.
+    # Consuming: the next call returns nil until a new message parks
+    # fresh args — apps poll this in #update, like a mailbox.
+    def self.take_second_launch_args : Array(String)?
+      args = @@args
+      @@args = nil
+      args
+    end
+
+    # The second copy's half: deliver "focus" + args to the live
+    # owner. Best effort — an owner dying between #acquire's probe and
+    # this connect just means nobody raises a window; exit anyway.
+    def self.forward(app_id : String, args : Array(String) = ARGV) : Nil
+      path = socket_path(app_id)
+      return unless path
+
+      begin
+        client = UNIXSocket.new(path)
+        client.puts "focus"
+        args.each { |a| client.puts a }
+        client.flush
+        client.close
+      rescue
+      end
+    end
+
+    # The socket path for this app id, nil when the platform needs no
+    # gate. Public for specs (stale-socket fixtures poke it directly).
+    def self.socket_path(app_id : String) : String?
+      {% if flag?(:android) || flag?(:ios) %}
+        nil
+      {% elsif flag?(:win32) %}
+        base = ENV["LOCALAPPDATA"]? || ENV["TEMP"]? || Dir.tempdir
+        File.join(base, "egui-#{slug(app_id)}.sock")
+      {% elsif flag?(:darwin) %}
+        base = ENV["TMPDIR"]? || Dir.tempdir
+        File.join(base, "egui-#{slug(app_id)}.sock")
+      {% else %}
+        # uid namespacing: the /tmp fallback (no XDG_RUNTIME_DIR —
+        # containers, exotic init) is user-shared, unlike the
+        # runtime dir, which systemd scopes per user.
+        base = ENV["XDG_RUNTIME_DIR"]? ||
+               File.join(Dir.tempdir, "egui-cr-#{LibC.getuid}")
+        File.join(base, "egui-#{slug(app_id)}.sock")
+      {% end %}
+    end
+
+    private def self.handle(lines : Array(String)) : Nil
+      # "focus" rides first; the rest are the sender's ARGV lines.
+      Egui::SystemPorts::Window.focus if lines.first? == "focus"
+      args = lines.select(&.!= "focus")
+      @@args = args unless args.empty?
+    end
+
+    # A live owner answers a connect; a corpse's file raises (ECONNREFUSED
+    # et al) and reads as dead.
+    private def self.socket_alive?(path : String) : Bool
+      client = UNIXSocket.new(path)
+      client.close
+      true
+    rescue
+      false
+    end
+
+    private def self.slug(app_id : String) : String
+      app_id.gsub(/[^a-zA-Z0-9_.-]/, "-")
+    end
+  end
+end

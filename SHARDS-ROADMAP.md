@@ -84,10 +84,20 @@ AppleInterfaceStyle` / реестр `AppsUseLightTheme`. egui.cr сразу
 mtime в `ecss.cr` — watcher даст событие вместо периодического wakeup),
 asset-reload в paint.
 
-### B4. `single_instance.cr` — lock-file / named mutex
+### B4. `single_instance.cr` — сделано (UNIX-socket gate)
 
-Второй инстанс notepad'а должен активировать первый. Связка с
-positron'овским `deep_links`: второй инстанс передаёт URL первому.
+Второй инстанс приложения активирует первый. Реализовано не lock-
+file'ом, а positron'овской схемой `deep_links` (один сокет = замок +
+шина): `Egui.run(…, single_instance: true)` биндит per-user
+`egui-<id>.sock` (`src/egui/single_instance.cr`); вторая копия шлёт
+первой `focus` + свой ARGV и молча выходит за ~15 мс (до открытия
+окна/камеры/аудио), первая поднимает окно
+(`SystemPorts::Window.focus` — X11 `_NET_ACTIVE_WINDOW`, Win32
+`SetForegroundWindow`, macOS `makeKeyAndOrderFront`) и отдаёт
+форварднутые аргументы через
+`Egui::SingleInstance.take_second_launch_args`. Stale-сокет после
+краша пробится и подчищается, отказ замка fail-open. Спека:
+`spec/single_instance_spec.cr`.
 
 ### B5. Расширение `sysinfo.cr`
 

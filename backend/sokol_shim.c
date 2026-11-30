@@ -1191,6 +1191,7 @@ static void sh_post_window_opacity(float opacity);
 static void sh_post_window_minimize(void);
 static void sh_post_window_maximize(void);
 static void sh_post_window_restore(void);
+static void sh_post_window_focus(void);
 static void sh_post_screen_size(int* w, int* h);
 static int sh_post_window_position_get(int* x, int* y);
 static int sh_post_window_size_get(int* w, int* h);
@@ -7737,6 +7738,34 @@ void egui_cr_window_restore(void) {
                     "_NET_WM_STATE_MAXIMIZED_HORZ");
 }
 
+// Raise + focus (single-instance second launch). EWMH first
+// (_NET_ACTIVE_WINDOW asks the WM to activate), core-protocol
+// fallback second: XMapWindow de-iconifies, XMapRaised raises.
+static void sh_net_active_window(Display* dpy, Window win) {
+    XEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = win;
+    ev.xclient.message_type = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = 1; // source indication: application
+    ev.xclient.data.l[1] = 0; // timestamp (CurrentTime stands in)
+    ev.xclient.data.l[2] = 0; // requestor's active window (none)
+    XSendEvent(dpy, RootWindow(dpy, DefaultScreen(dpy)), False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+}
+
+void egui_cr_window_focus(void) {
+    if (!sh_run_direct()) { sh_post_window_focus(); return; }
+    Display* dpy = (Display*)sapp_x11_get_display();
+    Window win = (Window)sapp_x11_get_window();
+    if (!dpy || !win) return;
+    XMapWindow(dpy, win); // no-op when mapped; de-iconifies when not
+    sh_net_active_window(dpy, win);
+    XMapRaised(dpy, win);
+    XFlush(dpy);
+}
+
 void egui_cr_screen_size(int* w, int* h) {
     if (!sh_run_direct()) { sh_post_screen_size(w, h); return; }
     Display* dpy = (Display*)sapp_x11_get_display();
@@ -7797,6 +7826,23 @@ void egui_cr_window_maximize(void) {
 void egui_cr_window_restore(void) {
     if (!sh_run_direct()) { sh_post_window_restore(); return; }
     ShowWindow((HWND)sapp_win32_get_hwnd(), SW_RESTORE);
+}
+
+// Raise + focus (single-instance second launch). The topmost hop is
+// the classic foreground-lock workaround: a background process's
+// plain SetForegroundWindow only flashes the taskbar, while a window
+// that just left HWND_TOPMOST may take the foreground for itself.
+void egui_cr_window_focus(void) {
+    if (!sh_run_direct()) { sh_post_window_focus(); return; }
+    HWND hwnd = (HWND)sapp_win32_get_hwnd();
+    if (!hwnd) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
 }
 
 void egui_cr_screen_size(int* w, int* h) {
@@ -7885,6 +7931,18 @@ void egui_cr_window_restore(void) {
     if (win && [win isZoomed]) [win zoom:nil];
 }
 
+// Raise + focus (single-instance second launch). The NSApp activation
+// is the key half: without it a non-frontmost app's makeKeyAndOrder-
+// Front re-orders its window behind the CURRENT app's.
+void egui_cr_window_focus(void) {
+    if (!sh_run_direct()) { sh_post_window_focus(); return; }
+    NSWindow* win = sh_mac_window();
+    if (!win) return;
+    if ([win isMiniaturized]) [win deminiaturize:nil];
+    [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
 void egui_cr_screen_size(int* w, int* h) {
     if (!sh_run_direct()) { sh_post_screen_size(w, h); return; }
     NSScreen* scr = [NSScreen mainScreen];
@@ -7903,6 +7961,7 @@ void egui_cr_set_window_position(int x, int y) { (void)x; (void)y; }
 void egui_cr_window_minimize(void) {}
 void egui_cr_window_maximize(void) {}
 void egui_cr_window_restore(void) {}
+void egui_cr_window_focus(void) {}
 void egui_cr_screen_size(int* w, int* h) { *w = 0; *h = 0; }
 
 #endif
@@ -9219,7 +9278,7 @@ typedef enum {
     SH_CMD_MINIMIZE, SH_CMD_MAXIMIZE, SH_CMD_RESTORE, SH_CMD_TOGGLE_FS,
     SH_CMD_DRAG, SH_CMD_RESIZE, SH_CMD_SHAPE, SH_CMD_CURSOR,
     SH_CMD_CURSOR_IMG, SH_CMD_TITLE, SH_CMD_CLIP_SET, SH_CMD_CLEAR_COLOR,
-    SH_CMD_QUIT, SH_CMD_CENTER,
+    SH_CMD_QUIT, SH_CMD_CENTER, SH_CMD_FOCUS,
     // synchronous (condvar reply)
     SH_CMD_CLIP_GET, SH_CMD_WIN_POS_GET, SH_CMD_SCREEN_SIZE,
     SH_CMD_WIN_SIZE_GET,
@@ -9354,6 +9413,7 @@ static void sh_cmd_exec(sh_cmd_t* c) {
     case SH_CMD_MINIMIZE:     egui_cr_window_minimize(); break;
     case SH_CMD_MAXIMIZE:     egui_cr_window_maximize(); break;
     case SH_CMD_RESTORE:      egui_cr_window_restore(); break;
+    case SH_CMD_FOCUS:        egui_cr_window_focus(); break;
     case SH_CMD_TOGGLE_FS:    sapp_toggle_fullscreen(); break;
     case SH_CMD_DRAG:         egui_cr_window_drag_start(); break;
     case SH_CMD_RESIZE:       egui_cr_window_resize_start(c->a); break;
@@ -11767,6 +11827,9 @@ void sh_post_window_maximize(void) {
 }
 void sh_post_window_restore(void) {
     sh_cmd_post_async(SH_CMD_RESTORE, 0, 0, 0, 0, 0.f, NULL, 0);
+}
+void sh_post_window_focus(void) {
+    sh_cmd_post_async(SH_CMD_FOCUS, 0, 0, 0, 0, 0.f, NULL, 0);
 }
 void sh_post_screen_size(int* w, int* h) {
     sh_cmd_t cmd;

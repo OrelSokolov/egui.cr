@@ -274,6 +274,7 @@ lib LibEguiCr
   fun window_minimize = egui_cr_window_minimize
   fun window_maximize = egui_cr_window_maximize
   fun window_restore = egui_cr_window_restore
+  fun window_focus = egui_cr_window_focus
   fun screen_size = egui_cr_screen_size(w : Int32*, h : Int32*)
   fun set_window_icon = egui_cr_set_window_icon(rgba : UInt8*, w : Int32, h : Int32)
 
@@ -1086,6 +1087,13 @@ module Egui
           LibEguiCr.window_restore
         end
 
+        # Raise + focus (the single-instance second-launch message lands
+        # here). Thread-safe from any fiber: the shim routes through the
+        # command mailbox when called off the render thread.
+        def focus : Nil
+          LibEguiCr.window_focus
+        end
+
         def toggle_fullscreen : Nil
           LibEguiCr.toggle_fullscreen
         end
@@ -1386,9 +1394,27 @@ module Egui
                    chrome : Bool? = nil,
                    chrome_style : WindowFrame::Style = WindowFrame::Style::Windows,
                    inspector : Symbol = :off,
-                   vsync : Bool = true) : Nil
+                   vsync : Bool = true,
+                   single_instance : Bool | String = false) : Nil
         # Android stage log: breadcrumbs for `adb logcat -s egui_cr`.
         {% if flag?(:android) %} egui_android_log("run: entered") {% end %}
+        # Single-instance gate (egui/single_instance.cr) — FIRST, before
+        # any display/fonts/GL init: a second copy must exit before it
+        # opens a window, grabs the camera or spins audio. `true` keys
+        # the lock on the title; pass a String for an explicit app id
+        # (two apps sharing a default title would collide). A second
+        # copy forwards "focus" + its ARGV to the first and exits 0.
+        if si = single_instance
+          app_id = case si
+                    when String then si
+                    else             title
+                    end
+          unless Egui::SingleInstance.acquire(app_id)
+            Egui::SingleInstance.forward(app_id, ARGV)
+            exit 0
+          end
+          Egui::SingleInstance.listen
+        end
         # Device emulation (EGUI_DEVICE / EGUI_DEVICE_TYPE / EGUI_DPR /
         # EGUI_RETINA / EGUI_ORIENTATION — see egui/display.cr): a mode
         # forced through the environment overrides the run size below.
