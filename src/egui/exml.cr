@@ -172,6 +172,25 @@
 # slot/action/field name, never a JS expression (a warned parse issue,
 # `Exml.warnings`). SPEC.md §7 carries the full subset table.
 #
+# Component-state branches — five RESERVED elements, the closed
+# lifecycle vocabulary STATE_WORDS (idle/loading/present/empty/error):
+#
+#   <state-idle|loading|present|empty|error in="key?">…</…>
+#
+# Inline v-if semantics: the element is TRANSPARENT (its children flow
+# into the parent like a column's) and renders only while the state
+# slot equals the tag's word. `in="devices"` reads
+# rt.strings["devices_state"]; a bare <state-…> reads the nearest
+# scope's "state" slot (a Component's local one, else the page's
+# global — ScopedRuntime falls back). Untagged markup is the DEFAULT
+# branch: it renders whenever no state element matched, so a page
+# without any <state-*> renders exactly as before. An UNSET slot or a
+# value outside the five falls back to "present" (warn-once) — a
+# screen nobody drives shows its content, never a blank. The state
+# VALUE is written by the app's controller into the slot — markup
+# never mutates, the renderer just picks the branch (UI =
+# f(state, data)). A typo'd tag is a parse error (attach()).
+#
 # `Exml.validate` lints a parsed document — element vocabulary,
 # attribute names/shapes, required attributes — so markup/enum drift
 # is caught at build/test time (the spec suite lints assets/*.exml),
@@ -193,6 +212,7 @@ module Egui
       OpenFile; SaveFile; Custom
       Partial; Use; Repeat; Markdown; FlexItem; Template
       WindowFrame; WindowFrameCustom; WindowButton; Form
+      State
     end
 
     CONTAINERS = {Kind::Page, Kind::Modal, Kind::MenuBar, Kind::Menu,
@@ -203,6 +223,12 @@ module Egui
     # idea about aliases, so the map carries both). "exml" is the
     # grouping wrapper — a column, unwrapped at the top level.
     # "partial"/"use" are parse-time only: never reach the renderer.
+    # The CLOSED component-state vocabulary — the <state-*> branch words
+    # (the shared widget lifecycle; see the header section). The state
+    # VALUE lives in a string slot the app's controller writes; the
+    # render gate (Renderer#visible?) compares it to the tag's word.
+    STATE_WORDS = {"idle", "loading", "present", "empty", "error"}
+
     KIND_BY_NAME = {
       "page" => Kind::Page, "modal" => Kind::Modal,
       "menubar" => Kind::MenuBar, "menu" => Kind::Menu,
@@ -240,6 +266,18 @@ module Egui
       "window-frame" => Kind::WindowFrame,
       "window-frame-custom" => Kind::WindowFrameCustom,
       "window-button" => Kind::WindowButton,
+      # `<state-idle|loading|present|empty|error>` — the component-state
+      # branch: a transparent wrapper whose children render only while
+      # the state slot equals the tag's word (STATE_WORDS). The gate is
+      # Renderer#visible? (before the dispatch), the pass-through case
+      # is in render_body — children flow like a column's. `in="devices"`
+      # names the slot ("devices_state"); a bare <state-…> reads the
+      # nearest scope's "state" slot.
+      "state-idle"    => Kind::State,
+      "state-loading" => Kind::State,
+      "state-present" => Kind::State,
+      "state-empty"   => Kind::State,
+      "state-error"   => Kind::State,
     } of String => Kind
 
     # One parsed element: kind + attributes + children + the stable
@@ -263,6 +301,9 @@ module Egui
       # structural
       getter if_cond : String?            # if= (raw, may hold {slots})
       getter unless_cond : String?        # unless=
+      # <state-word> — the branch word, nil for non-state elements.
+      # Valid by construction: attach() rejects a typo'd state- tag.
+      getter state_gate : String?
       getter ref_name : String?           # id=, non-empty — refs, route ids
       getter panel_id : String            # central/statusbar egui panel id
       # page/modal
@@ -383,6 +424,7 @@ module Egui
       def initialize(@kind, @name, @attrs, @children, @path)
         @if_cond = @attrs["if"]?
         @unless_cond = @attrs["unless"]?
+        @state_gate = @kind.state? ? @name[6..] : nil
         id = @attrs["id"]?
         @ref_name = id.try { |s| s.empty? ? nil : s }
         @panel_id = id || (@kind.central? ? "central_panel" : "bottom_panel")
@@ -1227,6 +1269,10 @@ module Egui
     # to render time, where a handler is actually missing.
     private def self.attach(stack, open)
       name, attrs, children, path = open
+      if name.starts_with?("state-") && !STATE_WORDS.includes?(name[6..])
+        raise %(exml: <#{name}> at #{path} — unknown state branch) \
+              %( (known: #{STATE_WORDS.join(", ")}) — fix the typo)
+      end
       kind = KIND_BY_NAME[name]? || Kind::Custom
       stack.last[2] << Node.new(kind, name, attrs, children, path)
     end
@@ -1819,6 +1865,7 @@ module Egui
       Kind::Combo     => %w(bind options delimiter on_change),
       Kind::Toggle    => %w(bind text on_change),
       Kind::Form      => %w(),
+      Kind::State     => %w(in),
       Kind::OpenFile  => %w(bind text text_choosing text_done filters title directory
                              multiple class label_class on_change),
       Kind::SaveFile  => %w(bind text text_choosing text_done filters title directory
@@ -2146,6 +2193,13 @@ module Egui
           bare = v.starts_with?('{') && v.ends_with?('}') ? v[1..-2] : v
           read_miss.call(bare, "error") if bare.matches?(/^[a-zA-Z_][\w.]*$/)
         end
+      end
+      # a <state-*> branch reads the state slot the render gate checks:
+      # in="devices" → "devices_state", bare → "state" — a missing writer
+      # is the dead-toggle shape (the branch never shows)
+      if node.state_gate
+        key = node.repeat_in ? "#{node.repeat_in}_state" : "state"
+        read_miss.call(key, "warning") unless in_scope.call(key)
       end
       if (opt = node.attrs["options"]?) && (lref = slot_ref?(opt))
         read_miss.call(lref, "error")
@@ -2744,6 +2798,69 @@ module Egui
 
     # ── renderer ───────────────────────────────────────────────────────
 
+    # The per-frame markup TREE of the routed page(s) + the flat state
+    # rows, the data half of the states inspector (state_inspector.cr).
+    # The renderer fills it in #render_routes for every page/modal
+    # VISIBLE this frame — a static subtree walk, so branches under
+    # inactive state-gates are included too (the panel can flip the
+    # parent and see them appear). The panel reads it one frame late
+    # (it pumps before the app) — the same last-frame contract the
+    # pages inspector has with the router.
+    #
+    # The tree mirrors the exml node tree: every element is a row
+    # ("card · class=card-list"); a <state-*> branch is a row with its
+    # word + key — the panel renders those as CLICKABLE leaves that
+    # write the slot the render gate reads (the debug path equals the
+    # production path). `key` stays RAW (memoized per document version);
+    # the panel interpolates it against the live runtime.
+    class StateDebug
+      class TreeNode
+        getter text : String          # row label: "card · class=card-list"
+        getter key : String?          # the branch's in= ("devices" / nil)
+        getter word : String?         # STATE_WORDS for <state-*> rows
+        getter children : Array(TreeNode)
+
+        def initialize(@text, @key = nil, @word = nil)
+          @children = Array(TreeNode).new
+        end
+      end
+
+      class Row
+        getter label : String           # display: "devices" / "(page)"
+        getter slot : String            # what the gate reads/writes
+        getter words : Array(String)    # STATE_WORDS the markup declares
+
+        def initialize(@label, @slot)
+          @words = Array(String).new
+        end
+
+        def add(word : String) : Nil
+          @words << word unless @words.includes?(word)
+        end
+      end
+
+      property trees = [] of TreeNode
+      property rows = {} of String => Row
+      # The root runtime of the last fill — the panel writes through it.
+      property rt : Runtime?
+      # Debug PINS (slot → word): values the user pinned from the
+      # states panel. #render_routes_body reapplies them AFTER the
+      # app's per-frame publish and BEFORE the walk — a controller
+      # that republishes its state slot every frame (the real app's
+      # publish_store) would otherwise mask the pinned value. The
+      # panel releases a pin when the user picks the same word again.
+      property pins = {} of String => String
+
+      def record(label : String, slot : String, word : String) : Nil
+        (rows[slot] ||= Row.new(label, slot)).add(word)
+      end
+
+      def clear : Nil
+        trees.clear
+        rows.clear
+      end
+    end
+
     # Walks the tree every frame, dispatching to the regular egui.cr
     # widgets. One Renderer instance should live across frames: it
     # remembers the last editor child-Ui id to drive focus-follows-tab.
@@ -2767,6 +2884,7 @@ module Egui
       # extra <svg> children of a <button> (only the first is the
       # icon — Button paints one leading glyph)
       @warned_button_extra_svg = Set(String).new
+      @warned_state_values = Set(String).new
       # Tag names registered through `#component` — their handlers
       # manage their own bind= contract (Component#bind_seed), so the
       # generic BoundRuntime wrap in #render_custom skips them.
@@ -2778,6 +2896,11 @@ module Egui
       @subtree_gens = {} of String => Int32
       @subtree_last = Set(String).new
       @subtree_cur = Set(String).new
+      # The states inspector's data: the memoized markup TREE of every
+      # page (keyed by the page's path — the walk is static, inactive
+      # branches included), invalidated with the other memos on a
+      # document version bump.
+      @state_tree_memo : Hash(String, StateDebug::TreeNode) = {} of String => StateDebug::TreeNode
       # Hotkeys markup bound LAST frame (`hotkey=` from `@keyup.enter`
       # and friends): lapsed at every #render_routes — only the keys
       # of nodes visible THIS frame re-bind during the walk, so a
@@ -2865,12 +2988,18 @@ module Egui
         # were absent last frame but are back now
         @subtree_last, @subtree_cur = @subtree_cur, @subtree_last
         @subtree_cur.clear
+        # The states inspector's registry describes THIS frame's visible
+        # pages (filled below in the page loop): cleared first, so a
+        # page routed away leaves no rows behind.
+        ctx.state_debug.clear
+        ctx.state_debug.rt = rt
         # A hot-reloaded document invalidated every folded key and
         # every static name list — same paths may map to new markup.
         if doc.version != @doc_version
           @doc_version = doc.version
           @key_memo.clear
           @key_names.clear
+          @state_tree_memo.clear
         end
         # The markup-edge scan runs on the FIRST frame too (a fresh
         # document's version is 0 — same as @doc_version's start, so
@@ -2885,6 +3014,14 @@ module Egui
         # theirs during the walk (bind_hotkey below)
         @markup_hotkeys.each { |hk| ctx.hotkeys.unbind(hk) }
         @markup_hotkeys.clear
+        # The states panel's debug pins (state_inspector.cr): reapplied
+        # AFTER the app's per-frame publish, BEFORE the walk — a
+        # controller republishing its state slot every frame (the real
+        # app's publish_store) would otherwise mask a value the user
+        # pinned from the panel.
+        unless (pins = ctx.state_debug.pins).empty?
+          pins.each { |slot, word| rt.strings[slot] = word }
+        end
         ctx.routes do |r|
           doc.pages.each do |page|
             next unless visible?(page, rt)
@@ -2899,10 +3036,15 @@ module Egui
               r.modal(id, title: interp(page.title_attr, rt),
                 buttons: page.buttons_list,
                 on_button: on_act ? on_button : nil) do |ui|
+                # The router draws ONLY the current route's block: the
+                # registry describes the page(s) actually on screen,
+                # not every registered one.
+                record_state_debug(page, ctx, rt)
                 render_children(page, ui, ctx, rt)
               end
             else
               r.page(id, title: interp(page.title_attr, rt)) do |ui|
+                record_state_debug(page, ctx, rt)
                 render_children(page, ui, ctx, rt)
               end
             end
@@ -2929,6 +3071,60 @@ module Egui
           Egui::Redirects.declare_markup(route.page_id)
         end
         node.children.each { |c| scan_markup_edges_of(c) }
+      end
+
+      # Feed the states inspector (state_inspector.cr): the full markup
+      # TREE of this page (memoized per document version — labels are
+      # static raw attrs) plus the flat state rows, merged into
+      # ctx.state_debug — a STATIC walk, so branches under inactive
+      # state-gates are recorded too: the panel can flip a parent state
+      # and the hidden children appear in it next frame. `in="devices"`
+      # interpolates NOW (it may be a {slot}); a bare <state-…> records
+      # the page-level "state" slot.
+      private def record_state_debug(page : Node, ctx : Context,
+                                     rt : Runtime) : Nil
+        tree = (@state_tree_memo[page.path] ||= build_state_tree(page))
+        dbg = ctx.state_debug
+        dbg.trees << tree
+        collect_state_rows(tree, dbg, rt)
+      end
+
+      # One row per element: the tag plus the most identifying attr; a
+      # <state-*> branch carries its word + key. ASCII-only labels —
+      # the runtime font subset carries no typographic separators
+      # (the middle dot renders as tofu).
+      private def build_state_tree(node : Node) : StateDebug::TreeNode
+        if (word = node.state_gate)
+          key = node.repeat_in
+          tn = StateDebug::TreeNode.new("state-#{word}: #{key || "(page)"}",
+                                        key, word)
+        else
+          hint = node.attrs["id"]? || node.attrs["title"]? ||
+                 node.attrs["text"]? || node.attrs["bind"]? ||
+                 node.attrs["class"]? || node.attrs["in"]?
+          label = hint ? "#{node.name}: #{truncate_label(hint)}" : node.name
+          tn = StateDebug::TreeNode.new(label)
+        end
+        node.children.each { |c| tn.children << build_state_tree(c) }
+        tn
+      end
+
+      private def truncate_label(s : String, max = 28) : String
+        return s if s.size <= max
+        "#{s[0, max - 3]}..."
+      end
+
+      private def collect_state_rows(tn : StateDebug::TreeNode,
+                                     dbg : StateDebug, rt : Runtime) : Nil
+        if (word = tn.word)
+          if (raw_key = tn.key)
+            key = rt.interpolate(raw_key)
+            dbg.record(key, "#{key}_state", word) unless key.empty?
+          else
+            dbg.record("(page)", "state", word)
+          end
+        end
+        tn.children.each { |c| collect_state_rows(c, dbg, rt) }
       end
 
       # Page body: layout sections (menubar/central/statusbar) go to
@@ -3119,6 +3315,11 @@ module Egui
         in .row?
           ui.horizontal { |h| node.children.each { |c| render(c, h, ctx, rt) } }
         in .column?
+          node.children.each { |c| render(c, ui, ctx, rt) }
+        in .state?
+          # a passed state branch is a transparent pass-through: the
+          # children flow into the parent Ui exactly like a column's.
+          # The gate itself already ran — visible?, before the dispatch.
           node.children.each { |c| render(c, ui, ctx, rt) }
         in .form?
           # `<form>` — the validation scope (form.cr): paints nothing,
@@ -4001,6 +4202,26 @@ module Egui
       end
 
       private def visible?(node : Node, rt : Runtime) : Bool
+        if (g = node.state_gate)
+          # <state-word in="key"> reads the "#{key}_state" slot; a bare
+          # <state-…> reads the nearest "state" slot — ScopedRuntime#string
+          # falls back to the parent, so a Component's local state wins
+          # over the page's global one. An UNSET or out-of-vocabulary
+          # value falls back to "present" (warn-once): a screen nobody
+          # drives shows its content, never a blank.
+          scope_key = node.repeat_in.try { |v| rt.interpolate(v) }
+          key = scope_key ? "#{scope_key}_state" : "state"
+          value = rt.string(key)
+          if !value.empty? && !STATE_WORDS.includes?(value) &&
+             !@warned_state_values.includes?(node.path)
+            @warned_state_values << node.path
+            STDERR.puts "exml: state slot #{key.inspect} is #{value.inspect}," \
+                        " not one of #{STATE_WORDS.join("/")}" \
+                        " — rendering the present branch at #{node.path}"
+          end
+          value = "present" if value.empty? || !STATE_WORDS.includes?(value)
+          return false unless value == g
+        end
         if cond = node.if_cond
           return false unless rt.bool(rt.interpolate(cond))
         end

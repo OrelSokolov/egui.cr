@@ -154,7 +154,7 @@ build:
       steps:
         - crystal spec          # specs must pass — same gate as CI
         - rake build:native     # vendor C -> lib/libegui_cr_sokol.a
-        - rake build:examples   # bin/apps/hello, bin/apps/widgets_gallery, ...
+        - rake build:examples   # bin/apps/hello, bin/apps/paint, ...
       artifacts:
         from: bin
         include: ["apps/*", "html/*", "clones/*"]
@@ -167,7 +167,7 @@ build:
       steps:
         - crystal spec          # specs must pass — same gate as CI
         - rake build:native     # vendor C (ObjC/Cocoa) -> lib/libegui_cr_sokol.a
-        - rake build:examples   # bin/apps/hello, bin/apps/widgets_gallery, ...
+        - rake build:examples   # bin/apps/hello, bin/apps/paint, ...
       artifacts:
         from: bin
         include: ["apps/*", "html/*", "clones/*"]
@@ -180,7 +180,7 @@ build:
       steps:
         - crystal spec          # specs must pass — same gate as CI
         - rake build:native     # vendor C (cl.exe) -> lib/egui_cr_sokol.lib
-        - rake build:examples   # bin/apps/hello.exe, bin/apps/widgets_gallery.exe
+        - rake build:examples   # bin/apps/hello.exe, bin/apps/paint.exe
       artifacts:
         from: bin
         # bin/ is class-partitioned (apps/, html/, clones/) — Crystal
@@ -190,7 +190,7 @@ build:
         to: [windows-11.0]
         mode: copy              # symlinks need dev-mode/admin on Windows
 
-# Packing: egui-cr ships a demo application (widgets_gallery), so unlike
+# Packing: egui-cr ships a demo application (hello), so unlike
 # a pure library shard it does carry a package: section. `crosspack run`
 # builds for this host and launches the first executable from builds/.
 package:
@@ -202,22 +202,21 @@ package:
     rendered through sokol_gfx with a
     Crystal-native text stack (the freetype-cr port: FreeType-hinted
     glyphs, no libfreetype).
-    The widgets_gallery example shows every widget
-    (buttons, checkboxes, sliders, combos, text edits, menus, modals)
-    laid out on the panel system with a scrollable widget list.
+    The hello example shows a routed app: a movable window with
+    widgets, native file dialogs and an FPS/GC telemetry panel.
   sources: builds
   prefix: usr/local
   payload:
     # Windows binaries carry .exe — the common key stays extension-less
     # and resolves to the real file name per target (executables and
     # links below reference the key, not the file).
-    widgets_gallery:
-      windows: widgets_gallery.exe
-      "*": widgets_gallery
+    hello:
+      windows: hello.exe
+      "*": hello
   executables:
-    - widgets_gallery
+    - hello
   links:
-    bin/widgets_gallery: ../lib/egui-cr/widgets_gallery
+    bin/hello: ../lib/egui-cr/hello
 
 # Runtime-axis dependencies: native libraries an egui-cr application
 # links at run time, per distro family. Linux only for now.

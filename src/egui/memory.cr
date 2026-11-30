@@ -651,6 +651,11 @@ module Egui
     # sync with #interact's hovered/pressed logic.
     def interaction_state(id : Id) : String?
       return nil if @disabled_depth > 0
+      # ui.force_state pin: the nearest scope's value is the verdict;
+      # a nil at the top falls through to the real pointer logic.
+      if (fs = @forced_state.last?)
+        return fs
+      end
       if (p = @pointer_pos) && @pointer_down &&
          @potential_click_id == id && !@moved_too_much_for_click
         return "active"
@@ -763,6 +768,31 @@ module Egui
       @disabled_depth > 0
     end
 
+    # --- ui.force_state(state) regions ----------------------------------
+    # A pinned interaction state ("hover"/"active") for every widget
+    # rendered inside the scope — visual debugging without a pointer:
+    # pin the state instead of chasing the widget with the mouse.
+    # Synchronous render scope, exactly
+    # like push_disabled. A nil at the stack top passes through to
+    # the real pointer verdict; a value pins BOTH the state string
+    # (#interaction_state) and the visual hovered/active flags of the
+    # #interact verdict — clicks, drags and focus keep reporting the
+    # actual input.
+    @forced_state : Array(String?) = [] of String?
+
+    def push_forced_state(state : String?) : Nil
+      @forced_state.push(state)
+    end
+
+    def pop_forced_state : Nil
+      @forced_state.pop
+    end
+
+    # The state the innermost ui.force_state scope pins (nil = none).
+    def forced_state? : String?
+      @forced_state.last?
+    end
+
     # The interaction query every widget makes (egui `Context::interact`).
     # `clip` is the owning container's clip rect (panel/window/scroll
     # viewport): parts of a widget outside it are painted over by the
@@ -855,6 +885,15 @@ module Egui
                      Vec2.zero
                    end
       active = pressed || dragged
+
+      # ui.force_state pin: only the VISUAL flags move — a widget under
+      # a forced scope paints as hovered/active while clicks, drags and
+      # focus keep reporting the actual input (a debug gallery must not
+      # fire the widgets it shows).
+      if (fs = @forced_state.last?)
+        hovered = true if fs == "hover" || fs == "active"
+        active = true if fs == "active"
+      end
 
       InteractionVerdict.new(hovered, clicked, click_count, pressed,
         dragged, drag_started, drag_stopped, drag_delta, active)

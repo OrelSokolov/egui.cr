@@ -25,6 +25,7 @@ require "../src/egui/cmd/ios"
 require "../src/egui/cmd/create"
 require "../src/egui/cmd/deploy"
 require "../src/egui/cmd/installer"
+require "../src/egui/cmd/screens"
 
 module Egui
   module Cmd
@@ -36,6 +37,9 @@ module Egui
         octo run [desktop|android|ios] [--release]    build, install, launch
         octo deploy <android|iphone|vagrant>          release onto live hardware
         octo installer <android|ios|macos|debian|…>   signed installable artifact
+        octo screens init                             scaffold screens/ mockup sources
+        octo screens gen                              partials → screens/html (+ fragments)
+        octo mock gen                                 fragments → assets/mock2 exml skeleton
 
       create defaults to --target desktop. build/run default to
       desktop; android installs on the connected device (boots an
@@ -58,6 +62,8 @@ module Egui
       when "run"       then run_cmd(argv)
       when "deploy"    then deploy_cmd(argv)
       when "installer" then installer_cmd(argv)
+      when "screens"   then screens_cmd(argv)
+      when "mock"      then mock_cmd(argv)
       when "help", "--help", "-h" then puts USAGE
       else
         STDERR.puts "unknown command: #{command}\n\n#{USAGE}"
@@ -141,6 +147,28 @@ module Egui
       platform = argv.shift? || raise "usage: octo installer <android|ios|macos|…>"
       config = Config.load
       Installer.install(platform, config)
+    end
+
+    # octo screens <init|gen> — HTML-мокапы (машинерия tools/screens/).
+    private def self.screens_cmd(argv : Array(String)) : Nil
+      sub = argv.shift? || raise "usage: octo screens <init|gen>"
+      case sub
+      when "init" then raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+                     Screens.init
+      when "gen"  then raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+                     Screens.gen
+      else raise "unknown screens subcommand: #{sub} (init|gen)"
+      end
+    end
+
+    # octo mock <gen> — fragments → assets/mock2 (exml-каркас).
+    private def self.mock_cmd(argv : Array(String)) : Nil
+      sub = argv.shift? || raise "usage: octo mock <gen>"
+      case sub
+      when "gen" then raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+                   Screens.mock_gen
+      else raise "unknown mock subcommand: #{sub} (gen)"
+      end
     end
 
     private def self.usage : Nil

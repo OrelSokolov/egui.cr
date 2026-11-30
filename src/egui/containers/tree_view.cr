@@ -447,10 +447,13 @@ module Egui
     # cursor) toggles it; `selected` paints the row with the selection
     # fill; the block lays out the children (already indented by
     # `style.spacing.indent`). `icon`/`icon_open` draw before the label
-    # (closed/open look — folder vs folder-open).
+    # (closed/open look — folder vs folder-open). `menu`, when set,
+    # opens it on a secondary press over the row (the states inspector
+    # offers state switching on any widget row this way).
     def node(text : String, selected : Bool = false,
              default_open : Bool = false, icon : Svg? = nil,
-             icon_open : Svg? = nil, &block : self ->) : Nil
+             icon_open : Svg? = nil, menu : (Ui ->)? = nil,
+             dimmed : Bool = false, &block : self ->) : Nil
       ui = @ui.not_nil!
       f = @frame.not_nil!
       ctx = ui.ctx
@@ -467,7 +470,8 @@ module Egui
         ctx.request_repaint
       end
 
-      render_row(ui, node_id, text, icon, icon_open, open, selected) do
+      render_row(ui, node_id, text, icon, icon_open, open, selected,
+        menu: menu, dimmed: dimmed) do
         ctx.memory.data.set_bool(node_id, !open)
         ctx.request_repaint
       end
@@ -484,13 +488,15 @@ module Egui
 
     # A leaf row — no children; the block is its click handler (fired
     # by a click and by Enter/Space on the cursor row). `icon` draws
-    # before the label.
+    # before the label. `menu`, when set, opens it on a secondary press
+    # over the row.
     def leaf(text : String, selected : Bool = false, icon : Svg? = nil,
+             menu : (Ui ->)? = nil, dimmed : Bool = false,
              &on_click : ->) : Nil
       ui = @ui.not_nil!
       node_id = @path_prefix.child(Id.from(text).value)
       render_row(ui, node_id, text, icon, nil, nil, selected,
-        leaf_row: true) do
+        leaf_row: true, menu: menu, dimmed: dimmed) do
         on_click.call
       end
     end
@@ -517,6 +523,7 @@ module Egui
     private def render_row(ui : Ui, node_id : Id, text : String,
                            icon : Svg?, icon_open : Svg?, open : Bool?,
                            selected : Bool, leaf_row : Bool = false,
+                           menu : (Ui ->)? = nil, dimmed : Bool = false,
                            &on_activate : ->) : Nil
       ctx = ui.ctx
       f = @frame.not_nil!
@@ -529,6 +536,10 @@ module Egui
       row = Rect.from_min_size(Pos2.new(rect.left + indent, rect.top),
         Vec2.new({rect.width - indent, 0.0}.max, line_h))
       response = ui.interact(row, node_id, Sense.click)
+      # The row's optional context menu: the same one-menu rule every
+      # widget's Response#context_menu follows (a secondary press over
+      # the row opens it at the pointer).
+      response.context_menu { |menu_ui| menu.not_nil!.call(menu_ui) } if menu
 
       highlighted = f.highlight == node_id
       # The leaf's click handler, reachable by the wheel/key walk
@@ -620,7 +631,7 @@ module Egui
               else icon
               end
       paint_row(ui, row, text, glyph, open, highlighted, selected,
-        response.hovered?, f.focused, f.dashed_cursor)
+        response.hovered?, f.focused, f.dashed_cursor, dimmed)
 
       f.prev_row = node_id
       f.last_row = node_id
@@ -650,7 +661,7 @@ module Egui
     private def paint_row(ui : Ui, row : Rect, text : String, glyph : Svg?,
                           open : Bool?, highlighted : Bool, selected : Bool,
                           hovered : Bool, focused : Bool,
-                          dashed : Bool = false) : Nil
+                          dashed : Bool = false, dimmed : Bool = false) : Nil
       ctx = ui.ctx
       f = @frame.not_nil!
       v = ui.style.visuals
@@ -687,10 +698,13 @@ module Egui
       end
 
       # Toggle arrow (or a dot for leaves), optional icon, then label.
+      # A dimmed row (no state switching under it — the states
+      # inspector) paints the arrow + label in gray.
+      text_color = dimmed ? v.fade_color(v.text_color, 0.45) : v.text_color
       arrow = open.nil? ? "•" : (open ? "▾" : "▸")
       family = ui.style.font_family
       ui.painter.text(Pos2.new(row.left + 2.0, row.center.y),
-        arrow, font_size, v.text_color, family: family)
+        arrow, font_size, text_color, family: family)
       x = row.left + 20.0
       if glyph
         isize = {font_size * 1.1, 12.0}.max
@@ -699,7 +713,7 @@ module Egui
         x += isize + 6.0
       end
       ui.painter.text(Pos2.new(x, row.center.y),
-        text, font_size, v.text_color, family: family)
+        text, font_size, text_color, family: family)
     end
 
     private def container_response(ui : Ui) : Response

@@ -240,7 +240,9 @@ describe "RichLabel widget" do
     draw.call([Egui::Event.pointer_pressed(p1)], 0.048)
     draw.call([Egui::Event.pointer_moved(p2)], 0.064)
 
-    fill = ctx.style.visuals.selection_fill
+    # The text-selection highlight is text_selection (text_selection_fill
+    # || selection_fill) — the pale blue, not the saturated accent.
+    fill = ctx.style.visuals.text_selection
     ctx.painter.commands.select(Egui::RectCmd)
       .any?(&.fill.==(fill)).should be_true
   end

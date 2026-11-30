@@ -192,7 +192,9 @@ describe "line height" do
     chip_i = cmds.index { |c|
       c.is_a?(Egui::RectCmd) && c.fill == Egui::RichLabel::INLINE_CODE_BG_DARK }
     sel_i = cmds.index { |c|
-      c.is_a?(Egui::RectCmd) && c.fill == ctx.style.visuals.selection_fill }
+      # The highlight is text_selection (the pale blue
+      # text_selection_fill, not the saturated selection_fill accent).
+      c.is_a?(Egui::RectCmd) && c.fill == ctx.style.visuals.text_selection }
     code_i = cmds.index { |c|
       c.is_a?(Egui::TextCmd) && c.text == "map" }
     chip_i.should_not be_nil

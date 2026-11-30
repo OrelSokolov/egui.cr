@@ -43,7 +43,7 @@ accelerators exist only as a dev convenience behind
 
 ```bash
 crosspack deps                    # verify/install build deps (crystal, GL, X11, xcursor)
-crosspack run widgets_gallery     # build if needed, launch the gallery
+crosspack run hello               # build if needed, launch the demo
 ```
 
 Or manually:
@@ -51,7 +51,7 @@ Or manually:
 ```bash
 rake spec                  # headless core specs
 rake build:examples        # vendor C + crystal build
-./bin/apps/widgets_gallery
+./bin/apps/hello
 ```
 
 ## octo — the project CLI
@@ -80,6 +80,10 @@ octo installer android     # SIGNED release APK → builds/<name>-release.apk
 octo installer ios         # signed .app → builds/<name>.ipa
 octo installer windows     # installer packages (windows/macos/debian/arch…) —
 octo installer macos       #   planned, stubs for now (not just the binary)
+octo screens init          # scaffold screens/ HTML-mockup sources (cwd = project)
+octo screens gen           # partials → screens/html showcase + fragments/
+octo mock gen              # fragments → assets/mock2 exml skeleton (universal
+                           #   converter — no design system needed)
 ```
 
 `deploy` targets the one *physical* phone assumed to be plugged in
@@ -551,6 +555,31 @@ from `backend/pty_shim.c` into the existing native library by
 shells, OSC-driven tab titles, closable tabs, mouse selection and
 scrollback. The engine is headless-spec'd (`spec/terminal_spec.cr`,
 `spec/terminal_widget_spec.cr`).
+
+## WebView (opt-in, macOS)
+
+A native web browser embedded as a child view of the egui window:
+fully interactive (clicks, keyboard, gestures go to the page), composited
+by the OS above everything egui draws — treat the widget rect as a hole
+in the UI. The browser engine itself is never compiled or vendored:
+macOS links the system WebKit framework, and only when the app opts in —
+
+```crystal
+require "egui/driver/webview"     # WKWebView — WebKit joins the link line
+
+ui.webview                        # backend from the driver's factory
+backend.load_url("https://…")     # or an app-owned WebView::Native
+```
+
+Apps that don't require the driver link no WebKit at all (the
+`egui_cr_pty` split: the shim lives in its own `libegui_cr_webview.a`,
+built by `rake build:native`). The widget + `WebView::Backend` seam
+compile everywhere — headless specs drive it with a fake, other
+platforms later (Windows: WebView2, Linux: webkit2gtk). Runnable demo:
+`./bin/apps/webview_compare` — the same document rendered side by side
+by egui.cr's declarative stack (an `.exml` page written in plain HTML
+syntax + `.ecss` styles, hot-reloading) and by WebKit, with a URL bar;
+the A/B oracle pair for the HTML/CSS engine.
 
 ## 3D
 

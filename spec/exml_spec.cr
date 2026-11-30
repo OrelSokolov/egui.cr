@@ -241,6 +241,66 @@ describe Egui::Exml do
     fired.should eq(0) # nothing clicked — actions never misfire
   end
 
+  it "renders <state-*> branches from the state slot, default when none matches" do
+    doc = Egui::Exml.parse(%(
+      <page id="p">
+        <label text="always"/>
+        <state-present in="devices"><label text="content"/></state-present>
+        <state-empty in="devices"><label text="nothing"/></state-empty>
+        <state-loading><label text="spinner"/></state-loading>
+      </page>
+    ))
+    rt = Egui::Exml::Runtime.new
+    rt.strings["devices_state"] = "present"
+    renderer = Egui::Exml::Renderer.new
+    ctx = Egui::Context.new
+
+    exml_frame(ctx, doc.pages.first.children, rt, renderer)
+    present = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+    present.should contain("always")
+    present.should contain("content")
+    present.should_not contain("nothing")
+    present.should_not contain("spinner")
+
+    rt.strings["devices_state"] = "empty"
+    exml_frame(ctx, doc.pages.first.children, rt, renderer, time: 0.032)
+    empty = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+    empty.should contain("nothing")
+    empty.should_not contain("content")
+
+    # bare <state-…> reads the global "state" slot — the devices slot
+    # keeps its own branch, the two never collide
+    rt.strings["devices_state"] = "present"
+    rt.strings["state"] = "loading"
+    exml_frame(ctx, doc.pages.first.children, rt, renderer, time: 0.048)
+    loading = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+    loading.should contain("spinner")
+    loading.should contain("content")   # devices_state is its own slot
+    loading.should_not contain("nothing")
+
+    # a value outside the vocabulary falls back to present (warn-once);
+    # an unset slot does too — nobody drives the widget, show content
+    rt.strings["state"] = "nonsense"
+    exml_frame(ctx, doc.pages.first.children, rt, renderer, time: 0.064)
+    bogus = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+    bogus.should contain("content")
+    bogus.should_not contain("spinner")
+
+    # unset slot → present as well (the nobody-drives-it default)
+    rt.strings.delete("state")
+    exml_frame(ctx, doc.pages.first.children, rt, renderer, time: 0.080)
+    unset = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+    unset.should contain("content")
+    unset.should_not contain("spinner")
+  end
+
+  it "rejects a typo'd state element at parse time" do
+    expect_raises(Exception, /state-loadng/) do
+      Egui::Exml.parse(
+        %(<page id="p"><state-loadng><label text="x"/></state-loadng></page>))
+    end
+  end
+
   it "fires the bound action when a button is clicked" do
     doc = Egui::Exml.parse(%(
       <page id="p"><button text="Go" on_click="go"/></page>

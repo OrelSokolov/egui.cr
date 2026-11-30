@@ -1497,6 +1497,10 @@ module Egui
           a.top_right + (b.top_right - a.top_right) * u,
           a.bottom_right + (b.bottom_right - a.bottom_right) * u,
           a.bottom_left + (b.bottom_left - a.bottom_left) * u)
+      when {CssTransform, CssTransform}
+        # A `transform` key animating entry-wise (rotate/translate/
+        # scale — see CssTransform#lerp; different shapes switch).
+        a.lerp(b, u)
       else
         u < 0.5 ? (a || b).not_nil! : (b || a).not_nil!
       end

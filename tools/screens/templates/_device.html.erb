@@ -1,0 +1,103 @@
+<!-- Переиспользуемый partial устройства: phone / desktop / tv.
+     Контент передаётся локалой content (доверенный HTML), тип — локалой type. -->
+<% if type == 'desktop' %>
+<div class="device desktop">
+  <div class="win-frame">
+    <div class="win-titlebar">
+      <span class="lights"><i class="r"></i><i class="y"></i><i class="g"></i></span>
+      <span class="win-title"><%= h(APP_NAME) %></span>
+    </div>
+    <div class="win-body">
+      <div class="app desktop-col">
+        <%= content %>
+      </div>
+    </div>
+  </div>
+</div>
+<% elsif type == 'tablet' %>
+<div class="tablet">
+  <div class="tablet-frame">
+    <div class="tablet-screen">
+      <div class="cam-dot"></div>
+      <div class="statusbar">
+        <span>9:41</span>
+        <span class="sb-right">
+          <svg width="16" height="12" viewBox="0 0 16 12" fill="currentColor">
+            <rect x="0" y="7.5" width="3" height="4.5" rx="1"/>
+            <rect x="4.3" y="5" width="3" height="7" rx="1"/>
+            <rect x="8.6" y="2.5" width="3" height="9.5" rx="1"/>
+            <rect x="12.9" y="0" width="3" height="12" rx="1" opacity=".35"/>
+          </svg>
+          <svg width="17" height="12" viewBox="0 0 24 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <path d="M2 6.5a15 15 0 0 1 20 0"/>
+            <path d="M5.5 10.5a10 10 0 0 1 13 0"/>
+            <path d="M9 14.5a5 5 0 0 1 6 0"/>
+          </svg>
+          <svg width="23" height="12" viewBox="0 0 25 12" fill="none">
+            <rect x="0.8" y="0.8" width="19" height="10.4" rx="2.6" stroke="currentColor" stroke-width="1.2"/>
+            <rect x="2.8" y="2.8" width="12.5" height="6.4" rx="1.4" fill="currentColor"/>
+            <rect x="21.2" y="3.6" width="2.2" height="4.8" rx="1.1" fill="currentColor"/>
+          </svg>
+        </span>
+      </div>
+      <div class="app">
+        <%= content %>
+      </div>
+      <div class="gesture"></div>
+    </div>
+  </div>
+</div>
+<% elsif type == 'tv' %>
+<div class="device tv">
+  <div class="tv-frame">
+    <div class="tv-body">
+      <div class="tv-scale">
+        <div class="app tv-col">
+          <%= content %>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="tv-stand"><span class="tv-label">TV</span></div>
+  <div class="tv-legs">
+    <span class="pair"><i></i><i class="short"></i></span>
+    <span class="pair"><i class="short"></i><i></i></span>
+  </div>
+</div>
+<% else %>
+<div class="phone">
+  <div class="phone-frame">
+    <div class="phone-screen">
+      <div class="notch"><span class="cam"></span></div>
+      <div class="statusbar">
+        <span>9:41</span>
+        <span class="sb-right">
+          <!-- signal -->
+          <svg width="16" height="12" viewBox="0 0 16 12" fill="currentColor">
+            <rect x="0" y="7.5" width="3" height="4.5" rx="1"/>
+            <rect x="4.3" y="5" width="3" height="7" rx="1"/>
+            <rect x="8.6" y="2.5" width="3" height="9.5" rx="1"/>
+            <rect x="12.9" y="0" width="3" height="12" rx="1" opacity=".35"/>
+          </svg>
+          <!-- wifi -->
+          <svg width="17" height="12" viewBox="0 0 24 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <path d="M2 6.5a15 15 0 0 1 20 0"/>
+            <path d="M5.5 10.5a10 10 0 0 1 13 0"/>
+            <path d="M9 14.5a5 5 0 0 1 6 0"/>
+          </svg>
+          <!-- battery -->
+          <svg width="23" height="12" viewBox="0 0 25 12" fill="none">
+            <rect x="0.8" y="0.8" width="19" height="10.4" rx="2.6" stroke="currentColor" stroke-width="1.2"/>
+            <rect x="2.8" y="2.8" width="12.5" height="6.4" rx="1.4" fill="currentColor"/>
+            <rect x="21.2" y="3.6" width="2.2" height="4.8" rx="1.1" fill="currentColor"/>
+          </svg>
+        </span>
+      </div>
+      <div class="app">
+        <%= content %>
+      </div>
+      <div class="gesture"></div>
+    </div>
+  </div>
+</div>
+<% end %>

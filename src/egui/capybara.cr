@@ -158,6 +158,10 @@ module Egui
         @commands.select(TextCmd).map(&.text)
       end
 
+      # The last frame's paint list — probes/debugging (painted text
+      # positions, clip rects) that `#texts` is too coarse for.
+      getter commands : Array(PaintCmd)
+
       # `partial = false` — a whole text run equals `s`; `true` (default)
       # — any run contains it.
       def has_text?(s : String, partial : Bool = true) : Bool

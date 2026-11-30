@@ -1,0 +1,589 @@
+* { box-sizing: border-box; margin: 0; padding: 0 }
+
+html, body {
+  background: #e9edf3;
+  font: 15px/1.45 -apple-system, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif;
+  color: #111827;
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: inherit }
+
+/* ---------- страница: верхняя навигация ---------- */
+
+.topbar {
+  display: flex; align-items: center; gap: 10px;
+  padding: 14px 28px; background: #fff; border-bottom: 1px solid #e5e7eb;
+  position: sticky; top: 0; z-index: 20;
+}
+.topbar .crumb-link { color: #4f46e5; text-decoration: none; font-weight: 600 }
+.topbar .sep { color: #9ca3af }
+.topbar b { font-size: 14.5px }
+.topbar .note { margin-left: auto; color: #6b7280; font-size: 12.5px }
+
+.stage {
+  display: flex; gap: 44px; padding: 40px 28px 64px;
+  align-items: flex-start; justify-content: center; flex-wrap: wrap;
+}
+
+/* ---------- устройства: phone / desktop / tv ---------- */
+
+.phone { width: 360px; flex: 0 0 360px }
+
+/* планшет: как телефон, но крупнее (820×1180), без чёлки — камера-точка */
+.tablet { width: 820px; flex: 0 0 820px }
+.tablet .tablet-frame {
+  position: relative; height: 1180px; border-radius: 36px;
+  background: #0b0f19; padding: 18px;
+  box-shadow: 0 24px 60px rgba(17,24,39,.35), inset 0 0 0 2px #1f2937;
+}
+.tablet .tablet-screen {
+  position: relative; height: 100%; border-radius: 22px;
+  background: #f4f5f9; overflow: hidden;
+  display: flex; flex-direction: column;
+}
+.tablet .cam-dot {
+  position: absolute; top: 9px; left: 50%; transform: translateX(-50%);
+  width: 8px; height: 8px; border-radius: 50%;
+  background: #0b0f19; z-index: 5;
+}
+.tablet .statusbar { padding-top: 8px }
+.tablet .app .appbar { padding: 14px 28px 10px }
+.tablet .app .appbody { padding: 12px 28px 30px }
+.tablet .app .tabs { padding: 0 28px }
+
+/* desktop: окно приложения в macOS-стиле — хром только титлбар,
+   без тёмного безеля по периметру (не телефон) */
+.device { flex: 0 0 auto }
+/* окно десктопа тянется на всю доступную ширину страницы */
+.device.desktop { flex: 1 1 auto; min-width: 900px; max-width: 1560px }
+.device.desktop .win-frame {
+  width: 100%; height: 720px; border-radius: 12px;
+  background: #fff; border: 1px solid #d4d9e2;
+  box-shadow: 0 24px 60px rgba(17,24,39,.25);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.win-titlebar {
+  height: 40px; flex: 0 0 40px; display: flex; align-items: center;
+  padding: 0 14px; background: #eef0f4; border-bottom: 1px solid #e2e6ee;
+  border-radius: 12px 12px 0 0; gap: 8px;
+}
+.win-titlebar .lights { display: flex; gap: 7px; flex: 0 0 auto }
+.win-titlebar .lights i { width: 12px; height: 12px; border-radius: 50% }
+.win-titlebar .lights .r { background: #ff5f57 }
+.win-titlebar .lights .y { background: #febc2e }
+.win-titlebar .lights .g { background: #28c840 }
+.win-title { flex: 1; text-align: center; font-size: 13px; font-weight: 700; color: #6b7280 }
+/* контент занимает окно целиком (не мобильная колонка), прокрутка внутри */
+.win-body { flex: 1; min-height: 0; background: #f4f5f9; display: flex; overflow: hidden }
+.app.desktop-col { flex: 1 1 auto; width: 100%; align-self: stretch; border-radius: 0; box-shadow: none }
+.app.desktop-col .appbar { padding: 14px 36px 10px }
+.app.desktop-col .appbody { padding: 14px 36px 30px }
+.app.desktop-col .tabs { padding: 0 36px }
+
+/* tv: тонкий чёрный безель, под экраном — чёрная планка-подставка с названием «TV»,
+   ниже — ножки; контент-колонка в центре (10-foot, уменьшенный каст) */
+.device.tv .tv-frame {
+  width: 950px; height: 542px; border-radius: 0; background: #05070c; padding: 5px;
+  box-shadow: 0 22px 55px rgba(17,24,39,.25);
+}
+.tv-stand {
+  width: 950px; height: 30px; background: #05070c;
+  display: flex; align-items: center; justify-content: center;
+}
+.tv-label {
+  font-size: 13px; font-weight: 700; letter-spacing: .3em; text-indent: .3em; color: #d1d5db;
+}
+.tv-legs { display: flex; justify-content: space-between; padding: 0 70px; height: 26px }
+.tv-legs .pair { display: flex; gap: 2px; align-items: flex-start }
+.tv-legs i { width: 16px; height: 100%; background: #05070c }
+.tv-legs i.short { height: 18px }
+/* в паре ножки расходятся: длинная и короткая наклонены в противоположные стороны */
+.tv-legs .pair:first-child > i:first-child { transform: skewX(-14deg) }
+.tv-legs .pair:first-child > .short        { transform: skewX(16deg) }
+.tv-legs .pair:last-child  > .short        { transform: skewX(-16deg) }
+.tv-legs .pair:last-child  > i:last-child  { transform: skewX(14deg) }
+.tv-body { height: 100%; border-radius: 0; background: #10141d; display: flex; align-items: center; justify-content: center; overflow: hidden }
+/* контент TV занимает экран целиком (940×532), прокрутка внутри */
+.tv-scale { width: 940px; height: 532px; overflow: hidden }
+.app.tv-col { width: 940px; height: 100%; border-radius: 0; box-shadow: 0 10px 40px rgba(0,0,0,.5) }
+.app.tv-col .appbar { padding: 12px 28px 8px }
+.app.tv-col .appbody { padding: 12px 28px 26px }
+
+.phone-frame {
+  position: relative; height: 760px; border-radius: 44px;
+  background: #0b0f19; padding: 10px;
+  box-shadow: 0 24px 60px rgba(17,24,39,.35), inset 0 0 0 2px #1f2937;
+}
+
+.phone-screen {
+  position: relative; height: 100%; border-radius: 34px;
+  background: #f4f5f9; overflow: hidden;
+  display: flex; flex-direction: column;
+}
+
+.notch {
+  position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: 122px; height: 32px; background: #0b0f19;
+  border-radius: 0 0 16px 16px; z-index: 5;
+}
+.notch .cam {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 11px; height: 11px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #46536b 0 18%, #131a26 55%, #05070c 100%);
+  box-shadow: inset 0 0 2px rgba(140,175,255,.4);
+}
+
+.statusbar {
+  height: 44px; flex: 0 0 44px;
+  display: flex; align-items: flex-end; justify-content: space-between;
+  padding: 0 24px 4px; font-size: 13.5px; font-weight: 600;
+}
+.sb-right { display: flex; align-items: center; gap: 6px }
+
+.gesture { flex: 0 0 26px; display: flex; align-items: center; justify-content: center; background: transparent }
+.gesture::after { content: ''; width: 120px; height: 4px; border-radius: 2px; background: #111827; opacity: .7 }
+
+.app { flex: 1; overflow-y: auto; display: flex; flex-direction: column; background: #f4f5f9 }
+
+/* ---------- каркас приложения ---------- */
+
+.appbar { display: flex; align-items: center; gap: 6px; padding: 10px 14px 8px }
+.appbar .iconbtn {
+  width: 38px; height: 38px; border-radius: 12px;
+  display: flex; align-items: center; justify-content: center; color: #111827;
+}
+.appbar-titles { flex: 1; min-width: 0 }
+.appbar-title { font-size: 19px; font-weight: 700; letter-spacing: -.01em }
+.appbar-sub { font-size: 12px; color: #6b7280 }
+
+.appbody { padding: 10px 16px 22px; display: flex; flex-direction: column; gap: 12px }
+
+.card {
+  background: #fff; border: 1px solid #e8eaf0; border-radius: 18px;
+  padding: 14px 16px; box-shadow: 0 1px 2px rgba(17,24,39,.04);
+}
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  font: inherit; font-weight: 600; border: none; border-radius: 14px;
+  padding: 12px 18px; cursor: pointer; text-decoration: none; white-space: nowrap;
+}
+.btn.primary { background: #4f46e5; color: #fff }
+.btn.ghost    { background: #eef1f7; color: #374151 }
+.btn.danger   { background: #fee2e2; color: #b91c1c }
+.btn.block    { width: 100% }
+
+.iconbtn {
+  width: 34px; height: 34px; border-radius: 10px; flex: 0 0 34px;
+  display: flex; align-items: center; justify-content: center;
+  background: #eef1f7; color: #4b5563; cursor: pointer;
+}
+.iconbtn.danger { background: #fee2e2; color: #b91c1c }
+
+.switch { width: 50px; height: 30px; border-radius: 15px; background: #c7cbd6; position: relative; flex: 0 0 50px }
+.switch::after {
+  content: ''; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(17,24,39,.25);
+}
+.switch.on { background: #4f46e5 }
+.switch.on::after { left: 23px }
+
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 9px }
+.dot.on  { background: #10b981; box-shadow: 0 0 0 3px #d1fae5 }
+.dot.off { background: #d1d5db }
+
+/* строки списков */
+.row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid #f0f1f5 }
+.row:last-child { border-bottom: 0 }
+.row-ic {
+  width: 38px; height: 38px; border-radius: 11px; flex: 0 0 38px;
+  background: #eef1f7; color: #4b5563;
+  display: flex; align-items: center; justify-content: center;
+}
+.row-texts { flex: 1; min-width: 0 }
+.row-title { font-size: 14.5px; font-weight: 600; display: flex; align-items: center; gap: 7px; flex-wrap: wrap }
+.row-title .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.row-meta { font-size: 12px; color: #6b7280; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.row-end { margin-left: auto; display: flex; align-items: center; gap: 10px; color: #9ca3af }
+
+.badge {
+  font-size: 10.5px; font-weight: 700; padding: 2.5px 8px; border-radius: 999px;
+  background: #eef1f7; color: #4b5563; white-space: nowrap;
+}
+.badge.primary { background: #e0e7ff; color: #4338ca }
+.badge.accent  { background: #d1fae5; color: #047857 }
+.badge.warn    { background: #fef3c7; color: #92400e }
+.badge.danger  { background: #fee2e2; color: #b91c1c }
+
+.btn.small { padding: 8px 13px; font-size: 13px; border-radius: 11px }
+
+/* статус устройства: кружок + подпись */
+.status { display: flex; align-items: center; gap: 6px; flex: 0 0 auto }
+.st { font-size: 11px; font-weight: 800 }
+.st.on { color: #047857 }
+.st.off { color: #9ca3af }
+
+/* splash */
+.splash { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center }
+.splash .logo { margin-bottom: 20px; line-height: 0 }
+.splash .name { font-size: 27px; font-weight: 800; letter-spacing: -.02em }
+.splash .tag { color: #6b7280; font-size: 13.5px; margin-top: 7px }
+.splash .foot { margin-top: 30px; font-size: 11.5px; color: #9ca3af }
+
+/* полоса неопределённого прогресса */
+.spin { height: 4px; border-radius: 2px; background: #e0e3ea; overflow: hidden; margin-top: 12px }
+.splash .spin { margin-top: 30px }
+.spin > div { width: 42%; height: 100%; border-radius: 2px; background: #4f46e5; animation: indet 1.15s infinite ease-in-out }
+@keyframes indet { from { margin-left: -42% } to { margin-left: 100% } }
+
+/* плоский список задач (FileZilla-style) */
+.task { padding: 11px 0; border-bottom: 1px solid #f0f1f5; display: flex; flex-direction: column; gap: 7px }
+.task:last-child { border-bottom: 0 }
+.task-top { display: flex; align-items: center; gap: 10px }
+.task-dir { width: 30px; height: 30px; border-radius: 9px; flex: 0 0 30px; display: flex; align-items: center; justify-content: center }
+.task-dir.up { background: #e0e7ff; color: #4338ca }
+.task-dir.down { background: #d1fae5; color: #047857 }
+.task-texts { flex: 1; min-width: 0 }
+.task-name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.task-meta { font-size: 11.5px; color: #6b7280 }
+.task-end { margin-left: auto; display: flex; align-items: center; gap: 8px }
+.task-pct { font-size: 12.5px; font-weight: 800; color: #111827 }
+.task-bar { margin-left: 40px }
+
+/* радио-выбор устройства (share mode) */
+.radio { width: 20px; height: 20px; border-radius: 50%; border: 2px solid #c7cbd6; flex: 0 0 20px }
+.radio.on { border: 6px solid #4f46e5 }
+
+/* сводка по устройству (экран задач) */
+.devsum { padding: 13px 0; border-bottom: 1px solid #f0f1f5 }
+.devsum:last-child { border-bottom: 0 }
+.dev-pct { font-size: 13px; font-weight: 800 }
+
+/* экран-предупреждение (доверие устройству) */
+.warn-screen { flex: 1; display: flex; flex-direction: column; background: #fdf6e3 }
+
+/* список файлов (ul) в карточке */
+.file-list { list-style: none; margin-top: 10px }
+.file-list li { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid #f0f1f5; font-size: 13px; color: #374151 }
+.file-list li:last-child { border-bottom: 0 }
+.file-list li svg { color: #9ca3af; flex: 0 0 auto }
+.file-list li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600 }
+.file-list li em { font-style: normal; font-size: 11.5px; color: #6b7280; font-weight: 600 }
+
+/* дерево изменений (досинхронизация) */
+.tree-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid #f0f1f5; min-width: 0 }
+.tree-row:last-child { border-bottom: 0 }
+.twist { width: 16px; flex: 0 0 16px; color: #9ca3af; display: flex; align-items: center; justify-content: center }
+.twist.open svg { transform: rotate(90deg) }
+.tree-ic { width: 26px; height: 26px; border-radius: 8px; flex: 0 0 26px; background: #eef1f7; color: #4b5563; display: flex; align-items: center; justify-content: center }
+.tree-name { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; display: flex; align-items: center; gap: 7px }
+.tree-name .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.tree-name .badge { flex: 0 0 auto }
+.tree-cnt { font-size: 11px; color: #9ca3af; font-weight: 500; flex: 0 0 auto }
+.tree-size { font-size: 11.5px; color: #6b7280; font-weight: 600; text-align: right; flex: 0 0 auto }
+.tree-group { padding-left: 26px }
+.dir-badge { width: 24px; height: 24px; border-radius: 8px; flex: 0 0 24px; display: flex; align-items: center; justify-content: center }
+.dir-badge.up { background: #e0e7ff; color: #4338ca }
+.dir-badge.down { background: #d1fae5; color: #047857 }
+
+/* статистика */
+.stat-total { font-size: 32px; font-weight: 800; letter-spacing: -.02em; margin: 6px 0 }
+.splitbar { display: flex; height: 8px; border-radius: 4px; overflow: hidden }
+.splitbar .u { background: #4f46e5 }
+.splitbar .d { background: #10b981 }
+.split-legend { display: flex; justify-content: space-between; margin-top: 8px; font-size: 11.5px; color: #6b7280 }
+.split-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px }
+.split-legend i.u { background: #4f46e5 }
+.split-legend i.d { background: #10b981 }
+
+.checkbox {
+  width: 22px; height: 22px; border-radius: 7px; border: 2px solid #c7cbd6;
+  display: flex; align-items: center; justify-content: center;
+  color: #fff; flex: 0 0 22px;
+}
+.checkbox.on { background: #4f46e5; border-color: #4f46e5 }
+
+.progress { height: 6px; border-radius: 3px; background: #e8eaf0; overflow: hidden }
+.progress > div { height: 100%; background: #4f46e5; border-radius: 3px }
+.progress.thin { height: 4px }
+
+.bottombar {
+  position: sticky; bottom: 0; margin-top: auto;
+  background: rgba(255,255,255,.97); border-top: 1px solid #e8eaf0;
+  padding: 12px 16px 6px;
+  display: flex; align-items: center; gap: 12px;
+}
+.bottombar.stack { flex-direction: column; align-items: stretch; gap: 10px }
+.bottombar-info { font-size: 13px; color: #374151; flex: 1; min-width: 0 }
+.bottombar-info b { font-weight: 700 }
+
+.field { display: flex; flex-direction: column; gap: 6px }
+.field > label { font-size: 12px; font-weight: 700; color: #6b7280 }
+.field .input {
+  background: #fff; border: 1px solid #e8eaf0; border-radius: 13px;
+  padding: 12px 14px; font: inherit; font-weight: 600; color: #111827;
+}
+.field .input .pw { letter-spacing: 3px }
+
+/* ---------- андроид-модал изменения одного значения (bottom sheet) ----------
+   Выезжает снизу поверх затемнения; подтверждение — кнопка «Сохранить».
+   Якорь — экран устройства (position: relative у контейнеров, где его не было):
+   модал не прокручивается вместе с контентом .app и не обрезается его скроллом. */
+.win-body, .tv-scale { position: relative }
+.scrim { position: absolute; inset: 0; z-index: 40; background: rgba(17,24,39,.45) }
+.sheet {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 41;
+  background: #fff; border-radius: 24px 24px 0 0;
+  padding: 10px 20px 26px;
+  box-shadow: 0 -12px 40px rgba(17,24,39,.28);
+  display: flex; flex-direction: column; gap: 13px;
+}
+.sheet-handle { width: 38px; height: 4px; border-radius: 2px; background: #d7dae2; align-self: center }
+.sheet-title { font-size: 17px; font-weight: 800; letter-spacing: -.01em }
+.sheet-sub { font-size: 12px; color: #6b7280; margin-top: 3px }
+.sheet .field .input { width: 100%; outline: none }
+.sheet-hint { font-size: 12px; color: #6b7280 }
+.sheet-actions { display: flex; gap: 10px }
+.sheet-actions .btn { flex: 1; padding: 13px 14px; font-size: 15px }
+
+.search {
+  display: flex; align-items: center; gap: 8px;
+  background: #fff; border: 1px solid #e8eaf0; border-radius: 13px;
+  padding: 10px 12px; color: #9ca3af;
+}
+.search .q { flex: 1; font: inherit; color: #111827; font-weight: 500 }
+
+.section-title {
+  font-size: 11.5px; font-weight: 800; letter-spacing: .06em;
+  text-transform: uppercase; color: #9ca3af; margin: 8px 2px 0;
+}
+
+.tabs { display: flex; gap: 18px; padding: 0 16px; border-bottom: 1px solid #e8eaf0 }
+.tab {
+  padding: 10px 2px; font-size: 14px; font-weight: 600; color: #6b7280;
+  border-bottom: 2.5px solid transparent; margin-bottom: -1px;
+}
+.tab.active { color: #4f46e5; border-color: #4f46e5 }
+
+/* сетка галереи (быстрый выбор фото) */
+.gallery-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px }
+.thumb {
+  aspect-ratio: 1/1; border-radius: 10px; position: relative; overflow: hidden;
+  display: flex; align-items: center; justify-content: center; color: rgba(255,255,255,.85);
+}
+.thumb svg { opacity: .55 }
+.thumb.sel::before { content: ''; position: absolute; inset: 0; background: rgba(79,70,229,.38) }
+.thumb .pick {
+  position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; border-radius: 50%;
+  background: #4f46e5; color: #fff; display: none; align-items: center; justify-content: center;
+  box-shadow: 0 1px 3px rgba(17,24,39,.35);
+}
+.thumb.sel .pick { display: flex }
+
+.crumbrow { display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 }
+.crumb {
+  font-size: 12px; font-weight: 600; color: #4b5563;
+  background: #fff; border: 1px solid #e8eaf0; border-radius: 999px;
+  padding: 5px 11px; white-space: nowrap;
+}
+.crumb.here { background: #4f46e5; border-color: #4f46e5; color: #fff }
+
+.actions { display: flex; flex-direction: column; gap: 10px }
+.actions .btn { padding: 15px 18px; font-size: 15.5px; border-radius: 16px }
+
+.note-line { font-size: 12px; color: #6b7280; text-align: center; padding: 2px 8px }
+.error-line { font-size: 12.5px; color: #b91c1c; background: #fef2f2; border: 1px solid #fee2e2; border-radius: 10px; padding: 9px 12px }
+
+.legend { display: flex; align-items: center; gap: 10px }
+.legend .grow { flex: 1 }
+
+/* ---------- подпись справа (design notes) ---------- */
+
+.caption {
+  width: 420px; flex: 0 0 420px;
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 20px;
+  padding: 26px 30px 24px; box-shadow: 0 1px 3px rgba(17,24,39,.06);
+}
+.caption .num { font-size: 12.5px; font-weight: 800; color: #4f46e5; letter-spacing: .1em }
+.caption h1 { font-size: 24px; letter-spacing: -.01em; margin: 4px 0 8px }
+.caption .purpose { color: #4b5563 }
+.caption h2 {
+  font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+  color: #6b7280; margin: 20px 0 8px;
+}
+.cap-list { list-style: none }
+.cap-list li { margin: 7px 0; color: #4b5563; font-size: 14px }
+.cap-list b { color: #111827 }
+.cap-flow { list-style: none }
+.cap-flow li { margin: 6px 0; color: #4b5563; font-size: 14px }
+.cap-flow a { color: #4f46e5; text-decoration: none; font-weight: 700 }
+.cap-nav { display: flex; gap: 10px; margin-top: 22px }
+.cap-nav .btn { flex: 1; padding: 10px 14px; font-size: 14px }
+
+/* ---------- витрина (index) ---------- */
+
+.index-wrap { max-width: 1280px; margin: 0 auto; padding: 40px 28px 90px }
+.index-head h1 { font-size: 26px; letter-spacing: -.01em }
+.index-head p { color: #4b5563; margin-top: 8px }
+.index-head .how {
+  margin-top: 14px; font-size: 13px; color: #6b7280;
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 12px;
+  padding: 10px 14px; display: inline-block;
+}
+.index-head code { font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; background: #eef1f7; border-radius: 6px; padding: 1px 6px }
+
+/* витрина: секции по типам устройств, плитки на блочном потоке —
+   подписи всегда под превью, независимо от поддержки flex-direction */
+.index-section { margin-top: 26px }
+.index-section > h2 { font-size: 19px; letter-spacing: -.01em; margin: 46px 0 2px; text-align: center; color: #374151 }
+
+/* navbar витрины: текущая платформа крупным текстом при прокрутке */
+.nav-progress {
+  position: sticky; top: 0; z-index: 30;
+  display: flex; align-items: baseline; gap: 16px;
+  padding: 18px 30px 14px;
+  background: rgba(233,237,243,.94);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  border-bottom: 1px solid #e5e7eb;
+}
+.nav-current {
+  font-size: 36px; font-weight: 800; letter-spacing: -.03em; line-height: 1;
+  color: #111827; transition: color .25s ease;
+}
+.nav-count { font-size: 13px; font-weight: 700; color: #9ca3af }
+.nav-current.accent-phone   { color: #4f46e5 }
+.nav-current.accent-tablet  { color: #0d9488 }
+.nav-current.accent-desktop { color: #374151 }
+.nav-current.accent-tv      { color: #b45309 }
+
+.tile-grid { display: flex; flex-wrap: wrap; gap: 54px 46px; justify-content: center; margin-top: 20px }
+/* плитка — блок; ссылка — прозрачный оверлей поверх плитки.
+   Контент мокапов содержит <a>-кнопки, а вложенные <a> невалидны
+   (парсер закрывает внешнюю ссылку) — оборачивать плитку ссылкой нельзя. */
+.tile { text-decoration: none; color: inherit }
+.tile-box { display: block; position: relative }
+.tile-hit { position: absolute; inset: 0; z-index: 6 }
+.tile-scale { overflow: hidden }
+
+/* телефон */
+.type-phone .tile, .type-phone .tile-box { width: 224px }
+.type-phone .tile-scale { width: 224px; height: 472px; border-radius: 24px }
+.type-phone .tile-scale .phone { transform: scale(.622); transform-origin: top left }
+.type-phone .tile-scale .phone-frame { box-shadow: 0 10px 26px rgba(17,24,39,.28), inset 0 0 0 2px #1f2937 }
+
+/* планшет */
+.type-tablet .tile, .type-tablet .tile-box { width: 220px }
+.type-tablet .tile-scale { width: 220px; height: 316px; border-radius: 10px }
+.type-tablet .tile-scale .tablet { transform: scale(.268); transform-origin: top left }
+.type-tablet .tile-scale .tablet-frame { box-shadow: 0 10px 26px rgba(17,24,39,.28) }
+
+/* десктоп */
+.type-desktop .tile, .type-desktop .tile-box { width: 232px }
+.type-desktop .tile-scale { width: 232px; height: 145px; border-radius: 3px }
+.type-desktop .tile-scale .device.desktop { transform: scale(.2); transform-origin: top left; flex: 0 0 auto; min-width: 0; max-width: none }
+.type-desktop .tile-scale .win-frame { width: 1160px }
+.type-desktop .tile-scale .win-frame { box-shadow: 0 10px 26px rgba(17,24,39,.28) }
+
+/* tv */
+.type-tv .tile, .type-tv .tile-box { width: 228px }
+.type-tv .tile-scale { width: 228px; height: 137px; border-radius: 0 }
+.type-tv .tile-scale .device.tv { transform: scale(.24); transform-origin: top left }
+
+.tile-scale .app { overflow: hidden }
+.tile-scale .tv-legs, .tile-scale .tv-label { display: none }
+.tile-name { margin-top: 14px; text-align: center; font-weight: 700; font-size: 14.5px }
+.tile:hover .tile-name { color: #4f46e5 }
+
+/* главный экран (root page): чёрная рамка-подсветка на витрине.
+   box-shadow вместо border — не меняет размеры tile-scale (border-box),
+   scaled-превью не обрезается */
+.tile-root .tile-scale {
+  box-shadow: 0 0 0 3px #111827, 0 0 0 9px rgba(17,24,39,.18);
+}
+.tile-root .tile-name { color: #111827 }
+.tile.tile-root:hover .tile-name { color: #111827 }
+.tile-badge {
+  display: inline-block; margin-left: 7px; vertical-align: 1px;
+  font-size: 10.5px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase;
+  color: #fff; background: #111827; border-radius: 999px; padding: 2px 8px;
+}
+.root-note { margin-top: 12px; font-size: 13px; color: #374151 }
+.root-note::before {
+  content: ''; display: inline-block; width: 12px; height: 12px;
+  border-radius: 4px; background: #111827; margin-right: 7px; vertical-align: -1px;
+}
+
+/* ---------- состояния экрана ---------- */
+
+/* метка состояния в топбаре страницы */
+.topbar .topbar-state {
+  font-size: 11px; font-weight: 800; text-transform: uppercase;
+  color: #4f46e5; background: #e0e7ff; border-radius: 999px; padding: 3px 9px;
+}
+
+/* переключатель состояний в подписи страницы */
+.state-nav { display: flex; gap: 6px; margin: 14px 0 0; flex-wrap: wrap }
+.state-nav .pill {
+  font-size: 12px; font-weight: 700; text-decoration: none;
+  padding: 5px 12px; border-radius: 999px;
+  background: #eef1f7; color: #4b5563; white-space: nowrap;
+}
+.state-nav .pill:hover { background: #e0e4ee; color: #111827 }
+.state-nav .pill.active { background: #4f46e5; color: #fff }
+
+/* пояснение состояния в подписи */
+.state-note { margin: 12px 0 0; font-size: 13.5px; color: #4b5563 }
+.state-note b { color: #111827 }
+
+/* чипы состояний в плитке витрины — поверх tile-hit */
+.tile-states {
+  position: relative; z-index: 7;
+  display: flex; gap: 5px; justify-content: center; margin-top: 9px;
+}
+.tile-states a {
+  font-size: 11px; font-weight: 700; text-decoration: none;
+  padding: 3px 10px; border-radius: 999px;
+  background: #fff; color: #4b5563; border: 1px solid #d7dbe4;
+}
+.tile-states a:hover { background: #4f46e5; border-color: #4f46e5; color: #fff }
+
+
+/* ---------- инспектор состояний виджетов (сайдбар страницы) ---------- */
+
+/* обёртки виджетов в html витрины: display:contents не меняет раскладку;
+   фрагменты для конвертеров обёрток не содержат */
+.wg { display: contents }
+.wg-cur { display: contents }
+.wg-alt { display: none }
+.wg-alt.on { display: contents }
+.wg.cur-off .wg-cur { display: none }
+
+.inspector {
+  width: 250px; flex: 0 0 250px;
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 20px;
+  padding: 18px 20px; box-shadow: 0 1px 3px rgba(17,24,39,.06);
+  position: sticky; top: 24px;
+}
+.insp-head {
+  font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+  color: #4f46e5; font-weight: 800; cursor: pointer; user-select: none;
+}
+.insp-head::after { content: ' ▾'; color: #9ca3af }
+.inspector.collapsed .insp-head::after { content: ' ▸' }
+.inspector.collapsed .insp-body { display: none }
+.insp-wg { margin-top: 14px }
+.insp-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; color: #374151; font-weight: 600;
+}
+.insp-states { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap }
+.insp-chip {
+  font-size: 12px; font-weight: 700; cursor: pointer;
+  padding: 4px 11px; border-radius: 999px; border: 1px solid #e5e7eb;
+  background: #eef1f7; color: #4b5563; white-space: nowrap;
+}
+.insp-chip:hover { background: #e0e4ee; color: #111827 }
+.insp-chip.on { background: #4f46e5; border-color: #4f46e5; color: #fff }
+.insp-note { margin-top: 16px; font-size: 12px; color: #6b7280; line-height: 1.5 }
+.insp-note code { font-size: 11px }

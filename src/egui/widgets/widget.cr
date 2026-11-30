@@ -127,6 +127,16 @@ module Egui
     def cache_replay(ui : Ui, response : Response) : Nil
     end
 
+    # CSS `margin` the widget reserves in the flow (see
+    # Ui#reserve_flow_margin): nil (the default) = no margin keys, the
+    # plain default gap. Margin-aware widgets override it (Label); the
+    # retained-paint REPLAY path reads it too — Widget#ui never runs
+    # there, so without this hook a cached frame would lose the
+    # widget's flow margins.
+    def flow_margin(ui : Ui) : StyleBox?
+      nil
+    end
+
     # The widget's id for this frame: the explicit one (claimed — a
     # duplicate raises) or the stable auto id. Widgets call this
     # instead of `ui.next_widget_id` directly.

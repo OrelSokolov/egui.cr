@@ -25,3 +25,17 @@ simctl, бут эмулятора/симулятора при отсутстви
 (`scripts/build_ios_deps.sh`). Изменения CLI — проверять сборкой
 `bin/octo` и тестовым проектом (`octo create` в tmp/), не скриптами.
 
+## screens / mock (HTML-мокапы)
+
+Конвейер мокапов — машинерия фреймворка (`tools/screens/`):
+`octo screens init` (скеффолд `screens/` в проекте: `screens.rb`
+конфиг, `partials/`, `templates/` витрины), `octo screens gen`
+(ruby `tools/screens/gen.rb`: ERB-партиалы → `screens/html/` витрина
++ `fragments/` для конвертеров; контракт «appbody = только виджеты»,
+словарь состояний = STATE_WORDS), `octo mock gen` (универсальный
+`tools/screens/html2exml.cr`: фрагменты → `assets/mock2/` exml-каркас,
+без дизайн-системы). В проекте — только контент; конвенции живут
+во фреймворке и эволюционируют вместе с egui.cr. Проверка изменений
+машинерии — прогон в живом проекте (quick-sync: `rake screens`,
+`rake mock2:shots`) и `octo screens init` в tmp/.
+

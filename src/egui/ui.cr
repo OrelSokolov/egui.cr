@@ -82,6 +82,19 @@ module Egui
     # (`fixed` always uses the viewport, CSS semantics).
     property pos_context : Rect?
 
+    # CSS margin flow state (see #reserve_flow_margin): the explicit
+    # trailing margin of the PREVIOUS flow item in this Ui (`nil` = not
+    # set — the default item_spacing gap applies), the pending margins of
+    # the CURRENT item (set by the widget before its allocation), and
+    # whether any flow item was laid out yet (the first item's leading
+    # margin applies from the content top — there is no default gap
+    # before it to subtract). Child Ui's start fresh: a box's children
+    # are a new flow sequence.
+    @flow_prev_v : Float64? = nil
+    @flow_prev_h : Float64? = nil
+    @flow_pending : StyleBox? = nil
+    @flow_started : Bool = false
+
     # Horizontal-row line wrapping (CSS `flex-wrap: wrap`, on by
     # default in #horizontal): when the next widget does not fit the
     # remaining row width — and would fit on a fresh line — the
@@ -282,8 +295,14 @@ module Egui
           @cursor = Pos2.new(@max_rect.min.x,
             @cursor.y + (@cross_up ? -step : step))
           @row_h = 0.0 # the new line's height starts fresh
+          @flow_prev_h = nil # ...and its inline margins start fresh too
         end
       end
+      # CSS `margin` (see #reserve_flow_margin): the leading-side gap
+      # correction runs AFTER the wrap branch, so a line-breaking
+      # widget's `margin.left` lands on the fresh line, not the old
+      # one's end.
+      apply_flow_gap
       max_x = { {@cursor.x + size.x, @max_rect.right}.min, @cursor.x }.max
       if @layout.horizontal?
         # Cross-axis centering (see #@row_h): center the widget within
@@ -352,6 +371,9 @@ module Egui
       if @layout.horizontal?
         @cursor = Pos2.new({@cursor.x, @max_rect.right}.min, @cursor.y)
       end
+      # CSS `margin`: the trailing sides feed the NEXT sibling's gap
+      # (see #record_flow_trailing).
+      record_flow_trailing
       rect
     end
 
@@ -365,6 +387,69 @@ module Egui
       # so there is nothing else to do here.
       return @exact_cell.not_nil! if @exact_cell
       allocate_space(size)
+    end
+
+    # CSS `margin` for flow items (Label reads it from its class chain,
+    # Ui#box from its style_class chain): the widget calls this BEFORE
+    # its own allocation, passing the resolved margin box (nil = no
+    # margin keys — the default item_spacing gap applies). Margins never
+    # resize the widget's rect: the leading side shifts the flow cursor
+    # (see #apply_flow_gap), the trailing side feeds the NEXT sibling's
+    # gap (see #record_flow_trailing).
+    def reserve_flow_margin(margin : StyleBox?) : Nil
+      @flow_pending = margin
+    end
+
+    # Consume the flow-gap correction for the current item (#reserve
+    # set the pending box; the previous item's trailing margin sits in
+    # @flow_prev_*). Without explicit margins on either side nothing
+    # moves — the default item_spacing gap (already applied by the
+    # previous item's advance) stands. With at least one explicit side
+    # the CSS semantics take over: vertical gap = max(prev.bottom,
+    # cur.top) (sibling collapsing), horizontal gap = prev.right +
+    # cur.left (flex/inline sum — no collapsing there). The FIRST item
+    # has no default gap before it, so its leading margin applies in
+    # full. Up-flowing (bottom_up) regions skip vertical margins, like
+    # the historical box behavior.
+    private def apply_flow_gap : Nil
+      pend = @flow_pending
+      if @layout.horizontal?
+        prev = @flow_prev_h
+        cur = pend.try(&.left)
+        if prev || cur
+          desired = (prev || 0.0) + (cur || 0.0)
+          base = @flow_started ? style.spacing.item_spacing.x : 0.0
+          @cursor = Pos2.new(@cursor.x + desired - base, @cursor.y)
+        end
+      elsif @layout.vertical? && !@layout.bottom_up?
+        prev = @flow_prev_v
+        cur = pend.try(&.top)
+        if prev || cur
+          desired = {prev || 0.0, cur || 0.0}.max
+          base = @flow_started ? style.spacing.item_spacing.y : 0.0
+          @cursor = Pos2.new(@cursor.x, @cursor.y + desired - base)
+        end
+      end
+      @flow_prev_v = nil
+      @flow_prev_h = nil
+    end
+
+    # Record the current item's trailing margins for the NEXT sibling's
+    # gap (#apply_flow_gap consumes them). Runs after the item's cursor
+    # advance — the trailing margin adds no space HERE (unlike the
+    # historical box behavior): the next sibling's gap correction
+    # carries it, so two adjacent margins collapse (max) instead of
+    # stacking with the default item_spacing.
+    private def record_flow_trailing : Nil
+      if (pend = @flow_pending)
+        if @layout.horizontal?
+          @flow_prev_h = pend.right
+        else
+          @flow_prev_v = pend.bottom
+        end
+      end
+      @flow_pending = nil
+      @flow_started = true
     end
 
     # End the current horizontal row: the cursor breaks to a fresh
@@ -382,6 +467,7 @@ module Egui
       @cursor = Pos2.new(@max_rect.min.x,
         @cursor.y + (@cross_up ? -step : step))
       @row_h = 0.0
+      @flow_prev_h = nil # a fresh line resets the inline margin chain
     end
 
     # egui `Ui::interact` — delegates to Context/Memory.
@@ -510,6 +596,7 @@ module Egui
                elsif @ctx.measuring? &&
                   (mkey = widget.paint_cache_key(self)) &&
                   (mentry = paint_cache_hit(widget, mkey))
+                reserve_flow_margin(widget.flow_margin(self))
                 rect = allocate_at_least(mentry.size)
                 interact(rect, mentry.id, mentry.sense)
               elsif (key = widget.paint_cache_key(self)) &&
@@ -604,6 +691,11 @@ module Egui
           r = nil
           Egui::Bench.span("paintcache.replay") do
             Egui::Phase.set "replay.alloc"
+            # CSS `margin` (Widget#flow_margin): Widget#ui never runs on
+            # a hit, so the replay reserves the widget's flow margins
+            # itself — without it a cached frame loses the gaps (a
+            # margined label replays with the plain default spacing).
+            reserve_flow_margin(widget.flow_margin(self))
             rect = exact ? allocate_space(entry.size)
                          : allocate_at_least(entry.size)
             # Sub-rect interact (Response#paint_rect widgets): the hit
@@ -1475,6 +1567,10 @@ module Egui
         f.child { |cell| holder.absorb(cell.add_sized(size, widget)) }
         return holder
       end
+      # CSS `margin` (Widget#flow_margin): the exact-size cell must
+      # reserve the widget's flow margins too — the live path does it
+      # inside the widget's own #ui, the cache path here.
+      reserve_flow_margin(widget.flow_margin(self))
       rect = allocate_space(size)
       # Upstream `allocate_ui` keeps the PARENT layout for the cell: in
       # a horizontal row the cell is left_to_right too, so its content
@@ -1600,11 +1696,11 @@ module Egui
     # region. Contents ALWAYS render through a child Ui so widget ids
     # stay stable when the flag flips (interaction state must survive
     # disable/enable cycles). While disabled every Response comes back
-    # dead and a translucent scrim is back-painted over the region —
-    # except inside menu popups, where rows gray out through muted text
-    # instead (a scrim band over the menu frame reads as black).
+    # dead and a translucent panel_fill scrim is painted OVER the
+    # contents — the gray-out look — except inside menu popups, where
+    # rows gray out through muted text instead (a scrim band over the
+    # menu frame reads as a washed-out rectangle).
     def enabled(flag : Bool, &block : Ui ->) : Nil
-      scrim_index = painter.add_noop
       child = child_ui(remaining_rect)
 
       if flag
@@ -1620,13 +1716,33 @@ module Egui
       return if flag
       # Menu rows mute their own text when disabled (menu_item_impl,
       # restylable via the `menu.item:disabled` state layer): a
-      # panel_fill band over the menu frame reads as a black
+      # panel_fill band over the menu frame reads as a washed-out
       # rectangle, not as "grayed out".
       return if @menu_popup_key
+      # A REAL scrim: a 50%-alpha panel_fill wash OVER the contents
+      # (the classic gray-out). The old spelling — an OPAQUE
+      # fade_color(panel_fill) rect painted BEHIND them — read as a
+      # near-black band on dark themes (fade_color darkens by
+      # multiplying) while the widgets on top kept their full colors;
+      # only the gaps between them darkened.
       v = style.visuals
-      painter.set(scrim_index,
-        RectCmd.new(painter.clip, child.min_rect, 0.0,
-          v.fade_color(v.panel_fill, 0.5), nil, 0.0))
+      wash = Color32.new(v.panel_fill.r, v.panel_fill.g, v.panel_fill.b, 128)
+      painter.rect(child.min_rect, 0.0, wash)
+    end
+
+    # Pin the interaction state ("hover"/"active"; nil = the real
+    # pointer verdict) of every widget rendered inside the block —
+    # visual debugging without a pointer over the widget: pin the
+    # state instead of chasing the widget with the mouse. Styling
+    # resolves exactly as in real interaction (the cascade's
+    # :hover/:active layers, transitions, tooltips); clicks, drags and
+    # focus still report the actual input, so a pinned demo never
+    # fires the widgets it shows. Scopes
+    # nest: the nearest one wins, its nil passes through.
+    def force_state(state : String?, &block : Ui ->) : Nil
+      @ctx.memory.push_forced_state(state)
+      yield self
+      @ctx.memory.pop_forced_state
     end
 
     # egui `Ui::available_size` — how much room is left in this region
@@ -1836,15 +1952,21 @@ module Egui
       # left shifts the slot. `margin.right` only shrinks
       # `width: auto` boxes — a no-op in the block flow (the converter
       # reports it).
-      mar_top = margin_len(size_vars, "margin.top", :y) || 0.0
-      mar_bottom = margin_len(size_vars, "margin.bottom", :y) || 0.0
-      ml_margin = margin_len(size_vars, "margin.left", :x) || 0.0
+      mar_top = margin_len(size_vars, "margin.top", :y) ||
+                 margin_len(size_vars, "margin", :y) || 0.0
+      mar_bottom = margin_len(size_vars, "margin.bottom", :y) ||
+                    margin_len(size_vars, "margin", :y) || 0.0
+      ml_margin = margin_len(size_vars, "margin.left", :x) ||
+                  margin_len(size_vars, "margin", :x) || 0.0
+      mar_right = margin_len(size_vars, "margin.right", :x) ||
+                  margin_len(size_vars, "margin", :x) || 0.0
       # CSS `margin.top`: the box (chrome and all) moves DOWN by the
-      # margin, the space above reserved in the flow — outside the
-      # painted rect, unlike padding. Up-flowing regions skip it.
-      if mar_top > 0.0 && !@layout.bottom_up?
-        @cursor = Pos2.new(@cursor.x, @cursor.y + mar_top)
-      end
+      # margin — the space above reserved in the flow, outside the
+      # painted rect, unlike padding — through the flow-gap mechanism
+      # (#reserve_flow_margin / #apply_flow_gap below): the margin
+      # COLLAPSES with the previous sibling's trailing margin (CSS
+      # `max`, not a sum with the default item_spacing gap). Up-flowing
+      # regions skip it.
       # CSS `position` (see #box_positioning): `absolute`/`fixed` take
       # the box out of the flow entirely (#placed_box); `relative`
       # shifts the in-flow rect (the `rel` offset threaded through the
@@ -1863,6 +1985,20 @@ module Egui
           definite_w: definite_w, definite_h: definite_h,
           capsule_rounding: capsule_rounding, &block)
       end
+      # CSS `margin` flow participation (see #reserve_flow_margin): the
+      # leading side reserves the gap (collapsed with the previous
+      # sibling's trailing margin), the trailing side is recorded for
+      # the NEXT sibling at the tail below. In a HORIZONTAL parent the
+      # left/right sides keep their historical spell — the `margin.left`
+      # rel-shift below, `margin.right` the inline advance — so only the
+      # trailing `margin.right` rides the flow state there. Out-of-flow
+      # boxes (the return above) never touch the flow.
+      if @layout.horizontal?
+        reserve_flow_margin(StyleBox.new(0.0, mar_right, 0.0, 0.0)) if mar_right != 0.0
+      elsif mar_top != 0.0 || mar_bottom != 0.0
+        reserve_flow_margin(StyleBox.new(mar_top, 0.0, mar_bottom, 0.0))
+      end
+      apply_flow_gap
       rel = positioning || Vec2.zero
       # A CSS `margin.left` rides the relative shift: the box moves
       # sideways (negative pulls it left of the slot — the
@@ -2044,8 +2180,11 @@ module Egui
       # rect exists only after the children ran, so percentage
       # translations and `transform-origin` resolve at the pop; the
       # `transition.transform` lerp (Ui#css_transform_pop) rides the
-      # same deferred slot.
-      tf = css_transform_of(style_class, transform, transform_origin)
+      # same deferred slot. `size_vars` (the keyframe-merged bag): a
+      # @keyframes track overlaying `transform` (rotate/translate)
+      # replaces the static rule value here, frame by frame.
+      tf = css_transform_of(style_class, transform, transform_origin,
+        size_vars)
       # CSS `opacity` (0..1): paint-only alpha on the whole subtree —
       # the same transform bracket the appear transitions ride, with
       # identity geometry (`.thumb svg { opacity: .55 }`).
@@ -2187,6 +2326,9 @@ module Egui
           @cursor = Pos2.new(
             {@cursor.x + outer.width + style.spacing.item_spacing.x,
              @max_rect.right}.min, @cursor.y)
+          # CSS `margin` flow tail (see #record_flow_trailing): the
+          # trailing `margin.right` feeds the next inline sibling's gap.
+          record_flow_trailing
         else
           # `relative` shifts the flow slot (`rel`): the clamp keeps a
           # plain box from starting left/up of its slot, so it must
@@ -2243,8 +2385,12 @@ module Egui
             @cursor = @layout.advance(@cursor, flow_rect.size,
               style.spacing.item_spacing)
             # CSS `margin.bottom`: space below the box, outside the
-            # painted rect — the flow continues after it.
-            @cursor = Pos2.new(@cursor.x, @cursor.y + mar_bottom) if mar_bottom > 0.0
+            # painted rect — but not ADDED here (the historical sum
+            # with the default gap): the trailing margin is recorded
+            # for the NEXT sibling's gap correction
+            # (#record_flow_trailing), so adjacent margins collapse
+            # (CSS `max`), never stack.
+            record_flow_trailing
           end
           @min_rect = min_rect
         end
@@ -2397,18 +2543,43 @@ module Egui
     # axis: BOTH sides set → stretch between them (`.thumb.sel::before
     # { inset: 0 }` covers the whole thumb); left/top + width/height →
     # the near-edge pin (the switch knob). `background` → fill,
+    # `background-gradient` → the gradient fill (over the flat one),
     # `rounding` (incl. `capsule` = `border-radius: 50%`), `stroke`.
+    # A CSS `transform` on the pseudo rule (incl. a @keyframes-
+    # animated rotate — the `animation:` key sits in the same state
+    # layer, the overlay runs HERE) rides the same deferred painter
+    # bracket as Ui#box: the reserved slot sits below the bracket, so
+    # the pop pass transforms it with the rest.
     private def paint_pseudo_element(index : Int32, vars : StyleVars,
                                       outer : Rect) : Nil
+      # @keyframes: an `animation:` declared on the ::before/::after
+      # rule itself overlays its track here (same shape as
+      # #keyframe_box_vars — fresh ids, stable because the emit order
+      # is; repaint while running keeps it ticking)
+      vars = keyframe_box_vars(vars)
       bg = vars.color?("background")
+      grad = vars.gradient?("background-gradient")
       stroke = vars.color?("stroke")
-      return unless bg || stroke
+      return unless bg || stroke || grad
       l = vars.length_px_in?("left", outer, @ctx, :x)
       r = vars.length_px_in?("right", outer, @ctx, :x)
       t = vars.length_px_in?("top", outer, @ctx, :y)
       b = vars.length_px_in?("bottom", outer, @ctx, :y)
       w = vars.length_px_in?("width", outer, @ctx, :x)
       h = vars.length_px_in?("height", outer, @ctx, :y)
+      # CSS static position: an abspos pseudo with NO offsets sits at
+      # its static position — for a flex container's child that is
+      # "as if it were the sole flex item" (justify/align centered in
+      # the converted HTML case) → CENTER the sized rect on the owner
+      # box per axis (top-left anchor otherwise). The rotating
+      # HacktoberFest bar: 150x140% centered spins around the box
+      # CENTER, like the browser's.
+      if w && l.nil? && r.nil?
+        l = (outer.width - w) / 2.0
+      end
+      if h && t.nil? && b.nil?
+        t = (outer.height - h) / 2.0
+      end
       x0 = outer.min.x + (l || 0.0)
       y0 = outer.min.y + (t || 0.0)
       x1 = r ? outer.max.x - r : x0 + (w || 0.0)
@@ -2416,10 +2587,17 @@ module Egui
       return if x1 - x0 <= 0.0 || y1 - y0 <= 0.0
       rect = Rect.new(Pos2.new(x0, y0), Pos2.new(x1, y1))
       rounding = vars.rounding_px("rounding", rect, 0.0)
+      css = vars["transform"]?.as?(CssTransform)
+      css = nil if css.try(&.none?)
+      origin = vars["transform-origin"]?.as?(TransformOrigin)
+      painter.push_css_transform(css, origin) if css
       painter.set(index,
         RectCmd.new(painter.clip, rect, rounding, bg, stroke,
           stroke ? (vars.f64?("stroke_width") || 1.0) : 0.0,
-          nil, nil, nil))
+          nil, nil, nil, gradient: grad))
+      # percentages and the transform-origin point resolve against
+      # `rect` at the pop (a css bracket is always deferred)
+      painter.pop_transform(rect: rect) if css
     end
 
     # One `margin.*` side resolved to points for the box-model math:

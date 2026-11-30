@@ -144,6 +144,11 @@ require "./egui/terminal/keymap"
 require "./egui/terminal/backend"
 require "./egui/terminal/config"
 require "./egui/terminal/widget"
+# WebView widget + backend seam — the native driver (WebKit) is
+# opt-in: require "egui/driver/webview"; without it the widget paints
+# a placeholder and links no WebKit.
+require "./egui/webview/backend"
+require "./egui/widgets/webview"
 require "./egui/ui"
 # Mobile widget set (plans/todo/mobile_widgets.md) — after `ui`: the
 # widget files reopen Egui::Ui for their sugar helpers.
@@ -156,10 +161,12 @@ require "./egui/exml_nav"
 require "./egui/exml_svg"
 require "./egui/exml_text_path"
 require "./egui/context"
+require "./egui/webfonts"
 require "./egui/visible_screen"
 require "./egui/base_inspector"
 require "./egui/inspector"
 require "./egui/pages_inspector"
+require "./egui/state_inspector"
 require "./egui/bench"
 require "./egui/capybara"
 require "./egui/crash_report"

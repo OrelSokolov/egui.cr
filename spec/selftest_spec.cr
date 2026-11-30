@@ -47,7 +47,8 @@ describe Egui::Selftest do
     rendered.should contain("main/root")
     rendered.should contain("main/settings")
     rendered.should contain("main/confirm")
-    # the registry snapshot the walk worked from
+    # the registry snapshot the walk worked from — exactly the app's
+    # own declared pages
     ctx.router.page_ids.should eq(
       ["main/root", "main/settings", "main/confirm"])
   end

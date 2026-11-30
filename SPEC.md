@@ -486,3 +486,13 @@ navigates). The «Inspect Pages» row rides at the bottom of the
 widget context menu next to the «Inspect …» picks. The panel renders
 BEFORE app.update, so its tree reads the last completed frame's
 registry (spec: spec/pages_inspector_spec.cr).
+
+The states inspector (`ctx.state_inspector`, spec:
+spec/state_inspector_spec.cr) — F11 or the «Inspect States» context
+menu row: a TREE of the current page's exml markup (every element a
+row, the pages inspector's twin at widget level), filled into
+`ctx.state_debug` from a static subtree walk — branches under
+inactive state gates included. The `<state-*>` rows are clickable
+leaves: a click writes the slot the render gate reads through the
+SAME Runtime — the debug path equals the production path; the active
+branch row is selection-filled.

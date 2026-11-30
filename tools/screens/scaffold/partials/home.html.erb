@@ -1,0 +1,15 @@
+<!-- Экран «Главная»: appbar + appbody. appbody — ТОЛЬКО виджеты
+     (render_partial), шапка/табы/bottombar — здесь. Стейты экрана
+     целиком — home.<state>.html.erb рядом. -->
+<header class="appbar">
+  <div class="iconbtn"><%= icon('back') %></div>
+  <div class="appbar-titles">
+    <div class="appbar-title"><%= h(APP_NAME) %></div>
+    <div class="appbar-sub">2 записи</div>
+  </div>
+  <div class="iconbtn"><%= icon('chevron') %></div>
+</header>
+
+<div class="appbody">
+<%= render_partial 'partials/home/widget_list.html.erb' %>
+</div>

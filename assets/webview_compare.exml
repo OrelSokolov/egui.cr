@@ -1,0 +1,32 @@
+<!-- webview_compare.exml — левая половина примера
+     examples/webview_compare.cr: тот же документ, что загружается в
+     WKWebView (правая половина), но рендерится движком egui.cr.
+     Обычный HTML-синтаксис: теги — кастомные хендлеры из
+     examples/webview_compare_components/html_tags.cr, стили —
+     assets/webview_compare.ecss. Держите синхронно с DEMO_HTML в
+     examples/webview_compare.cr (классы совпадают, написание —
+     идиоматика каждой стороны: flex= вместо display:flex в CSS).
+     Hot-reload: правка файла видна в живом приложении. -->
+<page id="demo">
+  <h1>egui.cr vs WebKit</h1>
+  <p class="sub">The same document, two renderers — the A/B pair.</p>
+  <div class="cards" flex="true" gap="12">
+    <div class="card" grow="1">
+      <h3 class="c-blue">egui.cr</h3>
+      <p>exml markup + ecss styles, flex layout — no browser, one process.</p>
+    </div>
+    <div class="card" grow="1">
+      <h3 class="c-green">WKWebView</h3>
+      <p>The system WebKit: the other half of the window is a real child view.</p>
+    </div>
+    <div class="card" grow="1">
+      <h3 class="c-orange">You</h3>
+      <p>Compare them: shadows, radii, spacing, type — and interact with both.</p>
+    </div>
+  </div>
+  <ul>
+    <li>Drag the panel divider to rebalance the halves.</li>
+    <li>Point the URL field anywhere and hit Go.</li>
+    <li>Click into the page — it is a live, focusable browser.</li>
+  </ul>
+</page>

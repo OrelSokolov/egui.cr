@@ -137,6 +137,7 @@ describe Egui::SystemPorts do
   ensure
     Egui::SystemPorts::Window.use(Egui::SystemPorts::Window::Implementation.new)
     Egui::SystemPorts::Window.hidden = false
+    Egui::SystemPorts::Events.take # hide/show now report themselves
   end
 
   it "VisibilityChanged drains through Events.take" do
@@ -325,6 +326,9 @@ class TrayRecorder < Egui::SystemPorts::Tray::Implementation
   getter separators = [] of Int32
   getter removed = [] of Int32
   getter icon : Egui::SystemPorts::Tray::IconSource?
+  # Unified menu-mutation order ("i:ID" / "s:ID" / "r:ID") — the
+  # default tail's stick-to-the-end contract asserts on it.
+  getter log = [] of String
 
   def supported? : Bool
     true
@@ -337,14 +341,17 @@ class TrayRecorder < Egui::SystemPorts::Tray::Implementation
 
   def add_item(item : Egui::SystemPorts::Tray::TrayItem) : Nil
     @items[item.id] = item
+    @log << "i:#{item.id}"
   end
 
   def add_separator(id : Int32) : Nil
     @separators << id
+    @log << "s:#{id}"
   end
 
   def remove_item(id : Int32) : Nil
     @removed << id
+    @log << "r:#{id}"
   end
 end
 
@@ -384,10 +391,97 @@ describe Egui::SystemPorts::Tray do
     recorder.created.should be_true
     recorder.icon.should eq(icon)
     recorder.items[2].parent_id.should eq(1)
-    recorder.separators.should eq([10])
-    recorder.removed.should eq([1])
+    # The default tail (create) is lifted and re-placed around every
+    # NEW root entry, then rides after the user's separator; the
+    # submenu item forwards without the dance.
+    recorder.removed.should eq([
+      Egui::SystemPorts::Tray::HIDE_SHOW_ID,
+      Egui::SystemPorts::Tray::DEFAULT_SEPARATOR_ID,
+      Egui::SystemPorts::Tray::QUIT_ID,
+      Egui::SystemPorts::Tray::HIDE_SHOW_ID,
+      Egui::SystemPorts::Tray::DEFAULT_SEPARATOR_ID,
+      Egui::SystemPorts::Tray::QUIT_ID,
+      1,
+    ])
+    recorder.separators.should eq([
+      Egui::SystemPorts::Tray::DEFAULT_SEPARATOR_ID,
+      Egui::SystemPorts::Tray::DEFAULT_SEPARATOR_ID,
+      10,
+      Egui::SystemPorts::Tray::DEFAULT_SEPARATOR_ID,
+    ])
   ensure
     Egui::SystemPorts::Tray.use(Egui::SystemPorts::Tray::Implementation.new)
+    Egui::SystemPorts::Tray.quit
+    Egui::SystemPorts::Tray.take_clicks
+  end
+
+  it "built-in default tail: installed on create, kept last, clicks handled" do
+    recorder = TrayRecorder.new
+    Egui::SystemPorts::Tray.use(recorder)
+    Egui::SystemPorts::Window.hidden = false
+    Egui::SystemPorts::Tray.create
+
+    recorder.items[Egui::SystemPorts::Tray::HIDE_SHOW_ID].title.should eq("Hide app")
+    recorder.items[Egui::SystemPorts::Tray::QUIT_ID].title.should eq("Quit")
+
+    # Updates to a known root id forward to the implementation (that
+    # IS the retitle path) without the tail dance.
+    Egui::SystemPorts::Tray.add_item(1, "One")
+    log_size = recorder.log.size
+    Egui::SystemPorts::Tray.add_item(1, "One (updated)")
+    recorder.log.size.should eq(log_size + 1)
+    recorder.log.last.should eq("i:1")
+
+    # A NEW root item lands before the re-placed tail.
+    Egui::SystemPorts::Tray.add_item(2, "Two")
+    recorder.log.last(3).should eq([
+      "i:#{Egui::SystemPorts::Tray::HIDE_SHOW_ID}",
+      "s:#{Egui::SystemPorts::Tray::DEFAULT_SEPARATOR_ID}",
+      "i:#{Egui::SystemPorts::Tray::QUIT_ID}",
+    ])
+
+    # Removing a built-in id is a no-op — the set is mandatory.
+    Egui::SystemPorts::Tray.remove_item(Egui::SystemPorts::Tray::QUIT_ID)
+    recorder.log.size.should eq(log_size + 1 + 7)
+
+    # Built-in clicks toggle the window, retitle, and never reach the
+    # app's queue/handler.
+    Egui::SystemPorts::Tray.enqueue_click(Egui::SystemPorts::Tray::HIDE_SHOW_ID)
+    Egui::SystemPorts::Window.hidden?.should be_true
+    recorder.items[Egui::SystemPorts::Tray::HIDE_SHOW_ID].title.should eq("Show app")
+    Egui::SystemPorts::Tray.take_clicks.should be_empty
+    Egui::SystemPorts::Events.take.should contain(
+      Egui::SystemPorts::Events::VisibilityChanged.new(true))
+
+    Egui::SystemPorts::Tray.enqueue_click(Egui::SystemPorts::Tray::HIDE_SHOW_ID)
+    Egui::SystemPorts::Window.hidden?.should be_false
+    recorder.items[Egui::SystemPorts::Tray::HIDE_SHOW_ID].title.should eq("Hide app")
+
+    # Per-frame sync retitles after visibility changes from other paths.
+    Egui::SystemPorts::Window.hide
+    Egui::SystemPorts::Tray.sync_default_items
+    recorder.items[Egui::SystemPorts::Tray::HIDE_SHOW_ID].title.should eq("Show app")
+
+    # The built-in Quit forwards to the Quit port.
+    quit_recorder = QuitRecorder.new
+    Egui::SystemPorts::Quit.use(quit_recorder)
+    Egui::SystemPorts::Tray.enqueue_click(Egui::SystemPorts::Tray::QUIT_ID)
+    quit_recorder.count.should eq(1)
+    Egui::SystemPorts::Tray.take_clicks.should be_empty
+
+    # Localization retitles live items.
+    Egui::SystemPorts::Tray.default_titles(
+      hide: "Скрыть приложение", show: "Показать приложение", quit: "Выход")
+    recorder.items[Egui::SystemPorts::Tray::HIDE_SHOW_ID].title
+      .should eq("Показать приложение") # the window is hidden right now
+    recorder.items[Egui::SystemPorts::Tray::QUIT_ID].title.should eq("Выход")
+  ensure
+    Egui::SystemPorts::Tray.use(Egui::SystemPorts::Tray::Implementation.new)
+    Egui::SystemPorts::Quit.use(Egui::SystemPorts::Quit::Implementation.new)
+    Egui::SystemPorts::Window.hidden = false
+    Egui::SystemPorts::Events.take
+    Egui::SystemPorts::Tray.quit
+    Egui::SystemPorts::Tray.on_click { }
     Egui::SystemPorts::Tray.take_clicks
   end
 

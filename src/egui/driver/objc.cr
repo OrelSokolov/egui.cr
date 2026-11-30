@@ -80,8 +80,11 @@ module Egui
       end
 
       # NSInteger/NSUInteger returns occupy the full return register.
+      # Wrapping, like int_arg's write side: a NEGATIVE NSInteger
+      # (e.g. a tray item tag) comes back sign-extended, and the
+      # checked to_i64 would raise OverflowError on the reinterpret.
       def send0_i(recv : Void*, cmd : Void*) : Int64
-        send0(recv, cmd).address.to_i64
+        send0(recv, cmd).address.to_i64!
       end
 
       # Method dispatch with a typed NSSize argument (`setSize:`

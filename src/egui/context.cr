@@ -525,6 +525,10 @@ module Egui
     # #sync_inspector_chrome.
     @inspector : Inspector?
     @pages_inspector : PagesInspector?
+    # The states panel (state_inspector.cr) + its per-frame <state-*>
+    # registry filled by the exml renderer (Exml::StateDebug).
+    @state_inspector : StateInspector?
+    @state_debug : Exml::StateDebug?
     @inspector_enabled : Bool
     # Any popup opened this frame (app's own context menu etc.) — the
     # inspector yields to app menus when picking (see
@@ -647,6 +651,11 @@ module Egui
 
     def begin_frame(raw : RawInput) : Nil
       @in_frame = true
+      # Webfont materialization (egui/webfonts.cr): bytes parked by the
+      # HTTP worker fiber BETWEEN frames become deferred font families
+      # HERE, on the main thread — the stacks themselves parse lazily on
+      # first use. No-op while nothing was asked to download.
+      WebFonts.pump(self)
       # Form validation registry (see the #form_* methods): rebuilt
       # every frame — inputs register as they render, in DOM order.
       @form_stack.clear
@@ -756,6 +765,20 @@ module Egui
       # Hot reload: an externally edited .ecss file re-applies here,
       # before this frame's widgets resolve their styles.
       @ecss.try &.poll
+    end
+
+    # Instant theme swap (see #theme) — takes effect next frame.
+    # A font-family materialization (webfont — see egui/webfonts.cr):
+    # every cached subtree/paint replay and flex measure memo still
+    # carries the FALLBACK stack's metrics (the CSS family resolved
+    # through the primary before the real face arrived), so the swap
+    # wholesale-drops them — the same reasoning as a theme swap
+    # (#theme=), or hover would flip frames between the two layouts.
+    def fonts_changed! : Nil
+      @paint_cache.clear
+      @flex_measures.clear
+      @flex_memo_gen += 1
+      request_repaint
     end
 
     # Instant theme swap (see #theme) — takes effect next frame.
@@ -1459,6 +1482,27 @@ module Egui
       @pages_inspector
     end
 
+    # The states inspector panel (see `state_inspector.cr`) — same lazy
+    # rule; F11 / the context-menu «Inspect States» row opens it.
+    def state_inspector : StateInspector
+      @state_inspector ||= StateInspector.new(self)
+    end
+
+    def state_inspector? : StateInspector?
+      @state_inspector
+    end
+
+    # The states panel's data: the per-frame <state-*> registry the exml
+    # renderer fills in Exml::Renderer#render_routes (nil = the app
+    # never rendered exml markup, the panel says so).
+    def state_debug : Exml::StateDebug
+      @state_debug ||= Exml::StateDebug.new
+    end
+
+    def state_debug? : Exml::StateDebug?
+      @state_debug
+    end
+
     # The drivers' pre-update inspector pump (was
     # `ctx.inspector.before_update`): every enabled inspector panel
     # bites #available_rect first — before the window chrome and the
@@ -1468,6 +1512,7 @@ module Egui
       return unless @inspector_enabled
       @inspector.try &.before_update
       @pages_inspector.try &.before_update
+      @state_inspector.try &.before_update
       # Capture the app's screen AFTER the panels bit: the remainder
       # is what the app (and its modal overlays) owns this frame.
       @app_screen_rect = @available_rect
@@ -1496,6 +1541,7 @@ module Egui
     private def each_inspector(& : BaseInspector ->) : Nil
       @inspector.try { |i| yield i }
       @pages_inspector.try { |i| yield i }
+      @state_inspector.try { |i| yield i }
     end
 
     # Touch-first input (phone/tablet) — flips the stylesheet's

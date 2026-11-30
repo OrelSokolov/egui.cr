@@ -600,7 +600,10 @@ explicit id to persist element overrides"
 
       private def self.parse_color(s : String) : Color32?
         hex = s[1..]
-        hex = hex.chars.map { |c| "#{c}#{c}" }.join if hex.size == 3 # #rgb → #rrggbb
+        # #rgb → #rrggbb, #rgba → #rrggbbaa (CSS short hex forms)
+        if hex.size == 3 || hex.size == 4
+          hex = hex.chars.map { |c| "#{c}#{c}" }.join
+        end
         unless hex.size == 6 || hex.size == 8
           warn "bad color \"#{s}\" — ignored"
           return nil

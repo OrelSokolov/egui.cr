@@ -104,6 +104,9 @@ module Egui
         v.button_active = Color32.rgba(110, 110, 110, 220)
         v.button_stroke = Color32.rgba(96, 96, 96, 255)
         v.selection_fill = Color32.rgba(0, 122, 204, 255)
+        # Selected-text highlight — a pale blue (the accent would read
+        # too dark behind glyphs), same on dark and light.
+        v.text_selection_fill = Color32.rgb(0x8b, 0xc6, 0xfc)
         v.hyperlink_color = Color32.rgba(102, 170, 255, 255)
         v.separator_color = Color32.rgba(90, 90, 90, 255)
         v.modal_dim = Color32.rgba(0, 0, 0, 100)
@@ -119,6 +122,9 @@ module Egui
         v.button_active = Color32.rgba(185, 185, 185, 255)
         v.button_stroke = Color32.rgba(160, 160, 160, 255)
         v.selection_fill = Color32.rgba(0, 122, 204, 255)
+        # Selected-text highlight — a pale blue (the accent would read
+        # too dark behind glyphs), same on dark and light.
+        v.text_selection_fill = Color32.rgb(0x8b, 0xc6, 0xfc)
         v.hyperlink_color = Color32.rgba(0, 92, 170, 255)
         v.separator_color = Color32.rgba(200, 200, 200, 255)
         v.modal_dim = Color32.rgba(0, 0, 0, 70)

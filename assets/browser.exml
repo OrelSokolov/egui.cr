@@ -1,0 +1,35 @@
+<exml>
+  <!-- The browser chrome, fully declarative: edit this file while the
+       app runs — it hot-reloads (examples/browser.cr reloads it on
+       external edits). The layout panels exml has no builtin tag for
+       are custom elements the app registers
+       (examples/browser_components/chrome.cr):
+
+         <toolbar>  → ctx.top_panel (height= attr, not resizable)
+         <webview>  → ctx.central_panel + the native WKWebView widget
+
+       The URL bar doubles as a search field (the "go" action decides
+       URL vs search); hotkey="enter" makes ⏎ navigate. The status
+       bar swaps the progress bar for the page title when idle. -->
+  <page id="main/root">
+    <toolbar height="40">
+      <button text="◀" on_click="back"/>
+      <button text="▶" on_click="forward"/>
+      <!-- ⭮ (U+2B6E): the classic reload glyphs ⟳/↻ are absent from
+           the bundled Noto faces; this one exists in NotoSansSymbols2.
+           Home is text — ⌂ (U+2302) is missing from the bundle. -->
+      <button text="⭮" on_click="reload"/>
+      <button text="Home" on_click="home"/>
+      <input id="url_field" bind="url" hint="Search or enter address"
+             hotkey="enter" on_keyup="go"/>
+      <button text="Go" on_click="go"/>
+    </toolbar>
+
+    <webview id="webview"/>
+
+    <statusbar id="status">
+      <progress bind="load_progress" if="loading"/>
+      <label text="{status}" unless="loading"/>
+    </statusbar>
+  </page>
+</exml>

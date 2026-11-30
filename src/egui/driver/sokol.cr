@@ -1376,7 +1376,7 @@ module Egui
       #   apps may prefer it off. Implied off by `transparent: true`.
       #   The `EGUI_MSAA` environment variable overrides the parameter
       #   at startup (live experiments: `EGUI_MSAA=0 crystal run
-      #   examples/widgets_gallery.cr`), like `EGUI_NOVSYNC`.
+      #   examples/hello.cr`), like `EGUI_NOVSYNC`.
       #   The swapchain's depth/stencil side has an env-only experiment
       #   knob too: `EGUI_DEPTH=none|depth|stencil` (default
       #   DEPTH_STENCIL — the stencil carries the rounded content clip;
@@ -2193,6 +2193,10 @@ module Egui
           # quit interception must see the tray gate before the user
           # ever clicks close.
           sync_hide_on_close
+          # Built-in tray tail (Hide/Show + Quit): retitle the toggle
+          # when visibility changed through the intercepted close or a
+          # dock/taskbar click.
+          Egui::SystemPorts::Tray.sync_default_items
 
           Egui::Phase.set "begin_frame"
           bt = Time.instant
@@ -2528,7 +2532,10 @@ module Egui
       # face (the chain scan in CrystalFonts/FreetypeFonts): the text
       # faces cover Latin/Cyrillic/Greek but none of the geometric
       # shapes the widgets draw — tree/collapsing arrows ▾ U+25BE /
-      # ▸ U+25B8, ✓, ° — which used to render as .notdef. The engine
+      # ▸ U+25B8, ✓, ° — which used to render as .notdef. A second
+      # fallback, the Arrows-block subset of NotoSansMath (U+2190–
+      # U+21FF, ↑ ↓ → …), covers the block Symbols2 ships without.
+      # The engine
       # never emulates a weight — without an installed bold face the
       # whole UI renders one cut (the plain system scan on macOS picks
       # a lone SFNS.ttf). One line an app calls BEFORE #run (on_init
@@ -2539,18 +2546,19 @@ module Egui
       def self.install_bundled_fonts : Nil
         dir = File.expand_path("../../../assets/fonts", __DIR__)
         symbols = File.join(dir, "NotoSansSymbols2-Regular.ttf")
+        arrows = File.join(dir, "NotoSansMath-Arrows-Regular.ttf")
         regular = fonts_from_system(
-          [File.join(dir, "NotoSans-Regular.ttf"), symbols])
+          [File.join(dir, "NotoSans-Regular.ttf"), symbols, arrows])
         unless regular
           STDERR.puts "egui-cr: assets/fonts/NotoSans-Regular.ttf not found — keeping the system font"
           return
         end
         bold = fonts_from_system(
-          [File.join(dir, "NotoSans-SemiBold.ttf"), symbols])
+          [File.join(dir, "NotoSans-SemiBold.ttf"), symbols, arrows])
         italic = fonts_from_system(
-          [File.join(dir, "NotoSans-Italic.ttf"), symbols])
+          [File.join(dir, "NotoSans-Italic.ttf"), symbols, arrows])
         bold_italic = fonts_from_system(
-          [File.join(dir, "NotoSans-SemiBoldItalic.ttf"), symbols])
+          [File.join(dir, "NotoSans-SemiBoldItalic.ttf"), symbols, arrows])
         select_fonts(regular, bold: bold, italic: italic,
                      bold_italic: bold_italic)
       end
@@ -2913,12 +2921,17 @@ module Egui
           # A hidden window cannot hold focus — FOCUSED means the window
           # is back on screen (a dock/taskbar click after close-to-tray,
           # on paths that bypass Window.show). Clear the recorded state
-          # and notify, exactly like an explicit #show.
+          # and notify, exactly like an explicit #show. Window.show
+          # (the built-in tray toggle, an app call) already recorded and
+          # reported the transition — only the bypassing paths raise
+          # the event here.
           if @@window_hidden
             @@window_hidden = false
-            Egui::SystemPorts::Window.hidden = false
-            Egui::SystemPorts::Events.enqueue(
-              Egui::SystemPorts::Events::VisibilityChanged.new(false))
+            if Egui::SystemPorts::Window.hidden?
+              Egui::SystemPorts::Window.hidden = false
+              Egui::SystemPorts::Events.enqueue(
+                Egui::SystemPorts::Events::VisibilityChanged.new(false))
+            end
           end
           # no-op otherwise — the IME state was reset on the matching
           # UNFOCUSED
@@ -3303,6 +3316,10 @@ module Egui
         # Close-to-tray flag sync (same per-frame slot — see
         # produce_frame's twin).
         sync_hide_on_close
+        # Built-in tray tail (Hide/Show + Quit): retitle the toggle when
+        # visibility changed through the intercepted close or a
+        # dock/taskbar click (produce_frame's twin).
+        Egui::SystemPorts::Tray.sync_default_items
         delivered = Egui::SystemPorts::AsyncDialogs.take_delivered +
                     Egui::Http.take_delivered +
                     Egui::Mvc.take_delivered

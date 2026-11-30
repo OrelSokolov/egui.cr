@@ -66,17 +66,25 @@ module Egui
       # the run loop and all app state keep going; #show (or a
       # dock/taskbar click) brings the window back. The close-to-tray
       # path (Tray.hide_on_close) lands here after the shim swallowed
-      # the quit. The default (headless) implementation is a no-op.
+      # the quit; both this and #show raise a VisibilityChanged event so
+      # apps see the transition whatever triggered it (the built-in
+      # tray toggle included). The default (headless) implementation is
+      # a no-op.
       def self.hide : Nil
         implementation.hide
         @@hidden = true
+        Egui::SystemPorts::Events.enqueue(
+          Egui::SystemPorts::Events::VisibilityChanged.new(true))
       end
 
-      # Show the window again after #hide and give it focus. The
-      # default (headless) implementation is a no-op.
+      # Show the window again after #hide and give it focus. Raises a
+      # VisibilityChanged event, mirroring #hide. The default
+      # (headless) implementation is a no-op.
       def self.show : Nil
         implementation.show
         @@hidden = false
+        Egui::SystemPorts::Events.enqueue(
+          Egui::SystemPorts::Events::VisibilityChanged.new(false))
       end
 
       # Whether the window is currently hidden (the close-to-tray

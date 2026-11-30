@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><%= h(APP_NAME) %> · <%= h(format('%02d · %s', screen[:num], screen[:title])) %><%= state ? " — #{h(state_label(state))}" : '' %></title>
+<link rel="stylesheet" href="<%= stylesheet %>">
+<% if inspector_js && widgets && !widgets.empty? -%>
+<script src="../inspector.js" defer></script>
+<% end -%>
+</head>
+<body>
+
+<header class="topbar">
+  <a class="crumb-link" href="../index.html"><%= h(APP_NAME) %> · мокапы экранов</a>
+  <span class="sep">/</span>
+  <b><%= h(format('%02d · %s', screen[:num], screen[:title])) %></b>
+  <% if state -%>
+    <span class="topbar-state"><%= h(state_label(state)) %></span>
+  <% end -%>
+  <span class="note"><%= h(device_note) %></span>
+</header>
+
+<main class="stage">
+  <%= phone %>
+
+  <aside class="caption">
+    <div class="num">ЭКРАН <%= format('%02d', screen[:num]) %> / <%= format('%02d', screens.size) %></div>
+    <h1><%= h(screen[:title]) %></h1>
+    <p class="purpose"><%= h(screen[:purpose]) %></p>
+
+    <% if state -%>
+      <% state_note = (screen[:states] || []).find { |sid, _| sid == state }&.last %>
+      <p class="state-note"><b><%= h(state_label(state)) %></b> — <%= h(state_note) %></p>
+    <% end -%>
+
+    <% states = screen[:states] || [] %>
+    <% if states.any? -%>
+      <nav class="state-nav">
+        <a class="pill<%= state.nil? ? ' active' : '' %>" href="<%= screen_href(screen[:id]) %>">OK</a>
+        <% states.each do |sid, _| %>
+          <a class="pill<%= state == sid ? ' active' : '' %>" href="<%= screen_href(screen[:id], sid) %>"><%= h(state_label(sid)) %></a>
+        <% end %>
+      </nav>
+    <% end -%>
+
+    <h2>Элементы и поведение</h2>
+    <ul class="cap-list">
+      <% screen[:elements].each do |name, desc| %>
+        <li><b><%= h(name) %></b> — <%= h(desc) %></li>
+      <% end %>
+    </ul>
+
+    <h2>Переходы</h2>
+    <ul class="cap-flow">
+      <% screen[:flow].each do |id, note| %>
+        <li>→ <a href="<%= screen_href(id, state) %>"><%= h(screen_title(id)) %></a> — <%= h(note) %></li>
+      <% end %>
+    </ul>
+
+    <nav class="cap-nav">
+      <% if prev %>
+        <a class="btn ghost" href="<%= screen_href(prev[:id], state) %>">← <%= h(prev[:title]) %></a>
+      <% else %>
+        <a class="btn ghost" href="../index.html">← Витрина</a>
+      <% end %>
+      <% if nxt %>
+        <a class="btn primary" href="<%= screen_href(nxt[:id], state) %>"><%= h(nxt[:title]) %> →</a>
+      <% else %>
+        <a class="btn primary" href="../index.html">Витрина →</a>
+      <% end %>
+    </nav>
+  </aside>
+
+  <% if widgets && !widgets.empty? -%>
+  <aside class="inspector">
+    <div class="insp-head">Виджеты · состояния</div>
+    <div class="insp-body">
+      <% widgets.each do |w| -%>
+        <div class="insp-wg">
+          <div class="insp-name"><%= h(w[:name]) %></div>
+          <div class="insp-states">
+            <% ([nil] + w[:states]).each do |sid| -%>
+              <button class="insp-chip<%= (w[:state] || '') == (sid || '') ? ' on' : '' %>"
+                      data-wg="<%= h(w[:name]) %>" data-wg-state="<%= h(sid || '') %>"><%= h(sid ? state_label(sid) : 'present') %></button>
+            <% end -%>
+          </div>
+        </div>
+      <% end -%>
+      <p class="insp-note">Чип подменяет html виджета его state-парциалом —
+        как слот <code>&lt;id&gt;_&lt;widget&gt;_state</code> в нативном каркасе.
+        Выбранное пишется в адрес страницы (hash) — ссылку на мокап
+        в конкретном состоянии можно расшарить.</p>
+    </div>
+  </aside>
+  <% end -%>
+</main>
+
+</body>
+</html>

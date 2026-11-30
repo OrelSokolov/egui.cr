@@ -77,7 +77,6 @@ binaries:
       windows: [/LIBPATH:lib]
 
   apps/hello:               {main: examples/hello.cr}
-  apps/widgets_gallery:     {main: examples/widgets_gallery.cr}
   apps/openfiledialog:      {main: examples/openfiledialog.cr}
   apps/font_lab:            {main: examples/font_lab.cr}
   apps/logos:               {main: examples/logos.cr}

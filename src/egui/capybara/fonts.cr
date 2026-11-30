@@ -17,10 +17,15 @@ module Egui
   module Capybara
     module Fonts
       # Repo-bundled faces (assets/fonts) — deterministic across machines,
-      # preferred over whatever the system scan would pick.
+      # preferred over whatever the system scan would pick. The symbols
+      # and arrows fallbacks ride the chain exactly as in
+      # Sokol.install_bundled_fonts: the text faces carry no geometric
+      # shapes (▾ ▸ ✓) and no Arrows block (↑ ↓ →).
       def self.bundled_paths : Array(String)
         dir = File.expand_path("../../../assets/fonts", __DIR__)
-        ["#{dir}/NotoSans-Regular.ttf", "#{dir}/LiberationMono-Regular.ttf"]
+        ["#{dir}/NotoSans-Regular.ttf", "#{dir}/LiberationMono-Regular.ttf",
+         "#{dir}/NotoSansSymbols2-Regular.ttf",
+         "#{dir}/NotoSansMath-Arrows-Regular.ttf"]
       end
 
       # Repo-bundled VARIANT faces of the bundled primary: SemiBold
@@ -41,6 +46,8 @@ module Egui
       # the bundled Noto Sans; pass `SystemPorts::Fonts.search_paths` to
       # match a live app instead (variants then stay off — a custom
       # primary keeps its own family's faces, never a Noto bolt-on).
+      # Each bundled variant chains the same symbols/arrows fallbacks
+      # as the primary stack.
       def self.install!(ctx : Egui::Context,
                         paths : Array(String)? = nil,
                         mono_paths : Array(String)? = nil) : Nil
@@ -48,8 +55,9 @@ module Egui
         font = Egui::Driver::CrystalFonts.from_system(paths)
         ctx.fonts = font if font
         if font && paths == bundled_paths
+          fallbacks = bundled_paths[1..]
           bundled_variants.each do |slot, path|
-            stack = Egui::Driver::CrystalFonts.from_system([path])
+            stack = Egui::Driver::CrystalFonts.from_system([path] + fallbacks)
             next unless stack
             case slot
             when :bold        then ctx.bold_fonts = stack

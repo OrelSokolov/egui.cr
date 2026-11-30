@@ -273,6 +273,54 @@ module Egui
     def to_s : String
       funcs.map { |f| "#{f.name}(#{f.raw.join(", ")})" }.join(" ")
     end
+
+    # Entry-wise lerp for the @keyframes interpolation ("rotate(0deg)" →
+    # "rotate(360deg)" animates the degrees, translateX(0) →
+    # translateX(50px) the pixels): the two lists must have the same
+    # SHAPE — same func names in the same order, same arg counts — and
+    # per-arg matching units; anything else switches at the halfway
+    # point (CSS discrete animation). Units of the START win.
+    def lerp(other : CssTransform, u : Float64) : CssTransform
+      return self if u <= 0.0
+      return other if u >= 1.0
+      return u < 0.5 ? self : other unless lerpable?(other)
+      funcs = @funcs.map_with_index do |fn, i|
+        ofn = other.funcs[i]
+        raw = fn.raw.map_with_index do |ra, j|
+          lerp_arg(ra, ofn.raw[j], u)
+        end
+        Func.new(fn.name, raw)
+      end
+      CssTransform.new(funcs)
+    end
+
+    private def lerpable?(other : CssTransform) : Bool
+      return false unless funcs.size == other.funcs.size
+      funcs.zip(other.funcs).all? do |a, b|
+        a.name == b.name && a.raw.size == b.raw.size
+      end
+    end
+
+    # "0deg" → "360deg" → "180deg": the number lerps, the unit of the
+    # START is kept. Mismatched units (px vs %) or non-numeric args
+    # switch at halfway.
+    private def lerp_arg(a : String, b : String, u : Float64) : String
+      na, ua = split_arg(a)
+      nb, ub = split_arg(b)
+      if na && nb && ua == ub
+        "#{na + (nb - na) * u}#{ua}"
+      else
+        u < 0.5 ? a : b
+      end
+    end
+
+    private def split_arg(s : String) : {Float64?, String}
+      if (m = s.match(/^(-?[\d.]+)([a-z%]*)$/))
+        {m[1].to_f64?, m[2]? || ""}
+      else
+        {nil, ""}
+      end
+    end
   end
 
   # `transition.transform` animation state (Memory-owned): per box id,

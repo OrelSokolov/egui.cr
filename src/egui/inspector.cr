@@ -348,13 +348,19 @@ module Egui
       render_pages_entry(ui)
     end
 
-    # The «Inspect Pages» row appended after the «Inspect …» picks at
+    # The tool-revealing rows appended after the «Inspect …» picks at
     # the bottom of both menus (the widget's own tail and the standalone
-    # pick menu): reveals the pages inspector's sidebar
-    # (pages_inspector.cr) — the app's registered pages as a tree.
+    # pick menu): «Inspect Pages» reveals the pages sidebar
+    # (pages_inspector.cr) — the app's registered pages as a tree;
+    # «Inspect States» reveals the states panel (state_inspector.cr) —
+    # every stateful component of the current page with its slot.
     private def render_pages_entry(ui : Ui) : Nil
       ui.menu_item("Inspect Pages") do
         @ctx.pages_inspector.open = true
+        @ctx.request_repaint
+      end
+      ui.menu_item("Inspect States") do
+        @ctx.state_inspector.open = true
         @ctx.request_repaint
       end
     end

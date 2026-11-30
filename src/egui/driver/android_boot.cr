@@ -25,7 +25,16 @@
     # NilAssertionError pre-main) and no allocation pressure.
     translated = File.exists?("/system/lib64/libndk_translation.so") ||
                   File.exists?("/system/lib/libndk_translation.so")
-    GC.disable if translated
+    # On real arm64 devices the roots of a PARKED fiber's C frames (the
+    # frame fiber parks inside the Choreographer callback — pump passes)
+    # are NOT all visible to Boehm: a collection during the mDNS scan
+    # (heavy allocation) frees live memory, the allocator reuses it over
+    # the parked fiber stack, the C frame is overwritten and its return
+    # address fails PAC auth (AUTIASP SIGILL in Choreographer's epilogue
+    # — observed on a real POCO/marble). Until the root visibility is
+    # fixed, disable automatic collection on Android unconditionally
+    # (same tradeoff as ndk_translation: leaks, but deterministic).
+    GC.disable
     Crystal.init_runtime
     # A valid argv is REQUIRED: the compiler initializes ARGC_UNSAFE /
     # ARGV_UNSAFE from __crystal_main's parameters, and the lazily-built

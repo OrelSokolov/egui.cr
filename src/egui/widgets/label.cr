@@ -29,7 +29,12 @@
 # content box, and a wrapping label wraps against the width minus the
 # horizontal padding. `text_align` ("left"/"center"/"right") places
 # the galley inside the rect; the `align:` parameter does the same
-# per widget.
+# per widget. The box-model `margin` (per-side or scalar) is FLOW
+# space outside the text: `margin.top/bottom` reserve the gap to the
+# adjacent flow items (collapsing with their margins, CSS `max` — see
+# Ui#reserve_flow_margin), `margin.left` indents the text in a
+# vertical flow (and narrows the wrap width together with
+# `margin.right`). Margins never grow the label's own rect.
 
 module Egui
   class Label
@@ -157,6 +162,20 @@ module Egui
       state = ctx.memory.interaction_state(id)
       base = style_vars(ui, id)
       stated = state.nil? ? base : style_vars(ui, id, state)
+      # A @keyframes-animated bag opts OUT of retained paint: the
+      # keyframe overlay merges into a FRESH bag object every animated
+      # frame, so the object_id the key folds is a throwaway address —
+      # once the GC recycles it, a later frame's key COLLIDES with a
+      # stored entry and replays a stale frame (the color-animation
+      # flicker: one frame of 0.7s-old color, then fresh). The output
+      # is time-dependent — the same opt-out rule the transition and
+      # appear gates apply in Ui#paint_cache_usable?.
+      {base, stated}.each do |bag|
+        if (spec = Keyframes::Spec.from_vars(bag)) &&
+           ctx.stylesheet.keyframe_track?(spec.name)
+          return nil
+        end
+      end
       # The font family rides the resolved style: a bag's
       # "font_family" key beats the base Style's field (the same
       # merge order as #ui's `style`). Fold it BY VALUE — a family
@@ -208,6 +227,9 @@ module Egui
     def style_properties : Array(StyleProp)
       StyleProps.textlike + StyleProps.sizable +
         [StyleProp.new("padding", :box),
+         # CSS `margin` — flow space outside the text (see the class
+         # comment): top/bottom reserve the sibling gap, left indents.
+         StyleProp.new("margin", :box),
          # A flat fill behind the text (CSS `background` on a text
          # element) — resolved through the one cascade order in
          # Label#ui, painted only when a layer actually sets it.
@@ -235,6 +257,11 @@ module Egui
       # CSS `padding` box (per-side, default 0 — an unpadded label keeps
       # its exact upstream sizing).
       pad = class_vars.box?("padding") || StyleBox.new
+      # CSS `margin` box (per-side, default none — no rule, no flow
+      # change; see the class comment). StyleVars#box? clamps negative
+      # sides to 0 — a label's margins are spacing, not the animated
+      # negative slide the box's `margin.left` supports.
+      mar = class_vars.box?("margin")
       # A font_size that arrived through the cascade (a "label" class
       # rule or the inspector's per-element override — both live in
       # `class_vars`) beats the RichText's own explicit .size; without
@@ -251,6 +278,15 @@ module Egui
       fonts, face_family, face_bold = ui.ctx.fonts_for_weight(
         style.font_family, weight, @rich.bold?)
       run_bold = weight.nil? ? nil : face_bold
+      # CSS `color`/`text_color`: the class chain (incl. a @keyframes
+      # overlay — an animated color rides class_vars, the fresh merged
+      # bag) over the inline layer, the theme slot as the fallback.
+      # Plain labels historically drew the theme slot only, so the
+      # ecss `text_color` key (and its keyframe animation) was a
+      # silent no-op on them.
+      text_color = class_vars.color?("text_color") ||
+                   cascade_color?("text_color", ui, id, nil) ||
+                   style.visuals.text_color
       # Horizontal placement: the #align parameter or the `text_align`
       # style key — resolved once, before sizing (an aligned label in
       # a vertical layout stretches, see below).
@@ -260,7 +296,7 @@ module Egui
         # in — the no-mono-stack retint would erase them.
         runs = preset
       else
-        runs = @rich.runs(style.font_size, style.visuals.text_color,
+        runs = @rich.runs(style.font_size, text_color,
           run_size, run_bold)
         # Code blocks share the inline-code fallback: without a mono
         # stack they draw in the proportional font — retint them.
@@ -310,7 +346,10 @@ module Egui
       # the sliver is the space the label owns there.
       wrap_base = ui.layout.horizontal? && ui.wrap_x ? ui.max_rect.width
                                                       : available
-      room = (wrap ? wrap_base : available) - pad.horizontal
+      # The horizontal margins narrow the wrap width too (CSS: the
+      # content box sits inside the margin box).
+      mhor = mar ? mar.left + mar.right : 0.0
+      room = (wrap ? wrap_base : available) - pad.horizontal - mhor
       max_width = wrap && room > 0.0 ? room : nil
       # `text-overflow: ellipsis` on a nowrap label: cut the text (with
       # "…") to the room it owns BEFORE layout — the galley then
@@ -342,6 +381,12 @@ module Egui
       # Responsive size keys are the last word on each axis (width
       # overrides the wrapped galley width; text centers in the rect).
       size = styled_size(size, class_vars, ui, id)
+      # CSS `margin` (see the class comment): the leading side shifts
+      # the flow cursor (the gap correction inside #allocate_space —
+      # collapsing with the previous sibling's trailing margin), the
+      # trailing side feeds the NEXT sibling's gap. The label's own
+      # rect is never grown by a margin.
+      ui.reserve_flow_margin(mar)
       rect = ui.allocate_at_least(size)
       selectable = selectable?(ui.ctx)
       response = ui.interact(rect, id,
@@ -387,17 +432,27 @@ module Egui
                 else              0.0
                 end
       content = Rect.from_min_size(
-        Pos2.new(rect.min.x + pad.left + slack_x, text_top), galley.size)
+        Pos2.new(rect.min.x + pad.left + (mar ? mar.left : 0.0) + slack_x,
+          text_top), galley.size)
       if selectable
         paint_selectable(ui, response, id, content, galley, fonts,
-          face_family, style, align, tracking)
+          face_family, style, align, tracking, text_color)
       else
         ui.painter.paint_galley(content.min, galley, fonts,
-          style.visuals.text_color, face_family, resolve, nil, nil,
+          text_color, face_family, resolve, nil, nil,
           align, tracking)
       end
 
       response
+    end
+
+    # The flow-margin box for the retained-paint replay path (the live
+    # path resolves the same bag inside #ui and calls
+    # Ui#reserve_flow_margin directly — the two must agree or a cached
+    # frame loses the gaps). cache_id PEEKS the id — no mint, the
+    # replay re-mints the widget's id span itself.
+    def flow_margin(ui : Ui) : StyleBox?
+      style_vars(ui, cache_id(ui)).box?("margin")
     end
 
     # `Fonts#layout` under the CSS `letter-spacing` (nil/0 = the plain
@@ -464,7 +519,8 @@ module Egui
                                  fonts : Fonts, face_family : String?,
                                  style : Style,
                                  align : Symbol? = nil,
-                                 tracking : Float64? = nil) : Nil
+                                 tracking : Float64? = nil,
+                                 text_color : Color32? = nil) : Nil
       ctx = ui.ctx
       # Run stacks for caret/selection geometry: x_at must measure
       # each run's slice through ITS stack (code blocks draw mono
@@ -535,7 +591,8 @@ module Egui
       end
 
       visuals = style.visuals
-      ui.painter.paint_galley(rect.min, galley, fonts, visuals.text_color,
+      ui.painter.paint_galley(rect.min, galley, fonts,
+        text_color || visuals.text_color,
         face_family, resolve, segs, visuals.text_selection, align, tracking)
     end
   end

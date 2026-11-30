@@ -1,0 +1,77 @@
+/* webview_compare.ecss — стили левой (egui.cr) половины примера
+   examples/webview_compare.cr. Ключи движковые (как StyleVars),
+   селекторы — скоуп-пары ближайшего сегмента с классом виджета:
+   "h1.label", "card" (Ui#box), "card.label" (p внутри .card).
+   Твин правой половины — <style> в DEMO_HTML того же примера,
+   включая margin'ы: движковый margin — потоковый зазор OUTSIDE
+   блока, схлопывающийся с маржином соседа (CSS max, см.
+   Ui#reserve_flow_margin). Hot-reload: правка файла видна в живом
+   приложении. */
+
+/* заголовок и подзаголовок: margin'ы как в DEMO_HTML
+   (h1 { margin: 0 0 8px }, p.sub { margin: 0 0 20px }) */
+h1.label {
+  font_size: 28;
+  font_weight: 700;
+  margin.bottom: 8;
+}
+sub.label {
+  font_size: 16;
+  text_color: #666666;
+  margin.bottom: 20;
+}
+
+/* абзацы: обычный 16, внутри карточки — 13 серым */
+p.label {
+  font_size: 16;
+}
+card.label {
+  font_size: 13;
+  text_color: #555555;
+}
+
+/* цветные заголовки карточек: несут размер/вес сами — префиксы скоупа
+   в путь не мержатся (см. html_tags.cr) */
+c-blue.label {
+  font_size: 15;
+  font_weight: 700;
+  text_color: #3584e4;
+}
+c-green.label {
+  font_size: 15;
+  font_weight: 700;
+  text_color: #33d17a;
+}
+c-orange.label {
+  font_size: 15;
+  font_weight: 700;
+  text_color: #ff7800;
+}
+
+/* карточка: белая, скруглённая, с тенью — твин .card в DEMO_HTML */
+card {
+  background: #ffffff;
+  rounding: 10;
+  padding: 14;
+  shadow.color: #00000026;
+  shadow.blur: 3;
+  shadow.y: 1;
+}
+
+/* список: твин ul { margin: 20px 0 0; padding-left: 22px }.
+   margin.top — 16, а не 20: движок не схлопывает parent/child
+   маржины (WebKit: ul 20 + первый li 4 → 20), первый li добавит
+   свои 4 внутри — 16 + 4 = 20, как в браузере. */
+ul {
+  margin.top: 16;
+  padding.left: 22;
+}
+
+/* пункт списка: твин li { margin: 4px 0 } — только вертикальные
+   стороны (скаляр margin: 4 ставил бы и левую — лишний отступ
+   списка). Между пунктами зазор max(4, 4) = 4 (sibling collapsing),
+   как в WebKit */
+li {
+  margin.top: 4;
+  margin.bottom: 4;
+}

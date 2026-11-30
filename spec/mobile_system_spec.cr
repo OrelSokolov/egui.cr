@@ -242,6 +242,53 @@ describe Egui::Tooltip do
     bubbles.size.should eq 1
     bubbles.first.max.x.should be <= TOOLTIP_SCREEN.max.x
   end
+
+  # The widgets gallery renders its demos once per pinned state slot
+  # ("All" view) — a demo cannot carry an explicit widget id there
+  # (ids must be unique per frame), so the tooltip rides its auto id.
+  # Four auto-id copies in one frame must not raise, and each slot's
+  # arm state stays its own: after the delay only the pinned slots
+  # show ("active" implies hovered), never 0 (no cell) or 4+ (shared).
+  it "renders four auto-id copies per frame with independent arm state" do
+    ctx = Egui::Context.new
+    slots = [
+      {state: nil, disabled: false},
+      {state: "hover", disabled: false},
+      {state: "active", disabled: false},
+      {state: nil, disabled: true},
+    ]
+    render = ->(ui : Egui::Ui) do
+      slots.each do |slot|
+        ui.scope do |cell|
+          if slot[:disabled]
+            cell.enabled(false) do |dead|
+              dead.add(Egui::Tooltip.new("Slot tip") { |b| b.button("B") })
+            end
+          elsif (st = slot[:state])
+            cell.force_state(st) do |live|
+              live.add(Egui::Tooltip.new("Slot tip") { |b| b.button("B") })
+            end
+          else
+            cell.add(Egui::Tooltip.new("Slot tip") { |b| b.button("B") })
+          end
+        end
+        ui.allocate_space(Egui::Vec2.new(0.0, 10.0))
+      end
+    end
+    sys_frame(ctx) do
+      ctx.window("demo") { |ui| render.call(ui) }
+    end
+    sys_frame(ctx, [] of Egui::Event, 0.5) do
+      ctx.window("demo") { |ui| render.call(ui) }
+    end
+    tip_texts(ctx).should_not contain("Slot tip") # before the delay
+    sys_frame(ctx, [] of Egui::Event, 0.8) do
+      ctx.window("demo") { |ui| render.call(ui) }
+    end
+    bubbles = bubble_rects(ctx)
+    bubbles.size.should eq 2 # Hover + Active; Normal/Disabled disarmed
+    bubbles.map(&.min.y).uniq.size.should eq 2 # two separate cells
+  end
 end
 
 describe Egui::SafeAreaContainer do

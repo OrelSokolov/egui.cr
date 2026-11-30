@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><%= h(APP_NAME) %> · мокапы экранов</title>
+<link rel="stylesheet" href="<%= stylesheet %>">
+</head>
+<body>
+
+<header class="topbar">
+  <b><%= h(APP_NAME) %> · мокапы экранов</b>
+  <span class="note">phone · tablet · desktop · tv · <%= screens.size %> экранов</span>
+</header>
+
+<!-- при прокрутке показывает текущую платформу крупным текстом -->
+<nav class="nav-progress" id="navProgress">
+  <span class="nav-current" id="navCurrent">Мобильный</span>
+  <span class="nav-count" id="navCount">1 / 4</span>
+</nav>
+
+<div class="index-wrap">
+  <div class="index-head">
+    <h1><%= h(APP_NAME) %> — дизайн-экраны</h1>
+    <p><%= h(APP_ABOUT) %></p>
+    <div class="how">
+      Правки — в <code>screens/partials/*.html.erb</code> и метаданных
+      <code>SCREENS</code> в <code>screens/screens.rb</code>;
+      перегенерация: <code>octo screens gen</code>.
+      <code>html/</code> руками не правится. Состояния экрана (empty/error/…):
+      <code>partials/&lt;id&gt;.&lt;state&gt;.html.erb</code> + запись в
+      <code>states:</code> — чипы под превью. Виджеты страницы с состояниями:
+      <code>partials/&lt;id&gt;/widget_&lt;name&gt;[_&lt;state&gt;].html.erb</code>.
+    </div>
+    <p class="root-note">Плитка с чёрной рамкой — главный экран приложения (root page). Чипы под превью — состояния экрана.</p>
+  </div>
+
+  <% sections.each do |sec| %>
+  <section class="index-section" data-title="<%= h(sec[:label]) %>" data-type="<%= sec[:type] %>">
+    <h2><%= h(sec[:label]) %></h2>
+    <div class="tile-grid type-<%= sec[:type] %>">
+      <% sec[:tiles].each do |t| %>
+        <% root = t[:screen][:id] == root_id %>
+        <% states = t[:screen][:states] || [] %>
+        <div class="tile<%= root ? ' tile-root' : '' %>">
+          <div class="tile-box">
+            <div class="tile-scale"><%= t[:device] %></div>
+            <div class="tile-name"><%= h(format('%02d · %s', t[:screen][:num], t[:screen][:title])) %><% if root %> <span class="tile-badge">главный</span><% end %></div>
+            <% if states.any? %>
+              <div class="tile-states">
+                <a href="<%= sec[:type] %>/<%= format('%02d-%s.html', t[:screen][:num], t[:screen][:id]) %>">ok</a>
+                <% states.each do |sid, _| %>
+                  <a href="<%= sec[:type] %>/<%= format('%02d-%s.%s.html', t[:screen][:num], t[:screen][:id], sid) %>"><%= h(sid) %></a>
+                <% end %>
+              </div>
+            <% end %>
+            <a class="tile-hit" href="<%= sec[:type] %>/<%= format('%02d-%s.html', t[:screen][:num], t[:screen][:id]) %>"></a>
+          </div>
+        </div>
+      <% end %>
+    </div>
+  </section>
+  <% end %>
+</div>
+
+<script>
+(function () {
+  var sections = Array.prototype.slice.call(
+    document.querySelectorAll('.index-section'));
+  var titleEl = document.getElementById('navCurrent');
+  var countEl = document.getElementById('navCount');
+  if (!sections.length || !titleEl) return;
+
+  function currentSection() {
+    // секция, чей заголовок пересёк верхнюю треть вьюпорта
+    var line = window.scrollY + window.innerHeight * 0.35;
+    var cur = sections[0];
+    for (var i = 0; i < sections.length; i++) {
+      if (sections[i].offsetTop <= line) cur = sections[i];
+    }
+    return cur;
+  }
+
+  function update() {
+    var cur = currentSection();
+    var title = cur.getAttribute('data-title') || '';
+    if (titleEl.textContent !== title) titleEl.textContent = title;
+    if (countEl) {
+      countEl.textContent = (sections.indexOf(cur) + 1) + ' / ' + sections.length;
+    }
+    titleEl.className = 'nav-current accent-' + (cur.getAttribute('data-type') || '');
+  }
+
+  window.addEventListener('scroll', update, { passive: true });
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+
+</body>
+</html>

@@ -61,6 +61,10 @@ BIN_HTML   = %w[
 ]
 BIN_CLONES = %w[theme_gallery music_exml music_gen music_widgets_manual]
 BIN_DBG    = %w[resize_dbg glyph_dbg]
+# WebKit driver examples — macOS-only (the driver raises on other
+# platforms; the archive below is not built there either).
+BIN_APPS << "webview_compare" if DARWIN
+BIN_APPS << "browser" if DARWIN
 BIN_DIR    = (BIN_APPS.product(["apps"]) + BIN_HTML.product(["html"]) +
               BIN_CLONES.product(["clones"]) + BIN_DBG.product(["dbg"])).to_h
 EXAMPLES   = BIN_APPS + BIN_HTML + BIN_CLONES + BIN_DBG
@@ -274,6 +278,27 @@ end
 # that never require "egui/driver/rlottie" link no C++ runtime — the
 # egui_cr_pty split applied to Lottie.
 RLOTTIE_LIB = WINDOWS ? "lib/egui_cr_rlottie.lib" : "lib/libegui_cr_rlottie.a"
+# WKWebView shim (backend/webview_shim.m): its own archive so apps
+# that never require "egui/driver/webview" link no WebKit — the
+# egui_cr_pty split applied to the browser view. macOS-only: the
+# archive is not built on Linux/Windows (no example references it
+# there either).
+WEBVIEW_OBJ = "lib/webview_shim.o"
+WEBVIEW_LIB = "lib/libegui_cr_webview.a"
+if DARWIN
+  file WEBVIEW_OBJ => ["backend/webview_shim.m"] do
+    FileUtils.mkdir_p("lib")
+    # -fobjc-arc: blocks + associated objects; the webview's lifetime
+    # is its superview (see the shim header).
+    sh "cc -O2 -fobjc-arc -x objective-c " \
+       "-c backend/webview_shim.m -o #{WEBVIEW_OBJ}"
+  end
+  file WEBVIEW_LIB => [WEBVIEW_OBJ] do
+    FileUtils.mkdir_p("lib")
+    FileUtils.rm_f(WEBVIEW_LIB)
+    sh "ar rcs #{WEBVIEW_LIB} #{WEBVIEW_OBJ}"
+  end
+end
 ARCHIVES = {
   NATIVE_LIB => %w[sokol_shim nanosvg_shim],
   PTY_LIB    => %w[pty_shim],
@@ -368,7 +393,8 @@ end
 
 desc "Build vendor C code into #{NATIVE_LIB} (sokol) + #{PTY_LIB} (pty shim) + minaudio shard lib"
 task "build:native" => ARCHIVES.keys + [MINAUDIO_LIB] +
-  (LOTTIE_FEATURE ? [RLOTTIE_A] : []) + (VULKAN ? ["shaders"] : [])
+  (LOTTIE_FEATURE ? [RLOTTIE_A] : []) + (VULKAN ? ["shaders"] : []) +
+  (DARWIN ? [WEBVIEW_LIB] : [])
 
 # Video-quad shaders → SPIR-V → C header (backend/shaders/video_quad_spv.h).
 # Vulkan has no runtime GLSL: the blobs are compiled here and included by

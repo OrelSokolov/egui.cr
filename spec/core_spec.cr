@@ -5806,7 +5806,7 @@ describe "selectable labels" do
     draw.call([Egui::Event.pointer_moved(right)], 0.048)
     # the selection highlight paints behind the text
     ctx.painter.commands.select(Egui::RectCmd)
-      .any? { |c| c.fill == ctx.style.visuals.selection_fill }.should be_true
+      .any? { |c| c.fill == ctx.style.visuals.text_selection }.should be_true
 
     # Ctrl+C (nothing holds keyboard focus) → clipboard gets the text
     ctrl = Egui::Modifiers.new(ctrl: true)

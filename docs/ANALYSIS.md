@@ -426,12 +426,6 @@ shortcuts routed through semantic actions instead of hardcoded
   While capturing, `Context#hotkey_capture_active!` pauses global
   dispatch for the next frame and the widget consumes every pressed
   key, so the combo being recorded cannot trigger anything.
-- Gallery (`examples/widgets_gallery.cr`): app actions as constants +
-  `DEFAULT_BINDINGS` bound on the first frame; menu items reference
-  actions, one `#handle_actions` poll (at the END of `update`, after
-  the menu bar, so click re-firings land in the same frame) handles
-  everything; the Widgets → Hotkeys tab lists every action with a
-  HotkeyEdit — rebinding there re-labels the File menu live.
 - Specs (`spec/hotkeys_spec.cr`): parse/format round-trips and
   rejects, value semantics, exact-modifier matching, map rebind
   rules, one-frame dispatch + consume, capture pause, the HotkeyEdit
