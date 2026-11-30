@@ -13,7 +13,9 @@
 # folder URL (security-scoped). Android runs the SAF pickers
 # (ACTION_OPEN_DOCUMENT &c) through the sysport JNI bridge
 # (system_ports/android.cr) — the result is a content:// URI delivered
-# on a later frame.
+# on a later frame. SAF URIs are never paths: route them through
+# `SystemPorts::Storage` (resolve_pick + the proxied tree ops), which
+# owns all non-app-dir storage access on Android.
 #
 # The call is NEVER blocking: `show` only starts a request and returns
 # immediately. The dialog itself runs in its own fiber (`AsyncDialogs`)
@@ -125,9 +127,16 @@ module Egui
 
     module PickFolderDialog
       # Start a non-blocking pick-a-DIRECTORY dialog. Returns
-      # immediately; `on_done` receives the chosen folder path, or nil
-      # on cancel / when no dialog tool is available, on a later frame.
-      # Same async contract as OpenFileDialog.show.
+      # immediately; `on_done` receives the chosen folder's root handle,
+      # or nil on cancel / no dialog tool / an unusable pick, on a later
+      # frame. Same async contract as OpenFileDialog.show.
+      #
+      # The result is NOT a path: pass it through
+      # `SystemPorts::Storage.resolve_pick` — on Android that turns the
+      # SAF tree pick into a content:// root handle the Storage proxy
+      # can read and write (scopes storage allows no POSIX paths
+      # outside the app dirs); on desktop it validates the plain path.
+      # Access the tree only through SystemPorts::Storage.
       #
       # * *title*     — dialog window title.
       # * *directory* — where the dialog starts.
@@ -136,7 +145,9 @@ module Egui
                     &on_done : String? ->) : Nil
         cb = on_done # block args don't resolve through {% if %} branches
         {% if flag?(:android) %}
-          # SAF ACTION_OPEN_DOCUMENT_TREE — a tree content:// URI.
+          # SAF ACTION_OPEN_DOCUMENT_TREE — a tree content:// URI
+          # (the bridge takes the persistable grant right in
+          # onActivityResult). resolve_pick/Storage consume it.
           req = AsyncDialogs.start_detached(cb)
           Android.saf_open(Android::SAF_TREE, title, "*/*", nil, req)
         {% elsif flag?(:ios) %}

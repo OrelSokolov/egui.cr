@@ -1,6 +1,10 @@
 require "spec"
 require "../src/egui"
 
+# Storage proxy shorthand for the describe below (blocks can't define
+# constants).
+SPSTORAGE = Egui::SystemPorts::Storage
+
 # Headless system-port specs. Ports that touch the real desktop (file
 # dialogs, MessageBox, notifications, OpenUrl) are NOT invoked here —
 # they would open real windows / spawn apps on a desktop machine. The
@@ -471,3 +475,112 @@ describe Egui::SystemPorts::AsyncDialogs do
     Egui::SystemPorts::AsyncDialogs.pump_pass # must not raise / block
   end
 end
+
+# Dir.tmpdir (Ruby) has no Crystal stdlib twin: a unique dir that
+# exists for the block and is swept afterwards. Top-level def — blocks
+# can't declare methods either.
+def storage_tmpdir(&)
+  dir = File.tempname("egui_storage_spec", ".d")
+  Dir.mkdir(dir)
+  begin
+    yield dir
+  ensure
+    FileUtils.rm_r(dir) if Dir.exists?(dir)
+  end
+end
+
+describe Egui::SystemPorts::Storage do
+  # Desktop branch: the proxy delegates to File/Dir — same contract,
+  # real temp dirs, no android flag. (SPSTORAGE declared at file top.)
+
+  it "classifies handles and validates picks (desktop: any path)" do
+    SPSTORAGE.content_uri?("content://x/tree/y").should be_true
+    SPSTORAGE.content_uri?("/tmp/x").should be_false
+    SPSTORAGE.allowed?("/tmp/anywhere").should be_true
+    storage_tmpdir do |dir|
+      SPSTORAGE.resolve_pick(dir).should eq(dir)
+    end
+    SPSTORAGE.resolve_pick(nil).should be_nil
+    SPSTORAGE.resolve_pick("").should be_nil
+  end
+
+  it "stats, lists and resolves nodes" do
+    storage_tmpdir do |dir|
+      File.write(File.join(dir, "a.txt"), "hello")
+      Dir.mkdir(File.join(dir, "sub"))
+      File.write(File.join(dir, "sub", "b.bin"), "\x00\x01")
+
+      root = SPSTORAGE.stat(dir).not_nil!
+      root.dir.should be_true
+      root.name.should eq(File.basename(dir))
+
+      names = SPSTORAGE.entries(dir).not_nil!.map(&.name).sort
+      names.should eq(["a.txt", "sub"])
+
+      file = SPSTORAGE.child(dir, "a.txt").not_nil!
+      file.dir.should be_false
+      file.size.should eq(5)
+
+      nested = SPSTORAGE.resolve(dir, "sub/b.bin").not_nil!
+      nested.dir.should be_false
+      nested.size.should eq(2)
+      SPSTORAGE.resolve(dir, "sub/missing").should be_nil
+      SPSTORAGE.resolve(dir, "../escape").should be_nil # ".." dropped
+      SPSTORAGE.exists?(File.join(dir, "a.txt")).should be_true
+      SPSTORAGE.exists?(File.join(dir, "nope")).should be_false
+    end
+  end
+
+  it "reads in chunks and writes/appends" do
+    storage_tmpdir do |dir|
+      path = File.join(dir, "f.bin")
+      SPSTORAGE.write(path, Bytes[1, 2, 3]).should be_true
+      SPSTORAGE.read_chunk(path, 0, 2).should eq(Bytes[1, 2])
+      SPSTORAGE.read_chunk(path, 2, 10).should eq(Bytes[3])
+      SPSTORAGE.read_chunk(path, 10, 4).should eq(Bytes.empty) # EOF
+      chunks = [] of Bytes
+      SPSTORAGE.each_chunk(path) { |c| chunks << c.dup }
+      chunks.sum(&.size).should eq(3)
+      SPSTORAGE.read_bytes(path).should eq(Bytes[1, 2, 3])
+      SPSTORAGE.read_text(path).should eq(String.new(Bytes[1, 2, 3]))
+
+      SPSTORAGE.append_rel(dir, "f.bin", Bytes[4])
+      SPSTORAGE.read_bytes(path).should eq(Bytes[1, 2, 3, 4])
+      SPSTORAGE.write_rel(dir, "f.bin", Bytes[9])
+      SPSTORAGE.read_bytes(path).should eq(Bytes[9])
+    end
+  end
+
+  it "creates, renames, deletes and mkdir_rel's composites" do
+    storage_tmpdir do |dir|
+      SPSTORAGE.create(dir, "newdir", true).should eq(File.join(dir, "newdir"))
+      # existing name → nil (providers would "(1)"-rename a duplicate)
+      SPSTORAGE.create(dir, "newdir", true).should be_nil
+      SPSTORAGE.create(dir, "newdir", false).should be_nil
+
+      file = SPSTORAGE.create(dir, "doc.txt", false).not_nil!
+      SPSTORAGE.stat(file).not_nil!.dir.should be_false
+
+      renamed = SPSTORAGE.rename(file, "doc2.txt").not_nil!
+      File.exists?(File.join(dir, "doc.txt")).should be_false
+      SPSTORAGE.stat(renamed).not_nil!.name.should eq("doc2.txt")
+
+      nested = SPSTORAGE.mkdir_rel(dir, "x/y/z").not_nil!
+      File.directory?(nested).should be_true
+      SPSTORAGE.write_rel(dir, "x/y/z/deep.txt", Bytes[7]).should be_true
+      File.exists?(File.join(dir, "x", "y", "z", "deep.txt")).should be_true
+
+      SPSTORAGE.delete(renamed).should be_true
+      SPSTORAGE.exists?(renamed).should be_false
+      SPSTORAGE.delete(renamed).should be_true # idempotent
+    end
+  end
+
+  it "display_name is the basename" do
+    storage_tmpdir do |dir|
+      SPSTORAGE.display_name(File.join(dir, "name.txt")).should eq("name.txt")
+      SPSTORAGE.display_name(dir).should eq(File.basename(dir))
+    end
+  end
+end
+

@@ -758,13 +758,38 @@ char* egui_cr_android_clipboard_get(void) {
 // 4 downloads / 5 pictures / 6 music / 7 videos.
 int egui_cr_android_dir(int which, char* out, int cap) {
     JNIEnv* env = sh_sys_env();
-    if (!env) return 0;
+    if (!env) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "dir(%d): no jvm/env", which);
+        return 0;
+    }
     jclass cls = sh_act_class(env);
-    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "sysDir",
-                                                  "(I)Ljava/lang/String;") : NULL;
-    if (!m) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return 0; }
+    if (!cls) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "dir(%d): no class", which);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return 0;
+    }
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, "sysDir",
+                                                  "(I)Ljava/lang/String;");
+    if (!m) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "dir(%d): method not found", which);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return 0;
+    }
     jstring s = (*env)->CallStaticObjectMethod(env, cls, m, (jint)which);
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return 0; }
+    if ((*env)->ExceptionCheck(env)) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "dir(%d): pending java exception:", which);
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return 0;
+    }
+    if (!s) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "dir(%d): java returned null", which);
+        return 0;
+    }
     int ok = 0;
     if (s) {
         out[0] = 0;
@@ -822,6 +847,212 @@ char* egui_cr_android_read_uri_text(const char* uri) {
         sh_ime_jstr_utf8(env, s, out, (size_t)n * 4 + 1);
     }
     (*env)->DeleteLocalRef(env, s);
+    return out;
+}
+
+// --- SystemPorts::Storage: SAF tree VFS (EguiCrActivity tree* docs) ------
+// One static String→String call; malloc'd utf8 (free with
+// egui_cr_mem_free), or NULL on failure. `b` NULL selects the 1-arg form.
+static char* sh_tree_call_str2(JNIEnv* env, jclass cls, const char* name,
+                               jstring a, jstring b) {
+    if (!cls) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "tree: no activity class for %s", name);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, name,
+        b ? "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+          : "(Ljava/lang/String;)Ljava/lang/String;");
+    if (!m) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "tree: java method %s not found", name);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    jstring s = b ? (*env)->CallStaticObjectMethod(env, cls, m, a, b)
+                  : (*env)->CallStaticObjectMethod(env, cls, m, a);
+    if ((*env)->ExceptionCheck(env)) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "tree %s: pending java exception:", name);
+        (*env)->ExceptionDescribe(env); // stack → stderr → logcat
+        (*env)->ExceptionClear(env);
+        s = NULL;
+    }
+    if (!s) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "tree %s: java returned null", name);
+        return NULL;
+    }
+    jsize n = (*env)->GetStringLength(env, s);
+    char* out = (char*)malloc((size_t)n * 4 + 1);
+    if (out) {
+        out[0] = 0;
+        sh_ime_jstr_utf8(env, s, out, (size_t)n * 4 + 1);
+    }
+    (*env)->DeleteLocalRef(env, s);
+    return out;
+}
+
+char* egui_cr_android_tree_root(const char* uri) {
+    JNIEnv* env = sh_sys_env();
+    if (!env) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "tree_root: no jvm/env");
+        return NULL;
+    }
+    if (!uri) return NULL;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    char* out = ju ? sh_tree_call_str2(env, cls, "treeRoot", ju, NULL) : NULL;
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    return out;
+}
+
+char* egui_cr_android_tree_stat(const char* uri) {
+    JNIEnv* env = sh_sys_env();
+    if (!env) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "tree_stat: no jvm/env");
+        return NULL;
+    }
+    if (!uri) return NULL;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    char* out = ju ? sh_tree_call_str2(env, cls, "treeStat", ju, NULL) : NULL;
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    return out;
+}
+
+char* egui_cr_android_tree_list(const char* uri) {
+    JNIEnv* env = sh_sys_env();
+    if (!env) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "tree_list: no jvm/env");
+        return NULL;
+    }
+    if (!uri) return NULL;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    char* out = ju ? sh_tree_call_str2(env, cls, "treeList", ju, NULL) : NULL;
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    return out;
+}
+
+char* egui_cr_android_tree_rename(const char* uri, const char* name) {
+    JNIEnv* env = sh_sys_env();
+    if (!env || !uri || !name) return NULL;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    jstring jn = sh_utf8_to_jstr(env, name);
+    char* out = (cls && ju && jn) ? sh_tree_call_str2(env, cls, "treeRename", ju, jn) : NULL;
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jn) (*env)->DeleteLocalRef(env, jn);
+    return out;
+}
+
+// treeCreate(parentUri, name, mime): 3-String form of the same pattern.
+char* egui_cr_android_tree_create(const char* parent, const char* name,
+                                  const char* mime) {
+    JNIEnv* env = sh_sys_env();
+    if (!env || !parent || !name || !mime) return NULL;
+    jclass cls = sh_act_class(env);
+    jstring jp = sh_utf8_to_jstr(env, parent);
+    jstring jn = sh_utf8_to_jstr(env, name);
+    jstring jm = sh_utf8_to_jstr(env, mime);
+    char* out = NULL;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeCreate",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") : NULL;
+    if (m && jp && jn && jm) {
+        jstring s = (*env)->CallStaticObjectMethod(env, cls, m, jp, jn, jm);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
+        if (s) {
+            jsize n = (*env)->GetStringLength(env, s);
+            out = (char*)malloc((size_t)n * 4 + 1);
+            if (out) {
+                out[0] = 0;
+                sh_ime_jstr_utf8(env, s, out, (size_t)n * 4 + 1);
+            }
+            (*env)->DeleteLocalRef(env, s);
+        }
+    } else {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (jp) (*env)->DeleteLocalRef(env, jp);
+    if (jn) (*env)->DeleteLocalRef(env, jn);
+    if (jm) (*env)->DeleteLocalRef(env, jm);
+    return out;
+}
+
+// treeDelete(uri): 1 on success.
+int egui_cr_android_tree_delete(const char* uri) {
+    JNIEnv* env = sh_sys_env();
+    if (!env || !uri) return 0;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    int ok = 0;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeDelete",
+        "(Ljava/lang/String;)Z") : NULL;
+    if (m && ju)
+        ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = 0; }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    return ok;
+}
+
+// treeWrite(uri, bytes, len, append): 1 on success.
+int egui_cr_android_tree_write(const char* uri, const char* bytes, int len,
+                               int append) {
+    JNIEnv* env = sh_sys_env();
+    if (!env || !uri || !bytes || len < 0) return 0;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    int ok = 0;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeWrite",
+        "(Ljava/lang/String;[BZ)Z") : NULL;
+    if (m && ju) {
+        jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+        if (arr) {
+            (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte*)bytes);
+            ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju, arr,
+                                                 append ? JNI_TRUE : JNI_FALSE) ? 1 : 0;
+            (*env)->DeleteLocalRef(env, arr);
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = 0; }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    return ok;
+}
+
+// treeRead(uri, offset, len, out_len): malloc'd byte buffer of *out_len
+// bytes (free with egui_cr_mem_free; *out_len 0 = EOF), NULL = error.
+char* egui_cr_android_tree_read(const char* uri, long long offset, int len,
+                                long long* out_len) {
+    JNIEnv* env = sh_sys_env();
+    if (out_len) *out_len = 0;
+    if (!env || !uri || len <= 0) return NULL;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    char* out = NULL;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeRead",
+        "(Ljava/lang/String;JI)[B") : NULL;
+    if (m && ju) {
+        jbyteArray arr = (*env)->CallStaticObjectMethod(env, cls, m, ju,
+                                                        (jlong)offset, (jint)len);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); arr = NULL; }
+        if (arr) {
+            jsize n = (*env)->GetArrayLength(env, arr);
+            out = (char*)malloc((size_t)(n > 0 ? n : 1));
+            if (out) {
+                if (n > 0)
+                    (*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte*)out);
+                if (out_len) *out_len = (long long)n;
+            }
+            (*env)->DeleteLocalRef(env, arr);
+        }
+    } else {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
     return out;
 }
 

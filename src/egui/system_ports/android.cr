@@ -51,6 +51,14 @@ module Egui
           fun dir = egui_cr_android_dir(which : Int32, out : UInt8*, cap : Int32) : Int32
           fun read_uri_text = egui_cr_android_read_uri_text(uri : UInt8*) : UInt8*
           fun mem_free = egui_cr_mem_free(p : Void*) : Void
+          fun tree_root = egui_cr_android_tree_root(uri : UInt8*) : UInt8*
+          fun tree_stat = egui_cr_android_tree_stat(uri : UInt8*) : UInt8*
+          fun tree_list = egui_cr_android_tree_list(uri : UInt8*) : UInt8*
+          fun tree_rename = egui_cr_android_tree_rename(uri : UInt8*, name : UInt8*) : UInt8*
+          fun tree_create = egui_cr_android_tree_create(parent : UInt8*, name : UInt8*, mime : UInt8*) : UInt8*
+          fun tree_delete = egui_cr_android_tree_delete(uri : UInt8*) : Int32
+          fun tree_write = egui_cr_android_tree_write(uri : UInt8*, bytes : UInt8*, len : Int32, append : Int32) : Int32
+          fun tree_read = egui_cr_android_tree_read(uri : UInt8*, offset : Int64, len : Int32, out_len : Int64*) : UInt8*
         end
 
         @@saf_seq = 0
@@ -131,6 +139,80 @@ module Egui
           return nil if ptr.null?
           begin
             String.new(ptr)
+          ensure
+            LibAndroidSys.mem_free(ptr.as(Void*))
+          end
+        end
+
+        # ── SAF tree VFS (SystemPorts::Storage) ──────────────────────────
+        # Thin JNI wrappers for the EguiCrActivity tree* methods; the
+        # proxy semantics (handle model, wire formats) live in
+        # system_ports/storage.cr. Malloc'd results are copied into
+        # Crystal strings/bytes and freed on the spot.
+
+        private def self.tree_str(&call : -> UInt8*) : String?
+          ptr = call.call
+          return nil if ptr.null?
+          begin
+            String.new(ptr)
+          ensure
+            LibAndroidSys.mem_free(ptr.as(Void*))
+          end
+        end
+
+        # Root DOCUMENT uri of a tree pick (nil when not a tree uri).
+        def self.tree_root(tree_uri : String) : String?
+          tree_str { LibAndroidSys.tree_root(tree_uri.to_unsafe) }
+        end
+
+        # "D|F\tsize\tmtime\tname" for a document uri, or nil.
+        def self.tree_stat(uri : String) : String?
+          tree_str { LibAndroidSys.tree_stat(uri.to_unsafe) }
+        end
+
+        # Child listing: "name\tD|F\tsize\tmtime\turi" per line
+        # ("" = empty dir, nil = query failed).
+        def self.tree_list(dir_uri : String) : String?
+          tree_str { LibAndroidSys.tree_list(dir_uri.to_unsafe) }
+        end
+
+        # Create a document in `parent`; new uri or nil.
+        def self.tree_create(parent : String, name : String, dir : Bool) : String?
+          mime = dir ? "vnd.android.document/directory" : "application/octet-stream"
+          # ensure contiguous buffers before the C call
+          parent.to_unsafe
+          name.to_unsafe
+          mime.to_unsafe
+          tree_str { LibAndroidSys.tree_create(parent.to_unsafe, name.to_unsafe, mime.to_unsafe) }
+        end
+
+        # New uri after rename, or nil (unsupported / failed).
+        def self.tree_rename(uri : String, name : String) : String?
+          uri.to_unsafe
+          name.to_unsafe
+          tree_str { LibAndroidSys.tree_rename(uri.to_unsafe, name.to_unsafe) }
+        end
+
+        def self.tree_delete(uri : String) : Bool
+          uri.to_unsafe
+          LibAndroidSys.tree_delete(uri.to_unsafe) != 0
+        end
+
+        def self.tree_write(uri : String, bytes : Bytes, append : Bool) : Bool
+          uri.to_unsafe
+          LibAndroidSys.tree_write(uri.to_unsafe, bytes.to_unsafe,
+            bytes.size, append ? 1 : 0) != 0
+        end
+
+        # `len` bytes at `offset`; empty = EOF, nil = error.
+        def self.tree_read(uri : String, offset : Int64, len : Int32) : Bytes?
+          uri.to_unsafe
+          out_len = 0_i64
+          ptr = LibAndroidSys.tree_read(uri.to_unsafe, offset, len,
+            pointerof(out_len))
+          return nil if ptr.null?
+          begin
+            Slice.new(ptr, out_len.to_i32)
           ensure
             LibAndroidSys.mem_free(ptr.as(Void*))
           end

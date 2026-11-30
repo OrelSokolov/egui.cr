@@ -1,0 +1,405 @@
+# System port Storage: the ONLY door through which an app may turn a
+# folder-picker result (or any user-chosen location) into a root it then
+# reads and writes.
+#
+# The handle model: a root/location is one opaque String — either a real
+# filesystem path (desktop, and on Android the app's own dirs, the only
+# places scoped storage guarantees POSIX access) or an Android SAF tree
+# document uri (`content://…`, picked with ACTION_OPEN_DOCUMENT_TREE and
+# kept alive by a persistable grant taken by the bridge). Every node
+# carries its own handle (children are listed, not path-joined: SAF
+# document ids are provider-specific), so navigation is provider-agnostic.
+#
+# On Android a content uri routes through the sysport JNI bridge
+# (system_ports/android.cr → EguiCrActivity tree* → ContentResolver/
+# DocumentsContract); a real path must sit inside the app-owned dirs —
+# `resolve_pick` refuses everything else, because POSIX writes anywhere
+# else hit EROFS/EACCES (the "Unable to create directory '/content:'"
+# class of crashes). Desktop handles are plain paths and the ops
+# delegate to File/Dir — same contract, no behavior change.
+#
+# Chunked IO: `read_chunk`/`each_chunk` read a handle in bounded pieces
+# so large files never sit whole in memory (hashing, RETR streaming).
+# `write`/`append` send one bounded piece at a time — STOR/APPE-style
+# callers accumulate chunks themselves. Chunked reads and tree walks
+# (`walk`) are cooperative: a Fiber.yield per piece/directory keeps
+# long jobs from starving the single-threaded scheduler. All ops fail
+# soft (nil/false): a refused location is data, not an exception.
+
+require "file_utils"
+
+module Egui
+  module SystemPorts
+    module Storage
+      # One node of a proxied tree: display name, kind, size (files),
+      # mtime (unix seconds, 0 unknown) and the handle to address it.
+      record Entry, name : String, dir : Bool, size : Int64, mtime : Int64, handle : String
+
+      # Default bounded piece for chunked reads.
+      CHUNK = 64 * 1024
+
+      # True for SAF handles (a folder/document uri from the pickers).
+      def self.content_uri?(handle : String) : Bool
+        handle.starts_with?("content:")
+      end
+
+      {% if flag?(:android) %}
+        # App-owned dirs the platform guarantees writable through POSIX:
+        # files/cache (+ the data dir itself) and the per-type external
+        # files dirs. Nil elsewhere — desktop has no restriction, the
+        # OS enforces its own rules.
+        def self.allowed_roots : Array(String)?
+          [Android::DIR_HOME, Android::DIR_CACHE, Android::DIR_FILES,
+           Android::DIR_DOCUMENTS, Android::DIR_DOWNLOADS,
+           Android::DIR_PICTURES, Android::DIR_MUSIC,
+           Android::DIR_VIDEOS].map do |which|
+            Android.dir(which)
+          end.compact.uniq
+        end
+
+        def self.allowed?(path : String) : Bool
+          expanded = File.expand_path(path)
+          allowed_roots.any? do |root|
+            expanded == root || expanded.starts_with?(File.join(root, ""))
+          end
+        end
+      {% else %}
+        def self.allowed_roots : Array(String)?
+          nil
+        end
+
+        def self.allowed?(path : String) : Bool
+          true
+        end
+      {% end %}
+
+      # The single door for picker results: a usable root handle, or nil
+      # when the pick is unusable (outside the allowed paths on Android,
+      # a non-tree content uri, an unreadable grant).
+      def self.resolve_pick(pick : String?) : String?
+        return nil unless pick && !pick.empty?
+        if content_uri?(pick)
+          {% if flag?(:android) %}
+            # Normalize the tree uri to its root document uri and verify
+            # the grant actually answers.
+            root = Android.tree_root(pick)
+            return nil unless root
+            stat(root) ? root : nil
+          {% else %}
+            nil
+          {% end %}
+        else
+          path = File.expand_path(pick)
+          allowed?(path) ? path : nil
+        end
+      end
+
+      # ── node facts ───────────────────────────────────────────────────
+
+      def self.stat(handle : String) : Entry?
+        {% if flag?(:android) %}
+          return saf_stat(handle) if content_uri?(handle)
+        {% end %}
+        info = File.info?(handle)
+        return nil unless info
+        Entry.new(File.basename(handle), info.directory?,
+          info.size.to_i64, info.modification_time.to_unix, handle)
+      end
+
+      def self.exists?(handle : String) : Bool
+        {% if flag?(:android) %}
+          return !saf_stat(handle).nil? if content_uri?(handle)
+        {% end %}
+        File.exists?(handle)
+      end
+
+      def self.entries(dir_handle : String) : Array(Entry)?
+        {% if flag?(:android) %}
+          return saf_entries(dir_handle) if content_uri?(dir_handle)
+        {% end %}
+        return nil unless Dir.exists?(dir_handle)
+        Dir.children(dir_handle).map do |name|
+          path = File.join(dir_handle, name)
+          if (info = File.info?(path))
+            Entry.new(name, info.directory?, info.size.to_i64,
+              info.modification_time.to_unix, path)
+          end
+        end.compact
+      end
+
+      # Direct child by name (nil when absent): SAF lists the parent and
+      # matches — document ids cannot be joined like path segments.
+      def self.child(dir_handle : String, name : String) : Entry?
+        entries(dir_handle).try &.find { |e| e.name == name }
+      end
+
+      # Node for a `/`-separated rel path under `root_handle`: a walk on
+      # SAF, a join for real paths. `rel` never escapes the root (`..`
+      # segments are dropped — FTP-chroot style, callers already
+      # normalize).
+      def self.resolve(root_handle : String, rel : String) : Entry?
+        segs = rel.split('/').reject { |s| s.empty? || s == "." || s == ".." }
+        {% if flag?(:android) %}
+          if content_uri?(root_handle)
+            cur = stat(root_handle)
+            return nil unless cur && cur.dir
+            segs.each do |seg|
+              cur = child(cur.not_nil!.handle, seg)
+              return nil unless cur
+            end
+            return cur
+          end
+        {% end %}
+        stat(segs.empty? ? root_handle : File.join(root_handle, File.join(segs)))
+      end
+
+      # ── read ─────────────────────────────────────────────────────────
+
+      # `len` bytes at `offset`: empty Bytes = EOF/short read, nil = error.
+      def self.read_chunk(handle : String, offset : Int64, len : Int32) : Bytes?
+        return Bytes.empty if len <= 0
+        {% if flag?(:android) %}
+          return Android.tree_read(handle, offset, len) if content_uri?(handle)
+        {% end %}
+        File.open(handle, "r") do |f|
+          f.seek(offset) if offset > 0
+          buf = Bytes.new(len)
+          n = f.read(buf)
+          n <= 0 ? Bytes.empty : buf[0, n]
+        end
+      rescue
+        nil
+      end
+
+      # Whole handle in bounded pieces, lazily; stops on EOF/error.
+      # COOPERATIVE: each bounded piece is also a fairness boundary —
+      # Fiber.yield per chunk keeps a multi-GB stream from monopolizing
+      # the single-threaded Crystal scheduler (app frames keep pumping).
+      # NOTE: don't call inside a DB transaction — the yield parks the
+      # fiber while it still holds the write lock.
+      def self.each_chunk(handle : String, chunk : Int32 = CHUNK, &) : Nil
+        {% if flag?(:android) %}
+          if content_uri?(handle)
+            offset = 0_i64
+            while (data = Android.tree_read(handle, offset, chunk))
+              break if data.empty?
+              yield data
+              offset += data.size
+              Fiber.yield
+            end
+            return
+          end
+        {% end %}
+        File.open(handle, "r") do |f|
+          buf = Bytes.new(chunk)
+          while (n = f.read(buf)) > 0
+            yield buf[0, n]
+            Fiber.yield
+          end
+        end
+      end
+
+      def self.read_bytes(handle : String, cap : Int32 = 16 * 1024 * 1024) : Bytes?
+        io = IO::Memory.new
+        total = 0
+        each_chunk(handle) do |data|
+          return nil if (total += data.size) > cap
+          io.write(data)
+        end
+        io.to_slice
+      end
+
+      def self.read_text(handle : String) : String?
+        read_bytes(handle).try { |b| String.new(b) }
+      end
+
+      # ── write / mutate ───────────────────────────────────────────────
+
+      def self.write(handle : String, bytes : Bytes, append : Bool = false) : Bool
+        {% if flag?(:android) %}
+          return Android.tree_write(handle, bytes, append) if content_uri?(handle)
+        {% end %}
+        begin
+          File.open(handle, append ? "a" : "w") { |f| f.write(bytes) }
+          true
+        rescue
+          false
+        end
+      end
+
+      # Create a document/file in `parent`: its new handle, or nil
+      # (exists → use its handle instead; providers would "(1)"-rename).
+      def self.create(parent_handle : String, name : String, dir : Bool) : String?
+        {% if flag?(:android) %}
+          return Android.tree_create(parent_handle, name, dir) if content_uri?(parent_handle)
+        {% end %}
+        path = File.join(parent_handle, name)
+        return nil if File.exists?(path)
+        if dir
+          begin
+            Dir.mkdir(path)
+            path
+          rescue
+            nil
+          end
+        else
+          begin
+            File.touch(path)
+            path
+          rescue
+            nil
+          end
+        end
+      end
+
+      def self.delete(handle : String) : Bool
+        {% if flag?(:android) %}
+          return Android.tree_delete(handle) if content_uri?(handle)
+        {% end %}
+        begin
+          if File.directory?(handle)
+            Dir.delete(handle)
+          else
+            File.delete(handle) if File.exists?(handle)
+          end
+          !File.exists?(handle)
+        rescue
+          false
+        end
+      end
+
+      # Rename in place: the new handle, or nil when unsupported/failed
+      # (SAF providers may refuse renameDocument).
+      def self.rename(handle : String, new_name : String) : String?
+        {% if flag?(:android) %}
+          return Android.tree_rename(handle, new_name) if content_uri?(handle)
+        {% end %}
+        target = File.join(File.dirname(handle), new_name)
+        return nil if File.exists?(target)
+        begin
+          File.rename(handle, target)
+          target
+        rescue
+          nil
+        end
+      end
+
+      # ── composites over the primitives ──────────────────────────────
+
+      # Recursive walk of the tree under `root_handle` (real path or SAF
+      # tree — both route through `entries`): yields (rel_path, Entry)
+      # for FILES, descending into directories; dot-entries skipped
+      # (indexing convention). COOPERATIVE: one Fiber.yield per
+      # directory — a deep walk never monopolizes the single-threaded
+      # Crystal scheduler (app frames keep pumping). Unreadable root is
+      # a no-op, not an exception (fail-soft contract of the module).
+      def self.walk(root_handle : String, & : String, Entry -> Nil) : Nil
+        root = stat(root_handle)
+        return unless root && root.dir
+        stack = Deque(Tuple(Entry, String)).new
+        stack.push({root, ""})
+        while cur = stack.pop?
+          entries(cur[0].handle).try &.each do |e|
+            next if e.name.starts_with?('.')
+            child_rel = cur[1].empty? ? e.name : "#{cur[1]}/#{e.name}"
+            if e.dir
+              stack.push({e, child_rel})
+            else
+              yield child_rel, e
+            end
+          end
+          Fiber.yield
+        end
+      end
+
+      # Ensure `/a/b` exists under the root (mkdir_p semantics): the
+      # deepest dir's handle, or nil.
+      def self.mkdir_rel(root_handle : String, rel : String) : String?
+        segs = rel.split('/').reject { |s| s.empty? || s == "." || s == ".." }
+        {% if flag?(:android) %}
+          if content_uri?(root_handle)
+            cur = stat(root_handle)
+            return nil unless cur && cur.dir
+            segs.each do |seg|
+              nxt = child(cur.not_nil!.handle, seg)
+              unless nxt
+                handle = create(cur.not_nil!.handle, seg, true)
+                nxt = handle ? Entry.new(seg, true, 0_i64, 0_i64, handle) : nil
+              end
+              return nil unless nxt && nxt.dir
+              cur = nxt
+            end
+            return cur.not_nil!.handle
+          end
+        {% end %}
+        path = File.expand_path(File.join(root_handle, File.join(segs)))
+        begin
+          FileUtils.mkdir_p(path)
+          path
+        rescue
+          nil
+        end
+      end
+
+      # Write (overwrite) a file by rel path, creating dirs and the
+      # document as needed.
+      def self.write_rel(root_handle : String, rel : String, bytes : Bytes) : Bool
+        append_rel(root_handle, rel, bytes, create_only: true)
+      end
+
+      # Append a piece; the first piece of a fresh file creates it
+      # (`create_only` rewrites semantics for the very first write).
+      def self.append_rel(root_handle : String, rel : String, bytes : Bytes,
+                          create_only : Bool = false) : Bool
+        name = rel.split('/').reject(&.empty?).last? || return false
+        parent_rel = rel.rindex('/') || 0
+        parent = mkdir_rel(root_handle, parent_rel.positive? ? rel[0, parent_rel] : "")
+        return false unless parent
+        existing = child(parent, name)
+        if existing
+          write(existing.handle, bytes, append: !create_only)
+        elsif (handle = create(parent, name, false))
+          write(handle, bytes, append: false)
+        else
+          false
+        end
+      end
+
+      # Human name for UI: the document's display name / path basename.
+      def self.display_name(handle : String) : String
+        {% if flag?(:android) %}
+          return (stat(handle).try(&.name) || handle) if content_uri?(handle)
+        {% end %}
+        File.basename(handle)
+      end
+
+      # ── android: SAF wire parsing ────────────────────────────────────
+
+      {% if flag?(:android) %}
+        # "D|F\tsize\tmtime\tname" for a document uri, or nil.
+        private def self.saf_stat(handle : String) : Entry?
+          raw = Android.tree_stat(handle)
+          return nil unless raw
+          parts = raw.split('\t')
+          return nil unless parts.size >= 4 && (parts[0] == "D" || parts[0] == "F")
+          Entry.new(parts[3], parts[0] == "D",
+            parts[1].to_i64? || 0_i64, parts[2].to_i64? || 0_i64, handle)
+        end
+
+        # Child listing wire: "name\tD|F\tsize\tmtime\turi" per line
+        # ("" = empty dir, nil = query failed).
+        private def self.saf_entries(dir_handle : String) : Array(Entry)?
+          raw = Android.tree_list(dir_handle)
+          return nil unless raw # query failed / not a dir
+          return [] of Entry if raw.empty?
+          raw.split('\n').map do |line|
+            parts = line.split('\t')
+            next nil unless parts.size >= 5 && (parts[1] == "D" || parts[1] == "F")
+            Entry.new(parts[0], parts[1] == "D",
+              parts[2].to_i64? || 0_i64, parts[3].to_i64? || 0_i64, parts[4])
+          end.compact
+        end
+      {% end %}
+    end
+  end
+end
