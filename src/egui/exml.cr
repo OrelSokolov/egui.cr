@@ -53,10 +53,14 @@
 #
 # Vocabulary (lower-case elements, `name="value"` attributes):
 #
-#   page     id, title?, if?/unless?        routed full-window page
+#   page     id, title?, if?/unless?,       routed full-window page
+#            disabled?                      (disabled — the page is OFF:
+#                                            not registered, unreachable,
+#                                            and the dead-page lint
+#                                            stays quiet about it)
 #   modal    id, title?, buttons="A|B|C",   routed modal page; the
 #            delimiter?, on_button,          clicked label lands in
-#            if?/unless?                     strings["_modal_button"]
+#            if?/unless?, disabled?          strings["_modal_button"]
 #                                            before the action fires
 #   menubar                                 ctx.menu_bar section
 #   menu     label                          one menu_button dropdown
@@ -265,6 +269,9 @@ module Egui
       getter title_attr : String?
       getter buttons_list : Array(String)
       getter on_button : String?
+      # `disabled` — the raw attr (bare, "true"/"false" or a `{slot}`),
+      # resolved per frame at render time like `password=`
+      getter disabled_attr : String?
       # list attrs — the `delimiter=` override for options/buttons splits
       getter list_delimiter : String?
       # menus
@@ -380,6 +387,7 @@ module Egui
         @ref_name = id.try { |s| s.empty? ? nil : s }
         @panel_id = id || (@kind.central? ? "central_panel" : "bottom_panel")
         @title_attr = @attrs["title"]?
+        @disabled_attr = @attrs["disabled"]?
         @list_delimiter = @attrs["delimiter"]?.try { |d| d.empty? ? nil : d }
         @buttons_list = Exml.split_list(@attrs["buttons"]?,
           @list_delimiter || "|")
@@ -751,6 +759,13 @@ module Egui
         if stray =~ /\bmultiple\b/
           attrs["multiple"] = "true"
           stray = stray.gsub(/\bmultiple\b/, "").strip
+        end
+        # Bare `disabled` on a page/modal — HTML's boolean attribute
+        # spelling (`<page id="x" disabled>`), the valueless twin of
+        # disabled="true".
+        if %w(page modal).includes?(name) && stray =~ /\bdisabled\b/
+          attrs["disabled"] = "true"
+          stray = stray.gsub(/\bdisabled\b/, "").strip
         end
         unless stray.empty?
           STDERR.puts "exml: junk in <#{name}> tag: #{stray}"
@@ -1781,8 +1796,8 @@ module Egui
     COMMON_ATTRS = %w(if unless id hotkey on_keyup on_keydown props)
 
     ATTRS_BY_KIND = {
-      Kind::Page      => %w(title),
-      Kind::Modal     => %w(title buttons delimiter on_button),
+      Kind::Page      => %w(title disabled),
+      Kind::Modal     => %w(title buttons delimiter on_button disabled),
       Kind::MenuBar   => %w(),
       Kind::Menu      => %w(label),
       Kind::MenuItem  => %w(label on_click hint),
@@ -1911,6 +1926,14 @@ module Egui
       end
 
       case node.kind
+      when .page?, .modal?
+        # disabled: literal true/false or a `{slot}` (a feature flag
+        # the app publishes) — same shape as password=
+        if (v = node.attrs["disabled"]?) &&
+           !%w(true false).includes?(v) && !v.starts_with?('{')
+          issues << "#{node.path}: disabled=#{v.inspect} must be true/false" \
+                    " or a {slot} reference"
+        end
       when .slider?
         %w(min max).each do |a|
           if (v = node.attrs[a]?) && v.to_f?.nil?
@@ -2802,7 +2825,10 @@ module Egui
       # Register every page/modal of the document with the router and
       # render the current route's tree (the router itself decides what
       # is on screen). `if`/`unless` on a page gate its registration —
-      # a modal declared only while a confirmation is pending.
+      # a modal declared only while a confirmation is pending. `disabled`
+      # turns a page OFF instead: it is not registered at all, so the
+      # dead-page lint never flags it (unreachable by design, not by a
+      # missing transition — see Egui::Redirects).
       def render_routes(ctx : Context, doc : Document, rt : Runtime) : Nil
         Egui::Bench.span("exml.render_routes") do
           render_routes_body(ctx, doc, rt)
@@ -2862,6 +2888,7 @@ module Egui
         ctx.routes do |r|
           doc.pages.each do |page|
             next unless visible?(page, rt)
+            next if page_disabled?(page, rt)
             id = rt.interpolate(page.ref_name || "")
             if page.kind.modal?
               on_act = page.on_button
@@ -3976,6 +4003,13 @@ module Egui
           return false if rt.bool(rt.interpolate(cond))
         end
         true
+      end
+
+      # `disabled` on a page/modal (see render_routes): true when the
+      # attr resolves to "true" — a literal, or a `{slot}` the app
+      # publishes. The password= idiom: interpolate, compare to "true".
+      private def page_disabled?(page : Node, rt : Runtime) : Bool
+        (raw = page.disabled_attr) ? rt.interpolate(raw) == "true" : false
       end
 
       # The `visible` style key (a bool): a class rule

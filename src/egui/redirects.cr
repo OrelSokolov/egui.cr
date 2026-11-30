@@ -25,7 +25,10 @@
 #   Entry  = {"main/root"} ∪ the CLI --page deep link
 #
 #   DEAD = P \ (E_cr ∪ E_xml ∪ Entry)   → one STDERR line per page,
-#   never a crash. Two runtime guards keep the contract honest:
+#   never a crash. An exml page marked `disabled` never joins P at all
+#   (it is not registered — see Exml::Renderer#render_routes), so the
+#   lint stays quiet about it: unreachable by design. Two runtime
+#   guards keep the contract honest:
 #   Router#route_to warns once per address that is NOT in the table
 #   ("undeclared transition" — a dynamic address, or a forgotten
 #   declaration), and an empty edge set with pages declared warns

@@ -133,6 +133,46 @@ describe Egui::Redirects do
     end
   end
 
+  it "exml disabled= keeps a page out of the registry (and the lint)" do
+    redirects_isolated do
+      doc = Egui::Exml.parse(%(
+        <exml>
+          <page id="main/root"><label text="home"/></page>
+          <page id="main/wip" disabled><label text="wip"/></page>
+          <page id="main/flag" disabled="{flag}"><label text="flag"/></page>
+        </exml>
+      ))
+      rt = Egui::Exml::Runtime.new
+      renderer = Egui::Exml::Renderer.new
+      ctx = Egui::Context.new
+      frame = ->(t : Float64) do
+        ctx.begin_frame(Egui::RawInput.new(REDIRECTS_SCREEN,
+          [] of Egui::Event, t))
+        renderer.render_routes(ctx, doc, rt)
+        ctx.end_frame
+      end
+
+      # Bare disabled= and disabled="true": the page is not registered
+      # (page_ids has no "main/wip") — so the dead-page math never sees
+      # it. A {slot} resolves per frame: false keeps the page in.
+      frame.call(0.016)
+      ctx.router.page_ids.should_not contain("main/wip")
+      ctx.router.page_ids.should contain("main/flag")
+      rt.bools["flag"] = false
+      frame.call(0.032)
+      ctx.router.page_ids.should contain("main/flag")
+      rt.bools["flag"] = true
+      frame.call(0.048)
+      ctx.router.page_ids.should_not contain("main/flag")
+
+      # The lint's view: root is an entry, the wip page is not
+      # registered (disabled) — nothing is dead.
+      Egui::Redirects.reset
+      Egui::Redirects.tick(ctx) { [] of String }
+        .should eq([] of String)
+    end
+  end
+
   it "exml href= declares a markup edge and routes the click" do
     redirects_isolated do
       doc = Egui::Exml.parse(%(
