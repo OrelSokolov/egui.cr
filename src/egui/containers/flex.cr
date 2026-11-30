@@ -300,6 +300,13 @@ module Egui
         Egui::Bench.span("flex.distribute") do
         lines.each do |line|
           resolve_main(line, main_size, row, scrolls)
+          # Layout at the USED size (CSS): the measure pass ran every
+          # child in a cell the width of the whole container; an item
+          # whose resolved slot is NARROWER can wrap there, and the
+          # wide-cell natural (one line) would understate its cross
+          # size — every later sibling rides onto the overflow. See
+          # #re_measure_narrow_slots.
+          re_measure_narrow_slots(line, ui, ordered, row, cell_ids, memo) if row
           crosses = line.items.map { |c| row ? c.natural.y : c.natural.x }
           line.cross = crosses.max? || 0.0
         end
@@ -457,6 +464,67 @@ module Egui
 
     private def natural_main(child : Child, row : Bool) : Float64
       row ? child.natural.x : child.natural.y
+    end
+
+    # Re-measure items whose resolved main slot is narrower than the
+    # width they were measured at. The measure pass gives every child
+    # a cell as wide as the whole container (shrink-to-fit); an item
+    # whose final slot is narrower — `flex-basis: 0%` + grow taking
+    # only the leftover, or a shrunk item — can WRAP its content there
+    # (a name + badge line, a long label). The wide-cell natural (one
+    # line, short cross extent) then understates the item, the line
+    # cross and the container's extent, so placement puts every later
+    # sibling too high — onto the overflowing content (the mockup
+    # devices page: the ghost button rides onto the card whose badge
+    # row wrapped). CSS lays content out at the USED size; this is the
+    # one extra measure pass that reproduces it: run such items in a
+    # measure cell of the SLOT width, keep the corrected natural (it
+    # feeds the line cross above) and sync the per-frame memo, so the
+    # placement is exact from the first frame.
+    #
+    # Main-axis sizes stay as distributed: a grower's share never
+    # depends on its own natural, and re-running shrink for corrected
+    # naturals is not worth another pass. The memo records the slot
+    # each item was re-measured at (#re_slots) — a nowrap item whose
+    # natural stays wider than its slot would otherwise re-measure
+    # every frame for an identical result.
+    private def re_measure_narrow_slots(line : Line, ui : Ui,
+                                         ordered : Array(Child),
+                                         row : Bool,
+                                         cell_ids : Array(Id)?,
+                                         memo : Context::FlexMeasure?) : Nil
+      return unless row
+      ctx = ui.ctx
+      measuring = ctx.measuring?
+      idx = {} of UInt64 => Int32
+      ordered.each_with_index { |c, i| idx[c.object_id] = i }
+      line.items.each_with_index do |child, j|
+        size_i = line.sizes[j]? || next
+        next unless size_i > EPS
+        next unless child.natural.x > size_i + EPS
+        i = idx[child.object_id]? || next
+        if (m = memo)
+          next if m.re_slots.size > i && m.re_slots[i] == size_i
+        end
+        cid = (cell_ids.try { |ids| ids[i]? }) || @flex_id.child(i.to_u64 + 1)
+        cell = ui.child_ui(
+          Rect.from_min_size(ui.max_rect.min, Vec2.new(size_i, 1e6)),
+          id: cid)
+        cell.flex_item_measure = @columns <= 0
+        if measuring
+          run_child(child, cell)
+        else
+          ctx.measure { run_child(child, cell) }
+        end
+        child.natural = cell.min_rect.size
+        if (m = memo) && m.naturals.size > i
+          m.naturals[i] = child.natural
+          while m.re_slots.size <= i
+            m.re_slots << 0.0
+          end
+          m.re_slots[i] = size_i
+        end
+      end
     end
 
     private def percent_of(s : String, whole : Float64) : Float64?

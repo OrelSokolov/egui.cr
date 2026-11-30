@@ -968,6 +968,11 @@ module Egui
       # flex).
       property ids : Array(Id)
       property last_gen : Int32 = 0
+      # Per ordered child (0.0 = none): the main slot width an item
+      # was RE-measured at (see Flex#re_measure_narrow_slots) — a
+      # nowrap item whose natural stays wider than its slot would
+      # otherwise re-measure every frame for an identical result.
+      property re_slots : Array(Float64) = [] of Float64
 
       # Incremental layout (FPS_OPTIMization.md §5): the LAST real
       # pass's placement, memoized by an inputs hash (child params +

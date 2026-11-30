@@ -121,4 +121,43 @@ describe "label CSS padding" do
     props = Egui::Label.new("x").style_properties
     props.any? { |pr| pr.key == "padding" && pr.kind == :box }.should be_true
   end
+
+  it "a scoped box's padding does not double-count on the label inside" do
+    # `.g24 { padding }` on the BOX + `.g24.label` for the text (the
+    # html2exml convention): the label's own size must not grow by the
+    # box's padding — Ui#box already insets the content by it. The
+    # badge-width regression on the mockup devices page. The bare twin
+    # runs the SAME label rules, only without the box's padding.
+    mk = ->(pad : Bool) do
+      ctx = Egui::Context.new
+      vars = Egui::StyleVars{"font_size" => 10.5, "font_weight" => 700}
+      if pad
+        ctx.stylesheet.rule("g24", Egui::StyleVars{
+          "padding"    => 8.0,
+          "background" => Egui::Color32.rgb(255, 255, 255),
+        }.merge(vars))
+      else
+        ctx.stylesheet.rule("g24", vars)
+      end
+      label = nil
+      box = nil
+      label_pad_frame(ctx) do |c|
+        c.central_panel do |ui|
+          box = ui.box(:column, style_class: "g24") do |b|
+            label = b.label("14 файлов").rect
+          end
+        end
+      end
+      {label.not_nil!, box.not_nil!}
+    end
+
+    bare_label, _bare_box = mk.call(false)
+    label, box = mk.call(true)
+    # the label's rect is its text size — the box's padding is NOT
+    # added on top of the box's own inset
+    label.size.should eq(bare_label.size)
+    # …while the box wraps the same label plus its vertical padding,
+    # once (the box is block-level, full width — height is the tell)
+    box.height.should be_close(label.height + 16.0, 0.01)
+  end
 end

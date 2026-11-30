@@ -489,3 +489,37 @@ describe "Ui#flex" do
     end
   end
 end
+
+describe "layout at the used size (narrow-slot re-measure)" do
+  it "a wrapping grower's real height places the next sibling (not the one-line natural)" do
+    # A row [fixed 100 + grower(basis 0%)] inside a 200-wide region,
+    # inside a column flex with a sibling below. The grower's measure
+    # cell is the full 200 (label on ONE line); its real slot is 92 —
+    # the label wraps there. The sibling below must sit under the
+    # WRAPPED height, not the one-line natural (the mockup devices
+    # page: the button riding onto the card whose badge row wrapped).
+    ctx = Egui::Context.new
+    below_slots = [] of Egui::Rect
+    flex_frame(ctx) do |c|
+      c.window("w") do |ui|
+        ui.flex(position: :fixed, top: 0, left: 0, width: 200,
+          margin: Egui::Vec2.zero, direction: :column, gap: 0) do |col|
+          col.child do |row|
+            row.flex(direction: :row, gap: 8) do |r|
+              r.add(FlexItem.new(Egui::Vec2.new(100.0, 20.0)))
+              r.child(grow: 1, basis: "0%") do |cell|
+                cell.label("wrap me again and again " * 3, wrap: true)
+              end
+            end
+          end
+          col.child do |cell|
+            cell.add(FlexItem.new(Egui::Vec2.new(10.0, 10.0), below_slots))
+          end
+        end
+      end
+    end
+    # one label line is ~15pt; three-plus wrapped lines must push the
+    # sibling past the fixed item's 20pt line by a clear margin
+    below_slots[0].top.should be > 45.0
+  end
+end

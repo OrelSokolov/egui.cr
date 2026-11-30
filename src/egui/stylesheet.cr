@@ -754,6 +754,9 @@ module Egui
     def initialize
       @classes = {} of String => StyleClass
       @resolved = {} of {String, String?} => StyleVars
+      # resolve_scoped() bags (the inheritance-filtered chain layer),
+      # cleared wherever @resolved is.
+      @resolved_scoped = {} of String => StyleVars
       # Style epoch: bumps wherever the resolve caches drop (a rule
       # change, a touch, a media flip) — the exml subtree-key
       # memoization folds it, so a re-styled tree always re-folds.
@@ -802,6 +805,7 @@ module Egui
     private def drop_resolve_cache! : Nil
       @version &+= 1u64
       @resolved.clear
+      @resolved_scoped.clear
       @shared_styles.clear
       @shared_inline_styles.clear
     end
@@ -903,6 +907,7 @@ module Egui
     # (`button:hover` still wins over `sidebar.button`). Cached like
     # #resolve (the joined paths form the cache key), so chains resolve
     # once and the bag is shared across frames until a rule changes.
+
     def resolve_chain(paths : Array(String), state : String? = nil) : StyleVars
       return resolve(paths.first, state) if paths.size == 1
       key = paths.join('\u0000')
@@ -912,13 +917,58 @@ module Egui
       end
       Egui::Bench.count("style.resolve.miss")
       bag = StyleVars.new
-      # 1. class layer (defaults), least specific first
-      paths.each { |path| bag.merge!(resolve(path)) }
+      # 1. class layer (defaults), least specific first. Each path
+      # resolves through #resolve_scoped: a PREFIX class of a dotted
+      # path passes down only the INHERITED keys (CSS inheritance);
+      # #resolve() keeps the full prefix merge — its contract.
+      paths.each { |path| bag.merge!(resolve_scoped(path)) }
       # 2. state layer on top — always beats class values
       if state
         paths.each { |path| bag.merge!(resolve_state_layer(path, state)) }
       end
       @resolved[{key, state}] = bag
+      bag
+    end
+
+    # CSS inheritance split for the chain's class layer: a PREFIX
+    # class of a dotted path ("g24" of "g24.label") passes down only
+    # the INHERITED keys (fonts, color, alignment — the CSS properties
+    # that inherit, plus the engine's text_overflow convention); box-
+    # model keys (padding, background, stroke…) never flow down. The
+    # container box applies those itself around the widget — merging
+    # them into the widget's bag would double-count: a label inside
+    # `<box class="g24">` would measure the box's padding on top of
+    # Ui#box's own inset (the badge-width bug on the mockup devices
+    # page). #resolve() keeps the full prefix merge (its spec'd
+    # contract); only the widget cascade — the chain form — applies
+    # the inheritance rule.
+    INHERITED_KEYS = %w[font_size font_weight font_family font_style
+                        text_color letter_spacing line_height text_align
+                        text_transform text_overflow cursor]
+
+    private def resolve_scoped(path : String) : StyleVars
+      parts = path.split('.')
+      return resolve(path) if parts.size == 1
+      if (cached = @resolved_scoped[path]?)
+        Egui::Bench.count("style.resolve.hit")
+        return cached
+      end
+      Egui::Bench.count("style.resolve.miss")
+      bag = StyleVars.new
+      # prefixes root→leaf: inherited keys only, the leaf wins per key
+      parts.each_with_index do |_, i|
+        next if i == parts.size - 1
+        prefix = parts[0...i + 1].join('.')
+        if (cls = @classes[prefix]?)
+          cls.vars.each do |k, v|
+            bag[k] = v if INHERITED_KEYS.includes?(k)
+          end
+        end
+      end
+      # the path's own rule: all keys
+      bag.merge!(@classes[path].vars) if (cls = @classes[path]?)
+      merge_media_class(bag, path)
+      @resolved_scoped[path] = bag
       bag
     end
 
