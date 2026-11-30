@@ -14,6 +14,13 @@
 #   permissions:   capability list mapped to the Android manifest
 #                  (notifications, camera, record_audio, vibrate,
 #                  internet); iOS needs none of these for v1
+#   openssl:       true when the app uses OpenSSL (require "openssl"):
+#                  the Android build then keeps the LibSSL/LibCrypto
+#                  bindings and links the static libs from android_libs
+#                  instead of passing -Dwithout_openssl
+#   android_libs:  extra link inputs for the Android .so — paths of
+#                  .o/.a files (static libs cross-built for
+#                  aarch64-android) relative to the project root
 #   ios_crystal:   the iOS-capable Crystal to cross-compile with
 #                  (defaults to the framework's tmp/crystal-ios build;
 #                  see Egui::Cmd::IosBuilder#find_crystal)
@@ -45,6 +52,8 @@ module Egui
       getter android_keystore_alias : String?
       getter ios_identity : String?
       getter ios_profile : String?
+      getter openssl : Bool
+      getter android_libs : Array(String)
 
       def initialize(@name : String, @display_name : String, @version : String,
                      @id : String, @entry : String, @framework : String?,
@@ -53,7 +62,9 @@ module Egui
                      @android_keystore : String? = nil,
                      @android_keystore_alias : String? = nil,
                      @ios_identity : String? = nil,
-                     @ios_profile : String? = nil)
+                     @ios_profile : String? = nil,
+                     @openssl : Bool = false,
+                     @android_libs : Array(String) = [] of String)
       end
 
       # Defaults for a fresh project (octo create fills the same fields
@@ -72,10 +83,11 @@ module Egui
       end
 
       # Load octo.yml from the current directory (the project root).
-      # Raises with a hint when missing — `octo build` must run inside
-      # a project.
+      # OCTO_CONFIG overrides the file path — several configs in one
+      # repo (e.g. an app + its mockup skeleton). Raises with a hint
+      # when missing — `octo build` must run inside a project.
       def self.load(dir : String = Dir.current) : Config
-        path = File.join(dir, "octo.yml")
+        path = ENV["OCTO_CONFIG"]? || File.join(dir, "octo.yml")
         unless File.file?(path)
           raise "no octo.yml in #{dir} — run inside an octo project, or create one with `octo create <name>`"
         end
@@ -83,6 +95,8 @@ module Egui
         name = raw["name"]?.try(&.to_s) ||
                File.basename(File.expand_path(dir))
         permissions = raw["permissions"]?
+          .try(&.as_a?.try(&.map(&.to_s))) || [] of String
+        android_libs = raw["android_libs"]?
           .try(&.as_a?.try(&.map(&.to_s))) || [] of String
         new(
           name: name,
@@ -97,6 +111,8 @@ module Egui
           android_keystore_alias: raw["android_keystore_alias"]?.try(&.to_s),
           ios_identity: raw["ios_identity"]?.try(&.to_s),
           ios_profile: raw["ios_profile"]?.try(&.to_s),
+          openssl: raw["openssl"]?.try(&.to_s) == "true",
+          android_libs: android_libs,
         )
       end
 

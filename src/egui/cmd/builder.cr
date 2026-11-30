@@ -98,7 +98,8 @@ module Egui
     # with the framework's host link flags (the Rakefile's
     # build_examples set: the native shim archive + the
     # sokol_app/Cocoa frameworks on macOS, -Dexecution_context there
-    # for the detached AppKit loop).
+    # for the detached AppKit loop). A bare binary is the desktop
+    # artifact on purpose (console stdio, no bundle ceremony).
     class HostBuilder < Builder
       def build : String
         bin_path = File.join(project_dir, "bin", config.name)

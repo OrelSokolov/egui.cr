@@ -58,10 +58,13 @@ module Egui
 
         # 1) cross-compile the app object (host crystal, framework src
         #    on CRYSTAL_PATH; -Dwithout_openssl: no libssl in the APK
-        #    link — see Rakefile run:android for the reasoning)
+        #    link — see Rakefile run:android for the reasoning; octo.yml
+        #    openssl: true opts out: the app then links its own static
+        #    libs through android_libs)
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{TRIPLE}",
-                "-Duse_pcre2", "-Dwithout_openssl"]
+                "-Duse_pcre2"]
+        args << "-Dwithout_openssl" unless config.openssl
         args << "--release" if release
         args << "-o" << app_o << config.entry
         Cmd.run_args(Cmd.crystal, args, cwd: project_dir,
@@ -86,15 +89,22 @@ module Egui
                   "-c", nanosvg_c, "-o", nanosvg_o)
         end
 
-        # 3) link the shared library — the fixed name (see class doc)
+        # 3) link the shared library — the fixed name (see class doc).
+        #    android_libs (octo.yml): app-owned cross-built .o/.a inputs
+        #    (e.g. static sqlite/openssl) — paths relative to the project.
         so = File.join(stage, "lib", "arm64-v8a", "libegui_cr_android.so")
-        Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-shared",
+        extra_libs = config.android_libs.map do |l|
+          File.expand_path(l, project_dir).tap do |path|
+            raise "android_libs entry not found: #{path}" unless File.file?(path)
+          end
+        end
+        Cmd.run_args(cc, ["--target=#{TRIPLE}#{API}", "-shared",
                 "-u", "ANativeActivity_onCreate",
-                "-o", so, app_o, sokol_o, nanosvg_o,
+                "-o", so, app_o, sokol_o, nanosvg_o] + extra_libs + [
                 "-L#{File.join(framework_dir, "etc", "arm64-v8a")}",
                 "-lgc", "-lpcre2-8", "-levent",
                 "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lz",
-                "-lcamera2ndk", "-lmediandk", "-laaudio", "-lOpenSLES", "-lm")
+                "-lcamera2ndk", "-lmediandk", "-laaudio", "-lOpenSLES", "-lm"])
 
         # 4) IME bridge → classes.dex (javac --release 8; d8 from
         #    build-tools 35 when present — the 34 R8 crashes on some
