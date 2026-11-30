@@ -2626,19 +2626,12 @@ module Egui
                 when "system"
                   @@fonts
                 else
-                  if (named = @@named_fonts[family]?)
-                    named
-                  elsif (paths = @@deferred_fonts[family]?)
-                    if (real = materialize_font(paths))
-                      @@named_fonts[family] = real
-                      real
-                    else
-                      @@deferred_fonts.delete(family)
-                      @@fonts
-                    end
-                  else
-                    @@fonts
-                  end
+                  # A single name or a CSS font-family STACK
+                  # ("Poppins, sans-serif"): the first name that
+                  # resolves wins — #resolve_cmd_family, the backend
+                  # twin of Context#css_family_stack. nil = the
+                  # primary, the CSS last-resort.
+                  resolve_cmd_family(family) || @@fonts
                 end
         # Variant faces exist for the PRIMARY stack only: named stacks
         # (fontbrowser rows, app-registered families) are exact files
@@ -2653,6 +2646,52 @@ module Egui
         else
           stack
         end
+      end
+
+      # The stack a TextCmd's family string names: a single family or a
+      # CSS font-family stack ("Poppins, sans-serif"). Per
+      # comma-separated name (quotes stripped): an exact registry hit,
+      # a deferred family (materialized right here), a
+      # case-insensitive pass over both registries, then the shared CSS
+      # alias table (Context::FONT_FAMILY_ALIASES — sans/serif → the
+      # primary, mono → the mono slot). The first hit wins; a name that
+      # fails to materialize falls through to the next one (CSS
+      # fallback semantics); nothing resolves → nil (the caller's
+      # primary). Mirrors Context#css_family_stack on the draw side —
+      # the two must stay in sync, a stack that only the measure side
+      # parses draws in the primary while measuring wide.
+      private def self.resolve_cmd_family(family : String) : AtlasFonts?
+        family.split(',') do |raw|
+          name = raw.strip
+          if (name.starts_with?('"') && name.ends_with?('"')) ||
+             (name.starts_with?('\'') && name.ends_with?('\''))
+            name = name[1...-1].strip
+          end
+          next if name.empty?
+          if (named = @@named_fonts[name]?)
+            return named
+          elsif (paths = @@deferred_fonts[name]?)
+            if (real = materialize_font(paths))
+              @@named_fonts[name] = real
+              return real
+            end
+            @@deferred_fonts.delete(name)
+          else
+            dn = name.downcase
+            if (hit = @@named_fonts.find { |k, _| k.downcase == dn })
+              return hit[1]
+            elsif (dpaths = @@deferred_fonts.find { |k, _| k.downcase == dn })
+              if (real = materialize_font(dpaths[1]))
+                @@named_fonts[dpaths[0]] = real
+                return real
+              end
+              @@deferred_fonts.delete(dpaths[0])
+            elsif (slot = Egui::Context::FONT_FAMILY_ALIASES[dn]?)
+              return slot == :mono ? (@@mono_fonts || @@fonts) : @@fonts
+            end
+          end
+        end
+        nil
       end
 
       # Last pointer position reported to egui (window-local points);
