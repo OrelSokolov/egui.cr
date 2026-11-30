@@ -68,7 +68,9 @@ module Egui
     # The body: one tree per window name (one window — "main" — today),
     # one leaf per registered page, the current route selected. The
     # registry groups by the WINDOW part of `window/page` ids so a
-    # future multi-window app grows the tree, not this code.
+    # future multi-window app grows the tree, not this code. The tree
+    # runs in the :immediate mode — a wheel/arrow step lands on a page
+    # and activates it right away (no confirm ring).
     def render_body(ui : Ui) : Nil
       router = @ctx.router?
       pages = router.try(&.page_ids) || [] of String
@@ -78,7 +80,7 @@ module Egui
       end
       current = router.not_nil!.current.page_id
       fg = ui.style.visuals.text_color
-      ui.tree_view("pages") do |tree|
+      ui.tree_view("pages", scroll_mode: :immediate) do |tree|
         pages.map { |pid| pid.split('/', 2) }.group_by(&.[0]).each do |win, parts|
           tree.node(win, default_open: true,
             icon: Icon.from_file(:lucide, :folder, tint: fg),
