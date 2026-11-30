@@ -1247,8 +1247,17 @@ module Egui
       {@commands.size, @layer}
     end
 
+    # `cuts_shadows`: an OUTSET box-shadow bleeds past its own rect by
+    # design — in CSS nothing but an explicit overflow/scrollport cuts
+    # one, a plain container curve never does. The rounded-subtree
+    # scissor would otherwise square off the falloff: a round child
+    # button's shadow ended in a hard 100×100 square edge. Inset
+    # shadows stay under the bracket either way (they paint inside
+    # the rect like any content). The explicit `overflow: hidden`
+    # callers pass true — the CSS contract there DOES cut shadows.
     def clip_apply(mark : Tuple(Int32, Int32), rect : Rect,
-                   corners : CornerRadii) : Nil
+                   corners : CornerRadii,
+                   cuts_shadows : Bool = false) : Nil
       radii = corners.fit(rect)
       return if radii.max <= 0.0
       start, layer = mark
@@ -1262,6 +1271,7 @@ module Egui
         next unless z == layer || (z > layer && z < POPUP_LAYER_Z)
         cmd = @commands[i]
         next if cmd.is_a?(NoopCmd)
+        next if cmd.is_a?(ShadowCmd) && !cmd.inset? && !cuts_shadows
         clip = cmd_clip(cmd)
         next unless clip.intersects?(rect)
         merged = (old = cmd_clip_corners(cmd)) ? old.merge(radii).fit(clip) : radii

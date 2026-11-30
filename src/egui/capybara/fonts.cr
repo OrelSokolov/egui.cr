@@ -108,6 +108,53 @@ class Egui::Capybara::Raster
       cov = atlas.debug_region(g)
       h = g.h
       w = g.w
+      # An affine stamp (paint-only CSS transform — the GPU path folds
+      # it into the sgl modelview, see backend/sokol.cr #paint):
+      # composite the glyph INVERSE-mapped — each target pixel of the
+      # transformed bbox bilinear-samples the glyph coverage. Before
+      # this the headless raster painted rotated text at its
+      # UNtransformed position.
+      if (xf = cmd.xform) && !xf.identity?
+        pts = [{x0, y0}, {x0 + w, y0}, {x0, y0 + h}, {x0 + w, y0 + h}]
+          .map { |px, py| xf * Egui::Pos2.new(px.to_f64, py.to_f64) }
+        xs = pts.map(&.x)
+        ys = pts.map(&.y)
+        min_x = xs.min.floor.to_i.clamp(0, width - 1)
+        max_x = xs.max.ceil.to_i.clamp(0, width - 1)
+        min_y = ys.min.floor.to_i.clamp(0, height - 1)
+        max_y = ys.max.ceil.to_i.clamp(0, height - 1)
+        det = xf.a * xf.d - xf.b * xf.c
+        next if det.abs < 1e-12
+        ia = xf.d / det
+        ib = -xf.b / det
+        ic = -xf.c / det
+        id = xf.a / det
+        (min_y..max_y).each do |py|
+          (min_x..max_x).each do |px|
+            dx = px + 0.5 - xf.e
+            dy = py + 0.5 - xf.f
+            u = ia * dx + ic * dy - x0
+            v = ib * dx + id * dy - y0
+            next if u < 0 || v < 0 || u >= w || v >= h
+            u0 = u.floor.to_i
+            v0 = v.floor.to_i
+            u1 = {u0 + 1, w - 1}.min
+            v1 = {v0 + 1, h - 1}.min
+            fu = u - u0
+            fv = v - v0
+            c00 = cov[v0 * w + u0].to_f64
+            c10 = cov[v0 * w + u1].to_f64
+            c01 = cov[v1 * w + u0].to_f64
+            c11 = cov[v1 * w + u1].to_f64
+            a = (c00 + (c10 - c00) * fu + (c01 - c00) * fv +
+                 (c11 - c10 - c01 + c00) * fu * fv) / 255.0
+            next if a <= 0.0
+            blend_px(px, py, cmd.color, a, cmd.clip,
+              corners: cmd.clip_corners)
+          end
+        end
+        next
+      end
       h.times do |row|
         y = y0 + row
         next if y < 0 || y >= height

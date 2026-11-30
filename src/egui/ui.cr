@@ -2335,7 +2335,8 @@ module Egui
       own_clip = painted && radii.max > 0.0 &&
                  (ovf == :hidden ? true : tf.nil? && ovf != :visible)
       if own_clip
-        painter.clip_apply(clip_from, outer_rect.not_nil!, radii)
+        painter.clip_apply(clip_from, outer_rect.not_nil!, radii,
+          cuts_shadows: ovf == :hidden)
       elsif ovf == :hidden
         painter.clip_apply_rect(clip_from, outer_rect.not_nil!)
       end
@@ -2801,6 +2802,21 @@ module Egui
       # #box (explicit argument over the class chain).
       size_vars = @ctx.stylesheet.resolve_chain(style_chain_paths(style_class))
       sh = shadow || size_vars.shadow?
+      # @keyframes overlay for OUT-OF-FLOW boxes (CSS `position:
+      # absolute|fixed`): the flow path resolves the overlay in #box
+      # before the box-model math; placed_box used to read its class
+      # chain directly, so an `animation:`-declaring absolute box
+      # (rotating ring, ripple) never played its track. Same two
+      # paint-only brackets as #box: the css transform (deferred slot,
+      # resolved at the pop against the final rect) and the subtree
+      # opacity. Pushed BEFORE the chrome slots so the back-patched
+      # RectCmd rides the bracket like in #box.
+      size_vars = keyframe_box_vars(size_vars)
+      tf = css_transform_of(style_class, nil, nil, size_vars)
+      box_opacity = size_vars.f64?("opacity")
+      box_opacity = nil if box_opacity && box_opacity >= 1.0
+      painter.push_transform(nil, 1.0, 1.0, 0.0, 0.0, box_opacity) if box_opacity
+      painter.push_affine(nil, Affine2.identity) if tf
       sh_under = sh.try { |s| painter.add_noop unless s.inset? }
       bg_index = painter.add_noop
       sh_over = sh.try { |s| painter.add_noop if s.inset? }
@@ -2861,8 +2877,15 @@ module Egui
       # rect-only sibling; the explicit `overflow:` ARGUMENT stays a
       # flow-box feature — #placed_box has no such parameter).
       radii = corners || CornerRadii.uniform(rounding)
+      # pop the @keyframes brackets (mirror of #box's ensure-pops):
+      # the css transform resolves against the FINAL rect (percent
+      # translations, transform-origin pivot), the opacity bracket
+      # folds its alpha into every bracketed command.
+      painter.pop_transform(outer.center) if box_opacity
+      css_transform_pop(child, tf, outer) if tf
       if radii.max > 0.0
-        painter.clip_apply(clip_from, outer, radii)
+        painter.clip_apply(clip_from, outer, radii,
+          cuts_shadows: size_vars.str?("overflow") == "hidden")
       elsif (v = size_vars.str?("overflow")) == "hidden"
         painter.clip_apply_rect(clip_from, outer)
       end

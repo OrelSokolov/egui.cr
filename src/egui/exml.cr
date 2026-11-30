@@ -3249,8 +3249,13 @@ module Egui
           # converter's `<a class="btn"><svg/> Text</a>`) — the FIRST
           # svg child is the leading icon (`Button#icon`), sized by its
           # width attr. `ui.button` would do for the text-only case,
-          # but the icon needs the Button instance.
-          button = Egui::Button.new(text_of(node, rt, "?"), id: node.path)
+          # but the icon needs the Button instance. An ICON-ONLY button
+          # (svg child, no text attr — HTML `<button><svg/></button>`)
+          # gets an empty label: the "?" default is the missing-text
+          # tripwire for text buttons, noise next to an icon.
+          icon_kids = node.children.any? { |c| c.name == "svg" }
+          button = Egui::Button.new(
+            text_of(node, rt, icon_kids ? "" : "?"), id: node.path)
           wire_button_icon(node, button)
           if ref_set(node, ui.add(button)).clicked?
             # `type="submit"` inside a `<form>`: the click only fires
