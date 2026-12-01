@@ -1123,21 +1123,13 @@ class Conv
         end
       when "position"
         v = d.value.strip
-        if {"fixed", "absolute", "relative"}.includes?(v)
+        # `sticky` passes through verbatim: the engine's Ui#box speaks
+        # it natively (Ui#sticky_shift — the flow slot kept, the box
+        # floating to the scrollport's edge while its natural position
+        # crosses it), so the browser's sticky footer/header converts
+        # 1:1. The `top`/`bottom` insets ride their own decl handlers.
+        if {"fixed", "absolute", "relative", "sticky"}.includes?(v)
           vars << {"position", v}
-        elsif v == "sticky" &&
-              decls.any? { |x| x.prop == "bottom" } &&
-              !decls.any? { |x| x.prop == "top" } &&
-              !vars.any? { |k, _| k == "position" }
-          # sticky-футер (`.bottombar { position: sticky; bottom: 0 }`):
-          # браузер держит его у нижней кромки скролл-вьюпорта, пока
-          # контент выше. Статический движок скролла не знает —
-          # аппроксимация fixed: full-bleed низ экрана (left/right:0,
-          # bottom придёт своим декл-обработчиком). top-sticky (апбар)
-          # в статике и так совпадает с естественной позицией — молча
-          vars << {"position", "fixed"}
-          vars << {"left", "0"} unless decls.any? { |x| x.prop == "left" }
-          vars << {"right", "0"} unless decls.any? { |x| x.prop == "right" }
         end
       when "top", "left", "right", "bottom"
         if (l = parse_len(d.value))

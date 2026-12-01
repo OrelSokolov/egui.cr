@@ -379,6 +379,11 @@ module Egui
         id: id.child(1))
       inner.v_overflow = true
       inner.layer = ui.layer
+      # CSS `position: sticky` context (Ui#scroll_port / #sticky_shift):
+      # the visible port plus the offset this frame's layout is
+      # translated by — the descendants resolve their sticky shift
+      # against it.
+      inner.scroll_port = ScrollPort.new(viewport, draw_offset)
       inner.clip = composited ? band_rect.not_nil! : window
       if @virtual
         # Row virtualization state (Ui#virtual_row): the extent cache

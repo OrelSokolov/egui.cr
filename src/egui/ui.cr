@@ -81,6 +81,13 @@ module Egui
     # nil = none yet, `absolute` then falls back to the viewport
     # (`fixed` always uses the viewport, CSS semantics).
     property pos_context : Rect?
+    # CSS scroll viewport context for `position: sticky` (see
+    # Ui#sticky_shift): the nearest enclosing ScrollArea's visible port
+    # plus the scroll offset this frame's layout is translated by.
+    # Set by ScrollArea on its inner content Ui, inherited by every
+    # descendant Ui — nil = no scroller above, sticky degenerates to
+    # the natural flow position.
+    property scroll_port : ScrollPort?
 
     # CSS margin flow state (see #reserve_flow_margin): the explicit
     # trailing margin of the PREVIOUS flow item in this Ui (`nil` = not
@@ -508,6 +515,7 @@ module Egui
       child.set_style_scope(@style_scope)
       child.scope_hover_ids = @scope_hover_ids
       child.pos_context = @pos_context
+      child.scroll_port = @scroll_port
       child.flex_capture = @flex_capture
       child
     end
@@ -1999,7 +2007,22 @@ module Egui
         reserve_flow_margin(StyleBox.new(mar_top, 0.0, mar_bottom, 0.0))
       end
       apply_flow_gap
-      rel = positioning || Vec2.zero
+      # CSS `position: sticky` (see #sticky_shift): the box keeps its
+      # flow slot — space reserved, siblings never move — while the
+      # painted/hit rect rides a scroll-viewport shift, the same
+      # mechanism `relative` uses below. The bottom-sticky shift needs
+      # the box's natural height, which exists only after the content
+      # runs — last frame's measured size under a stable id (the
+      # settle scheme; the first frame renders unshifted). The id is
+      # minted here, before the child Ui, so the frame-to-frame
+      # sequence stays deterministic.
+      sticky_id : Id? = nil
+      if positioning.is_a?(StickySpec)
+        sticky_id = next_widget_id
+        rel = sticky_shift(positioning, sticky_id)
+      else
+        rel = positioning || Vec2.zero
+      end
       # A CSS `margin.left` rides the relative shift: the box moves
       # sideways (negative pulls it left of the slot — the
       # indeterminate bar slides out of its track) while the flow
@@ -2156,13 +2179,14 @@ module Egui
               : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
         end
 
-      # A `relative` box is the containing block for its `absolute`
-      # descendants (CSS). The box's final rect exists only after the
+      # A `relative`/`sticky` box is the containing block for its
+      # `absolute` descendants (CSS: sticky is a positioned value too).
+      # The box's final rect exists only after the
       # children run, so the block rides the same settle scheme as
       # the out-of-flow branch: last frame's measured size under a
       # stable id (#box_pos_id); the width comes from the definite
-      # flow region. `positioning` non-nil ⇒ relative here (the
-      # absolute/fixed cases returned into #placed_box already).
+      # flow region. `positioning` non-nil ⇒ relative or sticky here
+      # (the absolute/fixed cases returned into #placed_box already).
       box_pos_id : Id? = nil
       if positioning
         box_pos_id = next_widget_id
@@ -2398,8 +2422,12 @@ module Egui
         # The relative box's measured size feeds next frame's
         # containing block (the settle scheme above). The flow rect —
         # not the margin-shifted painted one — so an animated
-        # `margin.left` cannot oscillate the containing block.
+        # `margin.left` cannot oscillate the containing block. The
+        # sticky box's measured size feeds next frame's sticky shift
+        # (see #sticky_shift) — the NATURAL extent (shift undone): the
+        # flow rect is the un-shifted slot's size either way.
         @ctx.memory.layer_sizes[box_pos_id] = flow_rect.size if box_pos_id
+        @ctx.memory.layer_sizes[sticky_id] = flow_rect.size if sticky_id
 
         if capsule_rounding
           # `border-radius: capsule` against the box's own final rect
@@ -3079,25 +3107,31 @@ module Egui
     # `relative` (left-right / top-bottom; percent resolves against the
     # containing block — a pragmatic stand-in for CSS's percent-of-own-
     # size, which immediate mode cannot know before the content runs),
-    # nil for `static`/unset. Offset spellings: numbers, or strings
-    # with units ("10%", "2vw", "1rem") — the inline `style:` forms
-    # pass through here as strings.
+    # a StickySpec for `sticky` (the vertical insets the flow branch's
+    # #sticky_shift consumes), nil for `static`/unset. Offset spellings:
+    # numbers, or strings with units ("10%", "2vw", "1rem") — the
+    # inline `style:` forms pass through here as strings.
     private def box_positioning(style_class : String?, position : Symbol?,
                                 top : Float64 | Int32 | String?,
                                 right : Float64 | Int32 | String?,
                                 bottom : Float64 | Int32 | String?,
                                 left : Float64 | Int32 | String?,
-                                z : Int32?) : BoxPlacement | Vec2 | Nil
+                                z : Int32?) : BoxPlacement | Vec2 | StickySpec | Nil
       paths = style_chain_paths(style_class)
       vars = @ctx.stylesheet.resolve_chain(paths)
       pos = position.try(&.to_s) || vars.str?("position")
-      return nil unless {"relative", "absolute", "fixed"}.includes?(pos)
+      return nil unless {"relative", "absolute", "fixed", "sticky"}.includes?(pos)
 
       # The screen CSS absolute/fixed offsets resolve against — the
       # VISIBLE screen (Context#visible_screen), so a fixed bar sits
-      # beside the system nav bar, not under it.
+      # beside the system nav bar, not under it. Sticky insets resolve
+      # against the nearest scroll viewport (CSS: the scrollport).
       viewport = @ctx.visible_screen.rect
-      base = pos == "fixed" ? viewport : (@pos_context || viewport)
+      base = case pos
+             when "fixed"  then viewport
+             when "sticky" then @scroll_port.try(&.viewport) || viewport
+             else               @pos_context || viewport
+             end
       mk_off = ->(explicit : Float64 | Int32 | String?, key : String, axis : Symbol) {
         case e = explicit
         when Float64 then e
@@ -3115,11 +3149,87 @@ module Egui
       if pos == "relative"
         Vec2.new((left_px || 0.0) - (right_px || 0.0),
           (top_px || 0.0) - (bottom_px || 0.0))
+      elsif pos == "sticky"
+        # A sticky box with no vertical inset is statically positioned
+        # (CSS): no spec, no shift. Horizontal insets are not spoken
+        # by the static engine's sticky — ignored.
+        return nil unless top_px || bottom_px
+        StickySpec.new(top_px, bottom_px)
       else
         lift = z || vars.f64?("z").try(&.round.to_i)
         BoxPlacement.new(base, top_px, right_px, bottom_px, left_px,
           lift, next_widget_id)
       end
+    end
+
+    # The `position: sticky` shift (CSS, see #box's flow branch): the
+    # box KEEPS its flow slot — space reserved, siblings never move —
+    # but its painted/hit rect rides a scroll-viewport-derived shift,
+    # the same mechanism `position: relative` uses. `bottom: B` keeps
+    # the bottom edge B above the port's bottom while the natural
+    # position hangs below it (a footer floats over the scrolling
+    # content); `top: T` keeps the top edge T below the port's top
+    # while the natural position scrolled past it (a header rides over
+    # the content); each only while the natural position is on the
+    # crossing side — the browser's clamp, so at the scroll ends the
+    # box settles back into its flow slot.
+    #
+    # Natural geometry: the slot top is this Ui's cursor; the height
+    # exists only after the content runs, so the bottom comes from
+    # last frame's measured size under `id` (Memory#layer_sizes — the
+    # settle scheme the relative/absolute boxes use; the first frame
+    # renders unshifted, and the shift re-settles one frame after a
+    # content size change). The scrollport doubles as the containing
+    # block clamp — in the page-scroller case (a full-height flex
+    # column inside the ScrollArea) it IS the sticky box's containing
+    # block, so a stuck box never slides past the port's far edge.
+    private def sticky_shift(spec : StickySpec, id : Id) : Vec2
+      port = @scroll_port
+      return Vec2.zero unless port
+      v = port.viewport
+      nat_top = @cursor.y
+      @ctx.memory.use_id(id)
+      h = @ctx.memory.layer_sizes[id]?.try(&.y)
+      return Vec2.zero unless h && h > 0.0
+      nat_bottom = nat_top + h
+      shift = 0.0
+      if (b = spec.bottom)
+        shift = {(v.max.y - b) - nat_bottom, 0.0}.min
+      end
+      if (t = spec.top)
+        shift = {(v.min.y + t) - nat_top, shift}.max
+      end
+      # containing-block clamp: a bottom-stuck box's top never passes
+      # the port's top, a top-stuck box's bottom never passes its
+      # bottom (the header slides away with the last content).
+      shift = {shift, v.min.y - nat_top}.max if shift < 0.0
+      shift = {shift, v.max.y - nat_bottom}.min if shift > 0.0
+      Vec2.new(0.0, shift)
+    end
+  end
+
+  # The scroll viewport a `position: sticky` box resolves against —
+  # set by ScrollArea on its inner content Ui (Ui#scroll_port) and
+  # inherited by every descendant: the visible port rect (screen
+  # coords) and the scroll offset the current frame's layout is
+  # translated by.
+  struct ScrollPort
+    getter viewport : Rect
+    getter offset : Vec2
+
+    def initialize(@viewport : Rect, @offset : Vec2)
+    end
+  end
+
+  # A `position: sticky` box's resolved vertical insets (the
+  # #box_positioning output Ui#box's flow branch consumes through
+  # #sticky_shift): the sides with a non-auto offset — `top:` sticks
+  # the box to the scrollport's top edge, `bottom:` to its bottom.
+  struct StickySpec
+    getter top : Float64?
+    getter bottom : Float64?
+
+    def initialize(@top : Float64?, @bottom : Float64?)
     end
   end
 

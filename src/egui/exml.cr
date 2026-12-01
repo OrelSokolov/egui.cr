@@ -3178,6 +3178,30 @@ module Egui
       # flex, `margin-left: auto` in a row): carried by the child's
       # ecss class as the string "auto" — Flex distributes the line's
       # free space onto them (a sticky footer pins to the bottom).
+      # One flex item of a `<box flex>` container: a `<flex-item>`
+      # carries its own grow/shrink/basis/order/align; every other
+      # child is a plain item whose ecss class may hold main-axis
+      # `margin: auto` (Flex distributes the line's free space onto
+      # it — a sticky footer's `margin-top: auto` pins it to the
+      # container's bottom). Shared by the children loop and the
+      # state-gate splice above.
+      private def flex_child_item(f, node : Node, item : Node,
+                                  ctx : Context, rt : Runtime) : Nil
+        if item.kind.flex_item?
+          f.child(grow: item.flex_grow, shrink: item.flex_shrink,
+            basis: item.flex_basis || :auto, order: item.flex_order,
+            align_self: Flex.parse_cross_align(item.flex_align_self)) do |cell|
+            item.children.each { |cc| render(cc, cell, ctx, rt) }
+          end
+        else
+          msa, mea = main_margin_autos(item, node.box_row, ctx)
+          f.child(margin_main_start_auto: msa,
+            margin_main_end_auto: mea) do |cell|
+            render(item, cell, ctx, rt)
+          end
+        end
+      end
+
       private def main_margin_autos(node : Node, row : Bool,
                                     ctx : Context) : Tuple(Bool, Bool)
         return {false, false} unless node.kind.box?
@@ -3206,7 +3230,7 @@ module Egui
       end
 
       BOX_POSITIONS = {"absolute" => :absolute, "relative" => :relative,
-                       "fixed" => :fixed} of String => Symbol
+                       "fixed" => :fixed, "sticky" => :sticky} of String => Symbol
 
       # `position`/`top`/`right`/`bottom`/`left`/`z` — the CSS placement
       # vocabulary `Ui#box`/`Ui#flex` already speak (see #box_positioning).
@@ -3264,9 +3288,48 @@ module Egui
       # invisible widgets have none of that anyway.
       @culled = {} of String => Tuple(Float64, Float64, UInt64)
 
+      # `position: sticky` subtree memo (the render cull bypass above):
+      # verdict per node.path, dropped when the stylesheet's resolve
+      # cache drops (hot reload). Consulted only for below-the-clip
+      # nodes — the walk costs nothing on the visible hot path.
+      @sticky_subtrees = {} of String => Bool
+      @sticky_subtrees_version = UInt64::MAX
+
+      # Does this subtree contain a `position: sticky` box (its ecss
+      # class chain resolving `position: sticky`)? Memoized per
+      # node.path against the stylesheet version.
+      private def subtree_sticky?(node : Node, ctx : Context) : Bool
+        if @sticky_subtrees_version != ctx.stylesheet.version
+          @sticky_subtrees.clear
+          @sticky_subtrees_version = ctx.stylesheet.version
+        end
+        if (hit = @sticky_subtrees[node.path]?)
+          return hit
+        end
+        verdict = node_sticky?(node, ctx) ||
+                  node.children.any? { |c| subtree_sticky?(c, ctx) }
+        @sticky_subtrees[node.path] = verdict
+        verdict
+      end
+
+      private def node_sticky?(node : Node, ctx : Context) : Bool
+        # the exml `position=` attr spelling or the ecss class chain
+        return true if node.kind.box? &&
+                       node.attrs["position"]? == "sticky"
+        return false unless node.kind.box?
+        cls = node.box_class
+        return false unless cls && !cls.empty?
+        ctx.stylesheet.resolve_chain(["*", cls]).str?("position") == "sticky"
+      end
+
       def render(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
         unless ctx.measuring?
-          if ui.cursor.y >= ui.clip.max.y
+          # A subtree carrying `position: sticky` must keep rendering
+          # below the fold: its box floats back into the viewport
+          # (Ui#sticky_shift), while the extent replay below paints
+          # nothing — the stuck footer would vanish from the second
+          # frame on.
+          if ui.cursor.y >= ui.clip.max.y && !subtree_sticky?(node, ctx)
             if (rec = @culled[node.path]?)
               Egui::Bench.count("exml.cull.replay")
               ui.cull_subtree(rec[0], rec[1], rec[2])
@@ -3375,22 +3438,20 @@ module Egui
               left: pos[:left], z: pos[:z]) do |f|
               node.children.each do |c|
                 if c.kind.flex_item?
-                  f.child(grow: c.flex_grow, shrink: c.flex_shrink,
-                    basis: c.flex_basis || :auto, order: c.flex_order,
-                    align_self: Flex.parse_cross_align(c.flex_align_self)) do |cell|
-                    c.children.each { |cc| render(cc, cell, ctx, rt) }
-                  end
+                  flex_child_item(f, node, c, ctx, rt)
+                elsif c.state_gate && visible?(c, rt)
+                  # A state gate is layout-TRANSPARENT inside a flex
+                  # container: its children are the flex items, not
+                  # the wrapper (a browser never inserts a node
+                  # between a flex container and its items — the
+                  # converter's page-level `<state-*>` wrapper must
+                  # not break `margin.top: auto` pinning a sticky
+                  # footer to the column's bottom). The gate still
+                  # gates: an inactive branch (the plain `else` below)
+                  # renders nothing inside its cell, like before.
+                  c.children.each { |g| flex_child_item(f, node, g, ctx, rt) }
                 else
-                  # CSS main-axis auto margins of the child (its ecss
-                  # class carries `margin.top/left…: auto`): Flex
-                  # distributes the line's free space onto them (a
-                  # sticky footer's `margin-top: auto` pins to the
-                  # container's bottom).
-                  msa, mea = main_margin_autos(c, node.box_row, ctx)
-                  f.child(margin_main_start_auto: msa,
-                    margin_main_end_auto: mea) do |cell|
-                    render(c, cell, ctx, rt)
-                  end
+                  flex_child_item(f, node, c, ctx, rt)
                 end
               end
             end
