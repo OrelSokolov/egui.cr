@@ -17,10 +17,14 @@
 #   openssl:       true when the app uses OpenSSL (require "openssl"):
 #                  the Android build then keeps the LibSSL/LibCrypto
 #                  bindings and links the static libs from android_libs
-#                  instead of passing -Dwithout_openssl
+#                  instead of passing -Dwithout_openssl; the iOS build
+#                  keeps the bindings too and links ios_libs
 #   android_libs:  extra link inputs for the Android .so — paths of
 #                  .o/.a files (static libs cross-built for
 #                  aarch64-android) relative to the project root
+#   ios_libs:      extra link inputs for the iOS executable — paths of
+#                  .o/.a files (static libs cross-built for the target,
+#                  simulator or device) relative to the project root
 #   ios_crystal:   the iOS-capable Crystal to cross-compile with
 #                  (defaults to the framework's tmp/crystal-ios build;
 #                  see Egui::Cmd::IosBuilder#find_crystal)
@@ -54,6 +58,7 @@ module Egui
       getter ios_profile : String?
       getter openssl : Bool
       getter android_libs : Array(String)
+      getter ios_libs : Array(String)
 
       def initialize(@name : String, @display_name : String, @version : String,
                      @id : String, @entry : String, @framework : String?,
@@ -64,7 +69,8 @@ module Egui
                      @ios_identity : String? = nil,
                      @ios_profile : String? = nil,
                      @openssl : Bool = false,
-                     @android_libs : Array(String) = [] of String)
+                     @android_libs : Array(String) = [] of String,
+                     @ios_libs : Array(String) = [] of String)
       end
 
       # Defaults for a fresh project (octo create fills the same fields
@@ -98,6 +104,8 @@ module Egui
           .try(&.as_a?.try(&.map(&.to_s))) || [] of String
         android_libs = raw["android_libs"]?
           .try(&.as_a?.try(&.map(&.to_s))) || [] of String
+        ios_libs = raw["ios_libs"]?
+          .try(&.as_a?.try(&.map(&.to_s))) || [] of String
         new(
           name: name,
           display_name: raw["display_name"]?.try(&.to_s) || name,
@@ -113,6 +121,7 @@ module Egui
           ios_profile: raw["ios_profile"]?.try(&.to_s),
           openssl: raw["openssl"]?.try(&.to_s) == "true",
           android_libs: android_libs,
+          ios_libs: ios_libs,
         )
       end
 

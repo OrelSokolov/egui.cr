@@ -63,10 +63,14 @@ module Egui
         Dir.mkdir_p(output_root)
 
         # 1) cross-compile (iOS crystal; stdlib = its own src, so
-        #    CRYSTAL_PATH is rebuilt rather than prepended)
+        #    CRYSTAL_PATH is rebuilt rather than prepended).
+        #    -Dwithout_openssl by default (no libssl in the bundle);
+        #    openssl: true keeps the LibSSL/LibCrypto bindings — the
+        #    app then links its own static libs through ios_libs (the
+        #    same contract as android_libs).
         app_o = File.join(bdir, "app.o")
-        args = ["build", "--cross-compile", "-Dwithout_openssl",
-                "--target=#{target}"]
+        args = ["build", "--cross-compile", "--target=#{target}"]
+        args << "-Dwithout_openssl" unless config.openssl
         args << "--release" if release
         args << "-o" << app_o << config.entry
         Cmd.run_args(crystal, args, cwd: project_dir,
@@ -96,17 +100,26 @@ module Egui
         end
 
         # 3) link — the phase-4 shape: main.c bootstrap + app.o +
-        #    shims + static runtimes + the UIKit/Metal frameworks
+        #    shims + static runtimes + the UIKit/Metal frameworks.
+        #    ios_libs (octo.yml): app-owned cross-built .o/.a inputs
+        #    (e.g. static sqlite/openssl) — paths relative to the project,
+        #    mirroring android_libs.
         exec_path = File.join(app_dir, config.name)
         deps = File.join(framework_dir, "etc",
                          device ? "aarch64-apple-ios-device" : "aarch64-apple-ios")
         unless File.file?(File.join(deps, "libgc.a"))
           raise "no iOS static deps in #{deps} — run scripts/build_ios_deps.sh #{device ? "device" : "sim"} (see src/egui/cmd/ios.cr header)"
         end
-        Cmd.run("cc", "-O2", "-target", target, "-isysroot", sdk,
+        extra_libs = config.ios_libs.map do |l|
+          File.expand_path(l, project_dir).tap do |path|
+            raise "ios_libs entry not found: #{path}" unless File.file?(path)
+          end
+        end
+        Cmd.run_args("cc", ["-O2", "-target", target, "-isysroot", sdk,
                 "-DGLES_SILENCE_DEPRECATION",
                 File.join(assets_dir, "ios", "main.c"), app_o, shim_a,
-                File.join(deps, "libgc.a"), File.join(deps, "libpcre2-8.a"),
+                File.join(deps, "libgc.a"), File.join(deps, "libpcre2-8.a")] +
+                extra_libs + [
                 "-liconv", "-lz",
                 "-framework", "UIKit", "-framework", "Foundation",
                 "-framework", "Metal",
@@ -115,7 +128,7 @@ module Egui
                 "-framework", "UserNotifications",
                 "-framework", "AVFoundation", "-framework", "CoreMedia",
                 "-framework", "CoreVideo",
-                "-o", exec_path)
+                "-o", exec_path])
 
         # 4) bundle: Info.plist from the template + home-screen icons
         File.write(File.join(app_dir, "Info.plist"),

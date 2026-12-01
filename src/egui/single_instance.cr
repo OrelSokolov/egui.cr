@@ -106,7 +106,15 @@ module Egui
     # default there) runs A — and the scheduler — on the main thread,
     # so the plain spawn stays. One lazily-created context is reused
     # across #listen calls (specs): no thread churn.
-    @@listener_ctx : Fiber::ExecutionContext::Concurrent? = nil
+    # The Concurrent context is needed on the parked-main flavors only
+    # (macOS non-iOS — see #listen below); the annotation is flag-scoped
+    # because Crystal 1.20 (the iOS cross-compiler) gates
+    # Fiber::ExecutionContext behind -Dpreview_mt/-Dexecution_context,
+    # while 1.21 ships it unconditionally — the iOS/1.20 build must
+    # never reference the type.
+    {% unless flag?(:ios) %}
+      @@listener_ctx : Fiber::ExecutionContext::Concurrent? = nil
+    {% end %}
 
     def self.listen : Nil
       server = @@server
@@ -118,8 +126,15 @@ module Egui
                      ENV["EGUI_RENDER_THREAD"]? == "0"
                    {% end %}
       if parked_main
-        ctx = @@listener_ctx ||= Fiber::ExecutionContext::Concurrent.new("egui-si")
-        ctx.spawn { accept_loop(server) }
+        {% if flag?(:ios) %}
+          # 1.20 iOS cross-compiler: no Fiber::ExecutionContext (see the
+          # annotation note above) — a plain spawn; parked-main is a
+          # desktop-macOS/legacy concern, the iOS loop parks nothing.
+          spawn { accept_loop(server) }
+        {% else %}
+          ctx = @@listener_ctx ||= Fiber::ExecutionContext::Concurrent.new("egui-si")
+          ctx.spawn { accept_loop(server) }
+        {% end %}
       else
         spawn { accept_loop(server) }
       end

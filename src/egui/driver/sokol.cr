@@ -2626,8 +2626,15 @@ module Egui
         # lazily from the bundled Noto face (the same file the C-side
         # bake uses — scripts/make_bench_font.py), on a PRIVATE atlas.
         # Resolved BEFORE the EGUI_NOFONTS check so the HUD keeps its
-        # numbers on screen in every renderer mode.
-        return bench_hud_stack if cmd.family == FrameBench::FONT_FAMILY
+        # numbers on screen in every renderer mode. The face is a
+        # BUILD-HOST path baked at compile time — on a device (Android:
+        # framework dir absent, the sandbox only carries pushed assets)
+        # it can't load; a nil stack here used to silently DROP every
+        # HUD text command (the panel painted, the numbers didn't —
+        # "text not rendering in the overlay"). Degrade to the primary
+        # stack instead: measured (Context#fonts_for) and drawn through
+        # the same face, so the HUD stays readable on every platform.
+        return bench_hud_stack || @@fonts if cmd.family == FrameBench::FONT_FAMILY
         # Renderer selection (EGUI_NOFONTS=1): nil — every other text
         # command rasterizes and emits nothing (paint_text returns on
         # a nil stack, the touch pass skips it).
