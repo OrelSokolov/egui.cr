@@ -49,6 +49,17 @@ class RoundedClipApp < Egui::App
             40.times { |i| scroll.label("row #{i}") }
           end
         end
+      when :transparent
+        # A TRANSPARENT container (no fill/stroke — the fills live on
+        # the children, the two-part splitbar pattern) with an explicit
+        # `border-radius` + `overflow: hidden`: CSS clips the children
+        # to the curve — the engine's own-clip gate must not require
+        # visible chrome for the ROUNDED bracket.
+        ui.box(rounding: 20.0, overflow: :hidden,
+            margin: Egui::Vec2.new(0.0, 0.0)) do |b|
+          rect = b.allocate_space(Egui::Vec2.new(260.0, 200.0))
+          b.painter.rect(rect, 0.0, RED)
+        end
       when :square
         # CSS `overflow: hidden` on a ZERO-radius box: a child wider
         # than the box paints past the rect by default (overflow:
@@ -201,5 +212,28 @@ describe "rounded subtree clip" do
     r = chrome.rect
     corner = px_at(raster, (r.min.x + 3).to_i, (r.min.y + 3).to_i)
     corner.g.should be < 80
+  end
+
+  it "rounds the overflow clip of a transparent (unpainted) container" do
+    t = clip_session(:transparent)
+    t.step
+    content = t.commands.select(Egui::RectCmd)
+      .find { |c| c.fill == RED }.should_not be_nil
+    # The ROUNDED bracket, not the rect-only one: the child plate
+    # carries the container's corner radii.
+    content.clip_corners.should_not be_nil
+    content.clip_corners.not_nil!.max.should be > 0.0
+    # Pixels: the square child plate keeps its center and its straight
+    # top edge, but the corners fall to the window backdrop — outside
+    # the 20px arc, like in a browser's rounded overflow container.
+    raster = render_commands(t.commands)
+    r = content.rect
+    cx = ((r.min.x + r.max.x) / 2).to_i
+    mid = px_at(raster, cx, ((r.min.y + r.max.y) / 2).to_i)
+    mid.r.should be > 200
+    top = px_at(raster, cx, (r.min.y + 1).to_i)
+    top.r.should be > 200
+    corner = px_at(raster, (r.min.x + 3).to_i, (r.min.y + 3).to_i)
+    corner.r.should be < 80
   end
 end

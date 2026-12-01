@@ -2543,8 +2543,19 @@ module Egui
       # rounded gate above carries no `painted`/`tf` conditions; the
       # rect sibling mirrors that — only the curve is out of the game.
       radii = corners || CornerRadii.uniform(rounding)
-      own_clip = painted && radii.max > 0.0 &&
-                 (ovf == :hidden ? true : tf.nil? && ovf != :visible)
+      # An explicit `border-radius` (a class rule, or an argument other
+      # than the historical 6.0 default) rounds an UNPAINTED box's
+      # `overflow: hidden` clip too: a transparent container (the
+      # two-part splitbar — the fills live on its children) clips the
+      # children to the curve, exactly like a browser's `border-radius`
+      # + `overflow: hidden`. Without `overflow: hidden` an unpainted
+      # box still never clips (CSS `overflow: visible`), and the 6.0
+      # engine default is not a CSS radius — an unpainted box carrying
+      # only it keeps the plain rect clip below.
+      rounding_explicit = size_vars.has_key?("rounding") || rounding != 6.0
+      own_clip = radii.max > 0.0 &&
+                 (painted ? (ovf == :hidden ? true : tf.nil? && ovf != :visible)
+                          : ovf == :hidden && rounding_explicit)
       if own_clip
         painter.clip_apply(clip_from, outer_rect.not_nil!, radii,
           cuts_shadows: ovf == :hidden)
