@@ -3274,12 +3274,14 @@ describe "Tabs (horizontal top tab strip)" do
     a_rect, b_rect = ctx.memory.widget_rects.values
     lines = ctx.painter.commands.select(Egui::LineCmd)
 
-    # the selection underline sits at the bottom of the selected tab (b)
+    # the selection underline sits at the bottom of the selected tab (b),
+    # fully INSIDE it (the line's y = max.y - width/2: the centered
+    # stroke spans [max.y - w, max.y], CSS border-bottom semantics)
     underline = lines.find { |l|
       l.color == ctx.style.visuals.selection_fill
     }.not_nil!
     underline.width.should be >= 2.0
-    underline.p1.y.should be_close(b_rect.max.y, 0.01)
+    underline.p1.y.should be_close(b_rect.max.y - underline.width / 2.0, 0.01)
     underline.p1.x.should be_close(b_rect.min.x, 0.01)
     underline.p2.x.should be_close(b_rect.max.x, 0.01)
     # it spans the selected tab (b), not its neighbor
@@ -3512,6 +3514,52 @@ describe "Tabs (horizontal top tab strip)" do
     widget_ui(ctx).tabs([] of String, 0) { |t| }
     ctx.end_frame
     ctx.painter.commands.select(Egui::LineCmd).should be_empty
+  end
+
+  it "fill mode: equal 1fr cells, centered text, cell-wide underline" do
+    ctx = Egui::Context.new
+
+    raw_frame(ctx)
+    widget_ui(ctx).tabs(["a", "b"], 0, fill: true) { |t| }
+    ctx.end_frame
+
+    a_rect, b_rect = ctx.memory.widget_rects.values
+    # 300px region → cells of 150, tiled edge to edge
+    a_rect.width.should be_close(150.0, 0.01)
+    b_rect.width.should be_close(150.0, 0.01)
+    b_rect.min.x.should be_close(a_rect.max.x, 0.01)
+
+    # the underline spans the WHOLE cell (not the measured text width)
+    underline = ctx.painter.commands.select(Egui::LineCmd)
+      .find { |l| l.color == ctx.style.visuals.selection_fill }.not_nil!
+    underline.p1.x.should be_close(a_rect.min.x, 0.01)
+    underline.p2.x.should be_close(a_rect.max.x, 0.01)
+    # ...and sits fully INSIDE the cell (border-bottom semantics, not
+    # half-clipped by the strip)
+    underline.p1.y.should be_close(a_rect.max.y - underline.width / 2.0, 0.01)
+
+    # text centered in its cell: pos = center - half the text width
+    text = ctx.painter.commands.select(Egui::TextCmd)
+      .find { |c| c.text == "a" }.not_nil!
+    size = ctx.stylesheet.resolve("tabs.tab")
+      .f64("font_size", ctx.style.font_size)
+    half = ctx.fonts.measure("a", size).x / 2.0
+    (text.pos.x - (a_rect.center.x - half)).abs.should be < 1.0
+  end
+
+  it "the ecss key tabs { tab_fill: 1 } turns the 1fr mode on" do
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule(Egui::Tabs::ROOT_CLASS, Egui::StyleVars{
+      "tab_fill" => 1.0,
+    })
+
+    raw_frame(ctx)
+    widget_ui(ctx).tabs(["a", "b"], 0) { |t| }
+    ctx.end_frame
+
+    a_rect, b_rect = ctx.memory.widget_rects.values
+    a_rect.width.should be_close(150.0, 0.01)
+    b_rect.width.should be_close(150.0, 0.01)
   end
 end
 

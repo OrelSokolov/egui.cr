@@ -179,6 +179,55 @@ describe "exml_mobile" do
     texts.should contain("page 0 — swipe")
   end
 
+  it "pager <pane> mode: each page renders its own pane content" do
+    doc = Exml.parse(%(
+      <page id="root/root">
+        <pager bind="page" height="120">
+          <pane><label text="alpha"/></pane>
+          <pane><label text="beta"/></pane>
+          <pane><label text="gamma"/></pane>
+        </pager>
+      </page>
+    ))
+    Exml.validate(doc, known_custom: Egui::Exml.widgets.keys).should be_empty
+    rt = Exml::Runtime.new
+    rt.floats["page"] = 0.0
+    ctx, rend = mobile_session
+    ctx = mobile_frame(doc, rt, renderer: rend)
+    texts = ctx.painter.commands.select(TextCmd).map(&.text)
+    texts.should contain("alpha")
+    # off-screen pages are not rendered at all
+    texts.should_not contain("beta")
+    texts.should_not contain("gamma")
+
+    # the slot drives the strip: page 2 settled → gamma, not alpha
+    rt.floats["page"] = 2.0
+    t = 0.032
+    16.times { ctx = mobile_frame(doc, rt, [] of Event, ctx, t += 0.016, renderer: rend) }
+    texts = ctx.painter.commands.select(TextCmd).map(&.text)
+    texts.should contain("gamma")
+    texts.should_not contain("alpha")
+  end
+
+  it "tabs tap writes the bind slot" do
+    doc = Exml.parse(%(
+      <page id="root/root">
+        <tabs bind="tab">
+          <tab label="One"/>
+          <tab label="Two"/>
+        </tabs>
+      </page>
+    ))
+    rt = Exml::Runtime.new
+    rt.floats["tab"] = 0.0
+    ctx, rend = mobile_session
+    ctx = mobile_frame(doc, rt, renderer: rend)
+    label = ctx.painter.commands.select(TextCmd)
+      .find { |c| c.text == "Two" }.should_not be_nil
+    tap(ctx, rend, doc, rt, Pos2.new(label.pos.x + 2, label.pos.y))
+    rt.floats["tab"].should eq(1.0)
+  end
+
   it "search-bar typing writes the bind slot" do
     doc = Exml.parse(%(
       <page id="root/root"><search-bar bind="query" hint="Search contacts"/></page>

@@ -64,6 +64,7 @@ BIN_DBG    = %w[resize_dbg glyph_dbg]
 # WebKit driver examples — macOS-only (the driver raises on other
 # platforms; the archive below is not built there either).
 BIN_APPS << "webview_compare" if DARWIN
+BIN_APPS << "swipe_tabs_compare" if DARWIN
 BIN_APPS << "browser" if DARWIN
 BIN_DIR    = (BIN_APPS.product(["apps"]) + BIN_HTML.product(["html"]) +
               BIN_CLONES.product(["clones"]) + BIN_DBG.product(["dbg"])).to_h

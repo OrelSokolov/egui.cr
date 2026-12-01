@@ -19,6 +19,16 @@
 #               visible="{toast?}" lift="88" on_action="toast_clear"/>
 #   </screen>
 #
+#   <tabs bind="tab">                верхняя полоса вкладок (Ui#tabs,
+#     <tab label="…"/>                стиль "tabs"/"tabs.tab" ecss);
+#   </tabs>                           `fill="true"` (или ecss
+#                                    `tabs { tab_fill: 1 }`) — равные
+#                                    ячейки 1fr, текст по центру
+#   <pager bind="tab">                свайп-лента: <pane>-дети = страницы
+#     <pane> …контент… </pane>        (как <section> в HTML), у каждой
+#   </pager>                          свой контент; `fill="true"` —
+#                                    высота = остаток контейнера
+#
 #   <card id="…"> … </card>
 #   <list-tile title="…" subtitle="…" leading_icon="wifi" on_click="tap">
 #     <switch bind="wifi"/>        — children render into the trailing slot
@@ -460,15 +470,26 @@ widget "swipe-action" do |node, ui, ctx, rt, r|
   ui.label("")
 end
 
-# `<pager pages bind height on_change>` — the swipeable page strip;
-# the children render into the VISIBLE page only (`{_i}` = its index —
-# the repeat row-index convention). `bind` (or `on_change`) receives
-# the settled page.
+# `<pager pages bind height fill on_change>` — the swipeable page strip.
+# Два режима по РАЗМЕТКЕ (семантика DOM: ребёнок контейнера = страница):
+# * есть `<pane>`-дети — контейнерный режим: pages = их число, страница
+#   i рендерит детей i-го `<pane>` (у каждой страницы свой контент,
+#   как `<section>` внутри скролл-контейнера в HTML; бокс страницы
+#   несёт style_class — атрибут `class` у `<pane>`, дефолт "pane",
+#   ecss-правило даёт паддинг страницы);
+# * `<pane>` нет — repeat-режим (mobile_gallery): все дети рендерятся
+#   в каждую страницу, `{_i}` = её индекс.
+# `fill="true"` — высота ленты = весь остаток контейнера (CSS
+# flex: 1); иначе числовой `height` (дефолт 200). `bind` (или
+# `on_change`) получает устоявшуюся страницу.
 widget "pager" do |node, ui, ctx, rt, r|
   key = Egui::ExmlMobile.attr_s(node, rt, "bind")
   selected = key ? rt.float(key).to_i : Egui::ExmlMobile.attr_i(node, rt, "selected", 0)
-  pages = Egui::ExmlMobile.attr_i(node, rt, "pages", 1)
-  height = Egui::ExmlMobile.attr_f(node, rt, "height", 200.0)
+  panes = node.children.select { |c| c.name == "pane" }
+  pages = panes.empty? ? Egui::ExmlMobile.attr_i(node, rt, "pages", 1) : panes.size
+  height = Egui::ExmlMobile.attr_b(node, rt, "fill", false) ?
+             ui.available_height :
+             Egui::ExmlMobile.attr_f(node, rt, "height", 200.0)
   on_act = Egui::ExmlMobile.attr_s(node, rt, "on_change")
   id = Egui::ExmlMobile.attr_s(node, rt, "id") || node.path
   ui.pager(pages, selected, id: id, height: height,
@@ -476,10 +497,52 @@ widget "pager" do |node, ui, ctx, rt, r|
       rt.floats[key] = i.to_f64 if key
       rt.fire(on_act.not_nil!) if on_act
     }) do |p, i|
-    rt.strings["_i"] = i.to_s
-    node.children.each { |c| r.render(c, p, ctx, rt) }
-    rt.strings["_i"] = ""
+    if (pane = panes[i]?)
+      cls = Egui::ExmlMobile.attr_s(pane, rt, "class") || "pane"
+      p.box(style_class: cls) do |inner|
+        pane.children.each { |c| r.render(c, inner, ctx, rt) }
+      end
+    else
+      rt.strings["_i"] = i.to_s
+      node.children.each { |c| r.render(c, p, ctx, rt) }
+      rt.strings["_i"] = ""
+    end
   end
+end
+
+# `<pane>` вне `<pager>` — инертен (лента разбирает их сама).
+widget "pane" do |node, ui, ctx, rt, r|
+  ui.label("")
+end
+
+# `<tabs bind fill closable on_change on_close>` с `<tab label/>`
+# детьми — верхняя полоса вкладок (Ui#tabs): стиль живёт в ecss
+# ("tabs" / "tabs.tab" + :hover/:selected-оверлеи). `bind` (или
+# `on_change`) пишет выбранную вкладку в слот, `selected="{i}"` читает;
+# `fill="true"` (или ecss `tabs { tab_fill: 1 }`) — 1fr-режим: равные
+# ячейки с текстом по центру (мобильная полоса вкладок). `closable`
+# вооружает X в каждой вкладке, `on_close` получает её индекс.
+widget "tabs" do |node, ui, ctx, rt, r|
+  titles = node.children.select { |c| c.name == "tab" }.map do |c|
+    Egui::ExmlMobile.attr_s(c, rt, "label") || ""
+  end
+  key = Egui::ExmlMobile.attr_s(node, rt, "bind")
+  selected = key ? rt.float(key).to_i : Egui::ExmlMobile.attr_i(node, rt, "selected", 0)
+  fill = Egui::ExmlMobile.attr_b(node, rt, "fill", false)
+  closable = Egui::ExmlMobile.attr_b(node, rt, "closable", false)
+  on_act = Egui::ExmlMobile.attr_s(node, rt, "on_change")
+  on_close = Egui::ExmlMobile.attr_s(node, rt, "on_close")
+  id = Egui::ExmlMobile.attr_s(node, rt, "id") || node.path
+  ui.tabs(titles, selected, closable: closable, fill: fill,
+    on_close: (on_close ? ->(t : Int32) { rt.fire(on_close.not_nil!) } : nil)) do |i|
+    rt.floats[key] = i.to_f64 if key
+    rt.fire(on_act.not_nil!) if on_act
+  end
+end
+
+# `<tab>` вне `<tabs>` — инертен (labels читает полоса).
+widget "tab" do |node, ui, ctx, rt, r|
+  ui.label("")
 end
 
 # `<page-indicator count bind/>` — the passive dots (index read from

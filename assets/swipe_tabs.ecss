@@ -1,0 +1,72 @@
+/* swipe_tabs.ecss — стили левой (egui.cr) половины примера
+   examples/swipe_tabs_compare.cr. Твин правой половины — <style> в
+   DEMO_HTML того же примера. Селекторы: "tabs"/"tabs.tab" (виджет
+   Tabs), "pane"/"card" (Ui#box), "title.label"/"card.label" (Label в
+   скоупе). Hot-reload: правка файла видна в живом приложении. */
+
+/* полоса вкладок: твин .tabs в DEMO_HTML. tab_fill: 1 — 1fr-режим
+   (равные ячейки, текст по центру, черта под всей ячейкой) — твин
+   grid-template-columns: repeat(3, 1fr). rule_color — твин
+   border-bottom: 1px solid #e5e5ea, background — белый фон полосы. */
+tabs {
+  tab_fill: 1;
+  rule_color: #e5e5ea;
+  background: #ffffff;
+}
+
+/* ячейка: 44 высота, 15px серый текст — твин .tabs a. */
+tabs.tab {
+  height: 44;
+  font_size: 15;
+  text_color: #8e8e93;
+}
+
+/* активная вкладка: тёмный текст, синяя черта 3px. Ключи черты —
+   ЗДЕСЬ, в state-правиле: тема несёт свои underline_color/width в
+   собственном tabs.tab:selected-оверлее, и он бьёт любое базовое
+   правило (state-слой каскада выше базового). background гасим в
+   белый — тема красит selected в button_hovered, а HTML-твин заливки
+   не имеет. */
+tabs.tab:selected {
+  background: #ffffff;
+  text_color: #1c1c1e;
+  underline_color: #3478f6;
+  underline_width: 3;
+}
+
+/* hover тоже без заливки — у HTML-твина hover-стиля нет */
+tabs.tab:hover {
+  background: #ffffff;
+  text_color: #8e8e93;
+}
+
+/* страница: твин section { padding: 16px } */
+pane {
+  padding: 16;
+}
+
+/* карточка: твин .card — белая, скруглённая, с тенью.
+   margin.bottom: 12 — твин gap: 12px между карточками (зазор
+   соседей = max маржинов, item_spacing у приложения обнулён) */
+card {
+  background: #ffffff;
+  rounding: 10;
+  padding: 14;
+  margin.bottom: 12;
+  shadow.color: #00000026;
+  shadow.blur: 3;
+  shadow.y: 1;
+}
+
+/* заголовок карточки: твин .card h3 { 17px / 600 / margin 0 0 4px } */
+title.label {
+  font_size: 17;
+  font_weight: 600;
+  margin.bottom: 4;
+}
+
+/* текст карточки: твин .card p { 14px #555 } */
+card.label {
+  font_size: 14;
+  text_color: #555555;
+}

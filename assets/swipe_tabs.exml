@@ -1,0 +1,48 @@
+<!-- swipe_tabs.exml — левая половина примера
+     examples/swipe_tabs_compare.cr: мобильные свайп-вкладки движком
+     egui.cr. Теги tabs/pager/pane — фреймворковый словарь
+     src/egui/exml_mobile.cr, карточки — HTML-словарь
+     examples/webview_compare_components/html_tags.cr (div/h3/p),
+     стили — assets/swipe_tabs.ecss. Держите синхронно с DEMO_HTML в
+     examples/swipe_tabs_compare.cr (тот же экран в WKWebView, чистый
+     CSS: scroll-snap + scroll-driven animations). Hot-reload: правка
+     файла видна в живом приложении. -->
+<page id="demo">
+  <tabs bind="tab">
+    <tab label="Лента"/>
+    <tab label="Поиск"/>
+    <tab label="Профиль"/>
+  </tabs>
+  <pager bind="tab" fill="true">
+    <pane>
+      <div class="card">
+        <h3 class="title">Свайп работает</h3>
+        <p>Тяните страницу влево или вправо — она доводится до соседней вкладки. Никакого JS: momentum и snap даёт сам скролл контейнера.</p>
+      </div>
+      <div class="card">
+        <h3 class="title">Вкладки — якоря</h3>
+        <p>Нажмите «Поиск» или «Профиль» — прокрутка плавно уедет к нужной секции (scroll-behavior: smooth).</p>
+      </div>
+    </pane>
+    <pane>
+      <div class="card">
+        <h3 class="title">Ползунок без JS</h3>
+        <p>Синяя полоса под вкладками едет сама: это scroll-driven animation, привязанная к позиции прокрутки (animation-timeline).</p>
+      </div>
+      <div class="card">
+        <h3 class="title">50 / 50</h3>
+        <p>Слева тот же экран рисует egui.cr: exml-разметка + ecss-стили. Жесты и клики работают в обеих половинах.</p>
+      </div>
+    </pane>
+    <pane>
+      <div class="card">
+        <h3 class="title">Никакого JS</h3>
+        <p>scroll-snap-type: x mandatory + scroll-timeline — вся механика. Без поддержки таймлайнов свайп остаётся, ползунок — нет.</p>
+      </div>
+      <div class="card">
+        <h3 class="title">egui.cr</h3>
+        <p>Тот же экран декларативно: tabs + pager из exml, состояние — слот tab. Справа — чистый CSS.</p>
+      </div>
+    </pane>
+  </pager>
+</page>

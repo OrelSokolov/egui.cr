@@ -16,7 +16,13 @@
 # stays fully inside the visible window and off-screen tabs neither
 # paint nor interact; `:multiline` wraps full rows Windows-Properties-
 # style — when one line of tabs fills up, the next starts below it
-# (a baseline under every row, the strip grows downward).
+# (a baseline under every row, the strip grows downward). Orthogonal
+# to both, `fill: true` (or the ecss key `tabs { tab_fill: 1 }`) is
+# the mobile 1fr mode — CSS `grid-template-columns: repeat(n, 1fr)` /
+# `flex: 1` per tab: every cell takes an equal share of the strip,
+# the text centers in its cell, the underline spans the whole cell,
+# and the tabs tile edge-to-edge (no spacing, never overflows — the
+# carousel/multiline overflow strategies become moot).
 #
 # Styling goes through the global `StyleSheet` (CSS-like classes).
 # #ui opens the "tabs" style scope (`Ui#with_style_scope`), so the
@@ -62,9 +68,11 @@ module Egui
     # tab knows these props too.
     def style_properties : Array(StyleProp)
       [StyleProp.new("tab_spacing", :number),
-       StyleProp.new("rule_color", :color),
-       StyleProp.new("background", :color, label: "strip fill"),
-       StyleProp.new("merge_selected", :bool, fallback: false)]
+        StyleProp.new("rule_color", :color),
+        StyleProp.new("background", :color, label: "strip fill"),
+        StyleProp.new("merge_selected", :bool, fallback: false),
+        # 1fr-режим: > 0 — равные ячейки (конструктор fill / ecss)
+        StyleProp.new("tab_fill", :number, label: "1fr equal cells")]
     end
 
     # The StyledPart behind one tab card (see widgets/styled_part.cr):
@@ -99,7 +107,8 @@ module Egui
     getter closed : Int32?
 
     def initialize(tabs : Array(String), selected : Int32 = 0,
-                   @closable : Bool = false, @layout : Symbol = :carousel)
+                   @closable : Bool = false, @layout : Symbol = :carousel,
+                   @fill : Bool = false)
       @tabs = tabs
       @closed = nil
       @selected = tabs.empty? ? 0 : selected.clamp(0, tabs.size - 1)
@@ -109,6 +118,11 @@ module Egui
     # (`:carousel`) — see the class doc.
     def multiline? : Bool
       @layout == :multiline
+    end
+
+    # 1fr-режим — равные ячейки, текст по центру (см. класс-док).
+    def fill? : Bool
+      @fill
     end
 
     # The selected tab's title.
@@ -167,16 +181,28 @@ module Egui
       total = widths.sum + tab_gap * {@tabs.size - 1, 0}.max
       view_w = ui.available_width
 
+      # 1fr-режим (`fill:` или ecss `tabs { tab_fill: 1 }`): равные
+      # ячейки на всю полосу, встык (зазор 0), текст по центру ячейки,
+      # подчёркивание — под всей ячейкой. Сумма ячеек ровно view_w —
+      # переполнения нет, карусель/многострочность не задействуются.
+      fill_mode = fill? || root.f64("tab_fill", 0.0) > 0.0
+      gap = fill_mode ? 0.0 : tab_gap
+      if fill_mode
+        widths = Array.new(@tabs.size, view_w / @tabs.size)
+        total = widths.sum
+      end
+
       # Multiline (Windows Properties style): greedily wrap the tabs
       # into rows — one line fills up, the next starts below it. Row
       # origins are collected here (relative to the strip's min
       # corner) so the paint loop below stays layout-agnostic. A tab
       # wider than the whole strip gets a row of its own (clipped to
       # the strip for painting and hit-testing, like a carousel
-      # straddler).
+      # straddler). В 1fr-режиме не запускается — ячейки не
+      # переполняют полосу.
       origins = nil.as(Array(Vec2)?)
       row_count = 1
-      if multiline?
+      if multiline? && !fill_mode
         origins = [] of Vec2
         ox = 0.0
         oy = 0.0
@@ -187,7 +213,7 @@ module Egui
             row_count += 1
           end
           origins << Vec2.new(ox, oy)
-          ox += w + tab_gap
+          ox += w + gap
         end
       end
       strip_h = row_count * row_h
@@ -223,7 +249,7 @@ module Egui
         if total > strip.width
           overflow = true
           offset = ctx.memory.data.get_f64(scroll_id, 0.0)
-          sel_start = widths[0...@selected].sum + tab_gap * @selected
+          sel_start = widths[0...@selected].sum + gap * @selected
           sel_end = sel_start + widths[@selected]
           offset = sel_start if sel_start < offset
           offset = sel_end - strip.width if sel_end > offset + strip.width
@@ -249,7 +275,7 @@ module Egui
           sel_row = (o.y / row_h).round.to_i
         else
           sx = strip_left - offset + widths[0...@selected].sum +
-               tab_gap * @selected
+               gap * @selected
           sel_span = {sx, sx + widths[@selected]}
         end
       end
@@ -372,19 +398,30 @@ module Egui
               Pos2.new(rect.max.x - 0.5, rect.max.y), 1.0, bd)
           end
           text_color = state_vars.color("text_color", visuals.text_color)
-          ui.painter.text(Pos2.new(rect.min.x + tab_pad.left, rect.center.y),
-            title, tab_font, text_color, family: tab_family)
+          if fill_mode
+            # 1fr: текст по центру ячейки (CSS text-align: center)
+            ui.painter.text(Pos2.new(rect.center.x, rect.center.y),
+              title, tab_font, text_color, family: tab_family,
+              anchor: :center)
+          else
+            ui.painter.text(Pos2.new(rect.min.x + tab_pad.left, rect.center.y),
+              title, tab_font, text_color, family: tab_family)
+          end
 
           # The active tab's bottom border, on top of the baseline —
           # skipped when the overlay sets underline_width to 0 or less
-          # (Win95 tabs merge with the page instead).
+          # (Win95 tabs merge with the page instead). Линия центрируется
+          # на своей координате (растр: half = w/2), поэтому рисуем её
+          # на max.y - w/2: черта лежит ЦЕЛИКОМ внутри таба (CSS
+          # border-bottom), а не режется клипом полосы пополам.
           if selected
             underline_width = state_vars.f64("underline_width", 2.0)
             if underline_width > 0.0
               underline_color = state_vars.color("underline_color",
                 visuals.selection_fill)
-              ui.painter.line(Pos2.new(rect.min.x, rect.max.y),
-                Pos2.new(rect.max.x, rect.max.y), underline_width,
+              uy = rect.max.y - underline_width / 2.0
+              ui.painter.line(Pos2.new(rect.min.x, uy),
+                Pos2.new(rect.max.x, uy), underline_width,
                 underline_color)
             end
           end
@@ -406,8 +443,8 @@ module Egui
         end
 
         # Flush strip: drop the layout's item_spacing between the
-        # buttons, keep only the styled tab_spacing gap.
-        x = rect.max.x + tab_gap
+        # buttons, keep only the styled tab_spacing gap (0 в 1fr-режиме).
+        x = rect.max.x + gap
 
         response ||= tab_resp
         if (cr = close_resp) && cr.clicked?
@@ -433,7 +470,9 @@ module Egui
     # hands back the new selection when it changed this frame.
     # `layout:` picks the overflow behavior: `:carousel` (default) keeps
     # one row that scrolls the active tab into view; `:multiline` wraps
-    # full rows Windows-Properties-style. `closable` arms the per-tab
+    # full rows Windows-Properties-style. `fill: true` (или ecss
+    # `tabs { tab_fill: 1 }`) — 1fr-режим: равные ячейки с текстом по
+    # центру (мобильная полоса). `closable` arms the per-tab
     # close button (an X nested inside the tab — the nested widget
     # interacts after the tab, so hit-testing hands the click to the X,
     # not the tab; a close never selects the tab); `on_close` (optional)
@@ -442,9 +481,10 @@ module Egui
     def tabs(titles : Array(String), selected : Int32,
              closable : Bool = false,
              layout : Symbol = :carousel,
+             fill : Bool = false,
              on_close : (Int32 ->)? = nil,
              &on_select : Int32 ->) : Response
-      widget = Tabs.new(titles, selected, closable, layout)
+      widget = Tabs.new(titles, selected, closable, layout, fill)
       response = add(widget)
       if (closed = widget.closed) && on_close
         on_close.call(closed)
