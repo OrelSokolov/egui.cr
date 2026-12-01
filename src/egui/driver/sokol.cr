@@ -3353,14 +3353,18 @@ module Egui
         # no-op) unless backend/pty was required, and a no-op under the
         # detached loop where the scheduler runs naturally.
         Egui::Driver::Base.frame_scheduler_pass.try &.call
-        {% if flag?(:android) %}
-          # Android stays on the legacy loop (sokol owns the event
-          # loop), so bounded per-frame passes here are the ONLY time
-          # the Crystal scheduler AND its event loop run. The pumps
+        {% if flag?(:android) || flag?(:ios) %}
+          # Android/iOS stay on the legacy loop (sokol/UIKit owns the
+          # event loop), so bounded per-frame passes here are the ONLY
+          # time the Crystal scheduler AND its event loop run. The pumps
           # above are inflight-gated — a fiber parked on a socket
           # (FTP-сервер, discovery, redis) with nothing in flight
           # would never wake. One unconditional bounded pass per frame
           # lets the event loop poll IO/timers and resume such fibers.
+          # iOS had the same deadlock WITHOUT a crash: the display
+          # link drives on_frame from the UIKit run loop, the event
+          # loop never polls between frames, and an app's boot fiber
+          # (Kiq's inline-redis connect) parked forever — splash hang.
           select
           when timeout(1.millisecond)
           end
