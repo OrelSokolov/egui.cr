@@ -297,6 +297,31 @@ public class EguiCrActivity extends NativeActivity {
         }
     }
 
+    // FileOpen: ACTION_VIEW with the MIME type the ContentResolver
+    // reports for the document — the default app for that type opens
+    // it (the double-click behavior). The uri must be content:// (a
+    // SAF pick): file:// URIs throw FileUriExposedException and
+    // app-private real paths are unreadable to other apps anyway.
+    // FLAG_GRANT_READ_URI_PERMISSION forwards our read grant to the
+    // viewer, the same thing a share/open intent does.
+    public static boolean viewFile(String uri) {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            Uri u = Uri.parse(uri);
+            String mime = a.getContentResolver().getType(u);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            if (mime != null) i.setDataAndType(u, mime); else i.setData(u);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            a.startActivity(i);
+            return true;
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "viewFile failed: " + e);
+            return false;
+        }
+    }
+
     // Notification: channel + notify; on API 33+ asks for
     // POST_NOTIFICATIONS first — until granted the system silently drops
     // the notification (the app keeps running either way).

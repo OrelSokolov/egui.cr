@@ -599,6 +599,23 @@ int egui_cr_android_open_url(const char* url) {
     return ok;
 }
 
+// FileOpen: ACTION_VIEW with the document's MIME type (resolved by the
+// ContentResolver inside EguiCrActivity.viewFile) — the default app for
+// the type opens the file; the read grant is forwarded to the viewer.
+int egui_cr_android_view_file(const char* uri) {
+    JNIEnv* env = sh_sys_env();
+    if (!env) return 0;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, uri);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "viewFile",
+                                                  "(Ljava/lang/String;)Z") : NULL;
+    int ok = 0;
+    if (m && ju) ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { ok = 0; (*env)->ExceptionClear(env); }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    return ok;
+}
+
 void egui_cr_android_notify(const char* title, const char* body) {
     JNIEnv* env = sh_sys_env();
     if (!env) return;

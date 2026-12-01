@@ -43,6 +43,7 @@ module Egui
 
           fun notify = egui_cr_android_notify(title : UInt8*, body : UInt8*) : Void
           fun open_url = egui_cr_android_open_url(url : UInt8*) : Int32
+          fun view_file = egui_cr_android_view_file(uri : UInt8*) : Int32
           fun msgbox = egui_cr_android_msgbox(level : Int32, title : UInt8*, msg : UInt8*, confirm : Int32) : Void
           fun clipboard_set = egui_cr_android_clipboard_set(text : UInt8*) : Void
           fun clipboard_get = egui_cr_android_clipboard_get : UInt8*
@@ -76,6 +77,14 @@ module Egui
         # Shell port OpenUrl: ACTION_VIEW with the default handler.
         def self.open_url(url : String) : Bool
           LibAndroidSys.open_url(url.to_unsafe) != 0
+        end
+
+        # Shell port FileOpen: ACTION_VIEW with the MIME type the
+        # ContentResolver reports for the document — the default app
+        # for that type opens the file (the double-click behavior).
+        def self.view_file(uri : String) : Bool
+          uri.to_unsafe
+          LibAndroidSys.view_file(uri.to_unsafe) != 0
         end
 
         # MessageBox level ids (EguiCrActivity.showMessageBox).

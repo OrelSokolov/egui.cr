@@ -52,7 +52,7 @@ BIN_APPS   = %w[
   wizard lottie_crystal hello_exml stress_scroll search1m crash_demo
   logs_viewer mobile_gallery mobile_gallery_exml ios_settings ios_settings_exml
   egui_scroll fullscreen_demo android_modal back_forward_demo tv_demo
-  inputs_oracle context_menu webfonts
+  inputs_oracle context_menu webfonts file_open
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase
@@ -709,7 +709,7 @@ IOS_RUN_SCRIPTS = {
 # Android examples run through the shared APK pipeline; the ones that
 # require "egui/driver/audio" additionally link the shard's Android
 # object (lib/minaudio, `rake build:android` there — see its README).
-ANDROID_RUN_EXAMPLES   = %w[android_demo multitouch_demo camera device_api audio voice_echo android_modal tv_demo inputs_oracle fps openfiledialog context_menu].freeze
+ANDROID_RUN_EXAMPLES   = %w[android_demo multitouch_demo camera device_api audio voice_echo android_modal tv_demo inputs_oracle fps openfiledialog context_menu file_open].freeze
 ANDROID_AUDIO_EXAMPLES = %w[device_api audio voice_echo].freeze
 # Vendor objects every APK link needs: the sokol shim built for GLES3
 # (on Android it owns ANativeActivity_onCreate itself — sokol_app's

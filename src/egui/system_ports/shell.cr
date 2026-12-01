@@ -6,9 +6,14 @@
 # Windows calls `ShellExecuteW` (shell32) directly — the documented way
 # to launch a URL or folder with the default handler. Linux/BSD shells
 # out to `xdg-open`, macOS to `open` / `open -R`. Android resolves the
-# URL through an ACTION_VIEW Intent (sysport JNI bridge); FileOpen and
-# RevealInFolder would need content:// URIs through a FileProvider
-# manifest declaration — not wired (returns false). iOS opens URLs
+# URL through an ACTION_VIEW Intent (sysport JNI bridge); FileOpen
+# goes through viewFile — ACTION_VIEW with the MIME type the
+# ContentResolver reports for a content:// document uri (a SAF file
+# pick) and the read grant forwarded to the viewer, so the default app
+# for the type opens the file; real paths stay unlaunchable (file://
+# URIs are FileUriExposedException, a FileProvider needs manifest +
+# res/xml wiring) and return false; RevealInFolder would need the same
+# content:// route — not wired (returns false). iOS opens URLs
 # through UIApplication (UIKit bridge); RevealInFolder/FileOpen have no
 # iOS counterpart (no user-visible file manager for sandbox paths) —
 # not wired (returns false). The call blocks only
@@ -88,10 +93,14 @@ module Egui
           return false unless Dialogs.which("open")
           Dialogs.run?("open", [path])
         {% elsif flag?(:android) %}
-          # file:// URIs are blocked (FileUriExposedException) and a
-          # FileProvider needs manifest + res/xml wiring — see the
-          # module comment.
-          false
+          # content:// document uris (SAF picks) carry their own grant
+          # and the ContentResolver knows their MIME type — ACTION_VIEW
+          # opens the default app for the type, the grant forwarded to
+          # the viewer. Real paths are unlaunchable: file:// URIs are
+          # FileUriExposedException and a FileProvider needs manifest +
+          # res/xml wiring — see the module comment.
+          Egui::SystemPorts::Storage.content_uri?(path) &&
+            Android.view_file(path)
         {% else %}
           return false unless Dialogs.which("xdg-open")
           Dialogs.run?("xdg-open", [path])
