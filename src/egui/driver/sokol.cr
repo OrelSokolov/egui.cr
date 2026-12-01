@@ -210,7 +210,9 @@ lib LibEguiCr
     # (codepoint indexes) → Java cache + imm.updateSelection.
     fun android_ime_set_editor = egui_cr_android_ime_set_editor(text : UInt8*, cursor : Int32, anchor : Int32) : Void
     # BACK-key arbitration counter (sokol_app.h): BACK arrives as an
-    # Escape KEY event and bumps this; the frame loop below decides
+    # Escape KEY event and bumps this — once per press (the header
+    # counts only the initial non-repeat ACTION_DOWN; UP and repeats
+    # flow on as Escape events); the frame loop below decides
     # handled-vs-quit after the frame.
     fun android_back_count = egui_cr_android_back_count : Int32
     # The BACK-exit hint toast (the driver's double-press-to-exit
@@ -3561,7 +3563,11 @@ module Egui
           sync_android_ime(app.ctx)
 
           # BACK-key arbitration (sokol_app.h patch): BACK was delivered
-          # as an Escape KEY event this frame and counted. The app had
+          # as an Escape KEY event this frame and counted — ONCE per
+          # press (the header notes only the initial non-repeat
+          # ACTION_DOWN; the UP's Escape flows to the app without a
+          # count, so a single press can't arbitrate twice — pop on the
+          # DOWN and exit-hint arming on the UP). The app had
           # the whole update to consume it (close a popup, cancel an
           # edit); unconsumed → the ROUTER takes it: can_back? pops the
           # stack (Router#back — page back or a modal dismiss, the same

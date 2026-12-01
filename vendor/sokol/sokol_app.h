@@ -11300,9 +11300,22 @@ _SOKOL_PRIVATE bool _sapp_android_key_event(const AInputEvent* e) {
            (egui_cr_android_back_note in the shim); the driver checks the
            counter after the frame — Escape consumed means the app
            handled the back (popup close, router back), unconsumed falls
-           back to the phone-era "BACK exits" via sapp_quit. */
-        extern void egui_cr_android_back_note(void);
-        egui_cr_android_back_note();
+           back to the phone-era "BACK exits" via sapp_quit.
+           ONE PRESS = ONE COUNT: a press walks through this function
+           twice (ACTION_DOWN + ACTION_UP; a held TV-remote BACK adds
+           repeat ACTION_DOWNs). Counting every pass ran the driver's
+           arbitration twice per press — the DOWN popped the route, the
+           UP then found the stack at its bottom and armed the exit
+           hint mid-transition (one BACK from a subpage navigated home
+           AND toasted "press back again to exit"; on the root page a
+           single press quit the app). Count only the initial
+           non-repeat DOWN; the Escape KEY_DOWN/KEY_UP pair still flows
+           to the app untouched. */
+        if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN &&
+            AKeyEvent_getRepeatCount(e) == 0) {
+            extern void egui_cr_android_back_note(void);
+            egui_cr_android_back_note();
+        }
         key = SAPP_KEYCODE_ESCAPE;
     } else {
     /* egui-cr patch (IME): soft keyboards ALSO deliver some keys as raw

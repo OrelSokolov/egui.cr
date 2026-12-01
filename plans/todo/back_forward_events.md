@@ -109,9 +109,12 @@ can_back?/can_forward?), модалка «вне history».
 
 - Android: ~~`onBackPressed` в EguiCrActivity → очередь в sokol_shim →
   событие back в фреймворк~~ — реализовано проще: sokol_app.h доставляет
-  BACK как Escape-кейвент + счётчик (`egui_cr_android_back_note`);
-  дайвер после кадра отдаёт его роутеру (`router.back`), на дне стека —
-  двойное нажатие с системным тостом-подсказкой
+  BACK как Escape-кейвент + счётчик (`egui_cr_android_back_note`,
+  только на начальном ACTION_DOWN — UP и автоповторы не считаются,
+  иначе одно нажатие арбитражится дважды и выход-подсказка вооружается
+  посреди перехода на главную); дайвер после кадра отдаёт его роутеру
+  (`router.back`), на дне стека — двойное нажатие с системным
+  тостом-подсказкой
   (`Context#android_back_exit_hint`, окно `BACK_EXIT_WINDOW` = 2 c),
   только затем выход (см. ANDROID_SUPPORT_PLAN.md). Predictive back
   (Android 13+) — отдельно.
