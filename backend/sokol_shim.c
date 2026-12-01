@@ -2195,6 +2195,12 @@ static void sh_ios_handle_touch(const sapp_event* ev) {
 // Cross-platform detector: the notch/status-bar/home-indicator insets in
 // LOGICAL POINTS, polled by the backend every frame into
 // RawInput.safe_area (desktops: the zero no-op below — no insets there).
+// The render thread cannot poll the detector itself (UIKit on iOS is
+// main-thread-only, the Android refresh rides the UI-thread probe
+// cache), so egui_cr_safe_area mirrors the top/right insets here for
+// the C-side bench overlay (sh_bench_overlay) — the render thread only
+// READS them; on desktops they stay 0.
+static float sh_safe_top = 0.0f, sh_safe_right = 0.0f;
 #if defined(SH_IOS)
 static UIWindow* sh_ios_safe_window(void) {
     // sokol's own view controller first (the msgbox path rides it too);
@@ -2219,6 +2225,7 @@ void egui_cr_safe_area(float* top, float* right, float* bottom, float* left) {
     if (win == nil) { *top = *right = *bottom = *left = 0.0f; return; }
     UIEdgeInsets i = win.safeAreaInsets;
     *top = i.top; *right = i.right; *bottom = i.bottom; *left = i.left;
+    sh_safe_top = i.top; sh_safe_right = i.right; // render-thread mirror
 }
 #elif defined(__ANDROID__)
 #include <jni.h>
@@ -2304,6 +2311,7 @@ void egui_cr_safe_area(float* top, float* right, float* bottom, float* left) {
     sh_android_safe_area_refresh((float)sapp_width(), (float)sapp_height());
     *top = sh_android_safe[0]; *right = sh_android_safe[1];
     *bottom = sh_android_safe[2]; *left = sh_android_safe[3];
+    sh_safe_top = sh_android_safe[0]; sh_safe_right = sh_android_safe[1];
 }
 #else
 // Desktops have no notch — the architectural no-op.
@@ -11108,7 +11116,12 @@ static void sh_bench_overlay(sh_packet_t* p) {
     const int N = sh_b_n < n_max ? sh_b_n : n_max;
     if (N < 2) return;
     const float graph_w = (float)N * (bw + gp);
-    const float x0 = w - margin - graph_w, y0 = margin;
+    // Clear the status bar / notch: the fb is the FULL canvas (the
+    // app carves the insets out itself via VisibleScreen), so this
+    // top-right anchor must add them — sh_safe_* are mirrored by
+    // egui_cr_safe_area for this render thread; 0 on desktops.
+    const float x0 = w - margin - graph_w - sh_safe_right,
+                y0 = margin + sh_safe_top;
 
     // Autoscale to the tallest visible tick (floor 20 ms so a quiet
     // trace doesn't magnify noise into full-height bars). The purple

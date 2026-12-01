@@ -854,8 +854,9 @@ module Egui
         end
 
         # Paint the table, top-left (below the client-side caption when
-        # chrome is active). Painter-only — no layout participation,
-        # same trick as WindowFrame's outline/buttons.
+        # chrome is active; inside the safe area on Android/iOS). Painter-
+        # only — no layout participation, same trick as WindowFrame's
+        # outline/buttons.
         def self.show(ctx : Context) : Nil
           return unless @@on && @@frames > 0
           painter = ctx.painter
@@ -882,8 +883,15 @@ module Egui
                   "paint.emit", "bench.hud", "frame"}
           panel_w = 332.0
           panel_h = LINE + 22.0 + LINE + rows.size * LINE + LINE + 8.0
-          x0 = screen.min.x + 8.0
-          y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0)
+          # The raw canvas starts at the glass: on Android/iOS the status
+          # bar / notch covers the top strip. The app's own panels get
+          # the inset through VisibleScreen; this HUD anchors to the RAW
+          # screen and must add it itself (begin_frame has already fed
+          # ctx.safe_area from the backend detector this frame). Desktop
+          # insets are zero, and chrome keeps its 44pt caption offset.
+          insets = ctx.safe_area
+          x0 = screen.min.x + 8.0 + insets.left
+          y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
           painter.rect(Rect.from_min_size(Pos2.new(x0, y0),
             Vec2.new(panel_w, panel_h)), 6.0,
             Color32.rgba(16, 16, 24, 228), Color32.rgba(90, 90, 110, 255), 1.0)
