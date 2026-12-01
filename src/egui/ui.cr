@@ -151,6 +151,18 @@ module Egui
     # the bounded region can never squeeze content.
     property flex_cell : Bool = false
 
+    # This Ui is a flex item's REAL cell (Flex pass 2) carrying the
+    # flex CONTAINER's content size for the item's own percentage
+    # extents. CSS: a flex item's containing block is the flex
+    # container, so its `width: 74%` resolves against the container —
+    # never against the slot the distribution already sized FROM that
+    # same percentage (a two-part splitbar `74%`+`26%` would otherwise
+    # compound: the real pass re-resolves 74% against the 74% slot).
+    # Only the main axis differs from the cell (x for a row flex, y
+    # for a column one); the cross base stays the cell's own. Nested
+    # content is unaffected — child Ui's never inherit it.
+    property flex_item_percent_base : Vec2? = nil
+
     @child_counter : UInt64 = 0
     # read by the exml renderer's below-clip culling (extent records)
     getter child_counter : UInt64
@@ -1924,10 +1936,19 @@ module Egui
       # extent applies to absolutely positioned boxes too (CSS), and
       # #placed_box sizes the box by it instead of hugging the content.
       # The flow branch below consumes the same values.
-      definite_w = box_extent(width, :x) ||
-                   size_vars.length_px_in?("width", @max_rect, @ctx, :x)
-      definite_h = box_extent(height, :y) ||
-                   size_vars.length_px_in?("height", @max_rect, @ctx, :y)
+      # A flex item's cell swaps the percentage base of its MAIN axis
+      # for the flex container's content size (see
+      # #flex_item_percent_base): `%` resolves against the container,
+      # px/rem as always.
+      pb = @flex_item_percent_base
+      w_base = pb ? Rect.from_min_size(@max_rect.min,
+        Vec2.new(pb.x, @max_rect.height)) : @max_rect
+      h_base = pb ? Rect.from_min_size(@max_rect.min,
+        Vec2.new(@max_rect.width, pb.y)) : @max_rect
+      definite_w = box_extent(width, :x, w_base) ||
+                   size_vars.length_px_in?("width", w_base, @ctx, :x)
+      definite_h = box_extent(height, :y, h_base) ||
+                   size_vars.length_px_in?("height", h_base, @ctx, :y)
       # The CSS box model, per side: `padding` insets the painted rect;
       # `margin.top/bottom` reserve flow space OUTSIDE it (unpainted —
       # CSS margins sit outside the border, unlike the historical
@@ -2906,15 +2927,18 @@ module Egui
     end
 
     # An explicit `width:`/`height:` box argument: a px number or a
-    # StyleLength string ("50%", "12rem") resolved against this Ui's
-    # region (the flow containing block).
-    private def box_extent(v : Float64 | Int32 | String?,
-                           axis : Symbol) : Float64?
+    # StyleLength string ("50%", "12rem") resolved against `base`
+    # (defaults to this Ui's region — the flow containing block; a
+    # flex item cell passes the container-sized base, see
+    # #flex_item_percent_base).
+    private def box_extent(v : Float64 | Int32 | String?, axis : Symbol,
+                           base : Rect? = nil) : Float64?
       case e = v
       when Float64 then e
       when Int32   then e.to_f64
       when String
-        (l = StyleLength.parse?(e)) ? l.resolve_in(@max_rect, @ctx, axis) : e.to_f64?
+        (l = StyleLength.parse?(e)) ?
+          l.resolve_in(base || @max_rect, @ctx, axis) : e.to_f64?
       end
     end
 

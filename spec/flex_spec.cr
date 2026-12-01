@@ -523,3 +523,39 @@ describe "layout at the used size (narrow-slot re-measure)" do
     below_slots[0].top.should be > 45.0
   end
 end
+
+describe "flex item percentage extents" do
+  # CSS: a flex item's containing block is the flex CONTAINER, so the
+  # item's own `width: X%` resolves against the container's content
+  # width — never against the slot the distribution already sized from
+  # that same percentage. A two-part splitbar (`74%` + `26%`) used to
+  # compound: the measure pass sized the item at 74% of the container,
+  # then the real pass re-resolved 74% against that slot (74% OF 74%),
+  # leaving a hole between the parts and shrinking the second.
+  # (The item box renders in BOTH passes — like FlexItem — only the
+  # recording is gated on `measuring?`.)
+  it "an item box's width: X% resolves against the container, not its slot" do
+    ctx = Egui::Context.new
+    rects = [] of Egui::Rect
+    flex_frame(ctx) do |c|
+      c.window("w") do |ui|
+        ui.flex(direction: :row, position: :fixed, top: 0, right: 0,
+          bottom: 0, left: 0, margin: Egui::Vec2.zero) do |f|
+          f.child do |cell|
+            r = cell.box(:column, width: "74%") { }
+            rects << r unless cell.measuring?
+          end
+          f.child do |cell|
+            r = cell.box(:column, width: "26%") { }
+            rects << r unless cell.measuring?
+          end
+        end
+      end
+    end
+    rects.size.should eq 2
+    rects[0].width.should be_close 592.0, 0.5 # 74% of 800
+    rects[1].width.should be_close 208.0, 0.5 # 26% of 800
+    # adjacent parts, no hole: part 2 starts where part 1 ends
+    rects[1].left.should be_close rects[0].right, 0.5
+  end
+end

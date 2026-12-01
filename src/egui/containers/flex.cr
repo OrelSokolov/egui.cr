@@ -411,6 +411,18 @@ module Egui
           # natural size, so the bounded region cannot squeeze content.
           cell.flex_cell = child.slot.width > child.natural.x + EPS ||
                            child.slot.height > child.natural.y + EPS
+          # CSS: a flex item's percentage MAIN-axis extent resolves
+          # against the flex container's content size (the item's
+          # containing block), never the slot — the slot itself was
+          # sized from that same percentage in the measure pass, so
+          # re-resolving against it compounds (`width: 74%` of a
+          # two-part splitbar painting at 74% OF 74%). See
+          # Ui#flex_item_percent_base.
+          if main_size > EPS
+            cell.flex_item_percent_base = row ?
+              Vec2.new(main_size, child.slot.height) :
+              Vec2.new(child.slot.width, main_size)
+          end
           # CSS structural pseudo-classes: the boundary kids carry
           # :first-child/:last-child into their cascade (the box
           # consumes the flags — see Ui#pending_last_child).
