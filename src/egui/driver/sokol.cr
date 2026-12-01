@@ -2478,7 +2478,13 @@ module Egui
       @@bench_hud_stack : AtlasFonts? = nil
 
       private def self.bench_hud_stack : AtlasFonts?
-        @@bench_hud_stack ||= fonts_from_system([FrameBench::FONT_PATH])
+        # Same fallback faces as install_bundled_fonts chains: the HUD's
+        # own text uses ≈ (the fps lines) — the text face ships no math
+        # operators, so without the chain the overlay logs .notdef.
+        dir = File.dirname(FrameBench::FONT_PATH)
+        @@bench_hud_stack ||= fonts_from_system([FrameBench::FONT_PATH,
+          File.join(dir, "NotoSansSymbols2-Regular.ttf"),
+          File.join(dir, "NotoSansMath-Arrows-Regular.ttf")])
       end
 
       # The one glyph atlas the backend's stacks bake into (see
@@ -2535,9 +2541,10 @@ module Egui
       # faces cover Latin/Cyrillic/Greek but none of the geometric
       # shapes the widgets draw — tree/collapsing arrows ▾ U+25BE /
       # ▸ U+25B8, ✓, ° — which used to render as .notdef. A second
-      # fallback, the Arrows-block subset of NotoSansMath (U+2190–
-      # U+21FF, ↑ ↓ → …), covers the block Symbols2 ships without.
-      # The engine
+      # fallback, the Arrows+Math subset of NotoSansMath (U+2190–
+      # U+22FF, ↑ ↓ → … plus the Mathematical Operators block —
+      # ≈ ≤ ≥ ≠ ∑ √ ∞), covers the blocks neither the text faces nor
+      # Symbols2 ship. The engine
       # never emulates a weight — without an installed bold face the
       # whole UI renders one cut (the plain system scan on macOS picks
       # a lone SFNS.ttf). One line an app calls BEFORE #run (on_init

@@ -18,9 +18,9 @@ module Egui
     module Fonts
       # Repo-bundled faces (assets/fonts) — deterministic across machines,
       # preferred over whatever the system scan would pick. The symbols
-      # and arrows fallbacks ride the chain exactly as in
+      # and arrows/math fallbacks ride the chain exactly as in
       # Sokol.install_bundled_fonts: the text faces carry no geometric
-      # shapes (▾ ▸ ✓) and no Arrows block (↑ ↓ →).
+      # shapes (▾ ▸ ✓) and no Arrows/Math blocks (↑ ↓ → ≈).
       def self.bundled_paths : Array(String)
         dir = File.expand_path("../../../assets/fonts", __DIR__)
         ["#{dir}/NotoSans-Regular.ttf", "#{dir}/LiberationMono-Regular.ttf",

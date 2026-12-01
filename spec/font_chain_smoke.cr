@@ -26,16 +26,23 @@ if noto
   noto.measure("中中中", 16.0) # same codepoint again: nothing
 end
 
-# The install_bundled_fonts chain — NotoSans + NotoSansSymbols2, the
-# repo-bundled faces (portable too): the text faces lack the arrows
-# tree_view/collapsing_header draw, the symbols fallback fills them.
+# The install_bundled_fonts chain — NotoSans + NotoSansSymbols2 +
+# the NotoSansMath Arrows+Math subset, the repo-bundled faces
+# (portable too): the text faces lack the arrows tree_view/
+# collapsing_header draw and the math operators the bench HUD and
+# formulas-style text use, the fallback faces fill them.
 fonts_dir = "#{__DIR__}/../assets/fonts"
 bundled = Egui::Driver::CrystalFonts.from_system(
   ["#{fonts_dir}/NotoSans-Regular.ttf",
-   "#{fonts_dir}/NotoSansSymbols2-Regular.ttf"])
+   "#{fonts_dir}/NotoSansSymbols2-Regular.ttf",
+   "#{fonts_dir}/NotoSansMath-Arrows-Regular.ttf"])
 if bundled
   check(bundled.glyph_index('▾'.ord) != 0 && bundled.glyph_index('▸'.ord) != 0,
     "bundled chain covers the tree/collapsing arrows ▾ U+25BE / ▸ U+25B8")
+  check(bundled.glyph_index('↑'.ord) != 0,
+    "bundled chain covers the Arrows block (↑ U+2191)")
+  check(bundled.glyph_index('≈'.ord) != 0,
+    "bundled chain covers the Math Operators block (≈ U+2248)")
   arrow = bundled.glyph(bundled.glyph_index('▾'.ord), 16.0)
   check(arrow.w > 0 && arrow.h > 0, "a fallback arrow bakes into the atlas")
   check(bundled.glyph_index('中'.ord) == 0,

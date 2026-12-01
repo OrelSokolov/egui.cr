@@ -7,7 +7,7 @@
 | `NotoSans-Italic.ttf` | [noto-fonts](https://github.com/googlefonts/noto-fonts) (hinted) | SIL OFL 1.1 |
 | `NotoSans-SemiBoldItalic.ttf` | [noto-fonts](https://github.com/googlefonts/noto-fonts) (hinted) | SIL OFL 1.1 |
 | `NotoSansSymbols2-Regular.ttf` | [noto-fonts](https://github.com/googlefonts/noto-fonts) (hinted) | SIL OFL 1.1 |
-| `NotoSansMath-Arrows-Regular.ttf` | [Noto Sans Math](https://github.com/googlefonts/noto-fonts) (hinted), pyftsubset to U+2190–U+21FF | SIL OFL 1.1 |
+| `NotoSansMath-Arrows-Regular.ttf` | [Noto Sans Math](https://github.com/googlefonts/noto-fonts) (hinted), pyftsubset to U+2190–U+22FF | SIL OFL 1.1 |
 | `LiberationMono-Regular.ttf` | [liberation-fonts 2.1.5](https://github.com/liberationfonts/liberation-fonts) | SIL OFL 1.1 |
 
 Both loaded by `examples/markdown.cr` at startup; the example falls
@@ -15,13 +15,14 @@ back to system faces when the files are removed. The Noto Sans cuts +
 `NotoSansSymbols2` + `NotoSansMath-Arrows` are also what
 `Sokol.install_bundled_fonts` chains into an app's stacks: the text
 faces carry Latin/Cyrillic/Greek, the Symbols2 fallback fills the
-geometric shapes widgets draw (▾ ▸ ✓), and the Arrows subset covers
-↑ ↓ → ↔ … (U+2190–U+21FF) — a block neither the text faces nor
-Symbols2 ships. Regenerate the arrows subset with:
+geometric shapes widgets draw (▾ ▸ ✓), and the Arrows+Math subset
+covers ↑ ↓ → ↔ … (U+2190–U+21FF) and the Mathematical Operators
+block ≈ ≠ ≤ ≥ ± ∑ √ ∞ (U+2200–U+22FF) — blocks neither the text
+faces nor Symbols2 ships. Regenerate the subset with:
 
 ```sh
 pip install fonttools
-pyftsubset NotoSansMath-Regular.ttf --unicodes="U+2190-21FF" \
+pyftsubset NotoSansMath-Regular.ttf --unicodes="U+2190-22FF" \
   --layout-features='*' --glyph-names --symbol-cmap \
   --output-file=NotoSansMath-Arrows-Regular.ttf
 ```
