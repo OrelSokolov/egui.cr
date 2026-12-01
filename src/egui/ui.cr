@@ -2393,6 +2393,22 @@ module Egui
           # margin slide widen the parent's cover — the auto-width
           # track and every ancestor above it grew with the segment.
           min_rect = @min_rect.union(flow_rect)
+          # `position: sticky`: the painted rect rides the scroll
+          # shift, but the FLOW slot the box reserves is the NATURAL
+          # one (the cursor position, shift undone). A plain column
+          # reports that slot through the cursor advance below, but a
+          # FLEX container sizes its content extent from this Ui's
+          # min_rect (Flex pass 2 unions cell.min_rect — it never sees
+          # the cell's cursor), so a bottom-sticky footer shifted up
+          # into the viewport stopped extending the scroll content at
+          # its slot's TOP: the scroller could never reach the slot,
+          # the bar never settled after the content, and the last
+          # rows stayed hidden behind it. Union the natural slot —
+          # the scroll height always includes the reserved space.
+          if sticky_id
+            min_rect = min_rect.union(
+              Rect.from_min_size(@cursor, flow_rect.size))
+          end
           if row && @layout.horizontal?
             # A line-break row OWNS its line (the origin above broke to
             # a fresh one): the flow must continue BELOW the row —
