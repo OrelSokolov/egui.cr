@@ -11,12 +11,12 @@ require "../src/egui/capybara/fonts"
 require "../examples/download_folder_open"
 
 # Заглушка: реальный FileOpen запускает `open` — Finder из спеки не нужен.
-OPENED = [] of String
+DFOpened = [] of String
 module Egui
   module SystemPorts
     module FileOpen
       def self.show(path : String) : Bool
-        OPENED << path
+        DFOpened << path
         true
       end
     end
@@ -46,8 +46,8 @@ describe DownloadFolderOpenApp do
     t.idle(2)
     downloads = Egui::SystemPorts::UserDirs.downloads
     downloads.should_not be_nil
-    OPENED.size.should eq 1
-    OPENED.first.should eq downloads
+    DFOpened.size.should eq 1
+    DFOpened.first.should eq downloads
     app = t.app.as(DownloadFolderOpenApp)
     app.rt.string("status").should eq "открыто: #{downloads}"
     app.rt.bool("toast_on").should be_true
