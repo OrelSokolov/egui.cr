@@ -355,6 +355,17 @@ class HtmlGalleryApp < Egui::App
         ui.em("emphasized text")
         ui.code("code text")
       end,
+      Demo.new("s / del / u — strikethrough & underline",
+        %(ui.span do |s|\n  s.s("old price 999")\n  s.label("599")\nend\nui.u("underlined")\nui.del("removed")),
+        %(.strike.label { text_decoration: line-through }\n.u.label { text_decoration: underline }),
+        %(<label text="old price 999" strike="true"/>\n<label text="underlined" underline="true"/>)) do |ui|
+        ui.span do |s|
+          s.s("old price 999")
+          s.label("599")
+        end
+        ui.u("underlined")
+        ui.del("removed")
+      end,
       Demo.new("mark — highlight",
         %(ui.mark("highlighted with the selection color")),
         %(mark { text_color: selection_fill }),

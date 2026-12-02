@@ -757,6 +757,25 @@ module Egui
       html_widget(Label.new(RichText.new(text).italic), attrs)
     end
 
+    # `<s>`/`<del>` — strikethrough runs (`<strike>` is the deprecated
+    # spelling of `<s>`); `<u>` — underline. 1:1 with the browser's
+    # inline text presentation.
+    def s(text : String, **attrs) : Response?
+      html_widget(Label.new(RichText.new(text).strikethrough), attrs)
+    end
+
+    def del(text : String, **attrs) : Response?
+      s(text, **attrs)
+    end
+
+    def strike(text : String, **attrs) : Response?
+      s(text, **attrs)
+    end
+
+    def u(text : String, **attrs) : Response?
+      html_widget(Label.new(RichText.new(text).underline), attrs)
+    end
+
     def code(text : String, **attrs) : Response?
       html_widget(Label.new(RichText.new(text).code), attrs)
     end

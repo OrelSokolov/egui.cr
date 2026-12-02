@@ -3515,11 +3515,24 @@ module Egui
           ref_set(node, ui.heading(text_of(node, rt)))
         in .label?
           ctx.request_repaint if node.live
-          ref_set(node, ui.label(text_of(node, rt),
-            wrap: node.label_wrap,
-            # CSS `text-align` — the label's line alignment inside its
-            # region (`.note-line { text-align: center }`).
-            align: node.label_align))
+          # HTML `<s>`/`<del>`/`<u>`: the `strike`/`underline` attrs
+          # ("true"/"false" or a `{slot}` template — resolved per
+          # frame, unlike the parse-time Node flags) raise the run
+          # decoration flags (Label#strikethrough/underline). The CSS
+          # spelling is the ecss `text_decoration` var.
+          if (deco = node.attrs["strike"]? || node.attrs["strikethrough"]? ||
+                          node.attrs["underline"]?)
+            lbl = Egui::Label.new(text_of(node, rt),
+              wrap: node.label_wrap, align: node.label_align)
+            lbl.strikethrough if truthy_attr?(node, rt, "strike") ||
+                                   truthy_attr?(node, rt, "strikethrough")
+            lbl.underline if truthy_attr?(node, rt, "underline")
+            ref_set(node, ui.add(lbl))
+          else
+            ref_set(node, ui.label(text_of(node, rt),
+              wrap: node.label_wrap,
+              align: node.label_align))
+          end
         in .button?
           # The icon channel: `<button><svg …/></button>` (the HTML
           # converter's `<a class="btn"><svg/> Text</a>`) — the FIRST
@@ -4255,6 +4268,14 @@ module Egui
       # The `text` attribute interpolated, "" when absent.
       private def text_of(node : Node, rt : Runtime, default = "") : String
         node.text_attr.try { |t| rt.interpolate(t) } || default
+      end
+
+      # A markup boolean attr: "true"/"1"/"yes" (after `{slot}`
+      # interpolation) — per-frame, unlike the parse-time Node flags.
+      private def truthy_attr?(node : Node, rt : Runtime, key : String) : Bool
+        raw = node.attrs[key]?
+        return false unless raw
+        {"true", "1", "yes"}.includes?(rt.interpolate(raw))
       end
 
       # `<svg>` children of a `<button>` — the icon channel: the FIRST

@@ -241,6 +241,44 @@ describe Egui::Exml do
     fired.should eq(0) # nothing clicked — actions never misfire
   end
 
+  it "renders <label strike/underline> from a bound slot (HTML <s>/<u>)" do
+    doc = Egui::Exml.parse(%(
+      <page id="p">
+        <label text="one" strike="{done}"/>
+        <label text="two" underline="true"/>
+        <label text="three"/>
+      </page>
+    ))
+    rt = Egui::Exml::Runtime.new
+    rt.strings["done"] = "true"
+    renderer = Egui::Exml::Renderer.new
+    ctx = Egui::Context.new
+
+    # decoration = горизонтальная LineCmd в пределах рана текста
+    deco = ->(t : Egui::TextCmd) {
+      ctx.painter.commands.select(Egui::LineCmd).select { |l|
+        l.p1.y == l.p2.y &&
+        l.p1.x <= t.pos.x + 1.0 && l.p2.x > t.pos.x &&
+        (l.p1.y - t.pos.y).abs < t.size
+      }
+    }
+    texts = ->{ ctx.painter.commands.select(Egui::TextCmd) }
+
+    exml_frame(ctx, doc.pages.first.children, rt, renderer)
+    t_one = texts.call.find { |t| t.text == "one" }.not_nil!
+    t_two = texts.call.find { |t| t.text == "two" }.not_nil!
+    t_three = texts.call.find { |t| t.text == "three" }.not_nil!
+    deco.call(t_one).size.should eq(1)   # strike по {slot}=true
+    deco.call(t_two).size.should eq(1)   # underline по литералу
+    deco.call(t_three).size.should eq(0) # без декора — линии нет
+
+    # слот перевернулся в false — strike исчез (per-frame резолв)
+    rt.strings["done"] = "false"
+    exml_frame(ctx, doc.pages.first.children, rt, renderer, time: 0.032)
+    t_one = texts.call.find { |t| t.text == "one" }.not_nil!
+    deco.call(t_one).size.should eq(0)
+  end
+
   it "renders <state-*> branches from the state slot, default when none matches" do
     doc = Egui::Exml.parse(%(
       <page id="p">

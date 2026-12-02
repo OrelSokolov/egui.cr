@@ -239,6 +239,28 @@ ui.code("code text")</textarea>
 </section>
 
 <section class="card">
+  <div class="chead"><span class="title">s / del / u — strikethrough &amp; underline</span></div>
+  <div class="split">
+    <div class="code">
+      <div class="plabel">Crystal</div>
+      <textarea data-mode="cr" readonly rows="5" spellcheck="false">ui.span do |s|
+  s.s("old price 999")
+  s.label("599")
+end
+ui.u("underlined")
+ui.del("removed")</textarea>
+      <div class="plabel">ECSS</div>
+      <textarea data-mode="ecss" class="ecss" readonly rows="2" spellcheck="false">.strike.label { text_decoration: line-through }
+.u.label { text_decoration: underline }</textarea>
+      <div class="plabel">EXML</div>
+      <textarea data-mode="exml" class="exml" readonly rows="2" spellcheck="false"><label text="old price 999" strike="true"/>
+<label text="underlined" underline="true"/></textarea>
+    </div>
+    <div class="result"><span><s>old price 999</s> 599</span><br><u>underlined</u><br><del>removed</del></div>
+  </div>
+</section>
+
+<section class="card">
   <div class="chead"><span class="title">mark — highlight</span></div>
   <div class="split">
     <div class="code">

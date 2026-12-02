@@ -242,6 +242,43 @@ describe "html vocabulary" do
     texts.find { |t| t.text == "mono" }.not_nil!.family.should eq("monospace")
   end
 
+  it "s/del/strike/u carry their text decoration" do
+    ctx = Egui::Context.new
+    html_frame(ctx) do |c|
+      c.central_panel do |ui|
+        ui.s("old price")
+        ui.u("underlined")
+        ui.del("removed too")
+      end
+    end
+    texts = html_texts(ctx)
+    texts.map(&.text).should contain("old price")
+    texts.map(&.text).should contain("removed too")
+
+    # decorations paint as horizontal LineCmd riding their TextCmd:
+    # strike crosses the run (~its em center), underline sits below
+    # the baseline. Both share the run's color.
+    deco = ->(t : Egui::TextCmd) {
+      ctx.painter.commands.select(Egui::LineCmd).select { |l|
+        l.p1.y == l.p2.y &&
+        l.p1.x <= t.pos.x + 1.0 && l.p2.x > t.pos.x &&
+        (l.p1.y - t.pos.y).abs < t.size
+      }
+    }
+    struck = texts.find { |t| t.text == "old price" }.not_nil!
+    underlined = texts.find { |t| t.text == "underlined" }.not_nil!
+    s_lines = deco.call(struck)
+    u_lines = deco.call(underlined)
+    s_lines.size.should eq(1)
+    u_lines.size.should eq(1)
+    # underline rides lower than the strike (baseline vs mid-run)
+    (u_lines.first.p1.y - underlined.pos.y)
+      .should be > (s_lines.first.p1.y - struck.pos.y)
+    # <del> is the <s> spelling: struck the same way
+    removed = texts.find { |t| t.text == "removed too" }.not_nil!
+    deco.call(removed).size.should eq(1)
+  end
+
   it "sub/sup shift the baseline below/above the line" do
     ctx = Egui::Context.new
     html_frame(ctx) do |c|

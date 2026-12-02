@@ -472,22 +472,29 @@ module Egui
       end
     end
 
-    # CSS `text-transform` / `font_style` (stylesheet keys): recase the
-    # run text (`uppercase`/`lowercase`/`capitalize`) and/or force the
-    # italic variant face. Runs are immutable — rebuild the changed
-    # ones; preset runs (code) pass through the same map.
+    # CSS `text-transform` / `font_style` / `text_decoration`
+    # (stylesheet keys): recase the run text (`uppercase`/`lowercase`/
+    # `capitalize`), force the italic variant face, and/or raise the
+    # underline/strikethrough decoration flags (`line-through`/
+    # `underline`, combinable — HTML `<s>`/`<del>`/`<u>`). Runs are
+    # immutable — rebuild the changed ones; preset runs (code) pass
+    # through the same map.
     private def apply_text_css(runs : Array(TextRun),
                                vars : StyleVars) : Array(TextRun)
       transform = vars.str?("text_transform")
       italic = vars.str?("font_style") == "italic"
-      return runs unless transform || italic
+      deco = vars.str?("text_decoration").try(&.downcase)
+      underline = !!deco.try(&.includes?("underline"))
+      strike = !!deco.try(&.includes?("line-through"))
+      return runs unless transform || italic || underline || strike
       runs.map do |r|
         text = css_case(r.text, transform)
-        if text == r.text && (!italic || r.italic?)
+        if text == r.text && (!italic || r.italic?) &&
+           (!underline || r.underline?) && (!strike || r.strikethrough?)
           r
         else
-          TextRun.new(text, r.size, r.color, r.underline?, r.family,
-            r.bold?, italic || r.italic?, r.strikethrough?, r.background)
+          TextRun.new(text, r.size, r.color, underline || r.underline?, r.family,
+            r.bold?, italic || r.italic?, strike || r.strikethrough?, r.background)
         end
       end
     end

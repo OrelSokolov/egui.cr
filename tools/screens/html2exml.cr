@@ -711,7 +711,8 @@ end
 # ── конвертер ──────────────────────────────────────────────────────
 
 INLINES     = {"span", "a", "b", "strong", "em", "i", "small", "code",
-               "u", "sub", "sup", "big", "abbr", "time"}
+               "u", "sub", "sup", "big", "abbr", "time",
+               "s", "del", "strike"}
 # словарь состояний виджетов — как egui.cr STATE_WORDS / to_exml.cr
 STATE_WORDS = %w[idle loading present empty error]
 BLOCK_TEXT  = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "label",
@@ -724,9 +725,12 @@ record Inh, font_size : String?, font_weight : String?, color : String?,
   # text-transform (uppercase/…), font-style (italic) — едут тем же
   # каскадом, что font-size, в label_vars → `.gN.label`-правила;
   # text-align — тоже наследуемое: `text-align:center` карточки
-  # центрует тексты потомков (каскад ниже его не поднимал)
+  # центрует тексты потомков (каскад ниже его не поднимал);
+  # text-decoration (line-through/underline) — наследуемый декор
+  # ранов метки (HTML <s>/<del>/<u> той же природой)
   letter_spacing : String? = nil, text_transform : String? = nil,
-  font_style : String? = nil, text_align : String? = nil do
+  font_style : String? = nil, text_align : String? = nil,
+  text_decoration : String? = nil do
   def merged(decls : Array(Decl)) : Inh
     fs = @font_size
     fw = @font_weight
@@ -743,21 +747,23 @@ record Inh, font_size : String?, font_weight : String?, color : String?,
     tt = @text_transform
     fst = @font_style
     ta = @text_align
+    td = @text_decoration
     decls.each do |d|
       case d.prop
-      when "font-size"      then fs = d.value
-      when "font-weight"    then fw = d.value
-      when "color"          then c = d.value
-      when "font-family"    then ff = d.value
-      when "background"     then bg = d.value
-      when "white-space"    then ws = d.value
-      when "letter-spacing" then ls = d.value
-      when "text-transform" then tt = d.value
-      when "font-style"     then fst = d.value
-      when "text-align"     then ta = d.value
+      when "font-size"       then fs = d.value
+      when "font-weight"     then fw = d.value
+      when "color"           then c = d.value
+      when "font-family"     then ff = d.value
+      when "background"      then bg = d.value
+      when "white-space"     then ws = d.value
+      when "letter-spacing"  then ls = d.value
+      when "text-transform"  then tt = d.value
+      when "font-style"      then fst = d.value
+      when "text-align"      then ta = d.value
+      when "text-decoration" then td = d.value
       end
     end
-    Inh.new(fs, fw, c, ff, bg, ws, ls, tt, fst, ta)
+    Inh.new(fs, fw, c, ff, bg, ws, ls, tt, fst, ta, td)
   end
 end
 
@@ -970,6 +976,13 @@ class Conv
     if (fst = inh.font_style) && fst.strip.downcase == "italic"
       vars << {"font_style", "italic"}
     end
+    # text-decoration: line-through/underline (комбинируются) — декор
+    # ранов метки (HTML <s>/<del>/<u>); none — дефолт, молча
+    if (td = inh.text_decoration) &&
+       (d = td.strip.downcase) && !d.empty? && d != "none"
+      parts = {"underline", "line-through"}.select { |k| d.includes?(k) }
+      vars << {"text_decoration", parts.join(" ")} unless parts.empty?
+    end
     vars.concat(extra)
     vars
   end
@@ -1176,9 +1189,10 @@ class Conv
           attrs << {"data-align", v}
         end
       when "text-decoration"
-        # `none` — дефолт рендера (нет подчёркивания): молча; прочие
-        # значения (underline/line-through) — пока не в движке, в отчёт
-        note "approx: text-decoration #{d.value.strip}" unless d.value.strip == "none"
+        # наследуемый декор ранов метки: едет каскадом Inh →
+        # label_vars (`.gN.label` text_decoration); на контейнере сам
+        # не действует — молча
+        nil
       when "content"
         # content: '' — пустой псевдо-бокс (кноб тумблера): сам бокс
         # рисуется из width/height/background; текстовый content
@@ -1450,6 +1464,15 @@ class Conv
     end
     lbl = wrap.add("label", text: text)
     lbl.attr("wrap", "false") if nowrap_value(own.whitespace)
+    # весь текст блока обёрнут в <s>/<del>/<strike> (HTML-семантика
+    # 1:1), либо CSS text-decoration на блоке — метка блока
+    # зачёркивается/подчёркивается целиком; смешанные раны внутри
+    # одного блока конвертер не делит — это ручная разметка exml
+    if (td = own.text_decoration.try(&.strip.downcase)) && !td.empty? && td != "none"
+      lbl.attr("strike", "true") if td.includes?("line-through")
+      lbl.attr("underline", "true") if td.includes?("underline")
+    end
+    lbl.attr("strike", "true") if block_struck?(n)
     # align метки: CSS text-align (наследуемый, едет в Inh — own уже
     # смержен с декларациями самого n) либо justify-content
     # текст-онли flex-строки (единственный ребёнок = текст)
@@ -1467,6 +1490,17 @@ class Conv
     when "left", "start" then "left"
     else nil
     end
+  end
+
+  # все непустые дети блока — <s>/<del>/<strike> (текст живёт внутри
+  # них): метка блока зачёркивается целиком — HTML <p><s>…</s></p>
+  # 1:1; смешанные раны («<s>старое</s> новое») — ручная разметка exml
+  def block_struck?(n : XML::Node) : Bool
+    kids = n.children.reject do |c|
+      (c.text? && c.content.strip.empty?) || (c.element? && c.name.downcase == "br")
+    end
+    return false if kids.empty?
+    kids.all? { |c| c.element? && {"s", "del", "strike"}.includes?(c.name.downcase) }
   end
 
   # display:flex + justify-content у текст-онли элемента: строка
@@ -1823,6 +1857,17 @@ class Conv
     end
     lbl = wrap.add("label", text: text)
     lbl.attr("wrap", "false") if nowrap_value(own.whitespace)
+    # HTML <s>/<del>/<strike>/<u>: элементная семантика инлайна —
+    # флаги декора метки (1:1: <s>name</s> → label strike)
+    case n.name.downcase
+    when "s", "del", "strike" then lbl.attr("strike", "true")
+    when "u"                  then lbl.attr("underline", "true")
+    end
+    # CSS text-decoration инлайна — тот же декор каскадом
+    if (td = own.text_decoration.try(&.strip.downcase)) && td != "none" && !td.empty?
+      lbl.attr("strike", "true") if td.includes?("line-through")
+      lbl.attr("underline", "true") if td.includes?("underline")
+    end
     [wrap]
   end
 

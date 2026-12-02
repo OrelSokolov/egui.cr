@@ -151,6 +151,10 @@ module Egui
       getter max_width : Float64?
       getter color : Color32?
       getter? underline : Bool
+      # strike must ride the key like underline: a struck galley
+      # replaying for a plain (or vice versa) run paints the stale
+      # decoration line (the galley's runs carry the flag)
+      getter? strikethrough : Bool
       getter family : String?
       getter? bold : Bool
       getter? italic : Bool
@@ -158,7 +162,7 @@ module Egui
       getter letter_spacing : Float64
 
       def initialize(@text, @size, @max_width, @color, @underline,
-                     @family, @bold, @italic, @line_height,
+                     @strikethrough, @family, @bold, @italic, @line_height,
                      @letter_spacing = 0.0)
       end
     end
@@ -239,8 +243,8 @@ module Egui
       if runs.size == 1
         run = runs.first
         key = LayoutKey.new(run.text, run.size, max_width, run.color,
-          run.underline?, run.family, run.bold?, run.italic?, line_height,
-          @letter_spacing)
+          run.underline?, run.strikethrough?, run.family, run.bold?,
+          run.italic?, line_height, @letter_spacing)
         if (entry = @layout_cache[key]?)
           entry.last_used = @layout_gen
           Egui::Bench.count("fonts.layout.hit")

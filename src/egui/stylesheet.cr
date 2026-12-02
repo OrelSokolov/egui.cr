@@ -288,6 +288,11 @@ module Egui
        # CSS `font-style` (`italic`; default `normal`): routes to the
        # real italic variant face, like `RichText#italic`.
        StyleProp.new("font_style", :string),
+       # CSS `text-decoration` (`underline`/`line-through`, may combine
+       # — "underline line-through"; default `none`): the runs get the
+       # decoration flags (Label#ui, `apply_text_css`) — HTML `<s>`/
+       # `<del>`/`<u>` ride it through the html2exml converter.
+       StyleProp.new("text_decoration", :string),
        # CSS `text-overflow` (`ellipsis`; default `clip`): a nowrap
        # label truncates with "…" against its available width.
        StyleProp.new("text_overflow", :string)]
