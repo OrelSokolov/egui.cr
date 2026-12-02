@@ -142,6 +142,14 @@ lib LibEguiCr
   fun set_frame_divisor = egui_cr_set_frame_divisor(n : Int32)
   fun refresh_rate = egui_cr_refresh_rate : Int32
 
+  # The sokol-side bar graph's runtime toggle (EGUI_BENCH_GRAPH's
+  # runtime half, see sh_bench_on / sh_rt_frame_cb in
+  # backend/sokol_shim.c): records the request; the render thread
+  # applies it at its next tick boundary. FrameBench.graph= wraps it —
+  # the graph is its own flag, EGUI_BENCH/the Crystal HUD don't touch
+  # it.
+  fun bench_set = egui_cr_bench_set(on : Int32)
+
   # detached render loop (shim, Linux + Win32 + macOS): the render
   # thread (on Linux/Win32 a C pthread; on macOS the AppKit main thread
   # in the inverted loop) presents FramePackets; the Crystal loop gets a
@@ -756,11 +764,15 @@ module Egui
       # (x11_events / frame_cb+commit / glx_swap / xflush).
       @@frame_debug : Bool = ENV["EGUI_FRAME_DEBUG"]? ? true : false
 
-      # --- live bench HUD (EGUI_BENCH=1) ---------------------------------
-      # "Where do the frame's milliseconds go" — answered by TWO
-      # overlays:
+      # --- live bench HUD (EGUI_BENCH / EGUI_BENCH_GRAPH) ----------------
+      # "Where do the frame's milliseconds go" — TWO overlays, each with
+      # its OWN flag (the bar graph is opt-in separately: an app that
+      # wants a plain fps readout — quick-sync's «show fps» settings
+      # toggle — does not pay for the C sampling and GPU timer
+      # queries):
       #   * Crystal side (this HUD, painted by egui itself between
-      #     app.update and end_frame) — the Crystal pipeline phases:
+      #     app.update and end_frame) — EGUI_BENCH=<any non-"0">: the
+      #     Crystal pipeline phases:
       #     begin_frame / update / end_frame — the egui pipeline proper
       #     paint.fonts / paint.emit — the backend split inside
       #       paint_frame: glyph rasterize + atlas upload vs the per-op
@@ -769,15 +781,20 @@ module Egui
       #       work; if it dwarfs the phases, the HUD is lying about the
       #       app)
       #     frame — begin_frame through end_pass, the full CPU frame
+      #     Runtime #full= flips the whole table (quick-sync's «show
+      #     fps» settings toggle — the only entry point on a phone,
+      #     where F-keys don't exist); #on= alone shows just the
+      #     counter pill.
       #   * sokol side (render thread, C) — a stacked frame-time bar
       #     graph painted over the replayed packet in C
       #     (sh_bench_overlay in backend/sokol_shim.c): texture uploads
       #     / replay / vsync+swap per tick, plus the GPU execution time
       #     of the sokol_gfx frame itself (GL_TIME_ELAPSED, the purple
-      #     segment — "is the GPU the bottleneck").
-      # EGUI_BENCH=<any non-"0"> enables both; phase spans are captured
-      # unconditionally (two clock reads each) so the loop code stays
-      # single-path.
+      #     segment — "is the GPU the bottleneck"). Its OWN flag:
+      #     EGUI_BENCH_GRAPH=<any non-"0"> (or FrameBench.graph= at
+      #     runtime); EGUI_BENCH does NOT enable it.
+      # Phase spans are captured unconditionally (two clock reads each)
+      # so the loop code stays single-path.
       module FrameBench
         HISTORY = 240 # frames kept per phase for the p50/p95 columns
         PT = 12.0     # row font size (points)
@@ -794,7 +811,20 @@ module Egui
         FONT_PATH = File.expand_path("../../../assets/fonts/NotoSans-Regular.ttf",
           __DIR__)
 
-        @@on = ENV["EGUI_BENCH"]? ? ENV["EGUI_BENCH"] != "0" : false
+        # Opt-in everywhere: EGUI_BENCH=<any non-"0"> enables the
+        # Crystal-side HUD (the full table), unset/0 keeps it off.
+        @@on : Bool = ENV["EGUI_BENCH"]? ? ENV["EGUI_BENCH"] != "0" : false
+        # Table vs the compact counter: EGUI_BENCH boots the dev HUD
+        # (table); a runtime #on= without #full= — quick-sync's «show
+        # fps» settings toggle — gets the counter pill (the table's
+        # "≈ N fps CPU" line alone).
+        @@full : Bool = ENV["EGUI_BENCH"]? ? ENV["EGUI_BENCH"] != "0" : false
+        # The sokol-side bar graph: its OWN flag, independent of @@on —
+        # an app showing just the fps readout doesn't pay for the C
+        # per-tick sampling and the GL timer queries.
+        # EGUI_BENCH_GRAPH / #graph= at runtime; EGUI_BENCH doesn't
+        # enable it.
+        @@graph : Bool = ENV["EGUI_BENCH_GRAPH"]? ? ENV["EGUI_BENCH_GRAPH"] != "0" : false
         @@ns = {} of String => Array(Int64)
         # All-time per-phase max — @@ns rings are capped at HISTORY, but
         # the max column must survive spikes older than the window (it
@@ -809,6 +839,47 @@ module Egui
 
         def self.on? : Bool
           @@on
+        end
+
+        # Runtime toggle of THIS HUD (the counter level): flips @@on,
+        # resets history so p50/p95/max start clean. Pure Crystal — the
+        # sokol side (the bar graph) is NOT touched, it has its own flag
+        # (#graph=). Runs on the A thread, the same one the spans and
+        # #show read @@on on — safe mid-frame. #full= upgrades the
+        # counter to the phase table.
+        def self.on=(on : Bool) : Bool
+          return @@on if on == @@on
+          @@on = on
+          @@ns.clear
+          @@peak.clear
+          @@frames = 0
+          @@on
+        end
+
+        # Phase table vs the compact counter. Turning it on implies the
+        # HUD itself (@@on); turning it off keeps @@on as-is — the
+        # caller decides whether the counter stays (quick-sync restores
+        # it to its settings preference).
+        def self.full=(full : Bool) : Bool
+          @@on = true if full
+          @@full = full
+        end
+
+        def self.full? : Bool
+          @@full
+        end
+
+        # The sokol-side bar graph: forwards to the shim (the render
+        # thread applies the request at its next tick boundary, never
+        # mid-pass, and resets the bar history there) — its own flag,
+        # independent of @@on.
+        def self.graph=(graph : Bool) : Bool
+          LibEguiCr.bench_set(graph ? 1 : 0)
+          @@graph = graph
+        end
+
+        def self.graph? : Bool
+          @@graph
         end
 
         # Record one phase sample, t0 → now (a no-op when off — the
@@ -853,10 +924,11 @@ module Egui
           @@hud_fonts ||= Egui::Driver::CrystalFonts.from_system([FONT_PATH])
         end
 
-        # Paint the table, top-left (below the client-side caption when
+        # Paint the HUD, top-left (below the client-side caption when
         # chrome is active; inside the safe area on Android/iOS). Painter-
         # only — no layout participation, same trick as WindowFrame's
-        # outline/buttons.
+        # outline/buttons. @@full picks the form: the phase table or the
+        # counter pill.
         def self.show(ctx : Context) : Nil
           return unless @@on && @@frames > 0
           painter = ctx.painter
@@ -864,16 +936,45 @@ module Egui
           painter.text_family = FONT_FAMILY
           begin
             if Egui::NoopFonts.selected? && (hf = hud_fonts)
-              ctx.with_fonts(hf) { show_body(ctx) }
+              ctx.with_fonts(hf) do
+                @@full ? show_table(ctx) : show_fps(ctx)
+              end
             else
-              show_body(ctx)
+              @@full ? show_table(ctx) : show_fps(ctx)
             end
           ensure
             painter.text_family = saved_family
           end
         end
 
-        private def self.show_body(ctx : Context) : Nil
+        # The counter pill — the level the runtime #on= toggle shows
+        # (quick-sync's «show fps»): the REAL EGUI_BENCH counter, the
+        # table's "≈ N fps CPU" line alone (1000 / p50 frame ms, same
+        # number the full table's header shows), plus the ms it comes
+        # from. Same @@ns rings as the table — no separate metric.
+        private def self.show_fps(ctx : Context) : Nil
+          screen = ctx.input.screen_rect
+          painter = ctx.painter
+          frame_ms = ms(@@ns["frame"]?, 0.5)
+          fps = 1000.0 / [frame_ms, 0.001].max
+          text = "≈ #{fps.round.to_i} fps CPU · #{frame_ms.round(1)} ms"
+          w = ctx.fonts.measure_cached(text, PT).x
+          # The same top-left anchor as the table: the raw canvas starts
+          # at the glass, the pill adds the safe-area / chrome insets
+          # itself (see show_table).
+          insets = ctx.safe_area
+          x0 = screen.min.x + 8.0 + insets.left
+          y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
+          painter.layer = POPUP_LAYER_Z - 1
+          painter.clip = screen
+          painter.rect(Rect.from_min_size(Pos2.new(x0, y0),
+            Vec2.new(w + 16.0, LINE + 10.0)), 6.0,
+            Color32.rgba(16, 16, 24, 208), Color32.rgba(90, 90, 110, 255), 1.0)
+          painter.text(Pos2.new(x0 + 8.0, y0 + 5.0 + LINE / 2), text, PT,
+            Color32.rgba(235, 235, 245, 255))
+        end
+
+        private def self.show_table(ctx : Context) : Nil
           screen = ctx.input.screen_rect
           painter = ctx.painter
           painter.layer = POPUP_LAYER_Z - 1
@@ -943,6 +1044,39 @@ module Egui
         private def self.ms(a : Array(Int64)?, q : Float64) : Float64
           return 0.0 unless a && !a.empty?
           pct(a, q) / 1_000_000.0
+        end
+
+        # The same phase table as show_table, but to an IO — for devices
+        # where the HUD is awkward to read (logcat over adb). One line
+        # per phase: last/p50/p95/max ms + the "≈ N fps CPU" header, the
+        # identical numbers the on-screen table shows.
+        def self.dump(io : IO) : Nil
+          rows = {"begin_frame", "update", "end_frame", "paint.fonts",
+                  "paint.emit", "bench.hud", "frame"}
+          frame_ms = ms(@@ns["frame"]?, 0.5)
+          fps = (1000.0 / [frame_ms, 0.001].max).round.to_i
+          io << "bench: ≈ #{fps} fps CPU · frame p50 #{frame_ms.round(2)} ms"
+          io << " · frames #{@@frames}" unless @@frames.zero?
+          io << '\n'
+          rows.each do |name|
+            a = @@ns[name]?
+            io << "bench: %-12s" % name
+            if a && !a.empty?
+              last = a.last
+              p50 = pct(a, 0.5)
+              p95 = pct(a, 0.95)
+              peak = (@@peak[name]? || a.max)
+              io << " last %.2f p50 %.2f p95 %.2f max %.2f" %
+                {last / 1_000_000.0, p50 / 1_000_000.0,
+                 p95 / 1_000_000.0, peak / 1_000_000.0}
+            else
+              io << " (no samples)"
+            end
+            io << '\n'
+          end
+          if (cmds = @@ns["cmds"]?) && !cmds.empty?
+            io << "bench: paint cmds/frame mean #{(cmds.sum / cmds.size).round} · max #{cmds.max}\n"
+          end
         end
       end
       # Win32 detached loop: R's doorbell write end. Pinned in a class var

@@ -6,6 +6,12 @@
 # over the input, streaming into the log. Headless numbers:
 # bench/chat_bench.cr.
 
+# Perf HUD (EGUI_BENCH=1): the FrameBench overlay — per-phase frame
+# cost (begin_frame / update / end_frame / paint) — on by default in
+# this example, the reference load for render-cost comparisons
+# (quick-sync's scroll hitches get measured against this baseline).
+ENV["EGUI_BENCH"] = "1"
+
 require "../src/egui/driver_selector"
 require "./chat_components/chat_app"
 require "./chat_components/pick_font"

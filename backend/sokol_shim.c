@@ -10833,11 +10833,15 @@ static void sh_tex_run(const sh_texop_t* op) {
     }
 }
 
-// ---- EGUI_BENCH: sokol-side frame-time overlay (render thread, C) ----------
+// ---- EGUI_BENCH_GRAPH: sokol-side frame-time overlay (render thread, C) --
 //
-// The render-thread half of the live bench (the Crystal half is the
-// egui HUD in src/egui/driver/sokol.cr, module FrameBench — same env
-// var). While EGUI_BENCH is set, every vsync tick samples four numbers:
+// The render-thread half of the live bench — the STACKED BAR GRAPH,
+// with its OWN flag: EGUI_BENCH_GRAPH (any non-"0"), independent of
+// EGUI_BENCH (the Crystal-side HUD — apps showing just an fps readout
+// don't pay for this sampling and the GPU timer queries). The Crystal
+// half is the egui HUD in src/egui/driver/sokol.cr, module FrameBench
+// (its runtime graph= forwards here as egui_cr_bench_set). While
+// EGUI_BENCH_GRAPH is set, every vsync tick samples four numbers:
 //   gap  — entry→entry time: the WHOLE tick (vsync wait + swap stall
 //          included; the swap runs after the callback returns)
 //   tick — time spent inside the frame callback
@@ -10854,6 +10858,10 @@ static void sh_tex_run(const sh_texop_t* op) {
 // silently dropped, see sgl_setup).
 #define SH_BN 240
 static int sh_b_on = -1;
+// Runtime toggle request from the A thread (egui_cr_bench_set →
+// FrameBench.graph= on the Crystal side): -1 = no request yet. The render
+// thread applies it at its next tick boundary — see sh_rt_frame_cb.
+static int sh_b_req = -1;
 static double sh_b_gap[SH_BN], sh_b_tick[SH_BN], sh_b_tex[SH_BN],
               sh_b_rep[SH_BN], sh_b_gpu[SH_BN];
 static int sh_b_verts[SH_BN];
@@ -10865,7 +10873,7 @@ static int sh_gpu_supported(void); // GL timer queries (section below)
 
 static int sh_bench_on(void) {
     if (sh_b_on < 0) {
-        const char* e = getenv("EGUI_BENCH");
+        const char* e = getenv("EGUI_BENCH_GRAPH");
         sh_b_on = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
         if (sh_b_on)
             fprintf(stderr, "[bench] sokol-side overlay on (render thread): "
@@ -10877,6 +10885,21 @@ static int sh_bench_on(void) {
                     " [gpu bars off: GL timer queries unsupported here]");
     }
     return sh_b_on;
+}
+
+// Runtime toggle of the GRAPH (FrameBench.graph= on the Crystal side):
+// the A thread only records the request here (an int store — relaxed
+// cross-thread); the render thread applies it at the tick boundary in
+// sh_rt_frame_cb, before the sampling block and before sh_replay's
+// pass, so a flip never lands mid-pass (it would orphan a GL timer
+// query: sh_gpu_begin without its end). Flipping resets the history so
+// the bar graph starts clean instead of splicing onto pre-toggle
+// samples. EGUI_BENCH_GRAPH at boot stays the opt-in default; this is
+// the on-the-fly override, and it wins over the env either way. The
+// EGUI_BENCH env (the Crystal-side HUD) never routes here — the graph
+// is its own flag.
+void egui_cr_bench_set(int on) {
+    sh_b_req = on ? 1 : 0;
 }
 
 static void sh_bench_quad(float x, float y, float w, float h,
@@ -11518,9 +11541,9 @@ static void sh_replay(sh_packet_t* p) {
     // context.
     sh_video_flush();
 #endif
-    // EGUI_BENCH: time the whole sokol_gfx frame on the GPU (query
-    // result retires on a later tick — see sh_gpu_poll) and make sure
-    // the legend's baked font atlas exists (outside the pass).
+    // EGUI_BENCH_GRAPH: time the whole sokol_gfx frame on the GPU
+    // (query result retires on a later tick — see sh_gpu_poll) and make
+    // sure the legend's baked font atlas exists (outside the pass).
     if (sh_b_on > 0) {
         sh_gpu_begin();
         sh_bench_font_ensure();
@@ -11552,7 +11575,7 @@ static void sh_replay(sh_packet_t* p) {
         if (ch > p->fb_h) sh_replay_pass(p, cw, ch, 2);
     }
     sh_resize_dbg_check(p);
-    sh_bench_overlay(p); // EGUI_BENCH: bar history, top layer (see above)
+    sh_bench_overlay(p); // EGUI_BENCH_GRAPH: bar history, top layer (see above)
     // Draw phase: sgl layers interleaved with the stashed SDF batches
     // (plain sgl_draw() when the frame has none — sh_sdf_frame).
     sh_sdf_frame((float)p->fb_w / p->ppp, (float)p->fb_h / p->ppp);
@@ -12006,9 +12029,25 @@ static void sh_rt_frame_cb(void) {
     // latency.
     if (g_dx_probe_req) sh_dxi_ensure();
 #endif
-    // EGUI_BENCH: open this tick's slot (gap vs the previous entry,
-    // last tick's accumulated tex/rep samples); the in-callback time
-    // lands in the same slot after the work below.
+    // EGUI_BENCH_GRAPH runtime toggle (egui_cr_bench_set): apply the
+    // pending request HERE — at the tick boundary, before the sampling
+    // block below and before sh_replay's pass (a mid-pass flip would
+    // orphan a GL timer query). sh_bench_on() also resolves the env var
+    // first, so the request overrides EGUI_BENCH_GRAPH either way.
+    sh_bench_on();
+    if (sh_b_req >= 0 && sh_b_req != sh_b_on) {
+        sh_b_on = sh_b_req;
+        sh_b_n = 0;
+        sh_b_head = 0;
+        sh_b_last_entry = 0.0; // no slot this tick: gap would be stale
+        sh_b_tex_acc = sh_b_rep_acc = sh_b_gpu_acc = 0.0;
+        sh_b_verts_acc = 0;
+        fprintf(stderr, "[bench] sokol-side overlay %s (runtime toggle)\n",
+                sh_b_on ? "on" : "off");
+    }
+    // EGUI_BENCH_GRAPH: open this tick's slot (gap vs the previous
+    // entry, last tick's accumulated tex/rep samples); the in-callback
+    // time lands in the same slot after the work below.
     int slot = -1;
     double enter = 0.0;
     if (sh_bench_on()) {
