@@ -78,6 +78,10 @@ module Egui
                    clip : Rect? = nil, replace : Bool = false,
                    corners : CornerRadii? = nil) : Nil
         return unless cov > 0.0
+        # канвас: клип может быть больше растера (иконка на выезжающем
+        # снизу sheet-е частично за нижней кромкой) — такие пиксели
+        # пропускаем, как это делает painter живого драйвера
+        return unless x >= 0 && y >= 0 && x < @width && y < @height
         if clip
           px = x + 0.5
           py = y + 0.5
