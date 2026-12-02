@@ -787,7 +787,9 @@ module Egui
       #     Runtime #full= flips the whole table (quick-sync's «show
       #     fps» settings toggle — the only entry point on a phone,
       #     where F-keys don't exist); #on= alone shows just the
-      #     counter pill.
+      #     counter pill. F10 is the framework-standard desktop hotkey
+      #     (#toggle_key, wired into run_update): full table on, off
+      #     again — every sokol app gets it, no wiring.
       #   * sokol side (render thread, C) — a stacked frame-time bar
       #     graph painted over the replayed packet in C
       #     (sh_bench_overlay in backend/sokol_shim.c): texture uploads
@@ -815,7 +817,9 @@ module Egui
           __DIR__)
 
         # Opt-in everywhere: EGUI_BENCH=<any non-"0"> enables the
-        # Crystal-side HUD (the full table), unset/0 keeps it off.
+        # Crystal-side HUD (the full table), unset/0 keeps it off;
+        # runtime opt-ins: F10 (the standard hotkey, #toggle_key) and
+        # #on=/#full=.
         @@on : Bool = ENV["EGUI_BENCH"]? ? ENV["EGUI_BENCH"] != "0" : false
         # Table vs the compact counter: EGUI_BENCH boots the dev HUD
         # (table); a runtime #on= without #full= — quick-sync's «show
@@ -870,6 +874,30 @@ module Egui
 
         def self.full? : Bool
           @@full
+        end
+
+        # F10 — the framework-standard runtime toggle of this HUD, next
+        # to F11/F12 (state inspector / inspector): off → the full phase
+        # table (the same level EGUI_BENCH= boots with), on (no matter
+        # how it got turned on — the hotkey, the env, or an app's
+        # runtime #full=/#on=) → off. Consumed by run_update BEFORE
+        # app.update, so app-level key bindings never see F10: every
+        # sokol app gets the hotkey by default, nothing to wire.
+        def self.toggle_key(ctx : Context) : Nil
+          return unless ctx.input.consume_key(KeyCode::F10)
+          if @@on
+            self.full = false
+            self.on = false # also resets the history rings
+          else
+            @@ns.clear
+            @@peak.clear
+            @@frames = 0
+            self.full = true
+            # The HUD paints from recorded frames (show's @@frames > 0
+            # guard) — kick one so an idle app shows it immediately;
+            # #show then keeps the chain going.
+            ctx.request_repaint
+          end
         end
 
         # The sokol-side bar graph: forwards to the shim (the render
@@ -934,6 +962,10 @@ module Egui
         # counter pill.
         def self.show(ctx : Context) : Nil
           return unless @@on && @@frames > 0
+          # Keep full frames coming while the HUD is up — an idle
+          # on-demand app would freeze the numbers at the frame that
+          # enabled it (same contract as PerfOverlay.frame).
+          ctx.request_repaint
           painter = ctx.painter
           saved_family = painter.text_family
           painter.text_family = FONT_FAMILY
@@ -3558,6 +3590,10 @@ module Egui
       # CrashReport instead, so the loop keeps running and the report
       # can be scrolled/copied. Used by both loop flavors.
       private def self.run_update(app : Egui::App) : Nil
+        # F10 → the EGUI_BENCH HUD: the framework-standard hotkey (see
+        # FrameBench.toggle_key), before app.update so the app never
+        # sees the key. Used by both loop flavors.
+        FrameBench.toggle_key(app.ctx)
         if (crash = Egui::CrashReport.captured)
           Egui::CrashReport.draw(app.ctx, crash)
           return
