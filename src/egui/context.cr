@@ -658,6 +658,10 @@ module Egui
 
     def begin_frame(raw : RawInput) : Nil
       @in_frame = true
+      # Per-frame fractional-glyph latch (ScrollArea#subpixel_text!) —
+      # set during update by a MOVING subpixel scroll area, consumed by
+      # the backend's text paint, cleared here for the next frame.
+      Egui::ScrollArea.subpixel_text_reset
       # Webfont materialization (egui/webfonts.cr): bytes parked by the
       # HTTP worker fiber BETWEEN frames become deferred font families
       # HERE, on the main thread — the stacks themselves parse lazily on

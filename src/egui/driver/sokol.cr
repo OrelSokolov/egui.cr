@@ -5582,6 +5582,8 @@ module Egui
           (c1.a.to_f + (c2.a.to_f - c1.a.to_f) * t).round.to_u8)
       end
 
+      @@text_dbg_n : Int32 = 0
+
       def self.paint_text(cmd : Egui::TextCmd) : Nil
         fonts = fonts_for_cmd(cmd)
         return unless fonts
@@ -5601,7 +5603,13 @@ module Egui
           inv_uv = 1.0f32 / fonts.atlas_size.to_f32
           draw_size = cmd.size * ppp
           asc, desc = fonts.metrics_at(draw_size)
-          baseline = ((cmd.pos.y + (asc + desc) / 2.0 / ppp) * ppp).round
+          # Fractional placement while a subpixel scroll area moves
+          # (ScrollArea.subpixel_text?): the atlas is sampled linearly,
+          # so a fractional quad is a blended edge, not a pop. At rest
+          # the round keeps glyphs crisp.
+          frac = Egui::ScrollArea.subpixel_text?
+          baseline = (cmd.pos.y + (asc + desc) / 2.0 / ppp) * ppp
+          baseline = baseline.round unless frac
           color = cmd.color
           x_origin = cmd.pos.x * ppp
           saved_spacing = fonts.letter_spacing
@@ -5609,7 +5617,8 @@ module Egui
           clip = scissor_rect(cmd.clip)
           fonts.walk(cmd.text, draw_size) do |pen, g|
             next if g.w == 0 || g.h == 0
-            x0 = ((x_origin + pen + g.xoff).round / ppp).to_f32
+            xq = x_origin + pen + g.xoff
+            x0 = ((frac ? xq : xq.round) / ppp).to_f32
             y0 = ((baseline - g.ytop.to_f32) / ppp).to_f32
             x1 = (x0 + g.w.to_f32 / ppp).to_f32
             y1 = (y0 + g.h.to_f32 / ppp).to_f32
@@ -5647,14 +5656,25 @@ module Egui
         # the compositor upscale. Metrics are linear in size, so all
         # positions below are simply the point-space ones times `ppp`;
         # the glyph quads then snap to whole framebuffer pixels (rounded
-        # pen + rounded baseline) like upstream egui's pixel snapping.
+        # pen + rounded baseline) like upstream egui's pixel snapping —
+        # EXCEPT while a subpixel scroll area is moving (the frame's
+        # subpixel_text latch): the quads land at their fractional
+        # positions and the bilinearly-sampled atlas blends the edges,
+        # the browser's motion treatment (snap at rest, glide in motion).
         ppp = @@pixels_per_point
         draw_size = cmd.size * ppp
 
         # TextCmd.pos anchors the LEFT-CENTER of the text box; convert to a
         # baseline using the font's ascender/descender.
         asc, desc = fonts.metrics_at(draw_size)
-        baseline = ((cmd.pos.y + (asc + desc) / 2.0 / ppp) * ppp).round.to_f32
+        frac = Egui::ScrollArea.subpixel_text?
+        if ENV["EGUI_TEXT_DBG"]? && ((@@text_dbg_n += 1) % 60).zero?
+          STDERR.puts "[textdbg] paint_text: frac=#{frac} " \
+                      "pos.y frac=#{(cmd.pos.y % 1.0).round(3)}"
+        end
+        baseline = (cmd.pos.y + (asc + desc) / 2.0 / ppp) * ppp
+        baseline = baseline.round unless frac
+        baseline = baseline.to_f32
 
         view = fonts.atlas_view_id
         return if view.zero?
@@ -5683,7 +5703,8 @@ module Egui
         n = 0
         fonts.walk(cmd.text, draw_size) do |pen, g|
           next if g.w == 0 || g.h == 0
-          x0 = (x_origin + pen + g.xoff).round.to_f32
+          xq = x_origin + pen + g.xoff
+          x0 = (frac ? xq : xq.round).to_f32
           y0 = baseline - g.ytop.to_f32
           x1 = x0 + g.w.to_f32
           y1 = y0 + g.h.to_f32
@@ -5812,15 +5833,35 @@ module Egui
         p2 = cmd.p2
         # Snap axis-aligned lines to the pixel grid: a width-1 line
         # centered on a pixel boundary antialiases across two rows
-        # (looks 2px); centered on k+0.5 it covers exactly one.
+        # (looks 2px); centered on k+0.5 it covers exactly one. The
+        # snap lives in PHYSICAL pixels — (floor(y·ppp)+0.5)/ppp — the
+        # same grid the glyph quads round onto; a point-space floor is
+        # twice as coarse on retina (ppp=2), so a pixel-snapped scroll
+        # stepping one physical pixel (half a point) left the line
+        # alternating a full point up/down against its text (the
+        # scroll_anim underline wobble).
+        #
+        # While a subpixel scroll area is MOVING (ScrollArea.subpixel_text?,
+        # the fractional-glyph latch) the snap is skipped: the stroke
+        # glides fractionally with the glyphs and rect chrome instead of
+        # stepping the point grid — underlines/blockquote bars stay
+        # glued to their rows in motion too.
+        ppp = @@pixels_per_point
+        frac = Egui::ScrollArea.subpixel_text?
         if (p2.y - p1.y).abs < 1e-9 # horizontal
-          y = p1.y.floor + 0.5
-          p1 = Egui::Pos2.new(p1.x, y)
-          p2 = Egui::Pos2.new(p2.x, y)
+          unless frac
+            y = (p1.y * ppp).floor
+            y = (y + 0.5) / ppp
+            p1 = Egui::Pos2.new(p1.x, y)
+            p2 = Egui::Pos2.new(p2.x, y)
+          end
         elsif (p2.x - p1.x).abs < 1e-9 # vertical
-          x = p1.x.floor + 0.5
-          p1 = Egui::Pos2.new(x, p1.y)
-          p2 = Egui::Pos2.new(x, p2.y)
+          unless frac
+            x = (p1.x * ppp).floor
+            x = (x + 0.5) / ppp
+            p1 = Egui::Pos2.new(x, p1.y)
+            p2 = Egui::Pos2.new(x, p2.y)
+          end
         end
         d = p2 - p1
         len = d.length

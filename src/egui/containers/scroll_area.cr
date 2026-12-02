@@ -77,6 +77,40 @@ module Egui
     # scroll_speed (px per notch) stays a mouse-wheel-only knob.
     PRECISE_SCALE = 7.0
 
+    # Subpixel draw-offset switch (see the draw_offset comment in
+    # #render): false = whole-pixel snap (default, text-friendly);
+    # true = fractional offset (browser-style motion, debug A/B).
+    # EGUI_SUBPIXEL_SCROLL=1 at boot; ScrollArea.subpixel= at runtime.
+    @@subpixel : Bool = ENV["EGUI_SUBPIXEL_SCROLL"]? == "1"
+
+    def self.subpixel=(v : Bool) : Nil
+      @@subpixel = v
+    end
+
+    def self.subpixel? : Bool
+      @@subpixel
+    end
+
+    # Fractional GLYPH placement, latched per frame by any ScrollArea
+    # that draws subpixel AND actually moved this frame (the browser
+    # contract: snapped, crisp text at rest; fractional quads sampled
+    # bilinearly from the atlas while gliding — see paint_text in the
+    # sokol driver). Reset in Context#begin_frame.
+    @@subpixel_text : Bool = false
+    @@dbg_n : Int32 = 0
+
+    def self.subpixel_text! : Nil
+      @@subpixel_text = true
+    end
+
+    def self.subpixel_text? : Bool
+      @@subpixel_text
+    end
+
+    def self.subpixel_text_reset : Nil
+      @@subpixel_text = false
+    end
+
     # `id:` pins the offset/content cells to a STABLE Id instead of the
     # hosting Ui's child counter — for hosts that need to reach the
     # scroll state directly (SelectBox's follow-the-active-row).
@@ -289,9 +323,35 @@ module Egui
       # content by the offset ROUNDED onto the pixel grid (1/ppp
       # points); the stored offset keeps its fractional value so the
       # kinetics stay smooth.
+      #
+      # SUBPIXEL (the browser way, scroll_anim.cr's A/B lever): skip the
+      # rounding — rects/strokes/separators move fractionally with the
+      # stored offset (bilinear edge coverage instead of whole-pixel
+      # strobing; see COMPOSITED_SCROLL.md's aliasing notes), while text
+      # still snaps in the backend. EGUI_SUBPIXEL_SCROLL=1 flips it at
+      # boot.
       ppp = ui.ctx.pixels_per_point
-      draw_offset = Vec2.new((offset.x * ppp).round / ppp,
-        (offset.y * ppp).round / ppp)
+      draw_offset = ScrollArea.subpixel? ? offset :
+        Vec2.new((offset.x * ppp).round / ppp,
+          (offset.y * ppp).round / ppp)
+
+      # Motion detection for the fractional-glyph latch: child(10)
+      # keeps the previous frame's offset — any delta (the demo's
+      # direct cell writes included, kinetic velocity is 0 there)
+      # marks this frame as moving and latches subpixel_text!.
+      if ScrollArea.subpixel?
+        prev_off = memory.data.get_vec2(id.child(10),
+          Vec2.new(Float64::INFINITY, 0.0))
+        if (offset.x - prev_off.x).abs + (offset.y - prev_off.y).abs > 1e-9
+          ScrollArea.subpixel_text!
+          if ENV["EGUI_TEXT_DBG"]? && ((@@dbg_n += 1) % 60).zero?
+            STDERR.puts "[textdbg] latch: off=#{offset.y.round(2)} " \
+                        "delta=#{(offset.y - prev_off.y).round(3)}"
+          end
+        end
+        memory.data.set_vec2(id.child(10), offset)
+        memory.use_id(id.child(10))
+      end
 
       # Scroll chaining (browser rule): a viewport whose content fits
       # (neither axis can scroll) does not claim the wheel — the sink
