@@ -69,6 +69,12 @@ module Egui
             #   github: OrelSokolov/egui.cr
             egui-cr:
               path: #{framework_dir}
+
+          # The app icon — the carat key: carat uses it for desktop
+          # launchers, octo renders the Android/iOS icon sets from it
+          # (assets/icon.png ships with the template).
+          assets:
+            appicon: assets/icon.png
         YAML
       end
 

@@ -21,6 +21,7 @@
 # (gitignored — rebuild on a fresh checkout).
 
 require "./builder"
+require "./appicon"
 
 module Egui
   module Cmd
@@ -141,8 +142,11 @@ module Egui
               "VERSION"   => config.version,
             }
           ))
-        icon_src = File.join(project_dir, "assets", "icon.png")
-        icon_src = File.join(framework_dir, "assets", "icon.png") unless File.file?(icon_src)
+        # home-screen icon: the project's appicon (shard.yml
+        # `assets: appicon:` — the carat key), else the framework's
+        # fallback "E"
+        icon_src = AppIcon.resolve(project_dir) ||
+                   File.join(framework_dir, "assets", "icon.png")
         icons(icon_src, app_dir)
 
         # 5) device: embed the provisioning profile + codesign
@@ -182,8 +186,8 @@ module Egui
         return unless File.file?(src)
         {"AppIcon60x60@2x" => 120, "AppIcon60x60@3x" => 180}.each do |name, px|
           icon_out = File.join(app_dir, "#{name}.png")
-          next if File.file?(icon_out)
-          Cmd.run("sips", "-z", px.to_s, px.to_s, src, "--out", icon_out)
+          next unless stale?(icon_out, src) # re-render when the icon changes
+          AppIcon.resize(src, px, icon_out)
         end
       end
 

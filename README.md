@@ -86,6 +86,13 @@ octo mock gen              # fragments → assets/mock2 exml skeleton (universal
                            #   converter — no design system needed)
 ```
 
+The app icon comes from the project's `shard.yml`
+(`assets: appicon: <path>` — the carat key): `octo build android/ios`
+renders the launcher mipmap/splash and AppIcon sets from that PNG
+(carat, the desktop-only installer, uses the same key for its
+launchers). Without the key the builds fall back to the framework's
+icon.
+
 `deploy` targets the one *physical* phone assumed to be plugged in
 (Android: the first `adb` device whose serial is not an emulator, pin
 with `OCTO_ANDROID_SERIAL`; iPhone: the first connected row in

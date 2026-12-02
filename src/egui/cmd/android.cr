@@ -9,10 +9,15 @@
 #     → javac+d8 the IME bridge → aapt/zipalign/apksigner
 #     → builds/<name>.apk
 #
+# The launcher/splash icon set renders from shard.yml `assets:appicon:`
+# (stage_res); the framework's "E" icon is only the fallback.
+#
 # `octo run android` (AndroidRunner) installs on a connected device or
 # boots an emulator when none is attached, then launches the activity.
 
+require "file_utils"
 require "./builder"
+require "./appicon"
 
 module Egui
   module Cmd
@@ -158,7 +163,7 @@ module Egui
           end
         unaligned = File.join(bdir, "app.unaligned.apk")
         apk = File.join(output_root, "#{config.name}.apk")
-        res = File.join(assets_dir, "android", "res")
+        res = stage_res(bdir)
         Cmd.run(aapt, "package", "-f",
                 "-M", manifest, "-S", res, "-I", platform_jar,
                 "-F", unaligned, stage)
@@ -173,6 +178,53 @@ module Egui
           Cmd.log("APK: #{apk}")
         end
         apk
+      end
+
+      # res/ for aapt: the framework's tree, or that tree staged into
+      # the build dir with the project's appicon (shard.yml
+      # `assets: appicon:`) rendered over it — legacy mipmap PNGs at
+      # the 48dp sizes, the adaptive-icon foreground as a full-bleed
+      # bitmap at the 108dp sizes (the launcher mask crops the
+      # corners — the same silhouette the legacy PNGs give) and the
+      # Android 12+ splash icon. Without a project icon the framework's
+      # default "E" set passes through unchanged.
+      private def stage_res(bdir : String) : String
+        framework_res = File.join(assets_dir, "android", "res")
+        icon = AppIcon.resolve(project_dir)
+        return framework_res unless icon
+
+        res = File.join(bdir, "res")
+        FileUtils.rm_rf(res) # an older build may carry a stale icon set
+        FileUtils.cp_r(framework_res, res)
+
+        # legacy launcher PNGs + the adaptive foreground, per density
+        {"mdpi" => 1.0, "hdpi" => 1.5, "xhdpi" => 2.0,
+         "xxhdpi" => 3.0, "xxxhdpi" => 4.0}.each do |density, scale|
+          dir = File.join(res, "mipmap-#{density}")
+          Dir.mkdir_p(dir)
+          AppIcon.resize(icon, (48 * scale).round.to_i,
+                         File.join(dir, "ic_launcher.png"))
+          AppIcon.resize(icon, (108 * scale).round.to_i,
+                         File.join(dir, "ic_launcher_fg.png"))
+        end
+
+        # adaptive icon (anydpi-v26, always wins at minSdk 28): the
+        # bitmap foreground instead of the framework's vector E
+        adaptive = File.join(res, "mipmap-anydpi-v26", "ic_launcher.xml")
+        File.write(adaptive, File.read(adaptive)
+          .gsub("@drawable/ic_launcher_foreground", "@mipmap/ic_launcher_fg"))
+
+        # Android 12+ splash: the app's icon instead of the E monogram;
+        # the blue icon-background tile is dropped (the framework blue
+        # belongs to the E artwork, not to an arbitrary app icon)
+        styles = File.join(res, "values-v31", "styles.xml")
+        lines = File.read(styles).lines
+          .reject(&.includes?("windowSplashScreenIconBackgroundColor"))
+          .map(&.gsub("@drawable/ic_splash_e", "@mipmap/ic_launcher_fg"))
+        File.write(styles, "#{lines.join('\n')}\n")
+
+        Cmd.log("ICON: #{icon} → launcher + splash mipmaps")
+        res
       end
 
       # Env for the JDK tools (javac/d8/keytool): JAVA_HOME + PATH of

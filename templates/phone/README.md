@@ -21,3 +21,11 @@ in octo.yml — they map into the Android manifest at build time.
 The app IS the screen: edge-to-edge `central_panel(scroll: false)`
 with an app bar on top, a scrolling tab body and bottom navigation.
 `src/main.cr` is the whole app.
+
+## Icon
+
+`assets/icon.png` is the app icon, declared in shard.yml
+(`assets: appicon:` — the carat key). The Android build renders its
+launcher mipmap + splash set from it, the iOS build the AppIcon PNGs;
+replace it to rebrand. A PNG is expected (SVG has no rasterizer in
+the CLI tooling).

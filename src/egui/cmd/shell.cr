@@ -15,6 +15,12 @@ module Egui
       printf "\e[1;35m▶ %s\e[0m\n", msg
     end
 
+    # Yellow ▲ line — non-fatal problems: the build continues with a
+    # documented fallback (e.g. an unusable assets:appicon).
+    def self.warning(msg : String) : Nil
+      printf "\e[1;33m▲ %s\e[0m\n", msg
+    end
+
     # Run to completion with inherited stdio (the user sees compiler
     # diagnostics live). Raises on a non-zero exit.
     def self.run(*cmd : String, cwd : String? = nil,

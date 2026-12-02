@@ -22,7 +22,10 @@ seconds whether it works.
 simctl, бут эмулятора/симулятора при отсутствии). Платформенные ассеты
 (манифест, IME-мост, Info.plist, main.c) живут в
 `src/egui/cmd/assets/`; статика iOS — `etc/aarch64-apple-ios/`
-(`scripts/build_ios_deps.sh`). Изменения CLI — проверять сборкой
+(`scripts/build_ios_deps.sh`). Иконка приложения — `assets: appicon:`
+в shard.yml проекта (ключ carat): `octo build android/ios` рендерит
+mipmap/AppIcon из PNG (`src/egui/cmd/appicon.cr`), без ключа —
+fallback-иконка фреймворка. Изменения CLI — проверять сборкой
 `bin/octo` и тестовым проектом (`octo create` в tmp/), не скриптами.
 
 ## screens / mock (HTML-мокапы)
