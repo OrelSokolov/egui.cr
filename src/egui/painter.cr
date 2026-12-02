@@ -78,6 +78,33 @@ module Egui
         @bottom_right + d, @bottom_left + d)
     end
 
+    # Re-anchor arcs positioned at `from`'s corners onto `to`'s
+    # corners (`to` ⊆ `from`): a corner region the smaller rect does
+    # not reach into keeps a STRAIGHT edge (the arc belongs to the
+    # box's corner — an interior command never touches it), one it
+    # reaches into keeps the arc shrunk by the inset (the bite the
+    # corner circle takes out of the smaller rect's edge; max of the
+    # two axes, exact at both extremes — full inset 0 keeps r, an
+    # inset ≥ r zeroes it). The renderers apply clip corners AT the
+    # clip rect's own corners (raster #rounded_clip_contains?, sokol
+    # #rounded_shape's stencil mask, both fit/clamp the radius to the
+    # clip's short side), so bracket rewrites MUST re-anchor: writing
+    # the box's radii onto a small interior clip made the backend fit
+    # clamp them to half the clip's height — every text line and
+    # selection band inside a rounded card drew as a capsule (the
+    # semicircle clips on the mock screens).
+    def repositioned(from : Rect, to : Rect) : CornerRadii
+      in_l = to.min.x - from.min.x
+      in_r = from.max.x - to.max.x
+      in_t = to.min.y - from.min.y
+      in_b = from.max.y - to.max.y
+      CornerRadii.new(
+        {@top_left - {in_l, in_t}.max, 0.0}.max,
+        {@top_right - {in_r, in_t}.max, 0.0}.max,
+        {@bottom_right - {in_r, in_b}.max, 0.0}.max,
+        {@bottom_left - {in_l, in_b}.max, 0.0}.max)
+    end
+
     # Per-corner maximum — how nested rounded-clip brackets merge
     # (Painter#clip_apply): a command already clipped by an inner
     # rounded shape that lands in an outer bracket keeps the tighter
@@ -1274,8 +1301,15 @@ module Egui
         next if cmd.is_a?(ShadowCmd) && !cmd.inset? && !cuts_shadows
         clip = cmd_clip(cmd)
         next unless clip.intersects?(rect)
-        merged = (old = cmd_clip_corners(cmd)) ? old.merge(radii).fit(clip) : radii
-        @commands[i] = cmd.with_clip(clip.intersect(rect), merged)
+        c = clip.intersect(rect)
+        # The bracket's radii are arcs at the BOX's corners — re-anchor
+        # them onto the command's (smaller) clip before writing them in
+        # (see CornerRadii#repositioned): an interior command ends with
+        # a plain rect clip, the box's own chrome keeps the full curve.
+        own = radii.repositioned(rect, c)
+        merged = (old = cmd_clip_corners(cmd)) ?
+                   old.repositioned(clip, c).merge(own) : own
+        @commands[i] = cmd.with_clip(c, merged)
       end
     end
 
@@ -1284,8 +1318,10 @@ module Egui
     # bracket above degenerates to nothing without radii). The
     # subtree's commands are re-clipped to `rect` as a scissor;
     # rounded-clip corners a command already carries (an ancestor's
-    # curve) survive, fitted to the tighter clip. The popup/tooltip
-    # layer split is #clip_apply's, verbatim.
+    # curve) survive, re-anchored onto the tighter clip (the arcs sit
+    # at the clip's own corners for the renderers — see
+    # CornerRadii#repositioned). The popup/tooltip layer split is
+    # #clip_apply's, verbatim.
     def clip_apply_rect(mark : Tuple(Int32, Int32), rect : Rect) : Nil
       start, layer = mark
       (start...@commands.size).each do |i|
@@ -1295,8 +1331,9 @@ module Egui
         next if cmd.is_a?(NoopCmd)
         clip = cmd_clip(cmd)
         next unless clip.intersects?(rect)
-        merged = cmd_clip_corners(cmd).try(&.fit(clip.intersect(rect)))
-        @commands[i] = cmd.with_clip(clip.intersect(rect), merged)
+        c = clip.intersect(rect)
+        merged = cmd_clip_corners(cmd).try(&.repositioned(clip, c))
+        @commands[i] = cmd.with_clip(c, merged)
       end
     end
 
@@ -1410,7 +1447,8 @@ module Egui
             end
         want = PaintCache.intersect(cmd_clip(cmd), c)
         next if want == cmd_clip(cmd)
-        @commands[i] = cmd.with_clip(want, cmd_clip_corners(cmd))
+        @commands[i] = cmd.with_clip(want,
+          cmd_clip_corners(cmd).try(&.repositioned(cmd_clip(cmd), want)))
       end
     end
 
@@ -1431,7 +1469,8 @@ module Egui
             end
         want = PaintCache.intersect(cmd_clip(cmd), c)
         next cmd if want == cmd_clip(cmd)
-        cmd.with_clip(want, cmd_clip_corners(cmd))
+        cmd.with_clip(want,
+          cmd_clip_corners(cmd).try(&.repositioned(cmd_clip(cmd), want)))
       end
     end
 
