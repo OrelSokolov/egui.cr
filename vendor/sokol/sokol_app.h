@@ -1820,6 +1820,7 @@ typedef struct sapp_allocator {
     _SAPP_LOGITEM_XMACRO(ANDROID_MSG_SET_INPUT_QUEUE, "MSG_SET_INPUT_QUEUE") \
     _SAPP_LOGITEM_XMACRO(ANDROID_MSG_DESTROY, "MSG_DESTROY") \
     _SAPP_LOGITEM_XMACRO(ANDROID_UNKNOWN_MSG, "unknown msg type received") \
+    _SAPP_LOGITEM_XMACRO(ANDROID_LOOP_FIBER_MIGRATED, "egui-cr patch: event loop resumed on another thread (crystal fiber migration): rebinding looper, input queue and choreographer") \
     _SAPP_LOGITEM_XMACRO(ANDROID_LOOP_THREAD_STARTED, "loop thread started") \
     _SAPP_LOGITEM_XMACRO(ANDROID_LOOP_THREAD_DONE, "loop thread done") \
     _SAPP_LOGITEM_XMACRO(ANDROID_NATIVE_ACTIVITY_ONSTART, "NativeActivity onStart()") \
@@ -3123,6 +3124,7 @@ typedef struct {
     _sapp_android_resources_t pending;
     _sapp_android_resources_t current;
     ALooper* looper;
+    pthread_t loop_thread; /* egui-cr patch: thread the looper was prepared on */
     bool is_thread_started;
     bool is_thread_stopping;
     bool is_thread_stopped;
@@ -11187,12 +11189,43 @@ _SOKOL_PRIVATE void _sapp_android_shutdown(void) {
     ANativeActivity_finish(_sapp.android.activity);
 }
 
+/* egui-cr patch (Android touch strobe) — defined below: */
+_SOKOL_PRIVATE bool _sapp_android_touch_event(const AInputEvent* e);
+_SOKOL_PRIVATE bool _sapp_android_key_event(const AInputEvent* e);
+
 _SOKOL_PRIVATE void _sapp_android_frame(double external_now) {
     SOKOL_ASSERT(_sapp.android.display != EGL_NO_DISPLAY);
     SOKOL_ASSERT(_sapp.android.context != EGL_NO_CONTEXT);
     SOKOL_ASSERT(_sapp.android.surface != EGL_NO_SURFACE);
     _sapp_timing_update(&_sapp.timing, external_now);
     _sapp_android_update_dimensions(_sapp.android.current.window, false);
+    /* egui-cr patch (Android touch strobe): drain pending input BEFORE
+       the frame. The looper is blocked inside this choreographer
+       callback for the whole frame production plus the vsync-blocked
+       swap; touch events pile up in the AInputQueue and then race the
+       NEXT choreographer callback (posted before the frame started)
+       for dispatch order. When the choreographer wins, the frame sees
+       zero move events — finger scrolling updates every other frame
+       (visible strobe at a solid 60 fps). Draining here pins every
+       event to THIS frame, like the desktop pumps (Win32/X11 drain all
+       messages before frame_cb). Same loop as _sapp_android_input_cb,
+       same thread — the looper callback then finds the queue empty. */
+    if (_sapp.android.current.input != NULL) {
+        AInputEvent* event = NULL;
+        while (AInputQueue_getEvent(_sapp.android.current.input, &event) >= 0) {
+            if (AInputQueue_preDispatchEvent(_sapp.android.current.input, event) != 0) {
+                continue;
+            }
+            int32_t handled = 0;
+            if (_sapp.desc.android.native_event_cb && _sapp.desc.android.native_event_cb(event)) {
+                handled = 1;
+            }
+            if (!handled && (_sapp_android_touch_event(event) || _sapp_android_key_event(event))) {
+                handled = 1;
+            }
+            AInputQueue_finishEvent(_sapp.android.current.input, event, handled);
+        }
+    }
     _sapp_frame();
     /* egui-cr patch (Android idle flicker): an idle frame_cb painted
        nothing; swapping would present the stale back buffer — invisible
@@ -11519,6 +11552,7 @@ _SOKOL_PRIVATE void* _sapp_android_loop(void* arg) {
     _SAPP_INFO(ANDROID_LOOP_THREAD_STARTED);
 
     _sapp.android.looper = ALooper_prepare(0 /* or ALOOPER_PREPARE_ALLOW_NON_CALLBACKS*/);
+    _sapp.android.loop_thread = pthread_self();
     ALooper_addFd(_sapp.android.looper,
         _sapp.android.pt.read_from_main_fd,
         ALOOPER_POLL_CALLBACK,
@@ -11545,6 +11579,57 @@ _SOKOL_PRIVATE void* _sapp_android_loop(void* arg) {
 
     /* main loop */
     while (!_sapp.android.is_thread_stopping) {
+        /* egui-cr patch (fiber migration): the Crystal runtime (multi-
+           threaded fiber scheduler) may resume the fiber that carries
+           this C loop on a different OS thread — it happens whenever
+           the fiber blocks in a syscall (sqlite, file IO in boot or in
+           an event handler) while other fibers are runnable: the
+           scheduler's thread is detached, a pool worker picks the fiber
+           up on resume. ALooper is thread-local, so once the loop runs
+           on a foreign thread, ALooper_pollOnce returns
+           ALOOPER_POLL_ERROR immediately (plus a logcat warning per
+           call — a 100% CPU spin), input events are never drained and
+           the app ANRs on the first touch ("Input dispatching timed
+           out"). Detect the migration and rebind every thread-local
+           registration (looper + message-pipe fd, input queue,
+           choreographer re-arm) to the thread we actually run on. The
+           GL/EGL context follows the fiber too: egl init happens after
+           boot in message callbacks, so it lands on the same (migrated)
+           thread — provided no frame callback blocks on IO mid-frame
+           (the Crystal side keeps the frame path IO-free for this
+           reason). */
+        if (!pthread_equal(_sapp.android.loop_thread, pthread_self())) {
+            _SAPP_WARN(ANDROID_LOOP_FIBER_MIGRATED);
+            if (_sapp.android.current.input != NULL) {
+                AInputQueue_detachLooper(_sapp.android.current.input);
+            }
+            if (_sapp.android.looper != NULL) {
+                ALooper_removeFd(_sapp.android.looper, _sapp.android.pt.read_from_main_fd);
+                ALooper_release(_sapp.android.looper);
+            }
+            _sapp.android.looper = ALooper_prepare(0);
+            ALooper_addFd(_sapp.android.looper,
+                _sapp.android.pt.read_from_main_fd,
+                ALOOPER_POLL_CALLBACK,
+                ALOOPER_EVENT_INPUT,
+                _sapp_android_main_cb,
+                NULL); /* data */
+            if (_sapp.android.current.input != NULL) {
+                AInputQueue_attachLooper(
+                    _sapp.android.current.input,
+                    _sapp.android.looper,
+                    ALOOPER_POLL_CALLBACK,
+                    _sapp_android_input_cb,
+                    NULL); /* data */
+            }
+            #if __ANDROID_API__ >= 29
+            /* the in-flight frame callback was posted to the dead
+               looper and will never fire: re-arm so the choreographer
+               drives frames on this thread's looper again */
+            _sapp.android.frame_callback_in_flight = false;
+            #endif
+            _sapp.android.loop_thread = pthread_self();
+        }
         #if __ANDROID_API__ >= 29
             if (_sapp.android.choreographer != NULL) {
                 // Posts _sapp_android_frame_callback with the choreographer to start our frame
