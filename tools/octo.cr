@@ -7,8 +7,12 @@
 #   octo create <name> [--target phone|desktop]   new project from a template
 #   octo build [desktop|android|ios] [--release]  build the octo.yml project
 #   octo run [desktop|android|ios] [--release]    build + install + launch
+#   octo run <device> [--release]                 …on a named device
 #   octo deploy <android|iphone|vagrant>          release build onto LIVE hardware
+#   octo deploy <device>                          …addressed by name
 #   octo installer <android|ios|macos|…>          shippable signed artifacts
+#   octo devices list / search                    ~/.octo/devices.yml + live scan
+#   octo device add <ip|serial|udid> <name>       register a named device
 #
 # build/run default to desktop. android: APK on the connected device
 # (or a booted emulator — one is started when none is attached).
@@ -26,6 +30,7 @@ require "../src/egui/cmd/create"
 require "../src/egui/cmd/deploy"
 require "../src/egui/cmd/installer"
 require "../src/egui/cmd/screens"
+require "../src/egui/cmd/devices"
 
 module Egui
   module Cmd
@@ -35,8 +40,14 @@ module Egui
         octo create <name> [--target phone|desktop]   scaffold a project
         octo build [desktop|android|ios] [--release]  build for a platform
         octo run [desktop|android|ios] [--release]    build, install, launch
+        octo run <device> [--release]                 …on a named device
         octo deploy <android|iphone|vagrant>          release onto live hardware
+        octo deploy <device>                          …addressed by name
         octo installer <android|ios|macos|debian|…>   signed installable artifact
+        octo devices list                             named devices + status + built-ins
+        octo devices search                           scan adb/simctl/devicectl for hardware
+        octo device add <ip|serial|udid> <name>       register in ~/.octo/devices.yml
+        octo device rm <name> / serial <name>         forget one / print its id
         octo screens init                             scaffold screens/ mockup sources
         octo screens gen                              partials → screens/html (+ fragments)
         octo mock gen                                 fragments → assets/mock2 exml skeleton
@@ -50,6 +61,10 @@ module Egui
       _ALIAS / _KEYSTORE_PASS), ios packs a development-signed .ipa
       (OCTO_IOS_IDENTITY / OCTO_IOS_PROFILE); desktop packagers
       (windows/macos/debian/arch/…) are planned.
+      Device names come from ~/.octo/devices.yml (octo device add)
+      plus the built-ins android_simulator / ios_simulator — which may
+      be missing on a machine without an AVD/simulator (see `octo
+      devices list`).
       Platform overrides: OCTO_ANDROID_AVD (emulator image),
       OCTO_IOS_SIMULATOR (simulator name), OCTO_IOS_CRYSTAL.
     TEXT
@@ -64,6 +79,8 @@ module Egui
       when "installer" then installer_cmd(argv)
       when "screens"   then screens_cmd(argv)
       when "mock"      then mock_cmd(argv)
+      when "devices"   then devices_cmd(argv)
+      when "device"    then device_cmd(argv)
       when "help", "--help", "-h" then puts USAGE
       else
         STDERR.puts "unknown command: #{command}\n\n#{USAGE}"
@@ -119,28 +136,82 @@ module Egui
     end
 
     private def self.run_cmd(argv : Array(String)) : Nil
+      # `octo run <device-name>`: resolve the name (the ~/.octo/devices.yml
+      # registry or the built-in simulators) into the env pins, then run
+      # the platform it points at.
+      if (first = argv.first?) && Devices.known?(first)
+        name = argv.shift.not_nil!
+        resolved = Devices.resolve(name)
+        release = release_flag(argv)
+        config = Config.load
+        case resolved.kind
+        when .android?      then run_android(config, release)
+        when .ios_simulator? then run_ios_sim(config, release)
+        when .ios_device?   then run_ios_device(config, release)
+        end
+        return
+      end
       platform, release = platform_and_flags(argv)
       config = Config.load
       case platform
-      when "desktop"
-        artifact = HostBuilder.new(config, release).build
-        Cmd.log("running #{artifact}")
-        Cmd.exec(artifact)
-      when "android"
-        artifact = AndroidBuilder.new(config, release).build
-        AndroidRunner.new(config).run(artifact)
-      when "ios"
-        artifact = IosBuilder.new(config, release).build
-        IosRunner.new(config).run(artifact)
+      when "desktop" then run_desktop(config, release)
+      when "android" then run_android(config, release)
+      when "ios"     then run_ios_sim(config, release)
       end
     end
 
-    # deploy <platform> [flags] — argv[0] is the platform (it is not
+    private def self.run_desktop(config : Config, release : Bool) : Nil
+      artifact = HostBuilder.new(config, release).build
+      Cmd.log("running #{artifact}")
+      Cmd.exec(artifact)
+    end
+
+    private def self.run_android(config : Config, release : Bool) : Nil
+      artifact = AndroidBuilder.new(config, release).build
+      AndroidRunner.new(config).run(artifact)
+    end
+
+    private def self.run_ios_sim(config : Config, release : Bool) : Nil
+      artifact = IosBuilder.new(config, release).build
+      IosRunner.new(config).run(artifact)
+    end
+
+    private def self.run_ios_device(config : Config, release : Bool) : Nil
+      artifact = IosBuilder.new(config, release, device: true).build
+      IosDeviceRunner.new(config).run(artifact)
+    end
+
+    # --release/--debug only (the device-name path of `octo run`).
+    private def self.release_flag(argv : Array(String)) : Bool
+      release = false
+      while (arg = argv.shift?)
+        case arg
+        when "--release" then release = true
+        when "--debug"   then release = false
+        else raise "unknown option: #{arg}"
+        end
+      end
+      release
+    end
+
+    # deploy <platform|device-name> [flags] — argv[0] is the target (a
+    # platform name, or a device from ~/.octo/devices.yml; it is not
     # optional, unlike build/run which default to desktop).
     private def self.deploy_cmd(argv : Array(String)) : Nil
-      platform = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant>"
+      target = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant|device-name>"
       config = Config.load
-      Deploy.deploy(platform, argv, config)
+      if Devices.known?(target)
+        resolved = Devices.resolve(target)
+        platform = case resolved.kind
+                   when .android?    then "android"
+                   when .ios_device? then "iphone"
+                   else
+                     raise "deploy targets LIVE hardware — #{target} is a simulator, use `octo run #{target}`"
+                   end
+        Deploy.deploy(platform, argv, config)
+      else
+        Deploy.deploy(target, argv, config)
+      end
     end
 
     private def self.installer_cmd(argv : Array(String)) : Nil
@@ -168,6 +239,39 @@ module Egui
       when "gen" then raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
                    Screens.mock_gen
       else raise "unknown mock subcommand: #{sub} (gen)"
+      end
+    end
+
+    # octo devices <list|search> — именованные цели деплоя и их поиск.
+    private def self.devices_cmd(argv : Array(String)) : Nil
+      sub = argv.shift? || "list"
+      case sub
+      when "list"   then raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+                     Devices.cmd_list
+      when "search" then raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+                     Devices.cmd_search
+      else raise "unknown devices subcommand: #{sub} (list|search)"
+      end
+    end
+
+    # octo device <add|rm|serial> — управление реестром ~/.octo/devices.yml.
+    private def self.device_cmd(argv : Array(String)) : Nil
+      sub = argv.shift? || raise "usage: octo device <add|rm|serial> …"
+      case sub
+      when "add"
+        addr = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
+        name = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
+        raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+        Devices.add(addr, name)
+      when "rm"
+        name = argv.shift? || raise "usage: octo device rm <name>"
+        raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+        Devices.remove(name)
+      when "serial", "id"
+        name = argv.shift? || raise "usage: octo device #{sub} <name>"
+        raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+        Devices.print_id(name)
+      else raise "unknown device subcommand: #{sub} (add|rm|serial)"
       end
     end
 

@@ -84,6 +84,11 @@ octo screens init          # scaffold screens/ HTML-mockup sources (cwd = projec
 octo screens gen           # partials → screens/html showcase + fragments/
 octo mock gen              # fragments → assets/mock2 exml skeleton (universal
                            #   converter — no design system needed)
+octo devices list          # named deploy targets + live status + the built-ins
+octo devices search        # scan adb / simctl / devicectl for hardware
+octo device add <ip|serial|udid> <name>   # register in ~/.octo/devices.yml
+octo run POCO              # build + install + launch on the named device
+octo deploy POCO           # release build onto that live hardware
 ```
 
 The app icon comes from the project's `shard.yml`
@@ -96,7 +101,12 @@ icon.
 `deploy` targets the one *physical* phone assumed to be plugged in
 (Android: the first `adb` device whose serial is not an emulator, pin
 with `OCTO_ANDROID_SERIAL`; iPhone: the first connected row in
-`devicectl list devices`, pin with `OCTO_IOS_DEVICE`). `installer`
+`devicectl list devices`, pin with `OCTO_IOS_DEVICE`). Named devices
+(`octo run <name>` / `octo deploy <name>`) resolve through the
+machine-local registry `~/.octo/devices.yml` — see `octo devices` —
+which also carries the built-ins `android_simulator`/`ios_simulator`;
+a named device that is not reachable fails before the build starts.
+`installer`
 always produces a signed/distributable artifact: Android signs with a
 release keystore (`OCTO_ANDROID_KEYSTORE`/`_KEY_ALIAS`/`_KEY_PASS`, or
 a fresh debug-grade keystore is generated under `build/`), iOS needs a

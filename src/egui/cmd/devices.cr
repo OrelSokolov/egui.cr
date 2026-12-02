@@ -1,0 +1,521 @@
+# Device registry + discovery for the octo CLI — named deploy targets
+# (`octo run POCO`, `octo deploy VIVO`) stored machine-locally in
+# ~/.octo/devices.yml: devices belong to the machine, not to a project,
+# so every octo project on this box targets the same names.
+#
+#   octo devices list              registry + live status + the built-ins
+#   octo devices search            scan adb / simctl / devicectl for hardware
+#   octo device add <addr> <name>  register: ip, adb serial or Apple UDID
+#                                  (the platform is auto-detected)
+#   octo device rm <name>          forget a device
+#   octo device serial <name>      print the resolved connection id (scripts)
+#
+# `octo run <name>` / `octo deploy <name>` resolve the name into the
+# env pins the existing runners already honor (OCTO_ANDROID_SERIAL,
+# OCTO_IOS_DEVICE, OCTO_IOS_SIMULATOR) — the runners stay untouched.
+# Two built-in names need no registry entry and may legitimately be
+# absent on a machine: android_simulator (the first booted emulator,
+# else the first AVD gets booted) and ios_simulator (the first iPhone
+# sim, booted when none runs).
+#
+# Wireless Android debugging rotates its port every session, so a wifi
+# entry stores the HOST (plus the `model:` tag from `adb devices -l`):
+# resolve picks whatever transport that host (or model) currently
+# carries — modern adb auto-connects paired phones via mDNS, and the
+# last-known port is only an `adb connect` fallback.
+
+require "yaml"
+require "./shell"
+
+module Egui
+  module Cmd
+    module Devices
+      PATH = File.join(ENV["HOME"]? || ".", ".octo", "devices.yml")
+
+      # `octo run <x>` treats these as platforms, never device names
+      RESERVED = {"android", "ios", "iphone", "desktop", "host", "vagrant"}
+      BUILTINS = {"android_simulator", "ios_simulator"}
+
+      alias Transport = NamedTuple(serial: String, state: String, model: String?)
+      alias Sim = NamedTuple(name: String, udid: String, state: String)
+      alias Phone = NamedTuple(name: String, udid: String)
+
+      struct Entry
+        getter name : String
+        getter platform : String # "android" | "ios"
+        getter serial : String?  # android: exact transport (USB serial / emulator / ip:port)
+        getter ip : String?      # android: wifi host — resolved fresh each run (port rotates)
+        getter port : String?    # android: last-known port, an `adb connect` fallback only
+        getter model : String?   # android: `model:` from `adb devices -l` — ip-less fallback
+        getter udid : String?    # ios: physical phone UDID (devicectl)
+        getter sim : String?     # ios: simulator name (simctl boots by name)
+
+        def initialize(@name : String, @platform : String,
+                       @serial : String? = nil, @ip : String? = nil,
+                       @port : String? = nil, @model : String? = nil,
+                       @udid : String? = nil, @sim : String? = nil)
+        end
+
+        def addr : String
+          serial || (ip ? "#{ip}#{port ? ":#{port}" : ""}" : nil) ||
+            udid || sim || "?"
+        end
+
+        def desc : String
+          sim ? "simulator #{sim}" : addr
+        end
+      end
+
+      enum Kind
+        Android      # adb flow (pinned serial, or the default emulator one)
+        IosSimulator # simulator flow (pinned name, or the default sim one)
+        IosDevice    # devicectl flow (pinned UDID)
+      end
+
+      record Resolved, kind : Kind, name : String, id : String?
+
+      # -- registry -------------------------------------------------
+
+      def self.load : Hash(String, Entry)
+        return {} of String => Entry unless File.file?(PATH)
+        raw = YAML.parse(File.read(PATH))
+        devices = raw["devices"]?
+        return {} of String => Entry unless devices
+        entries = {} of String => Entry
+        devices.as_h.each do |name, f|
+          entries[name.to_s] = Entry.new(
+            name: name.to_s,
+            platform: f["platform"]?.try(&.to_s) || "android",
+            serial: f["serial"]?.try(&.to_s),
+            ip: f["ip"]?.try(&.to_s),
+            port: f["port"]?.try(&.to_s),
+            model: f["model"]?.try(&.to_s),
+            udid: f["udid"]?.try(&.to_s),
+            sim: f["sim"]?.try(&.to_s),
+          )
+        end
+        entries
+      rescue ex : YAML::ParseException
+        raise "bad registry #{PATH}: #{ex.message}"
+      end
+
+      def self.save(entries : Hash(String, Entry)) : Nil
+        Dir.mkdir_p(File.dirname(PATH))
+        File.write(PATH, String.build do |s|
+          s << "# ~/.octo/devices.yml — machine-local device registry.\n"
+          s << "# Managed by `octo device add/rm`; targets: octo run <name>,\n"
+          s << "# octo deploy <name>. See: octo devices list / search.\n"
+          if entries.empty?
+            s << "devices: {}\n"
+          else
+            s << "devices:\n"
+            entries.each do |name, e|
+              s << "  #{name}:\n"
+              s << "    platform: #{e.platform}\n"
+              s << "    serial: #{e.serial}\n" if e.serial
+              s << "    ip: #{e.ip}\n" if e.ip
+              s << "    port: #{e.port}\n" if e.port
+              s << "    model: #{e.model}\n" if e.model
+              s << "    udid: #{e.udid}\n" if e.udid
+              s << "    sim: #{e.sim}\n" if e.sim
+            end
+          end
+        end)
+      end
+
+      def self.known?(name : String) : Bool
+        BUILTINS.includes?(name) || load.has_key?(name)
+      end
+
+      private def self.unknown(name : String) : NoReturn
+        raise "unknown device: #{name} — see `octo devices list` (octo devices search → octo device add <addr> <name>)"
+      end
+
+      # -- resolve (octo run / deploy <name>) -----------------------
+
+      # Resolve a name: sets the env pins the runners already honor and
+      # returns the runner kind. Physical targets are verified (and wifi
+      # androids re-resolved) HERE — a missing device must fail before
+      # the multi-minute build, not after it.
+      def self.resolve(name : String) : Resolved
+        case name
+        when "android_simulator"
+          unless connected_emulators.any? || avds.any?
+            raise "android_simulator: no emulator connected and no AVD found — create one (avdmanager) or see `octo devices list`"
+          end
+          Resolved.new(Kind::Android, name, nil)
+        when "ios_simulator"
+          raise "ios_simulator: no iPhone simulator found — create one in Xcode (Devices and Simulators)" if sims.empty?
+          Resolved.new(Kind::IosSimulator, name, nil)
+        else
+          entry = load[name]? || unknown(name)
+          case
+          when entry.serial || entry.ip || entry.model
+            serial = android_serial!(entry)
+            ENV["OCTO_ANDROID_SERIAL"] = serial
+            Resolved.new(Kind::Android, name, serial)
+          when sim = entry.sim
+            ENV["OCTO_IOS_SIMULATOR"] = sim
+            Resolved.new(Kind::IosSimulator, name, sim)
+          when u = entry.udid
+            unless ios_devices.any? { |d| d[:udid] == u }
+              raise "#{name} (#{u}) is not connected — plug/unlock/trust the phone, see `octo devices list`"
+            end
+            ENV["OCTO_IOS_DEVICE"] = u
+            Resolved.new(Kind::IosDevice, name, u)
+          else
+            raise "device #{name} has no serial/ip/model/udid/sim — fix #{PATH}"
+          end
+        end
+      end
+
+      # The transport an android entry talks to today: exact serial →
+      # the host's current transport (the port rotates) → the model tag
+      # (DHCP moved the phone) → `adb connect` on the last-known port.
+      private def self.android_serial!(entry : Entry) : String
+        if s = entry.serial
+          connect_if_wifi(s)
+          if (t = transports.find { |x| x[:serial] == s }) && t[:state] == "device"
+            return s
+          end
+          raise "#{entry.name} (#{s}) is not connected — see `octo devices list`"
+        end
+
+        ts = transports
+        if ip = entry.ip
+          if (t = ts.find { |x| x[:serial] == ip || x[:serial].starts_with?("#{ip}:") }) && t[:state] == "device"
+            return t[:serial]
+          end
+        end
+        if m = entry.model
+          if (t = ts.find { |x| x[:state] == "device" && x[:model] == m })
+            return t[:serial]
+          end
+        end
+        if ip = entry.ip
+          port = entry.port || "5555"
+          connect_if_wifi("#{ip}:#{port}")
+          if (t = transports.find { |x| x[:serial] == "#{ip}:#{port}" }) && t[:state] == "device"
+            return "#{ip}:#{port}"
+          end
+        end
+        raise "#{entry.name} (#{entry.addr}) is not connected — see `octo devices list`"
+      end
+
+      # `adb connect` for a wifi serial that is not attached yet; USB
+      # serials and already-connected transports pass through.
+      private def self.connect_if_wifi(serial : String) : Nil
+        return unless serial.includes?(":")
+        return if transports.any? { |t| t[:serial] == serial }
+        io = IO::Memory.new
+        Process.run(adb, ["connect", serial], output: io)
+        out = io.to_s.strip
+        Cmd.log("adb connect #{serial} — #{out.empty? ? "no output" : out}")
+      end
+
+      # -- scanners -------------------------------------------------
+
+      private def self.sdk_dir : String
+        [ENV["ANDROID_SDK"]?,
+         File.join(ENV["HOME"]? || ".", "Library", "Android", "sdk"),
+         File.join(ENV["HOME"]? || ".", "android-sdk")].compact
+          .find { |d| Dir.exists?(d) } || ""
+      end
+
+      private def self.adb : String
+        path = File.join(sdk_dir, "platform-tools", "adb")
+        return path if Cmd.executable(path)
+        Cmd.which("adb") || "adb"
+      end
+
+      # `adb devices -l` rows: serial, state and the model: tag.
+      def self.transports : Array(Transport)
+        list = [] of Transport
+        out = begin
+          Cmd.capture(adb, "devices", "-l")
+        rescue
+          return list
+        end
+        out.each_line.to_a.skip(1).each do |line|
+          parts = line.split(/\s+/).reject(&.empty?)
+          next unless parts.size >= 2
+          model = parts.find(&.starts_with?("model:")).try { |p| p.split(':', 2)[1]? }
+          list << {serial: parts[0], state: parts[1], model: model}
+        end
+        list
+      end
+
+      def self.connected_emulators : Array(String)
+        transports.select { |t| t[:serial].starts_with?("emulator") && t[:state] == "device" }
+          .map(&.[:serial])
+      end
+
+      def self.avds : Array(String)
+        emulator = File.join(sdk_dir, "emulator", "emulator")
+        return [] of String unless Cmd.executable(emulator)
+        io = IO::Memory.new
+        return [] of String unless Process.run(emulator, ["-list-avds"], output: io).success?
+        io.to_s.each_line.map(&.strip).reject(&.empty?).to_a
+      end
+
+      def self.sims : Array(Sim)
+        list = [] of Sim
+        out = begin
+          Cmd.capture("xcrun", "simctl", "list", "devices")
+        rescue
+          return list
+        end
+        out.each_line do |line|
+          break if line.includes?("Unavailable") # the broken-simulator section
+          if m = line.match(/^\s*(.+?)\s+\(([\w-]{8,})\)\s+\((.+?)\)\s*$/)
+            list << {name: m[1].strip, udid: m[2], state: m[3]}
+          end
+        end
+        list
+      end
+
+      def self.ios_devices : Array(Phone)
+        list = [] of Phone
+        out = begin
+          Cmd.capture("xcrun", "devicectl", "list", "devices")
+        rescue
+          return list
+        end
+        out.each_line do |line|
+          next unless line.includes?("connected")
+          next if line.includes?("simulated")
+          cols = line.split(/\s{2,}/)
+          ident = cols.find(&.includes?("(UDID)"))
+          next unless ident
+          list << {name: cols.first?.try(&.strip) || "?", udid: ident.gsub(" (UDID)", "").strip}
+        end
+        list
+      end
+
+      # -- octo device add / rm / serial ----------------------------
+
+      def self.add(addr : String, name : String) : Nil
+        validate_name(name)
+        entries = load
+        if (old = entries[name]?)
+          raise "device name already used: #{name} (#{old.desc}) — `octo device rm #{name}` first"
+        end
+        entry = detect(addr, name)
+        entries[name] = entry
+        save(entries)
+        puts "added #{name}: #{entry.platform} #{entry.desc}"
+        puts "  octo run #{name}    # build + install + launch"
+        puts "  octo deploy #{name} # release build onto live hardware"
+      end
+
+      # What <addr> is: an ip/ip:port means a wifi android (matched
+      # against the attached transports, else `adb connect`), an
+      # attached adb serial means android, an Apple UDID means ios —
+      # physical (devicectl) or simulator (simctl), whichever has it.
+      private def self.detect(addr : String, name : String) : Entry
+        if addr =~ /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/
+          parts = addr.split(':', 2)
+          host = parts[0]
+          port = parts[1]?
+          ts = transports
+          t = ts.find { |x| x[:serial] == addr } ||
+              ts.find { |x| x[:serial].starts_with?("#{host}:") }
+          if t && t[:state] == "device"
+            return Entry.new(name, "android", ip: host, port: port, model: t[:model])
+          end
+          # not attached: classic fixed-port wireless debugging
+          connect_if_wifi(addr)
+          if (t = transports.find { |x| x[:serial] == addr }) && t[:state] == "device"
+            return Entry.new(name, "android", ip: host, port: port, model: t[:model])
+          end
+          raise "no android device at #{addr} — enable wireless debugging / pair it, or see `octo devices search`"
+        end
+
+        if (t = transports.find { |x| x[:serial] == addr })
+          Cmd.warning("#{addr} is #{t[:state]}, not device — added anyway") unless t[:state] == "device"
+          return Entry.new(name, "android", serial: addr, model: t[:model])
+        end
+
+        if (sim = sims.find { |s| s[:udid] == addr })
+          return Entry.new(name, "ios", sim: sim[:name], udid: addr)
+        end
+
+        if ios_devices.any? { |d| d[:udid] == addr }
+          return Entry.new(name, "ios", udid: addr)
+        end
+
+        raise "cannot tell what #{addr} is — run `octo devices search`, then add by serial/UDID, or use an ip for wireless adb"
+      end
+
+      private def self.validate_name(name : String) : Nil
+        raise "bad device name: #{name.inspect} (letters/digits/-/_)" unless name =~ /^[A-Za-z][A-Za-z0-9_-]*$/
+        raise "reserved name: #{name}" if RESERVED.includes?(name) || BUILTINS.includes?(name)
+      end
+
+      def self.remove(name : String) : Nil
+        entries = load
+        entry = entries.delete(name) || raise "unknown device: #{name} — see `octo devices list`"
+        save(entries)
+        puts "removed #{name} (#{entry.desc})"
+      end
+
+      # Machine-readable connection id for scripts (Rakefile): the
+      # transport the name resolves to RIGHT NOW (wifi entries resolve
+      # fresh — the port rotates), the UDID, or the sim name. Built-ins
+      # print the current best candidate; empty output = fall back to
+      # the default flow.
+      def self.print_id(name : String) : Nil
+        case name
+        when "android_simulator"
+          if (e = connected_emulators.first?)
+            puts e
+          end
+        when "ios_simulator"
+          if (s = sims.find { |x| x[:state] == "booted" } || sims.first?)
+            puts s[:name]
+          end
+        else
+          puts resolve(name).id
+        end
+      end
+
+      # -- octo devices list / search -------------------------------
+
+      def self.cmd_list : Nil
+        entries = load
+
+        if entries.empty?
+          puts "no named devices in #{PATH}"
+          puts "  octo devices search            # see what is attached"
+          puts "  octo device add <addr> <name>  # name one"
+        else
+          puts "named devices (#{PATH}):"
+          entries.each do |name, e|
+            printf "  %-16s %-8s %s\n", name, e.platform, status_of(e)
+          end
+        end
+
+        puts "\nbuilt-ins:"
+        printf "  %-16s %-8s %s\n", "android_simulator", "android",
+          connected_emulators.first?.try { |s| "booted (#{s})" } ||
+          avds.first?.try { |a| "available (AVD #{a}, not booted)" } ||
+          "not found (no emulator connected, no AVD)"
+        booted = sims.find { |s| s[:state] == "booted" }
+        iphone = sims.find { |s| s[:name].starts_with?("iPhone") }
+        printf "  %-16s %-8s %s\n", "ios_simulator", "ios",
+          booted.try { |s| "booted (#{s[:name]})" } ||
+          iphone.try { |s| "available (#{s[:name]}, not booted)" } ||
+          "not found (no simulator)"
+
+        unless (unnamed = unnamed_detected).empty?
+          puts "\ndetected, not named yet — octo device add <addr> <name>:"
+          unnamed.each { |line| puts "  #{line}" }
+        end
+      end
+
+      private def self.status_of(e : Entry) : String
+        if e.platform == "android" && (e.serial || e.ip || e.model)
+          if (t = current_transport(e))
+            return "connected (#{t[:serial]}#{t[:model] ? " #{t[:model]}" : ""})" if t[:state] == "device"
+            return "#{t[:state]} (#{t[:serial]})"
+          end
+          return "not connected (#{e.addr})"
+        end
+        # sim entries carry a udid too (their simctl UDID) — the
+        # simulator status wins over the physical-phone one
+        if sim = e.sim
+          return sims.find { |s| s[:name] == sim }.try { |s| "simulator, #{s[:state]}" } ||
+                 "simulator missing (#{sim})"
+        end
+        if u = e.udid
+          return ios_devices.find { |d| d[:udid] == u }.try { |d| "connected (#{d[:name]})" } ||
+                 "not connected (#{u})"
+        end
+        "no serial/ip/udid/sim in #{PATH}"
+      end
+
+      # The transport the android entry would use now — read-only,
+      # no `adb connect` side effects (list must stay a query).
+      private def self.current_transport(e : Entry) : Transport?
+        ts = transports
+        if s = e.serial
+          return ts.find { |x| x[:serial] == s }
+        end
+        if ip = e.ip
+          if (t = ts.find { |x| x[:serial] == ip || x[:serial].starts_with?("#{ip}:") })
+            return t
+          end
+        end
+        if m = e.model
+          return ts.find { |x| x[:model] == m }
+        end
+        nil
+      end
+
+      # Attached hardware that no registry name covers.
+      private def self.unnamed_detected : Array(String)
+        entries = load
+        named = entries.values.flat_map { |e| [e.serial, e.udid, e.model].compact }
+        lines = [] of String
+        transports.each do |t|
+          next if t[:serial].starts_with?("emulator") # built-in android_simulator covers them
+          next if named.includes?(t[:serial]) || named.includes?(t[:model])
+          next if t[:serial].starts_with?("adb-") # mDNS mirror of a wifi phone already shown
+          hint = t[:serial].includes?(".") ?
+                 "octo device add #{t[:serial].split(':')[0]? || t[:serial]} <name>" :
+                 "octo device add #{t[:serial]} <name>"
+          lines << "android  #{t[:serial]} (#{t[:model] || "no model"}#{t[:state] == "device" ? "" : ", #{t[:state]}"})  → #{hint}"
+        end
+        ios_devices.each do |d|
+          next if named.includes?(d[:udid])
+          lines << "ios      #{d[:udid]} (#{d[:name]})  → octo device add #{d[:udid]} <name>"
+        end
+        lines
+      end
+
+      def self.cmd_search : Nil
+        entries = load
+
+        puts "adb devices (serial, model, state):"
+        any = false
+        transports.each do |t|
+          any = true
+          owner = entries.find { |n, e| e.serial == t[:serial] || e.model == t[:model] }
+          tag = t[:serial].starts_with?("emulator") ? "built-in android_simulator" :
+                (owner ? owner.not_nil![0] : "octo device add #{t[:serial].split(':')[0]? || t[:serial]} <name>")
+          puts "  android  #{t[:serial]}  #{t[:model] || "-"}  #{t[:state]}  — #{tag}"
+        end
+        puts "  — none —" unless any
+        puts "  wireless: octo device add <ip> <name>  (paired phones auto-connect via mDNS)"
+
+        puts "\nios physical (devicectl):"
+        any = false
+        ios_devices.each do |d|
+          any = true
+          owner = entries.find { |n, e| e.udid == d[:udid] }
+          tag = owner ? owner.not_nil![0] : "octo device add #{d[:udid]} <name>"
+          puts "  ios  #{d[:udid]}  #{d[:name]}  — #{tag}"
+        end
+        puts "  — none —" unless any
+
+        puts "\nios simulators (simctl):"
+        any = false
+        sims.each do |s|
+          any = true
+          owner = entries.find { |n, e| e.sim == s[:name] || e.udid == s[:udid] }
+          tag = owner ? owner.not_nil![0] : "octo device add #{s[:udid]} <name>"
+          puts "  ios-sim  #{s[:name]}  #{s[:udid]}  #{s[:state]}  — #{tag}"
+        end
+        puts "  — none —" unless any
+
+        puts "\nandroid AVDs (not booted):"
+        any = false
+        avds.each do |a|
+          any = true
+          puts "  android  AVD #{a} — built-in android_simulator boots it"
+        end
+        puts "  — none —" unless any
+      end
+    end
+  end
+end

@@ -120,13 +120,16 @@ module Egui
 
         # 4) IME bridge → classes.dex (javac --release 8; d8 from
         #    build-tools 35 when present — the 34 R8 crashes on some
-        #    anonymous-class shapes). javac/d8/keytool run under the
-        #    discovered JDK's env (macOS /usr/bin/java is a stub).
+        #    anonymous-class shapes). javac runs as an ABSOLUTE path
+        #    (see #javac): Process.run resolves bare names through the
+        #    PARENT octo's PATH, so a bare "javac" would silently pick
+        #    whatever the caller's shell has first, ignoring the env
+        #    we pass here.
         classes = File.join(bdir, "classes")
         Dir.mkdir_p(classes)
         java_src = File.join(assets_dir, "android", "java")
         java_env = self.java_env
-        Cmd.run_args("javac", ["--release", "8", "-nowarn", "-cp", platform_jar,
+        Cmd.run_args(javac, ["--release", "8", "-nowarn", "-cp", platform_jar,
                         "-d", classes] + Dir.glob(File.join(java_src, "**", "*.java")),
                      env: java_env)
         Cmd.run_args(d8, ["--release", "--lib", platform_jar, "--output", stage] +
@@ -152,7 +155,7 @@ module Egui
           else
             keystore = File.join(bdir, "debug.keystore")
             unless File.file?(keystore)
-              Cmd.run("keytool", "-genkeypair", "-keystore", keystore,
+              Cmd.run(keytool, "-genkeypair", "-keystore", keystore,
                       "-storepass", "android", "-keypass", "android",
                       "-alias", "androiddebugkey",
                       "-dname", "CN=Android Debug,O=Android,C=US",
@@ -227,30 +230,93 @@ module Egui
         res
       end
 
-      # Env for the JDK tools (javac/d8/keytool): JAVA_HOME + PATH of
-      # the discovered JDK. JDK discovery mirrors tmp/android/
-      # build_apk.sh: JAVA_HOME env → a WORKING system javac (probe
-      # with -version; the macOS /usr/bin/java stub exists but errors)
-      # → the JDK downloaded into the framework's tmp/android/dl (mac
-      # bundle layout Contents/Home, then the flat linux layout).
-      private def java_env : Hash(String, String)
-        # 1) JAVA_HOME when its javac exists
+      # The javac for the IME-bridge classes — an ABSOLUTE path on
+      # purpose: Crystal's Process.run resolves bare program names
+      # through the PARENT octo's PATH, NOT the child env we pass
+      # (`octo deploy` from a shell with a brew JDK on PATH would
+      # otherwise compile with THAT javac and silently swap the
+      # compiler; the macOS /usr/bin/javac stub instead honors the
+      # JAVA_HOME we set — resolution must not depend on which kind
+      # of binary happens to be first).
+      #
+      # Candidates are probed in order and the first version-good one
+      # wins (major ≤ MAX_JAVAC): build-tools 34's d8 (R8 8.2.2)
+      # NPEs on class files from javac 21+ ("String.length() … null",
+      # e.g. on EguiCrActivity$15) even with --release 8 — it's the
+      # emitted metadata that differs, not the bytecode version.
+      # Candidates: JAVA_HOME → the JDK downloaded into the
+      # framework's tmp/android/dl (mac bundle layout Contents/Home,
+      # then the flat linux layout) → a working real javac on PATH
+      # (the macOS /usr/bin/java stub errors at -version). When only
+      # too-new javacs exist, the best one is used with a warning —
+      # sdkmanager "build-tools;35.0.0" or a JDK ≤ 17 silences it.
+      MAX_JAVAC = 17
+
+      @javac : String?
+
+      def javac : String
+        @javac ||= resolve_javac
+      end
+
+      private def resolve_javac : String
+        candidates = [] of String
         if (home = ENV["JAVA_HOME"]?) && Cmd.executable(File.join(home, "bin", "javac"))
-          return with_java_home(home)
+          candidates << File.join(home, "bin", "javac")
         end
-        # 2) a working system javac (probe: the macOS /usr/bin/java
-        #    stub exists but errors at -version)
-        return {"PATH" => ENV["PATH"]? || ""} if Cmd.working?("javac")
-        # 3) the JDK downloaded into the framework's tmp/android/dl
         if (home = find_downloaded_jdk)
-          return with_java_home(home)
+          candidates << File.join(home, "bin", "javac")
+        end
+        if (sys = Cmd.which("javac")) && Cmd.working?("javac")
+          candidates << sys
+        end
+
+        candidates.each do |candidate|
+          return candidate if javac_good?(candidate)
+        end
+
+        if (best = candidates.first?)
+          Cmd.warning("javac #{javac_version(best)} is > #{MAX_JAVAC} — build-tools 34's d8 crashes on its class files (sdkmanager \"build-tools;35.0.0\" or a JDK ≤ 17 fixes it)")
+          return best
         end
         raise "no working JDK — install one, set JAVA_HOME, or put a JDK into #{File.join(framework_dir, "tmp", "android", "dl")}"
       end
 
-      private def with_java_home(home : String) : Hash(String, String)
-        {"JAVA_HOME" => home,
-         "PATH" => "#{File.join(home, "bin")}:#{ENV["PATH"]? || ""}"}
+      # Env for the JDK tools (d8/keytool/apksigner): PATH of the
+      # resolved javac's bin dir, JAVA_HOME of its JDK home.
+      private def java_env : Hash(String, String)
+        bin = File.dirname(javac)
+        home = File.dirname(bin)
+        if Cmd.executable(File.join(home, "bin", "java"))
+          {"JAVA_HOME" => home,
+           "PATH" => "#{bin}:#{ENV["PATH"]? || ""}"}
+        else
+          {"PATH" => "#{bin}:#{ENV["PATH"]? || ""}"}
+        end
+      end
+
+      # keytool sits next to javac in the same JDK bin.
+      private def keytool : String
+        File.join(File.dirname(javac), "keytool")
+      end
+
+      # javac -version output ("javac 21.0.11", "javac 1.8.0_392");
+      # "?" when the probe fails.
+      private def javac_version(javac : String) : String
+        io = IO::Memory.new
+        begin
+          Process.run(javac, ["-version"], output: io, error: io)
+        rescue
+          return "?"
+        end
+        io.to_s.strip
+      end
+
+      private def javac_good?(javac : String) : Bool
+        if (m = javac_version(javac).match(/(\d+)/))
+          m[1].to_i <= MAX_JAVAC
+        else
+          true # unprobeable → don't second-guess it
+        end
       end
 
       private def find_downloaded_jdk : String?
@@ -371,10 +437,29 @@ module Egui
         else
           ensure_device
         end
-        Cmd.run(adb, "install", "-r", apk)
+        serial = target_serial
+        Cmd.run(adb, "-s", serial, "install", "-r", apk)
         Cmd.log("launching #{config.id}/#{activity_name}")
-        Cmd.run(adb, "shell", "am", "start", "-n", "#{config.id}/#{activity_name}")
-        puts "logcat: #{adb} logcat -s egui_cr"
+        Cmd.run(adb, "-s", serial, "shell", "am", "start", "-n", "#{config.id}/#{activity_name}")
+        puts "logcat: #{adb} -s #{serial} logcat -s egui_cr"
+      end
+
+      # The device the runner talks to: the OCTO_ANDROID_SERIAL pin →
+      # (deploy) the first physical phone → (run) the first connected
+      # device. adb with several transports attached (a phone over
+      # wifi + tls, an emulator) refuses bare commands with "more
+      # than one device", so install/launch always carry -s.
+      private def target_serial : String
+        devices = connected_devices
+        if pin = ENV["OCTO_ANDROID_SERIAL"]?
+          return pin if devices.includes?(pin)
+          raise "OCTO_ANDROID_SERIAL=#{pin} is not connected (#{adb} devices lists: #{devices.join(", ")})"
+        end
+        if require_device
+          physical_devices.first
+        else
+          devices.first
+        end
       end
 
       private def activity_name : String
