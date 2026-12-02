@@ -1749,13 +1749,37 @@ module Egui
     # Context#initialize; nil on a bare Painter (bench/tests).
     property text_measurer : ((String, Float64, String?, Bool, Bool) -> Float64)?
 
+    # The Context-installed (family, bold, italic) → Fonts hook
+    # `#text(max_width:)` truncates through (Fonts#fit). Same install
+    # point as `text_measurer`; nil on a bare Painter — a max_width
+    # request without a resolver paints the text as given.
+    property text_fonts : ((String?, Bool, Bool) -> Fonts)?
+
     def text(pos : Pos2, text : String, size : Float64, color : Color32,
              family : String? = nil, bold : Bool = false,
              italic : Bool = false,
              letter_spacing : Float64? = nil,
-             anchor : Symbol = :left) : Nil
+             anchor : Symbol = :left,
+             max_width : Float64? = nil) : Nil
       return if text.empty? # nothing to rasterize (Fonts#fit gave up)
       family = @text_family unless family
+      # CSS `text-overflow: ellipsis` for direct painter callers: cut
+      # the string (with "…") to max_width through the resolved stack
+      # BEFORE anchoring/measuring, so the anchor shifts by the FITTED
+      # width (a :center/:right anchor on the uncut string would place
+      # the glyphs off). Fonts#fit returns "" when not even the
+      # ellipsis fits — nothing to rasterize then.
+      if max_width && (resolver = @text_fonts)
+        fonts = resolver.call(family, bold, italic)
+        text = if letter_spacing && letter_spacing != 0.0
+                 fonts.with_letter_spacing(letter_spacing) do
+                   fonts.fit(text, size, max_width)
+                 end
+               else
+                 fonts.fit(text, size, max_width)
+               end
+        return if text.empty?
+      end
       if anchor != :left && (measure = @text_measurer)
         w = measure.call(text, size, family, bold, italic)
         pos = Pos2.new(pos.x - (anchor == :center ? w / 2.0 : w), pos.y)

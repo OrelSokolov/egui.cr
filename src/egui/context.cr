@@ -554,6 +554,13 @@ module Egui
                                    italic : Bool) do
         fonts_for(family, bold: bold, italic: italic).measure(text, size).x
       end
+      # The Fonts-stack resolver for Painter#text(max_width:) — the
+      # ellipsis fit goes through the same stack that will rasterize
+      # the TextCmd (see Painter#text).
+      @painter.text_fonts = ->(family : String?, bold : Bool,
+                                italic : Bool) do
+        fonts_for(family, bold: bold, italic: italic)
+      end
       # Per-frame bump allocator, reset in #end_frame (see
       # frame_arena.cr — FPS_OPTIMIZATION.md §3, stage-1 foundation).
       @frame_arena = FrameArena.new
