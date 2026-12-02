@@ -3210,9 +3210,11 @@ module Egui
         @@wd_spawned = true
         threshold_ms = wd_threshold_ms(5000)
         # Isolated execution contexts are 1.21+ — the patched 1.20-based
-        # cross compilers (iOS, armv7-Android) build without the watchdog
+        # cross compilers (iOS, armv7-Android) and the -Dwithout_mt
+        # android build (1.21 gates the whole Fiber::ExecutionContext
+        # hierarchy behind !without_mt) build without the watchdog
         # tier instead of failing on the missing constant.
-        {% if compare_versions(Crystal::VERSION, "1.21.0") >= 0 %}
+        {% if compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:without_mt) %}
         Fiber::ExecutionContext::Isolated.new("egui-wd") do
           reported = false
           stuck_reported = false
@@ -3365,7 +3367,7 @@ module Egui
         # no-op) unless backend/pty was required, and a no-op under the
         # detached loop where the scheduler runs naturally.
         Egui::Driver::Base.frame_scheduler_pass.try &.call
-        {% if flag?(:android) || flag?(:ios) %}
+        {% if (flag?(:android) || flag?(:ios)) && !flag?(:qs_no_park) %}
           # Android/iOS stay on the legacy loop (sokol/UIKit owns the
           # event loop), so bounded per-frame passes here are the ONLY
           # time the Crystal scheduler AND its event loop run. The pumps
@@ -3373,10 +3375,12 @@ module Egui
           # (FTP-сервер, discovery, redis) with nothing in flight
           # would never wake. One unconditional bounded pass per frame
           # lets the event loop poll IO/timers and resume such fibers.
-          # iOS had the same deadlock WITHOUT a crash: the display
-          # link drives on_frame from the UIKit run loop, the event
-          # loop never polls between frames, and an app's boot fiber
+          # iOS had the same deadlock WITHOUT the crash: the display
+          # link drives on_frame from the UIKit run loop, event loop
+          # never polls between frames, and the app's boot fiber
           # (Kiq's inline-redis connect) parked forever — splash hang.
+          # qs_no_park: bisect build — the park off, boot hangs, but
+          # frames keep rendering (crash test for the frame path).
           select
           when timeout(1.millisecond)
           end

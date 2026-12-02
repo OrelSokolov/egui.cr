@@ -33,7 +33,11 @@
 #
 #   Egui::WebFonts.loaded?("Poppins")   # true, когда слот :ready
 
+# SHA1 требует stdlib-openssl (см. #cache_key ниже): под
+# -Dwithout_openssl не подключаем — кросс-сборка Android жива.
+{% unless flag?(:without_openssl) %}
 require "digest/sha1"
+{% end %}
 
 module Egui
   module WebFonts
@@ -196,7 +200,7 @@ module Egui
       end
       dir = slot.cache_dir || default_cache_dir
       name = slot.family.downcase.gsub(/[^a-z0-9_-]+/, "_")
-      path = File.join(dir, "#{name}-#{Digest::SHA1.hexdigest(slot.url)[0, 12]}.ttf")
+      path = File.join(dir, "#{name}-#{cache_key(slot.url)}.ttf")
       Dir.mkdir_p(dir)
       File.write(path, bytes.not_nil!)
       # deferred-семейство: и мера (fonts_for), и рисовалка (font_register →
@@ -249,6 +253,22 @@ module Egui
 
     private def self.default_cache_dir : String
       File.join(SystemPorts::UserDirs.cache, "webfonts")
+    end
+
+    # Hex-ключ кэш-имени файла по URL. SHA1 недоступен под
+    # -Dwithout_openssl (stdlib 1.21: Digest::SHA1 < OpenSSL::Digest —
+    # require тянет openssl и роняет кросс-сборку Android, в APK нет
+    # libssl): под флагом ключ считает FNV-1a 64 — коллизии нереальны
+    # для десятков URL, а даже коллизия — не порча, лишь перевыпуск
+    # чужого кэш-файла. Формат суффикса одинаковый (12 hex).
+    private def self.cache_key(url : String) : String
+      {% if flag?(:without_openssl) %}
+      h = 0xcbf29ce484222325_u64
+      url.each_byte { |b| h = (h ^ b) &* 0x100000001b3 }
+      h.to_s(16).rjust(16, '0')[0, 12]
+      {% else %}
+      Digest::SHA1.hexdigest(url)[0, 12]
+      {% end %}
     end
   end
 end

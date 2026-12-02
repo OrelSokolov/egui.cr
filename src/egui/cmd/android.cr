@@ -61,9 +61,16 @@ module Egui
         #    link — see Rakefile run:android for the reasoning; octo.yml
         #    openssl: true opts out: the app then links its own static
         #    libs through android_libs)
+        # -Dwithout_mt: the classic single-thread scheduler. Crystal
+        #    1.21's default execution context runs fibers on a pthread
+        #    pool, so GL- and JNI-touching fibers land on workers where
+        #    the EGL context is not current / ART cannot walk the fiber
+        #    stacks — sg_make_image asserts, CheckJNI aborts. The sokol
+        #    android backend drives the whole scheduler from the render
+        #    thread's frame pump, single-threaded by design.
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{TRIPLE}",
-                "-Duse_pcre2"]
+                "-Duse_pcre2", "-Dwithout_mt"]
         args << "-Dwithout_openssl" unless config.openssl
         args << "--release" if release
         args << "-o" << app_o << config.entry

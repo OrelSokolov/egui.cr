@@ -110,9 +110,9 @@ module Egui
     # (macOS non-iOS — see #listen below); the annotation is flag-scoped
     # because Crystal 1.20 (the iOS cross-compiler) gates
     # Fiber::ExecutionContext behind -Dpreview_mt/-Dexecution_context,
-    # while 1.21 ships it unconditionally — the iOS/1.20 build must
-    # never reference the type.
-    {% unless flag?(:ios) %}
+    # while 1.21 gates it behind !without_mt — the iOS/1.20 build and
+    # the -Dwithout_mt android build must never reference the type.
+    {% unless flag?(:ios) || flag?(:without_mt) %}
       @@listener_ctx : Fiber::ExecutionContext::Concurrent? = nil
     {% end %}
 
@@ -126,10 +126,12 @@ module Egui
                      ENV["EGUI_RENDER_THREAD"]? == "0"
                    {% end %}
       if parked_main
-        {% if flag?(:ios) %}
-          # 1.20 iOS cross-compiler: no Fiber::ExecutionContext (see the
-          # annotation note above) — a plain spawn; parked-main is a
-          # desktop-macOS/legacy concern, the iOS loop parks nothing.
+        {% if flag?(:ios) || flag?(:without_mt) %}
+          # 1.20 iOS cross-compiler / -Dwithout_mt android build: no
+          # Fiber::ExecutionContext (see the annotation note above) —
+          # a plain spawn; parked-main is a desktop-macOS/legacy
+          # concern, and android's render-thread pump keeps the
+          # scheduler turning anyway.
           spawn { accept_loop(server) }
         {% else %}
           ctx = @@listener_ctx ||= Fiber::ExecutionContext::Concurrent.new("egui-si")
