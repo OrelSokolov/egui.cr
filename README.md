@@ -66,6 +66,10 @@ only an `octo.yml` (name, id, entry, permissions).
 ```bash
 rake build:cli             # compile bin/octo (from tools/octo.cr)
 bin/octo create myapp --target phone   # or desktop — a runnable template
+octo g model Cat name:string          # migration + src/models/cat.cr:
+                                      # Rails field grammar (:index/:uniq,
+                                      # {40}, references); also wires the
+                                      # require + active_record_cr dep
 cd myapp
 octo build                 # desktop debug build  → bin/myapp
 octo build android         # APK                 → builds/myapp.apk

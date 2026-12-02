@@ -18,7 +18,10 @@ seconds whether it works.
 (`rake build:cli` → `bin/octo`; логика — stdlib-only библиотека в
 `src/egui/cmd/`, её НЕ тянет `require "egui"` — приложения не грузят
 билд-тулинг): `octo create <name> --target phone|desktop` (шаблоны в
-`templates/`), `octo build desktop|android|ios`, `octo run …` (adb /
+`templates/`), `octo g model <Name> [field:type …]` (генератор моделей:
+миграция `db/migrate/` + стаб `src/models/` + вязка require/AR-зависимости,
+грамматика полей как в Rails/crails), `octo build desktop|android|ios`,
+`octo run …` (adb /
 simctl, бут эмулятора/симулятора при отсутствии). Платформенные ассеты
 (манифест, IME-мост, Info.plist, main.c) живут в
 `src/egui/cmd/assets/`; статика iOS — `etc/aarch64-apple-ios/`

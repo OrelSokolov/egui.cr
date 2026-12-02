@@ -398,6 +398,14 @@ task "build:native" => ARCHIVES.keys + [MINAUDIO_LIB] +
   (LOTTIE_FEATURE ? [RLOTTIE_A] : []) + (VULKAN ? ["shaders"] : []) +
   (DARWIN ? [WEBVIEW_LIB] : [])
 
+# The octo CLI is pure Crystal (stdlib-only — no native backend link),
+# so its build is a plain crystal build of tools/octo.cr.
+desc "Compile bin/octo (from tools/octo.cr)"
+task "build:cli" do
+  sh "crystal build tools/octo.cr -o bin/octo"
+end
+
+
 # Video-quad shaders → SPIR-V → C header (backend/shaders/video_quad_spv.h).
 # Vulkan has no runtime GLSL: the blobs are compiled here and included by
 # backend/sokol_shim.c under SOKOL_VULKAN. glslang-tools provides the

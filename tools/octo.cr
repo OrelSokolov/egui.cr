@@ -5,6 +5,7 @@
 # native backend in); this file is just the entry point.
 #
 #   octo create <name> [--target phone|desktop]   new project from a template
+#   octo generate model <Name> [field:type ...]   migration + AR model stub
 #   octo build [desktop|android|ios] [--release]  build the octo.yml project
 #   octo run [desktop|android|ios] [--release]    build + install + launch
 #   octo run <device> [--release]                 …on a named device
@@ -31,6 +32,7 @@ require "../src/egui/cmd/deploy"
 require "../src/egui/cmd/installer"
 require "../src/egui/cmd/screens"
 require "../src/egui/cmd/devices"
+require "../src/egui/cmd/generate"
 
 module Egui
   module Cmd
@@ -38,6 +40,10 @@ module Egui
       octo — egui.cr project CLI
 
         octo create <name> [--target phone|desktop]   scaffold a project
+        octo generate model <Name> [field:type ...]   migration + AR model stub
+        octo g model …                                (short alias; Rails field
+                                                       grammar: name:type,
+                                                       :index/:uniq, {40}, references)
         octo build [desktop|android|ios] [--release]  build for a platform
         octo run [desktop|android|ios] [--release]    build, install, launch
         octo run <device> [--release]                 …on a named device
@@ -77,6 +83,7 @@ module Egui
       when "run"       then run_cmd(argv)
       when "deploy"    then deploy_cmd(argv)
       when "installer" then installer_cmd(argv)
+      when "generate", "g" then generate_cmd(argv)
       when "screens"   then screens_cmd(argv)
       when "mock"      then mock_cmd(argv)
       when "devices"   then devices_cmd(argv)
@@ -218,6 +225,17 @@ module Egui
       platform = argv.shift? || raise "usage: octo installer <android|ios|macos|…>"
       config = Config.load
       Installer.install(platform, config)
+    end
+
+    # octo generate <model> … (alias: g) — кодогенераторы.
+    private def self.generate_cmd(argv : Array(String)) : Nil
+      what = argv.shift? || raise "usage: octo generate model <Name> [field:type ...]"
+      case what
+      when "model"
+        name = argv.shift? || raise "usage: octo generate model <Name> [field:type ...]"
+        Generate.model(name, argv)
+      else raise "unknown generator: #{what} (available: model)"
+      end
     end
 
     # octo screens <init|gen> — HTML-мокапы (машинерия tools/screens/).
