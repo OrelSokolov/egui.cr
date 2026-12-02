@@ -124,10 +124,15 @@ module Egui
     @last_press_time = -1.0
     @last_press : Pos2? = nil
     @last_press_cell : Id? = nil
+    # Memoized sort keys of the anchor/focus endpoints (see
+    # #endpoint_keys) — nil = stale, recompute on the next query.
+    @endpoint_keys : {Tuple(Float64, Float64, Int32),
+                      Tuple(Float64, Float64, Int32)}? = nil
 
-    # Non-collapsed selection (the paint-cache opt-out gates on this:
-    # every cell must repaint its highlight, while a collapsed caret —
-    # a plain click — paints nothing and replays fine).
+    # Non-collapsed selection: the paint cache folds each cell's own
+    # slice (via #range_for) into its key, so the highlight rides the
+    # cached paint — a collapsed caret (a plain click) selects nothing
+    # and every cell keeps its no-highlight key.
     def any_selection? : Bool
       a = @anchor
       f = @focus
@@ -138,6 +143,7 @@ module Egui
       @anchor = nil
       @focus = nil
       @dragging = false
+      @endpoint_keys = nil
     end
 
     # --- registration (widgets) -------------------------------------------
@@ -155,6 +161,7 @@ module Egui
       cell.seq = @seq += 1
       @cells.delete(id)
       @cells[id] = cell
+      touch_endpoint(id)
     end
 
     # A paint-cache replay re-registers the cell from the stored data,
@@ -167,6 +174,7 @@ module Egui
       cell.seq = @seq += 1
       @cells.delete(id)
       @cells[id] = cell
+      touch_endpoint(id)
     end
 
     # --- frame driving (Context#begin_frame) ------------------------------
@@ -175,6 +183,7 @@ module Egui
       @prev = @cells
       @cells = {} of Id => CellData
       @seq = 0
+      @endpoint_keys = nil
       # Keep-alive: an endpoint cell whose widget has not re-registered
       # (scrolled out, culled) stays resolvable while the selection
       # references it — geometry for ordering, text for Copy. Painting
@@ -277,9 +286,23 @@ module Egui
 
     # --- selection queries (widgets) ---------------------------------------
 
+    # Is a cell's registration live (this frame or the previous one)?
+    # The paint cache consults this before folding a cell's selection
+    # slice into its key: an unregistered cell cannot resolve its
+    # slice, so it must run for real once to register — a cache replay
+    # never registers, and the cell would stay unresolved (and its
+    # highlight unpainted) forever.
+    def cell_registered?(id : Id) : Bool
+      !cell_of(id).nil?
+    end
+
     # This cell's slice of the global selection, as a char range in its
     # flat text — nil when nothing of it is selected.
     def range_for(id : Id) : {Int32, Int32}?
+      Egui::Bench.span("TextSelection#range_for") { range_for_inner(id) }
+    end
+
+    private def range_for_inner(id : Id) : {Int32, Int32}?
       a = @anchor
       f = @focus
       return nil unless a && f
@@ -287,7 +310,8 @@ module Egui
       data = cell_of(id)
       return nil unless data
       flat_size = data.flat.size
-      if endpoint_key(a, true) <= endpoint_key(f, false)
+      ka, kf = endpoint_keys
+      if ka <= kf
         start_pos, end_pos = a, f
       else
         start_pos, end_pos = f, a
@@ -330,7 +354,8 @@ module Egui
         hi = {a.char, f.char}.max.clamp(0, a.flat.size)
         return lo < hi ? a.flat[lo, hi - lo] : ""
       end
-      if endpoint_key(a, true) <= endpoint_key(f, false)
+      ka, kf = endpoint_keys
+      if ka <= kf
         start_pos, end_pos = a, f
       else
         start_pos, end_pos = f, a
@@ -371,15 +396,49 @@ module Egui
       last = cells.values.max_by { |c| center_key(c) }
       @anchor = Pos.new(first.id, 0, first.flat)
       @focus = Pos.new(last.id, last.flat.size, last.flat)
+      @endpoint_keys = nil
     end
 
     # A cell's own "Select all" context-menu row.
     def select_cell(id : Id, flat : String) : Nil
       @anchor = Pos.new(id, 0, flat)
       @focus = Pos.new(id, flat.size, flat)
+      @endpoint_keys = nil
     end
 
     # --- geometry ----------------------------------------------------------
+
+    # The memoized endpoint keys, computed once per frame: the anchor's
+    # (missing-before) and focus's (missing-after) sort keys. Every
+    # #range_for verdict orders cells against them, and with the
+    # selection slice folded into the paint-cache keys range_for runs
+    # per cell per frame — the two x_at measurements would otherwise
+    # repeat per query (up to four per cell: the direct call plus
+    # #between_keys?'s). Dropped by #begin_frame (anchor/focus mutate
+    # only there), by #clear/#select_all/#select_cell (mid-frame menu
+    # actions) and whenever #register/#reregister refreshes an
+    # endpoint cell's geometry.
+    private def endpoint_keys : {Tuple(Float64, Float64, Int32),
+                                 Tuple(Float64, Float64, Int32)}
+      if (m = @endpoint_keys)
+        return m
+      end
+      a = @anchor.not_nil!
+      f = @focus.not_nil!
+      keys = {endpoint_key(a, true), endpoint_key(f, false)}
+      @endpoint_keys = keys
+      keys
+    end
+
+    # A cell's geometry refreshed — its endpoint key (if it IS an
+    # endpoint) is stale now.
+    private def touch_endpoint(id : Id) : Nil
+      if (a = @anchor) && id == a.id
+        @endpoint_keys = nil
+      elsif (f = @focus) && id == f.id
+        @endpoint_keys = nil
+      end
+    end
 
     private def cell_of(id : Id) : CellData?
       @cells[id]? || @prev[id]?
@@ -484,14 +543,12 @@ module Egui
     end
 
     # Is a cell with center key `ck` between the endpoints? The
-    # endpoint keys are recomputed against THIS cell's key — no global
-    # ordering state needed while widgets paint mid-frame.
+    # endpoint keys come from the frame memo (see #endpoint_keys) —
+    # recomputed against THIS cell's key, no global ordering state
+    # needed while widgets paint mid-frame.
     private def between_keys?(cell : CellData,
                               ck : {Float64, Float64, Int32}) : Bool
-      a = @anchor.not_nil!
-      f = @focus.not_nil!
-      ka = endpoint_key(a, true)
-      kf = endpoint_key(f, false)
+      ka, kf = endpoint_keys
       kstart = ka <= kf ? ka : kf
       kend = ka <= kf ? kf : ka
       kstart <= ck && ck <= kend

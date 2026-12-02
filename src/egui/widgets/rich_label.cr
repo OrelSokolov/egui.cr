@@ -106,19 +106,22 @@ module Egui
     # value (fresh RichLabel objects each frame), the resolved effective
     # Style by identity (it merges the theme + per-element override +
     # inline layer, and drives run generation — sizes, colors, chips).
-    # Selectable labels cache only in the inert state: pointer frames
-    # run for real (link clicks fire on the RELEASE), the context menu
-    # needs its popup rendered, and a non-collapsed GLOBAL selection
-    # repaints its highlight through here. A LINKED label runs for real
-    # while hovered: link clicks, the Pointer cursor and link_at
-    # geometry need the live galley — a link-less label stays cached
-    # under hover.
+    # Selectable labels cache outside the volatile frames only: pointer
+    # frames run for real (link clicks fire on the RELEASE), the
+    # context menu needs its popup rendered. A live GLOBAL selection
+    # does NOT opt out — the cell's own slice of the highlight is
+    # folded into the key, so the strips are baked into the captured
+    # paint and replay with the widget (see Label#paint_cache_key). A
+    # LINKED label runs for real while hovered: link clicks, the
+    # Pointer cursor and link_at geometry need the live galley — a
+    # link-less label stays cached under hover.
     def paint_cache_key(ui : Ui)
       id = cache_id(ui)
       ctx = ui.ctx
       # Resolved per frame (nil = auto): a touch finger flips it, and
       # the key must flip with it (Label#paint_cache_key).
       selectable = selectable?(ctx)
+      sel = nil
       if selectable
         # Press/drag/release frames place the caret and fire link
         # clicks — all must run for real (the primary and secondary
@@ -130,7 +133,12 @@ module Egui
                       ctx.input.secondary_down? ||
                       ctx.input.secondary_released?
         return nil if ctx.popup_open?("context_menu_#{id.value}")
-        return nil if ctx.text_selection.any_selection?
+        if ctx.text_selection.any_selection?
+          # The cell's selection slice rides the key (baked strips);
+          # an unregistered cell runs for real once so it registers.
+          return nil unless ctx.text_selection.cell_registered?(id)
+          sel = ctx.text_selection.range_for(id)
+        end
       end
       state = ctx.memory.interaction_state(id)
       # Hover over a LINKED label runs for real: link clicks, the
@@ -153,7 +161,7 @@ module Egui
       style = effective_style(ui, id)
       {"richlabel", @rich.text, @rich.size, @rich.color, @rich.bold?,
        @rich.italic?, @rich.underline?, @rich.strikethrough?,
-       @wrap, selectable, @line_height, @link_handler.nil?,
+       @wrap, selectable, @line_height, @link_handler.nil?, sel,
        ui.layout.vertical?, ui.available_width,
        ctx.mono_fonts.nil?, style.object_id,
        @style_override.try(&.hash),
@@ -292,12 +300,14 @@ module Egui
 
       # Mouse copy: right-click / long-press opens Copy / Select all
       # (the Label twin of TextEditMenu), acting on the GLOBAL
-      # selection — a drag may span several cells.
-      sel_text = ctx.text_selection.selected_text
+      # selection — a drag may span several cells. Copy reads the
+      # selection text when the item is CLICKED (the menu block runs
+      # only while the popup is open — computing it while the label
+      # paints would cost an O(cells) pass per label per frame).
       response.context_menu do |menu|
         menu.enabled(ctx.text_selection.any_selection?) do |m|
           m.menu_item("Copy", nil, :copy, "Ctrl+C") do
-            Egui::SystemPorts::Clipboard.text = sel_text
+            Egui::SystemPorts::Clipboard.text = ctx.text_selection.selected_text
           end
         end
         menu.enabled(!flat.empty?) do |m|

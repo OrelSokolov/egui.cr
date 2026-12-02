@@ -132,11 +132,15 @@ module Egui
     # Retained paint (see paint_cache.cr): content = text + formatting
     # (BY VALUE — immediate-mode apps build a fresh Label every
     # frame). Selectable labels cache too, but not while their context
-    # menu is open (its popup must render through #paint_selectable) or
-    # while a non-collapsed GLOBAL selection exists — every cell repaints
-    # its slice of the highlight, and the gesture itself lives in
-    # TextSelection (Context#begin_frame), so press/drag frames replay
-    # fine: a collapsed caret paints nothing.
+    # menu is open (its popup must render through #paint_selectable).
+    # A live GLOBAL selection does NOT opt out: the cell's own slice
+    # of the highlight is folded into the key, so the strips are baked
+    # into the captured paint and replay with the widget — steady
+    # frames (scrolling under a selection) replay like any other
+    # frame, a slice change misses and repaints through
+    # #paint_selectable. The gesture itself lives in TextSelection
+    # (Context#begin_frame), so press/drag frames replay fine: a
+    # collapsed caret paints nothing.
     # A `wrap: false` label without responsive width keys is
     # WIDTH-INDEPENDENT (the galley is natural, `fit` is a no-op in an
     # unclamped cell) — its key drops the width terms, which is what
@@ -150,6 +154,7 @@ module Egui
       # the key must flip with it — a cached mouse-mode galley must
       # not replay as selectable geometry (or vice versa).
       selectable = selectable?(ctx)
+      sel = nil
       if selectable
         # SECONDARY presses open the context menu; primary and
         # secondary buttons carry separate press state.
@@ -157,7 +162,15 @@ module Egui
                       ctx.input.secondary_down? ||
                       ctx.input.secondary_released?
         return nil if ctx.popup_open?("context_menu_#{id.value}")
-        return nil if ctx.text_selection.any_selection?
+        if ctx.text_selection.any_selection?
+          # This cell's slice of the selection rides the key — the
+          # baked strips make the selection part of the cached paint.
+          # An unregistered cell can't resolve its slice yet: run for
+          # real once so it registers (a replay never registers, and
+          # the cell would stay unresolved forever).
+          return nil unless ctx.text_selection.cell_registered?(id)
+          sel = ctx.text_selection.range_for(id)
+        end
       end
       state = ctx.memory.interaction_state(id)
       base = style_vars(ui, id)
@@ -195,7 +208,7 @@ module Egui
       if width_terms
         ({"label", @rich.text, @rich.size, @rich.color, @rich.bold?,
          @rich.italic?, @rich.underline?, @rich.strikethrough?,
-         @wrap, @align, selectable, @line_height,
+         @wrap, @align, selectable, @line_height, sel,
          ui.layout.vertical?, ui.wrap_x, ui.max_rect.width,
          ui.available_width, base.object_id, stated.object_id,
          ui.style.object_id, @style_override.try(&.hash),
@@ -203,7 +216,7 @@ module Egui
       else
         ({"label", @rich.text, @rich.size, @rich.color, @rich.bold?,
          @rich.italic?, @rich.underline?, @rich.strikethrough?,
-         @wrap, @align, selectable, @line_height,
+         @wrap, @align, selectable, @line_height, sel,
          ui.layout.vertical?, ui.wrap_x, base.object_id,
          stated.object_id, ui.style.object_id,
          @style_override.try(&.hash), family}).hash
@@ -579,15 +592,16 @@ module Egui
 
       # Mouse copy: a secondary press (right-click) or a touch
       # long-press over the label opens Copy / Select all — acting on
-      # the GLOBAL selection (a drag may span several labels). The
-      # handlers run during the popup render, so Copy reads the text
-      # captured when the menu opened; Select all re-points the global
-      # anchor/focus at this cell.
-      sel_text = ctx.text_selection.selected_text
+      # the GLOBAL selection (a drag may span several labels). Copy
+      # reads the selection text when the item is CLICKED (the menu
+      # block runs only while the popup is open — computing it while
+      # the label paints would cost an O(cells) pass per label per
+      # frame); Select all re-points the global anchor/focus at this
+      # cell.
       response.context_menu do |menu|
         menu.enabled(ctx.text_selection.any_selection?) do |m|
           m.menu_item("Copy", nil, :copy, "Ctrl+C") do
-            Egui::SystemPorts::Clipboard.text = sel_text
+            Egui::SystemPorts::Clipboard.text = ctx.text_selection.selected_text
           end
         end
         menu.enabled(!flat.empty?) do |m|
