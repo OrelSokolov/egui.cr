@@ -756,6 +756,38 @@ namespace "run" do
     ANDROID_RUN_EXAMPLES.each do |name|
       desc "Cross-compile, pack, install and launch examples/#{name}.cr on Android"
       task name do
+        # Shims and the Java IME bridge live as staging copies under
+        # tmp/android/ — the build_apk.sh pipeline consumes them as-is,
+        # so a backend/sokol_shim.c or cmd/assets java edit must land
+        # there BEFORE the APK is packed (an edit today surfaced as
+        # "cannot locate symbol egui_cr_…" at dlopen and a Java side
+        # one release behind). The octo pipeline (src/egui/cmd/
+        # android.cr) rebuilds through the same stale? contract.
+        ndk = File.join(android_sdk_dir, "ndk", "25.2.9519653")
+        cc = File.join(ndk, "toolchains", "llvm", "prebuilt",
+                       DARWIN ? "darwin-x86_64" : "linux-x86_64", "bin", "clang")
+        shims = {
+          "tmp/android/obj/sokol_shim_android.o" =>
+            ["backend/sokol_shim.c", %w[vendor/sokol vendor/fontstash vendor]],
+          "tmp/android/obj/nanosvg_shim.o" =>
+            ["backend/nanosvg_shim.c", %w[vendor/nanosvg]],
+        }
+        shims.each do |obj, (src, incs)|
+          next if File.exist?(obj) && File.mtime(obj) > File.mtime(src)
+          FileUtils.mkdir_p(File.dirname(obj))
+          sh "#{cc} --target=aarch64-linux-android34 -O2 -fPIC " \
+             "#{incs.map { |i| "-I#{i}" }.join(' ')} -c #{src} -o #{obj}"
+        end
+        java_src = "src/egui/cmd/assets/android/java"
+        java_dst = "tmp/android/java"
+        if File.exist?(java_src)
+          Dir[File.join(java_src, "**", "*.java")].each do |s|
+            d = s.sub(java_src, java_dst)
+            next if File.exist?(d) && File.mtime(d) >= File.mtime(s)
+            FileUtils.mkdir_p(File.dirname(d))
+            FileUtils.cp(s, d)
+          end
+        end
         missing = ANDROID_SHIM_OBJS.reject { |o| File.exist?(o) }
         raise "missing shim objects: #{missing.join(', ')} — see ANDROID_SUPPORT_PLAN.md" unless missing.empty?
         extras = ANDROID_SHIM_OBJS.dup

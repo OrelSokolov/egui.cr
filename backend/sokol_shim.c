@@ -237,11 +237,42 @@ static JNIEnv* sh_ime_env(void) {
     return env;
 }
 
+// The editor-state mirror runs on the JNI worker (sh_jni_run): it is
+// called from MVC fibers whose stacks ART's transition-frame checks
+// cannot walk. The utf8→UTF-16 conversion below is pure C and stays on
+// the caller; only the Java call crosses over.
+// sh_jni_run (defined below): run a JNI job on the dedicated worker.
+static int sh_jni_run(void (*fn)(JNIEnv*, void*), void* ctx);
+
+typedef struct {
+    unsigned short buf[EGUI_IME_ED_MAX];
+    int len, sel_start, sel_end;
+} sh_ime_ed_t;
+
+static void sh_ime_ed_run(JNIEnv* env, void* ctx) {
+    sh_ime_ed_t* j = (sh_ime_ed_t*)ctx;
+    jstring js = (*env)->NewString(env, (const jchar*)j->buf, (jsize)j->len);
+    if (!js) {
+        (*env)->ExceptionClear(env);
+        return;
+    }
+    jclass cls = (*env)->GetObjectClass(env, g_ime_act->clazz);
+    jmethodID m = (*env)->GetStaticMethodID(env, cls,
+        "editorStateChanged", "(Ljava/lang/String;II)V");
+    if (m) {
+        (*env)->CallStaticVoidMethod(env, cls, m, js, (jint)j->sel_start,
+                                     (jint)j->sel_end);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, js);
+}
+
 void egui_cr_android_ime_set_editor(const char* utf8, int cursor_cp,
                                     int anchor_cp) {
     if (!g_ime_jvm) return; // keyboard never shown — nothing mirrors yet
-    JNIEnv* env = sh_ime_env();
-    if (!env) return;
+    if (!utf8) return; // editor mirror rides the JNI worker (fiber-proof)
+    sh_ime_ed_t j;
+    memset(&j, 0, sizeof(j));
     // utf8 → UTF-16 jstring; cursor/anchor are CODEPOINT indexes, convert
     // to UTF-16 offsets on the way (supplementary codepoints take 2).
     unsigned short buf[EGUI_IME_ED_MAX];
@@ -285,19 +316,11 @@ void egui_cr_android_ime_set_editor(const char* utf8, int cursor_cp,
     } else {
         sel_start = sel_end = sel_start;
     }
-    jstring js = (*env)->NewString(env, (const jchar*)buf, len);
-    if (!js) {
-        (*env)->ExceptionClear(env);
-        return;
-    }
-    jclass cls = (*env)->GetObjectClass(env, g_ime_act->clazz);
-    jmethodID m = (*env)->GetStaticMethodID(env, cls,
-        "editorStateChanged", "(Ljava/lang/String;II)V");
-    if (m) {
-        (*env)->CallStaticVoidMethod(env, cls, m, js, (jint)sel_start,
-                                     (jint)sel_end);
-    }
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    j.len = len;
+    j.sel_start = sel_start;
+    j.sel_end = sel_end;
+    memcpy(j.buf, buf, (size_t)len * sizeof(unsigned short));
+    sh_jni_run(sh_ime_ed_run, &j);
 }
 
 // --- Java UI thread (InputConnection natives): queue only ---
@@ -377,27 +400,11 @@ Java_com_eguicr_ime_EguiCrActivity_nativeEditorAction(JNIEnv* env, jclass cls,
 }
 
 // --- Sokol-loop-thread side: focus → show/hide the system keyboard ---
-static void sh_ime_call_java(int show, int kind, int action) {
-    if (!g_ime_jvm) {
-        // NativeActivity dlopens us directly (no System.loadLibrary), so
-        // JNI_OnLoad never runs — take the VM from the activity.
-        ANativeActivity* act =
-            (ANativeActivity*)sapp_android_get_native_activity();
-        if (!act || !act->vm) {
-            __android_log_print(4, "egui_cr", "ime: no activity/vm");
-            return;
-        }
-        g_ime_jvm = act->vm;
-        g_ime_act = act;
-    }
-    JNIEnv* env = NULL;
-    if ((*g_ime_jvm)->GetEnv(g_ime_jvm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
-        if ((*g_ime_jvm)->AttachCurrentThread(g_ime_jvm, &env, NULL) != JNI_OK) {
-            __android_log_print(4, "egui_cr", "ime: attach failed");
-            return;
-        }
-        g_ime_attached = 1;
-    }
+// Runs on the JNI worker (sh_jni_run) — the caller is an MVC fiber.
+static void sh_ime_call_java_run(JNIEnv* env, void* ctx) {
+    int show = ((int*)ctx)[0];
+    int kind = ((int*)ctx)[1];
+    int action = ((int*)ctx)[2];
     // FindClass on a manually-attached thread resolves through the SYSTEM
     // classloader — classes.dex app classes are invisible there. The
     // activity object (ANativeActivity->clazz) is a global ref valid from
@@ -429,6 +436,23 @@ static void sh_ime_call_java(int show, int kind, int action) {
         __android_log_print(4, "egui_cr", "ime: java exception cleared");
         (*env)->ExceptionClear(env);
     }
+}
+
+static void sh_ime_call_java(int show, int kind, int action) {
+    if (!g_ime_jvm) {
+        // NativeActivity dlopens us directly (no System.loadLibrary), so
+        // JNI_OnLoad never runs — take the VM from the activity.
+        ANativeActivity* act =
+            (ANativeActivity*)sapp_android_get_native_activity();
+        if (!act || !act->vm) {
+            __android_log_print(4, "egui_cr", "ime: no activity/vm");
+            return;
+        }
+        g_ime_jvm = act->vm;
+        g_ime_act = act;
+    }
+    int args[3] = { show, kind, action };
+    sh_jni_run(sh_ime_call_java_run, args);
 }
 
 void egui_cr_android_ime_set_state(int show, int kind, int action) {
@@ -538,12 +562,120 @@ static JNIEnv* sh_sys_env(void) {
         if ((*g_ime_jvm)->AttachCurrentThread(g_ime_jvm, &env, NULL) != JNI_OK)
             return NULL;
         g_ime_attached = 1;
-    }
-    return env;
+    }    return env;
 }
 
 static jclass sh_act_class(JNIEnv* env) {
     return (*env)->GetObjectClass(env, g_ime_act->clazz);
+}
+
+// ---- Probe push (UI thread → C globals; no render-thread JNI) ---------
+// EguiCrActivity.probeRefresh (a Handler on the Java main thread) used
+// to expose insets / keyboard px / font scale / reduced motion / net
+// flags through static getters that the render thread pulled via JNI —
+// per frame, and the net poll once a second straight from an MVC fiber
+// (a fiber stack). That attaches the sokol thread to ART permanently;
+// once attached, ART's concurrent GC walks the thread's stack through
+// its JNI transition frames, and a call made from a fiber stack lives
+// outside the thread's registered native stack — the walk corrupts and
+// the process dies (SIGILL/SIGABRT "invalid JNI transition frame",
+// SIGSEGV mid-swap). The push model keeps every Java touch on the UI
+// thread: the values below arrive as plain memory through the exported
+// shPushProbes native method; the render-side probes only READ them.
+// `net` mirrors EguiCrActivity.netState() bit flags (1 Wi-Fi / 2 radio
+// / 4 online); -1 until the first push — the port maps that to Unknown.
+static volatile int sh_pv_l, sh_pv_t, sh_pv_r, sh_pv_b; // insets, px
+static volatile int sh_pv_kbd;                          // kbd overlap, px
+static volatile float sh_pv_font = 1.0f;                // font scale
+static volatile int sh_pv_rm;                           // reduced motion
+static volatile int sh_pv_net = -1;                     // netState flags
+
+JNIEXPORT void JNICALL
+Java_com_eguicr_ime_EguiCrActivity_shPushProbes(JNIEnv* env, jclass cls,
+        jint l, jint t, jint r, jint b, jint kbd, jint font_pct,
+        jint net, jint rm) {
+    (void)env; (void)cls;
+    sh_pv_l = (int)l; sh_pv_t = (int)t; sh_pv_r = (int)r; sh_pv_b = (int)b;
+    sh_pv_kbd = (int)kbd;
+    sh_pv_font = font_pct > 0 ? (float)font_pct / 100.0f : 1.0f;
+    sh_pv_rm = (int)rm;
+    sh_pv_net = (int)net;
+}
+
+// ---- JNI worker thread --------------------------------------------------
+// ART validates JNI transition frames against the calling thread's
+// pthread stack, and concurrent GC walks every attached thread's
+// stack. The MVC fibers the scheduler runs on the sokol thread live on
+// malloc'd fiber stacks outside those bounds: any JNI call issued from
+// a fiber (the indexer's tree VFS, the IME bridge, clipboard…) corrupts
+// that bookkeeping — CheckJNI aborts the process ("jstring is an
+// invalid JNI transition frame reference"), the GC walk segfaults
+// mid-frame. The per-frame probes and the net poll moved to the
+// UI-thread push above; every remaining sys call executes on this
+// worker instead — a plain pthread with its own native stack, attached
+// once. The calling fiber blocks on a condvar for the microseconds the
+// call takes: the worker depends on nothing from the caller's thread,
+// so the brief block cannot deadlock — the sokol frame just jitters
+// by the call duration.
+typedef struct sh_jni_job {
+    void (*fn)(JNIEnv*, void*);
+    void* ctx;
+    int done;
+    struct sh_jni_job* next;
+} sh_jni_job_t;
+
+static pthread_t g_jni_thr;
+static pthread_mutex_t g_jni_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_jni_cv = PTHREAD_COND_INITIALIZER;   // worker: job
+static pthread_cond_t g_jni_done = PTHREAD_COND_INITIALIZER; // caller: done
+static sh_jni_job_t* g_jni_q;
+static JNIEnv* g_jni_env; // worker's env (attached once)
+
+static void* sh_jni_worker_main(void* arg) {
+    (void)arg;
+    JNIEnv* env = NULL;
+    if ((*g_ime_jvm)->AttachCurrentThread(g_ime_jvm, &env, NULL) != JNI_OK)
+        return NULL;
+    g_jni_env = env;
+    pthread_mutex_lock(&g_jni_mu);
+    for (;;) {
+        while (!g_jni_q) pthread_cond_wait(&g_jni_cv, &g_jni_mu);
+        sh_jni_job_t* j = g_jni_q;
+        g_jni_q = j->next;
+        pthread_mutex_unlock(&g_jni_mu);
+        j->fn(g_jni_env, j->ctx);
+        pthread_mutex_lock(&g_jni_mu);
+        j->done = 1;
+        pthread_cond_broadcast(&g_jni_done);
+    }
+    return NULL; // unreachable
+}
+
+// Run fn(env, ctx) on the worker, waiting for completion. A job body
+// calling back into another marshalled function runs it inline (same
+// thread). 0 = ran; -1 = no JavaVM/activity yet — callers pre-fill
+// their result with the failure default and just return it.
+static int sh_jni_run(void (*fn)(JNIEnv*, void*), void* ctx) {
+    if (!sh_jvm_ready()) return -1;
+    if (g_jni_thr && pthread_equal(pthread_self(), g_jni_thr)) {
+        fn(g_jni_env, ctx);
+        return 0;
+    }
+    sh_jni_job_t job = { fn, ctx, 0, NULL };
+    pthread_mutex_lock(&g_jni_mu);
+    if (!g_jni_thr) {
+        if (pthread_create(&g_jni_thr, NULL, sh_jni_worker_main, NULL) != 0) {
+            pthread_mutex_unlock(&g_jni_mu);
+            return -1;
+        }
+    }
+    sh_jni_job_t** tail = &g_jni_q;
+    while (*tail) tail = &(*tail)->next;
+    *tail = &job;
+    pthread_cond_signal(&g_jni_cv);
+    while (!job.done) pthread_cond_wait(&g_jni_done, &g_jni_mu);
+    pthread_mutex_unlock(&g_jni_mu);
+    return 0;
 }
 
 // utf8 → Java String through explicit UTF-16: NewStringUTF wants MODIFIED
@@ -584,103 +716,154 @@ static jstring sh_utf8_to_jstr(JNIEnv* env, const char* utf8) {
 
 // The one-argument shapes used by the sys calls; every helper clears a
 // pending Java exception so a missing OS feature degrades to "refused"
-// instead of crashing the VM.
-int egui_cr_android_open_url(const char* url) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return 0;
+// instead of crashing the VM. All of them run on the JNI worker
+// (sh_jni_run): the sys port is called from MVC fibers whose stacks
+// ART's JNI transition-frame checks cannot walk.
+typedef struct { const char* s; const char* mname; int ok; } sh_str2b_t;
+
+static void sh_str2b_run(JNIEnv* env, void* ctx) {
+    sh_str2b_t* j = (sh_str2b_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, url);
-    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "openUrl",
+    jstring js = j->s ? sh_utf8_to_jstr(env, j->s) : NULL;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, j->mname,
                                                   "(Ljava/lang/String;)Z") : NULL;
-    int ok = 0;
-    if (m && ju) ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju) ? 1 : 0;
-    if ((*env)->ExceptionCheck(env)) { ok = 0; (*env)->ExceptionClear(env); }
-    if (ju) (*env)->DeleteLocalRef(env, ju);
-    return ok;
+    if (m && js) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m, js) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+    if (js) (*env)->DeleteLocalRef(env, js);
+}
+
+int egui_cr_android_open_url(const char* url) {
+    sh_str2b_t j = { url, "openUrl", 0 };
+    sh_jni_run(sh_str2b_run, &j);
+    return j.ok;
+}
+
+// RevealInFolder: ACTION_VIEW + the directory MIME type through
+// EguiCrActivity.viewDir — the system DocumentsUI opens the folder.
+int egui_cr_android_view_dir(const char* uri) {
+    sh_str2b_t j = { uri, "viewDir", 0 };
+    sh_jni_run(sh_str2b_run, &j);
+    return j.ok;
 }
 
 // FileOpen: ACTION_VIEW with the document's MIME type (resolved by the
 // ContentResolver inside EguiCrActivity.viewFile) — the default app for
 // the type opens the file; the read grant is forwarded to the viewer.
 int egui_cr_android_view_file(const char* uri) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return 0;
+    sh_str2b_t j = { uri, "viewFile", 0 };
+    sh_jni_run(sh_str2b_run, &j);
+    return j.ok;
+}
+
+// The system "Downloads" screen (DownloadManager UI) — the fallback
+// for folders the file manager cannot reach.
+typedef struct { int ok; } sh_void2b_t;
+
+static void sh_view_dl_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "viewFile",
-                                                  "(Ljava/lang/String;)Z") : NULL;
-    int ok = 0;
-    if (m && ju) ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju) ? 1 : 0;
-    if ((*env)->ExceptionCheck(env)) { ok = 0; (*env)->ExceptionClear(env); }
-    if (ju) (*env)->DeleteLocalRef(env, ju);
-    return ok;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "viewDownloads",
+                                                  "()Z") : NULL;
+    if (m) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_view_downloads() {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_view_dl_run, &j);
+    return j.ok;
+}
+
+// 2-String → void static call (showNotification / toast &c).
+typedef struct { const char* a, *b; const char* mname; } sh_2str_v_t;
+
+static void sh_2str_v_run(JNIEnv* env, void* ctx) {
+    sh_2str_v_t* j = (sh_2str_v_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jstring ja = j->a ? sh_utf8_to_jstr(env, j->a) : NULL;
+    jstring jb = j->b ? sh_utf8_to_jstr(env, j->b) : NULL;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, j->mname,
+        "(Ljava/lang/String;Ljava/lang/String;)V") : NULL;
+    if (m && ja) (*env)->CallStaticVoidMethod(env, cls, m, ja, jb);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (ja) (*env)->DeleteLocalRef(env, ja);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
 }
 
 void egui_cr_android_notify(const char* title, const char* body) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
-    jclass cls = sh_act_class(env);
-    jstring jt = sh_utf8_to_jstr(env, title);
-    jstring jb = sh_utf8_to_jstr(env, body);
-    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "showNotification",
-        "(Ljava/lang/String;Ljava/lang/String;)V") : NULL;
-    if (m && jt) (*env)->CallStaticVoidMethod(env, cls, m, jt, jb);
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    if (jt) (*env)->DeleteLocalRef(env, jt);
-    if (jb) (*env)->DeleteLocalRef(env, jb);
+    sh_2str_v_t j = { title, body, "showNotification" };
+    sh_jni_run(sh_2str_v_run, &j);
 }
 
 // Haptics (SystemPorts::Haptics): style 0 light / 1 medium / 2 heavy /
 // 3 selection, ms > 0 for a plain timed buzz. Fire-and-forget.
-void egui_cr_android_vibrate(int style, int ms) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
+typedef struct { int style, ms; } sh_vib_t;
+
+static void sh_vib_run(JNIEnv* env, void* ctx) {
+    sh_vib_t* j = (sh_vib_t*)ctx;
     jclass cls = sh_act_class(env);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "vibrate",
                                                   "(II)V") : NULL;
-    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)style, (jint)ms);
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)j->style, (jint)j->ms);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+void egui_cr_android_vibrate(int style, int ms) {
+    sh_vib_t j = { style, ms };
+    sh_jni_run(sh_vib_run, &j);
 }
 
 // BACK-exit hint (the driver's double-press-to-exit arbitration): a
 // plain system toast — "press back again to exit". duration: 0 short
 // / 1 long (Toast.LENGTH_*). Fire-and-forget.
-void egui_cr_android_toast(const char* text, int duration) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
+typedef struct { const char* text; int duration; } sh_toast_t;
+
+static void sh_toast_run(JNIEnv* env, void* ctx) {
+    sh_toast_t* j = (sh_toast_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring jt = sh_utf8_to_jstr(env, text);
+    jstring jt = sh_utf8_to_jstr(env, j->text);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "toast",
         "(Ljava/lang/String;I)V") : NULL;
     if (m && jt) (*env)->CallStaticVoidMethod(env, cls, m, jt,
-                                              (jint)duration);
+                                              (jint)j->duration);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     if (jt) (*env)->DeleteLocalRef(env, jt);
 }
 
+void egui_cr_android_toast(const char* text, int duration) {
+    sh_toast_t j = { text, duration };
+    sh_jni_run(sh_toast_run, &j);
+}
+
 // Share (SystemPorts::Share): ACTION_SEND text/plain chooser. Returns
 // 1 when the intent was dispatched.
-int egui_cr_android_share(const char* subject, const char* text) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return 0;
+typedef struct { const char* subject, *text; int ok; } sh_share_t;
+
+static void sh_share_run(JNIEnv* env, void* ctx) {
+    sh_share_t* j = (sh_share_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring js = sh_utf8_to_jstr(env, subject);
-    jstring jt = sh_utf8_to_jstr(env, text);
+    jstring js = sh_utf8_to_jstr(env, j->subject);
+    jstring jt = sh_utf8_to_jstr(env, j->text);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "shareText",
         "(Ljava/lang/String;Ljava/lang/String;)Z") : NULL;
-    int ok = 0;
-    if (m && jt) ok = (*env)->CallStaticBooleanMethod(env, cls, m, js, jt) ? 1 : 0;
-    if ((*env)->ExceptionCheck(env)) { ok = 0; (*env)->ExceptionClear(env); }
+    if (m && jt) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m, js, jt) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
     if (js) (*env)->DeleteLocalRef(env, js);
     if (jt) (*env)->DeleteLocalRef(env, jt);
-    return ok;
+}
+
+int egui_cr_android_share(const char* subject, const char* text) {
+    sh_share_t j = { subject, text, 0 };
+    sh_jni_run(sh_share_run, &j);
+    return j.ok;
 }
 
 // WakeLock (SystemPorts::WakeLock): FLAG_KEEP_SCREEN_ON on/off — no
 // permission needed, unlike the full-screen wake lock.
-void egui_cr_android_keep_screen_on(int on) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
+typedef struct { int on; } sh_wake_t;
+
+static void sh_wake_run(JNIEnv* env, void* ctx) {
+    int on = ((sh_wake_t*)ctx)->on;
     jclass cls = sh_act_class(env);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "keepScreenOn",
                                                   "(Z)V") : NULL;
@@ -689,51 +872,67 @@ void egui_cr_android_keep_screen_on(int on) {
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
+void egui_cr_android_keep_screen_on(int on) {
+    sh_wake_t j = { on };
+    sh_jni_run(sh_wake_run, &j);
+}
+
 // Audio route diagnostics (SystemPorts::Audio): media stream volume +
 // ringer mode as a malloc'd utf8 string (free with egui_cr_mem_free),
 // or NULL when the service refuses — the "play() true but silent" case.
-char* egui_cr_android_audio_diag(void) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return NULL;
+typedef struct { char* out; } sh_audio_diag_t;
+
+static void sh_audio_diag_run(JNIEnv* env, void* ctx) {
+    sh_audio_diag_t* j = (sh_audio_diag_t*)ctx;
     jclass cls = sh_act_class(env);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioDiag",
         "()Ljava/lang/String;") : NULL;
-    if (!m) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return NULL; }
+    if (!m) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return; }
     jstring s = (jstring)(*env)->CallStaticObjectMethod(env, cls, m);
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return NULL; }
-    char* out = NULL;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
     if (s) {
         const char* utf = (*env)->GetStringUTFChars(env, s, NULL);
-        if (utf) { out = strdup(utf); (*env)->ReleaseStringUTFChars(env, s, utf); }
+        if (utf) { j->out = strdup(utf); (*env)->ReleaseStringUTFChars(env, s, utf); }
         (*env)->DeleteLocalRef(env, s);
     }
-    return out;
+}
+
+char* egui_cr_android_audio_diag(void) {
+    sh_audio_diag_t j = { NULL };
+    sh_jni_run(sh_audio_diag_run, &j);
+    return j.out;
 }
 
 
 // level: 0 info / 1 warning / 2 error / 3 question; confirm=1 → yes/no
 // buttons whose answer arrives via nativeMsgboxResult.
-void egui_cr_android_msgbox(int level, const char* title, const char* msg,
-                            int confirm) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
+typedef struct { int level, confirm; const char* title, *msg; } sh_msgbox_t;
+
+static void sh_msgbox_run(JNIEnv* env, void* ctx) {
+    sh_msgbox_t* j = (sh_msgbox_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring jt = sh_utf8_to_jstr(env, title);
-    jstring jm = sh_utf8_to_jstr(env, msg);
+    jstring jt = sh_utf8_to_jstr(env, j->title);
+    jstring jm = sh_utf8_to_jstr(env, j->msg);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "showMessageBox",
         "(ILjava/lang/String;Ljava/lang/String;Z)V") : NULL;
     if (m && jt && jm)
-        (*env)->CallStaticVoidMethod(env, cls, m, (jint)level, jt, jm,
-                                     confirm ? JNI_TRUE : JNI_FALSE);
+        (*env)->CallStaticVoidMethod(env, cls, m, (jint)j->level, jt, jm,
+                                     j->confirm ? JNI_TRUE : JNI_FALSE);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     if (jt) (*env)->DeleteLocalRef(env, jt);
     if (jm) (*env)->DeleteLocalRef(env, jm);
 }
 
-void egui_cr_android_clipboard_set(const char* utf8) {
-    sh_clip_cache_set(utf8);
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
+void egui_cr_android_msgbox(int level, const char* title, const char* msg,
+                            int confirm) {
+    sh_msgbox_t j = { level, confirm, title, msg };
+    sh_jni_run(sh_msgbox_run, &j);
+}
+
+typedef struct { const char* utf8; } sh_clip_set_t;
+
+static void sh_clip_set_run(JNIEnv* env, void* ctx) {
+    const char* utf8 = ((sh_clip_set_t*)ctx)->utf8;
     jclass cls = sh_act_class(env);
     jstring jt = sh_utf8_to_jstr(env, utf8);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "setClipboardText",
@@ -743,35 +942,43 @@ void egui_cr_android_clipboard_set(const char* utf8) {
     if (jt) (*env)->DeleteLocalRef(env, jt);
 }
 
+void egui_cr_android_clipboard_set(const char* utf8) {
+    sh_clip_cache_set(utf8);
+    sh_clip_set_t j = { utf8 };
+    sh_jni_run(sh_clip_set_run, &j);
+}
+
 // malloc'd copy (free with egui_cr_mem_free); NULL when empty/unknown.
 // Pulls fresh text through the UI thread first (bounded wait — see
 // pullClipboardText): OEM builds (Huawei EMUI &c.) don't reliably fire
 // the clip-change listener, so the cache alone under-reports there.
-char* egui_cr_android_clipboard_get(void) {
-    JNIEnv* env = sh_sys_env();
-    if (env) {
-        jclass cls = sh_act_class(env);
-        jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "pullClipboardText",
-                                                      "()Ljava/lang/String;") : NULL;
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        if (m) {
-            jstring s = (*env)->CallStaticObjectMethod(env, cls, m);
-            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
-            if (s) {
-                jsize n = (*env)->GetStringLength(env, s);
-                char* buf = (char*)malloc((size_t)n * 4 + 1);
-                if (buf) {
-                    buf[0] = 0;
-                    sh_ime_jstr_utf8(env, s, buf, (size_t)n * 4 + 1);
-                }
-                (*env)->DeleteLocalRef(env, s);
-                if (buf) {
-                    sh_clip_cache_set(buf[0] ? buf : NULL);
-                    free(buf);
-                }
+static void sh_clip_get_run(JNIEnv* env, void* ctx) {
+    (void)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "pullClipboardText",
+                                                  "()Ljava/lang/String;") : NULL;
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (m) {
+        jstring s = (*env)->CallStaticObjectMethod(env, cls, m);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
+        if (s) {
+            jsize n = (*env)->GetStringLength(env, s);
+            char* buf = (char*)malloc((size_t)n * 4 + 1);
+            if (buf) {
+                buf[0] = 0;
+                sh_ime_jstr_utf8(env, s, buf, (size_t)n * 4 + 1);
+            }
+            (*env)->DeleteLocalRef(env, s);
+            if (buf) {
+                sh_clip_cache_set(buf[0] ? buf : NULL);
+                free(buf);
             }
         }
     }
+}
+
+char* egui_cr_android_clipboard_get(void) {
+    sh_jni_run(sh_clip_get_run, NULL);
     pthread_mutex_lock(&g_clip_mu);
     char* r = g_clip_cache ? strdup(g_clip_cache) : NULL;
     pthread_mutex_unlock(&g_clip_mu);
@@ -780,48 +987,31 @@ char* egui_cr_android_clipboard_get(void) {
 
 // which: 0 files(config/data) / 1 cache / 2 home / 3 documents /
 // 4 downloads / 5 pictures / 6 music / 7 videos.
-int egui_cr_android_dir(int which, char* out, int cap) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
-                            "dir(%d): no jvm/env", which);
-        return 0;
-    }
+typedef struct { int which; char* out; int cap, ok; } sh_dir_t;
+
+static void sh_dir_run(JNIEnv* env, void* ctx) {
+    sh_dir_t* j = (sh_dir_t*)ctx;
     jclass cls = sh_act_class(env);
-    if (!cls) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "dir(%d): no class", which);
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        return 0;
-    }
-    jmethodID m = (*env)->GetStaticMethodID(env, cls, "sysDir",
-                                                  "(I)Ljava/lang/String;");
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "sysDir",
+                                                  "(I)Ljava/lang/String;") : NULL;
     if (!m) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
-                            "dir(%d): method not found", which);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        return 0;
+        return;
     }
-    jstring s = (*env)->CallStaticObjectMethod(env, cls, m, (jint)which);
-    if ((*env)->ExceptionCheck(env)) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
-                            "dir(%d): pending java exception:", which);
-        (*env)->ExceptionDescribe(env);
-        (*env)->ExceptionClear(env);
-        return 0;
-    }
-    if (!s) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
-                            "dir(%d): java returned null", which);
-        return 0;
-    }
-    int ok = 0;
+    jstring s = (*env)->CallStaticObjectMethod(env, cls, m, (jint)j->which);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
     if (s) {
-        out[0] = 0;
-        sh_ime_jstr_utf8(env, s, out, (size_t)cap);
-        ok = out[0] != 0;
+        j->out[0] = 0;
+        sh_ime_jstr_utf8(env, s, j->out, (size_t)j->cap);
+        j->ok = j->out[0] != 0;
         (*env)->DeleteLocalRef(env, s);
     }
-    return ok;
+}
+
+int egui_cr_android_dir(int which, char* out, int cap) {
+    sh_dir_t j = { which, out, cap, 0 };
+    sh_jni_run(sh_dir_run, &j);
+    return j.ok;
 }
 
 // kind: 1 ACTION_OPEN_DOCUMENT / 2 ACTION_CREATE_DOCUMENT /
@@ -829,49 +1019,77 @@ int egui_cr_android_dir(int which, char* out, int cap) {
 // EXTRA_ALLOW_MULTIPLE (the picks arrive newline-joined). Returns 1
 // when launched; the pick (or cancel) arrives as a nativeSafResult
 // record for `seq`.
-int egui_cr_android_saf_start(int seq, int kind, const char* title,
-                              const char* mime, const char* default_name) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return 0;
+typedef struct {
+    int seq, kind;
+    const char* title, *mime, *name;
+    int ok;
+} sh_saf_t;
+
+static void sh_saf_run(JNIEnv* env, void* ctx) {
+    sh_saf_t* j = (sh_saf_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring jt = sh_utf8_to_jstr(env, title);
-    jstring jm = sh_utf8_to_jstr(env, mime);
-    jstring jn = sh_utf8_to_jstr(env, default_name);
+    jstring jt = sh_utf8_to_jstr(env, j->title);
+    jstring jm = sh_utf8_to_jstr(env, j->mime);
+    jstring jn = sh_utf8_to_jstr(env, j->name);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "safStart",
         "(IILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V") : NULL;
-    int ok = 0;
     if (m && jt && jm)
-        (*env)->CallStaticVoidMethod(env, cls, m, (jint)seq, (jint)kind, jt, jm, jn);
+        (*env)->CallStaticVoidMethod(env, cls, m, (jint)j->seq, (jint)j->kind,
+                                     jt, jm, jn);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    else ok = 1;
+    else j->ok = 1;
     if (jt) (*env)->DeleteLocalRef(env, jt);
     if (jm) (*env)->DeleteLocalRef(env, jm);
     if (jn) (*env)->DeleteLocalRef(env, jn);
-    return ok;
+}
+
+int egui_cr_android_saf_start(int seq, int kind, const char* title,
+                              const char* mime, const char* default_name) {
+    sh_saf_t j = { seq, kind, title, mime, default_name, 0 };
+    sh_jni_run(sh_saf_run, &j);
+    return j.ok;
 }
 
 // Up to ~64 KB of a content-resolved document as utf8 (malloc'd, free
 // with egui_cr_mem_free); NULL when unreadable.
-char* egui_cr_android_read_uri_text(const char* uri) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return NULL;
+typedef struct { const char* uri; char* out; } sh_read_uri_t;
+
+static void sh_read_uri_run(JNIEnv* env, void* ctx) {
+    sh_read_uri_t* j = (sh_read_uri_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
+    jstring ju = sh_utf8_to_jstr(env, j->uri);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "readUriText",
         "(Ljava/lang/String;)Ljava/lang/String;") : NULL;
-    if (!m || !ju) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return NULL; }
+    if (!m || !ju) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return; }
     jstring s = (*env)->CallStaticObjectMethod(env, cls, m, ju);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
     if (ju) (*env)->DeleteLocalRef(env, ju);
-    if (!s) return NULL;
+    if (!s) return;
     jsize n = (*env)->GetStringLength(env, s);
-    char* out = (char*)malloc((size_t)n * 4 + 1);
-    if (out) {
-        out[0] = 0;
-        sh_ime_jstr_utf8(env, s, out, (size_t)n * 4 + 1);
+    j->out = (char*)malloc((size_t)n * 4 + 1);
+    if (j->out) {
+        j->out[0] = 0;
+        sh_ime_jstr_utf8(env, s, j->out, (size_t)n * 4 + 1);
     }
     (*env)->DeleteLocalRef(env, s);
-    return out;
+}
+
+char* egui_cr_android_read_uri_text(const char* uri) {
+    sh_read_uri_t j = { uri, NULL };
+    sh_jni_run(sh_read_uri_run, &j);
+    return j.out;
+}
+
+// SystemPorts::Network (EguiCrActivity.netState): connectivity flags —
+// 1 Wi-Fi connected / 2 Wi-Fi radio on / 4 online (any network).
+// Computed on the UI thread (probeRefresh) and pushed here — the
+// render thread reads plain memory. -1 until the first push — the
+// port maps that to Unknown rather than Offline.
+int egui_cr_android_net_state(void) {
+    // Push model: netState() runs on the UI thread inside
+    // EguiCrActivity.probeRefresh and lands in sh_pv_net; reading it
+    // here is plain memory — no JNI from the render thread / fibers.
+    return sh_pv_net;
 }
 
 // --- SystemPorts::Storage: SAF tree VFS (EguiCrActivity tree* docs) ------
@@ -918,158 +1136,175 @@ static char* sh_tree_call_str2(JNIEnv* env, jclass cls, const char* name,
     return out;
 }
 
-char* egui_cr_android_tree_root(const char* uri) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "tree_root: no jvm/env");
-        return NULL;
-    }
-    if (!uri) return NULL;
+// The tree VFS runs on the JNI worker (sh_jni_run): the indexer calls
+// it from MVC fibers, and every call passes jstrings — fiber-stack JNI
+// transition frames are exactly what CheckJNI/GC cannot walk. One job
+// shape covers the 1-2-String static methods returning a String.
+typedef struct {
+    const char* a, *b;      // caller strings (borrowed)
+    const char* mname;      // static method name
+    char* out;              // malloc'd result (caller frees)
+} sh_tree_str_t;
+
+static void sh_tree_str_run(JNIEnv* env, void* ctx) {
+    sh_tree_str_t* j = (sh_tree_str_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    char* out = ju ? sh_tree_call_str2(env, cls, "treeRoot", ju, NULL) : NULL;
-    if (ju) (*env)->DeleteLocalRef(env, ju);
-    return out;
+    jstring ja = j->a ? sh_utf8_to_jstr(env, j->a) : NULL;
+    jstring jb = j->b ? sh_utf8_to_jstr(env, j->b) : NULL;
+    j->out = (cls && ja && (!j->b || jb))
+        ? sh_tree_call_str2(env, cls, j->mname, ja, jb) : NULL;
+    if (ja) (*env)->DeleteLocalRef(env, ja);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
+}
+
+char* egui_cr_android_tree_root(const char* uri) {
+    if (!uri) return NULL;
+    sh_tree_str_t j = { uri, NULL, "treeRoot", NULL };
+    sh_jni_run(sh_tree_str_run, &j);
+    return j.out;
 }
 
 char* egui_cr_android_tree_stat(const char* uri) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "tree_stat: no jvm/env");
-        return NULL;
-    }
     if (!uri) return NULL;
-    jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    char* out = ju ? sh_tree_call_str2(env, cls, "treeStat", ju, NULL) : NULL;
-    if (ju) (*env)->DeleteLocalRef(env, ju);
-    return out;
+    sh_tree_str_t j = { uri, NULL, "treeStat", NULL };
+    sh_jni_run(sh_tree_str_run, &j);
+    return j.out;
 }
 
 char* egui_cr_android_tree_list(const char* uri) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) {
-        __android_log_print(ANDROID_LOG_INFO, "egui_cr", "tree_list: no jvm/env");
-        return NULL;
-    }
     if (!uri) return NULL;
-    jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    char* out = ju ? sh_tree_call_str2(env, cls, "treeList", ju, NULL) : NULL;
-    if (ju) (*env)->DeleteLocalRef(env, ju);
-    return out;
+    sh_tree_str_t j = { uri, NULL, "treeList", NULL };
+    sh_jni_run(sh_tree_str_run, &j);
+    return j.out;
 }
 
 char* egui_cr_android_tree_rename(const char* uri, const char* name) {
-    JNIEnv* env = sh_sys_env();
-    if (!env || !uri || !name) return NULL;
-    jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    jstring jn = sh_utf8_to_jstr(env, name);
-    char* out = (cls && ju && jn) ? sh_tree_call_str2(env, cls, "treeRename", ju, jn) : NULL;
-    if (ju) (*env)->DeleteLocalRef(env, ju);
-    if (jn) (*env)->DeleteLocalRef(env, jn);
-    return out;
+    if (!uri || !name) return NULL;
+    sh_tree_str_t j = { uri, name, "treeRename", NULL };
+    sh_jni_run(sh_tree_str_run, &j);
+    return j.out;
 }
 
-// treeCreate(parentUri, name, mime): 3-String form of the same pattern.
-char* egui_cr_android_tree_create(const char* parent, const char* name,
-                                  const char* mime) {
-    JNIEnv* env = sh_sys_env();
-    if (!env || !parent || !name || !mime) return NULL;
+// treeCreate(parentUri, name, mime): 3-String form — own job shape.
+typedef struct { const char* a, *b, *c; char* out; } sh_tree3_t;
+
+static void sh_tree3_run(JNIEnv* env, void* ctx) {
+    sh_tree3_t* j = (sh_tree3_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring jp = sh_utf8_to_jstr(env, parent);
-    jstring jn = sh_utf8_to_jstr(env, name);
-    jstring jm = sh_utf8_to_jstr(env, mime);
-    char* out = NULL;
+    jstring ja = j->a ? sh_utf8_to_jstr(env, j->a) : NULL;
+    jstring jb = j->b ? sh_utf8_to_jstr(env, j->b) : NULL;
+    jstring jc = j->c ? sh_utf8_to_jstr(env, j->c) : NULL;
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeCreate",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") : NULL;
-    if (m && jp && jn && jm) {
-        jstring s = (*env)->CallStaticObjectMethod(env, cls, m, jp, jn, jm);
+    if (m && ja && jb && jc) {
+        jstring s = (*env)->CallStaticObjectMethod(env, cls, m, ja, jb, jc);
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
         if (s) {
             jsize n = (*env)->GetStringLength(env, s);
-            out = (char*)malloc((size_t)n * 4 + 1);
-            if (out) {
-                out[0] = 0;
-                sh_ime_jstr_utf8(env, s, out, (size_t)n * 4 + 1);
+            j->out = (char*)malloc((size_t)n * 4 + 1);
+            if (j->out) {
+                j->out[0] = 0;
+                sh_ime_jstr_utf8(env, s, j->out, (size_t)n * 4 + 1);
             }
             (*env)->DeleteLocalRef(env, s);
         }
     } else {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (jp) (*env)->DeleteLocalRef(env, jp);
-    if (jn) (*env)->DeleteLocalRef(env, jn);
-    if (jm) (*env)->DeleteLocalRef(env, jm);
-    return out;
+    if (ja) (*env)->DeleteLocalRef(env, ja);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
+    if (jc) (*env)->DeleteLocalRef(env, jc);
+}
+
+char* egui_cr_android_tree_create(const char* parent, const char* name,
+                                  const char* mime) {
+    if (!parent || !name || !mime) return NULL;
+    sh_tree3_t j = { parent, name, mime, NULL };
+    sh_jni_run(sh_tree3_run, &j);
+    return j.out;
 }
 
 // treeDelete(uri): 1 on success.
-int egui_cr_android_tree_delete(const char* uri) {
-    JNIEnv* env = sh_sys_env();
-    if (!env || !uri) return 0;
+typedef struct { const char* uri; int ok; } sh_tree_del_t;
+
+static void sh_tree_del_run(JNIEnv* env, void* ctx) {
+    sh_tree_del_t* j = (sh_tree_del_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    int ok = 0;
+    jstring ju = sh_utf8_to_jstr(env, j->uri);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeDelete",
         "(Ljava/lang/String;)Z") : NULL;
     if (m && ju)
-        ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju) ? 1 : 0;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = 0; }
+        j->ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); j->ok = 0; }
     if (ju) (*env)->DeleteLocalRef(env, ju);
-    return ok;
+}
+
+int egui_cr_android_tree_delete(const char* uri) {
+    if (!uri) return 0;
+    sh_tree_del_t j = { uri, 0 };
+    sh_jni_run(sh_tree_del_run, &j);
+    return j.ok;
 }
 
 // treeWrite(uri, bytes, len, append): 1 on success.
-int egui_cr_android_tree_write(const char* uri, const char* bytes, int len,
-                               int append) {
-    JNIEnv* env = sh_sys_env();
-    if (!env || !uri || !bytes || len < 0) return 0;
+typedef struct { const char* uri, *bytes; int len, append, ok; } sh_tree_wr_t;
+
+static void sh_tree_wr_run(JNIEnv* env, void* ctx) {
+    sh_tree_wr_t* j = (sh_tree_wr_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    int ok = 0;
+    jstring ju = sh_utf8_to_jstr(env, j->uri);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeWrite",
         "(Ljava/lang/String;[BZ)Z") : NULL;
     if (m && ju) {
-        jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+        jbyteArray arr = (*env)->NewByteArray(env, (jsize)j->len);
         if (arr) {
-            (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte*)bytes);
-            ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju, arr,
-                                                 append ? JNI_TRUE : JNI_FALSE) ? 1 : 0;
+            (*env)->SetByteArrayRegion(env, arr, 0, (jsize)j->len, (const jbyte*)j->bytes);
+            j->ok = (*env)->CallStaticBooleanMethod(env, cls, m, ju, arr,
+                                                    j->append ? JNI_TRUE : JNI_FALSE) ? 1 : 0;
             (*env)->DeleteLocalRef(env, arr);
         } else {
             (*env)->ExceptionClear(env);
         }
     }
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = 0; }
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); j->ok = 0; }
     if (ju) (*env)->DeleteLocalRef(env, ju);
-    return ok;
+}
+
+int egui_cr_android_tree_write(const char* uri, const char* bytes, int len,
+                               int append) {
+    if (!uri || !bytes || len < 0) return 0;
+    sh_tree_wr_t j = { uri, bytes, len, append, 0 };
+    sh_jni_run(sh_tree_wr_run, &j);
+    return j.ok;
 }
 
 // treeRead(uri, offset, len, out_len): malloc'd byte buffer of *out_len
 // bytes (free with egui_cr_mem_free; *out_len 0 = EOF), NULL = error.
-char* egui_cr_android_tree_read(const char* uri, long long offset, int len,
-                                long long* out_len) {
-    JNIEnv* env = sh_sys_env();
-    if (out_len) *out_len = 0;
-    if (!env || !uri || len <= 0) return NULL;
+typedef struct {
+    const char* uri;
+    long long offset;
+    int len;
+    char* out;
+    long long out_len;
+} sh_tree_rd_t;
+
+static void sh_tree_rd_run(JNIEnv* env, void* ctx) {
+    sh_tree_rd_t* j = (sh_tree_rd_t*)ctx;
     jclass cls = sh_act_class(env);
-    jstring ju = sh_utf8_to_jstr(env, uri);
-    char* out = NULL;
+    jstring ju = sh_utf8_to_jstr(env, j->uri);
     jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "treeRead",
         "(Ljava/lang/String;JI)[B") : NULL;
     if (m && ju) {
         jbyteArray arr = (*env)->CallStaticObjectMethod(env, cls, m, ju,
-                                                        (jlong)offset, (jint)len);
+                                                        (jlong)j->offset, (jint)j->len);
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); arr = NULL; }
         if (arr) {
             jsize n = (*env)->GetArrayLength(env, arr);
-            out = (char*)malloc((size_t)(n > 0 ? n : 1));
-            if (out) {
+            j->out = (char*)malloc((size_t)(n > 0 ? n : 1));
+            if (j->out) {
                 if (n > 0)
-                    (*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte*)out);
-                if (out_len) *out_len = (long long)n;
+                    (*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte*)j->out);
+                j->out_len = (long long)n;
             }
             (*env)->DeleteLocalRef(env, arr);
         }
@@ -1077,7 +1312,16 @@ char* egui_cr_android_tree_read(const char* uri, long long offset, int len,
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
     if (ju) (*env)->DeleteLocalRef(env, ju);
-    return out;
+}
+
+char* egui_cr_android_tree_read(const char* uri, long long offset, int len,
+                                long long* out_len) {
+    if (out_len) *out_len = 0;
+    if (!uri || len <= 0) return NULL;
+    sh_tree_rd_t j = { uri, offset, len, NULL, 0 };
+    sh_jni_run(sh_tree_rd_run, &j);
+    if (out_len) *out_len = j.out_len;
+    return j.out;
 }
 
 // --- Java UI thread → sokol loop thread (results) --------------------------
@@ -2232,83 +2476,19 @@ void egui_cr_safe_area(float* top, float* right, float* bottom, float* left) {
 float egui_cr_dpi_scale(void); // density probe, defined below in this file
 // WindowInsets (statusBars|navigationBars|displayCutout — the IME is
 // deliberately NOT part of the safe area: the canvas does not shrink
-// under the keyboard) via JNI off the NativeActivity. Values arrive in
-// px and convert to points with the density (egui_cr_dpi_scale below).
+// under the keyboard) in px, pushed from the UI thread ~250 ms by
+// EguiCrActivity.probeRefresh → shPushProbes; converted to points here
+// with the density (egui_cr_dpi_scale below). The render thread never
+// calls back into Java for these — see shPushProbes above.
 static float sh_android_safe[4] = { 0, 0, 0, 0 }; // t r b l, points
-static int sh_android_safe_ok = 0;
-static float sh_android_last_w = 0, sh_android_last_h = 0;
-
-static void sh_android_safe_area_refresh(float fb_w, float fb_h) {
-    // Insets change on rotation/fold (framebuffer size change); poll
-    // the first frames and every size change instead of paying ~20 JNI
-    // calls per frame. The first frame may run BEFORE the activity's
-    // decor view is laid out — getRootWindowInsets() returns null and
-    // the read "fails" while the framebuffer size stays the same (the
-    // nav bar overlays the canvas, it does not resize it), so a failed
-    // read is retried on the next frame; only a SUCCESSFUL read is
-    // cached (sh_android_safe_ok).
-    if (sh_android_safe_ok && fb_w == sh_android_last_w && fb_h == sh_android_last_h)
-        return;
-    sh_android_last_w = fb_w; sh_android_last_h = fb_h;
-    sh_android_safe[0] = sh_android_safe[1] = sh_android_safe[2] = sh_android_safe[3] = 0.0f;
-
-    ANativeActivity* act = (ANativeActivity*)sapp_android_get_native_activity();
-    if (!act || !act->vm || !act->clazz) return;
-    JavaVM* vm = act->vm;
-    JNIEnv* env = NULL;
-    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
-        // The sokol loop thread is normally attached; attach-and-stay
-        // as a fallback (the thread lives as long as the app).
-        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return;
-    }
-    jclass act_cls = (*env)->GetObjectClass(env, act->clazz);
-    jmethodID get_window = act_cls
-        ? (*env)->GetMethodID(env, act_cls, "getWindow", "()Landroid/view/Window;") : NULL;
-    jobject window = get_window ? (*env)->CallObjectMethod(env, act->clazz, get_window) : NULL;
-    jclass win_cls = window ? (*env)->GetObjectClass(env, window) : NULL;
-    jmethodID get_decor = win_cls
-        ? (*env)->GetMethodID(env, win_cls, "getDecorView", "()Landroid/view/View;") : NULL;
-    jobject decor = get_decor ? (*env)->CallObjectMethod(env, window, get_decor) : NULL;
-    jclass view_cls = decor ? (*env)->GetObjectClass(env, decor) : NULL;
-    jmethodID get_rwi = view_cls
-        ? (*env)->GetMethodID(env, view_cls, "getRootWindowInsets", "()Landroid/view/WindowInsets;") : NULL;
-    jobject rwi = get_rwi ? (*env)->CallObjectMethod(env, decor, get_rwi) : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
-    if (!rwi) return;
-
-    jclass type_cls = (*env)->FindClass(env, "android/view/WindowInsets$Type");
-    jmethodID m_status = type_cls ? (*env)->GetStaticMethodID(env, type_cls, "statusBars", "()I") : NULL;
-    jmethodID m_nav = type_cls ? (*env)->GetStaticMethodID(env, type_cls, "navigationBars", "()I") : NULL;
-    jmethodID m_cut = type_cls ? (*env)->GetStaticMethodID(env, type_cls, "displayCutout", "()I") : NULL;
-    if (!m_status || !m_nav || !m_cut) { (*env)->ExceptionClear(env); return; }
-    jint mask = (*env)->CallStaticIntMethod(env, type_cls, m_status)
-              | (*env)->CallStaticIntMethod(env, type_cls, m_nav)
-              | (*env)->CallStaticIntMethod(env, type_cls, m_cut);
-
-    jclass rwi_cls = (*env)->GetObjectClass(env, rwi);
-    jmethodID get_insets = rwi_cls
-        ? (*env)->GetMethodID(env, rwi_cls, "getInsets", "(I)Landroid/graphics/Insets;") : NULL;
-    jobject ins = get_insets ? (*env)->CallObjectMethod(env, rwi, get_insets, mask) : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
-    if (!ins) return;
-
-    jclass ins_cls = (*env)->GetObjectClass(env, ins);
-    jfieldID f_top = (*env)->GetFieldID(env, ins_cls, "top", "I");
-    jfieldID f_right = (*env)->GetFieldID(env, ins_cls, "right", "I");
-    jfieldID f_bottom = (*env)->GetFieldID(env, ins_cls, "bottom", "I");
-    jfieldID f_left = (*env)->GetFieldID(env, ins_cls, "left", "I");
-    if (!f_top || !f_right || !f_bottom || !f_left) { (*env)->ExceptionClear(env); return; }
-    float density = egui_cr_dpi_scale();
-    if (density <= 0.0f) density = 1.0f;
-    sh_android_safe[0] = (*env)->GetIntField(env, ins, f_top) / density;
-    sh_android_safe[1] = (*env)->GetIntField(env, ins, f_right) / density;
-    sh_android_safe[2] = (*env)->GetIntField(env, ins, f_bottom) / density;
-    sh_android_safe[3] = (*env)->GetIntField(env, ins, f_left) / density;
-    sh_android_safe_ok = 1; // values read — cache until the size changes
-}
 
 void egui_cr_safe_area(float* top, float* right, float* bottom, float* left) {
-    sh_android_safe_area_refresh((float)sapp_width(), (float)sapp_height());
+    float density = egui_cr_dpi_scale();
+    if (density <= 0.0f) density = 1.0f;
+    sh_android_safe[0] = (float)sh_pv_t / density;
+    sh_android_safe[1] = (float)sh_pv_r / density;
+    sh_android_safe[2] = (float)sh_pv_b / density;
+    sh_android_safe[3] = (float)sh_pv_l / density;
     *top = sh_android_safe[0]; *right = sh_android_safe[1];
     *bottom = sh_android_safe[2]; *left = sh_android_safe[3];
     sh_safe_top = sh_android_safe[0]; sh_safe_right = sh_android_safe[1];
@@ -2349,70 +2529,18 @@ void egui_cr_system_prefs(float* font_scale, int* reduced_motion) {
 #include <jni.h>
 // Configuration.fontScale (Resources) + the "remove animations"
 // accessibility setting read as Settings.Global.ANIMATOR_DURATION_SCALE
-// == 0 — the standard proxy, via JNI off the NativeActivity. Both move
-// only on a configuration change (rotation/font setting), so poll the
-// first frame and every framebuffer size change like the insets above.
+// == 0 — the standard proxy. Both move only on a configuration change
+// (rotation/font setting); pushed from the UI thread by
+// EguiCrActivity.probeRefresh → shPushProbes, read here as plain
+// memory — no JNI from the render thread.
 static float sh_android_font_scale = 1.0f;
 static int sh_android_reduced_motion = 0;
-static int sh_android_prefs_done = 0;
-static float sh_android_prefs_last_w = 0, sh_android_prefs_last_h = 0;
-
-static void sh_android_prefs_refresh(float fb_w, float fb_h) {
-    if (sh_android_prefs_done && fb_w == sh_android_prefs_last_w && fb_h == sh_android_prefs_last_h)
-        return;
-    sh_android_prefs_done = 1;
-    sh_android_prefs_last_w = fb_w; sh_android_prefs_last_h = fb_h;
-
-    ANativeActivity* act = (ANativeActivity*)sapp_android_get_native_activity();
-    if (!act || !act->vm || !act->clazz) return;
-    JavaVM* vm = act->vm;
-    JNIEnv* env = NULL;
-    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
-        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return;
-    }
-
-    // Resources.getConfiguration().fontScale
-    jclass act_cls = (*env)->GetObjectClass(env, act->clazz);
-    jmethodID get_res = act_cls
-        ? (*env)->GetMethodID(env, act_cls, "getResources", "()Landroid/content/res/Resources;") : NULL;
-    jobject res = get_res ? (*env)->CallObjectMethod(env, act->clazz, get_res) : NULL;
-    jclass res_cls = res ? (*env)->GetObjectClass(env, res) : NULL;
-    jmethodID get_cfg = res_cls
-        ? (*env)->GetMethodID(env, res_cls, "getConfiguration", "()Landroid/content/res/Configuration;") : NULL;
-    jobject cfg = get_cfg ? (*env)->CallObjectMethod(env, res, get_cfg) : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return; }
-    if (cfg) {
-        jclass cfg_cls = (*env)->GetObjectClass(env, cfg);
-        jfieldID f_scale = cfg_cls ? (*env)->GetFieldID(env, cfg_cls, "fontScale", "F") : NULL;
-        if (f_scale) {
-            float s = (*env)->GetFloatField(env, cfg, f_scale);
-            if (s > 0.0f) sh_android_font_scale = s;
-        }
-    }
-
-    // Settings.Global.getFloat(resolver, ANIMATOR_DURATION_SCALE, 1) == 0
-    jmethodID get_resolver = act_cls
-        ? (*env)->GetMethodID(env, act_cls, "getContentResolver", "()Landroid/content/ContentResolver;") : NULL;
-    jobject resolver = get_resolver ? (*env)->CallObjectMethod(env, act->clazz, get_resolver) : NULL;
-    jclass settings_cls = (*env)->FindClass(env, "android/provider/Settings$Global");
-    jstring key = (*env)->NewStringUTF(env, "animator_duration_scale");
-    jmethodID get_float = settings_cls
-        ? (*env)->GetStaticMethodID(env, settings_cls, "getFloat",
-            "(Landroid/content/ContentResolver;Ljava/lang/String;F)F") : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); }
-    if (resolver && get_float && key) {
-        float dscale = (*env)->CallStaticFloatMethod(env, settings_cls, get_float,
-            resolver, key, 1.0f);
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); }
-        else sh_android_reduced_motion = (dscale == 0.0f) ? 1 : 0;
-    }
-    if (key) (*env)->DeleteLocalRef(env, key);
-}
 
 void egui_cr_system_prefs(float* font_scale, int* reduced_motion) {
-    sh_android_prefs_refresh((float)sapp_width(), (float)sapp_height());
-    *font_scale = sh_android_font_scale;
-    *reduced_motion = sh_android_reduced_motion;
+    *font_scale = sh_pv_font;
+    *reduced_motion = sh_pv_rm;
+    sh_android_font_scale = sh_pv_font;
+    sh_android_reduced_motion = sh_pv_rm;
 }
 #else
 // Desktops: no OS font scale / reduced-motion probe — the no-op keeps
@@ -2447,189 +2575,11 @@ float egui_cr_keyboard_height(void) {
 #include <jni.h>
 float egui_cr_dpi_scale(void); // density probe, defined below in this file
 
-// JNI handles for the probe (resolved once; NewGlobalRef so they survive
-// local-ref cleanup). Two routes:
-//   exact (API 30+): decor.getRootWindowInsets().getInsets(Type.ime()).bottom
-//   frame  (any):    decor.getWindowVisibleDisplayFrame vs Display.getRealMetrics
-static jclass sh_kbd_type_cls;   // android/view/WindowInsets$Type
-static jmethodID sh_kbd_ime;     // Type.ime ()I
-static jclass sh_kbd_view_cls;   // android/view/View
-static jmethodID sh_kbd_get_rwi; // View.getRootWindowInsets ()Landroid/view/WindowInsets;
-static jmethodID sh_kbd_get_vdf; // View.getWindowVisibleDisplayFrame (Landroid/graphics/Rect;)V
-static jclass sh_kbd_rwi_cls;    // android/view/WindowInsets
-static jmethodID sh_kbd_get_insets; // WindowInsets.getInsets (I)Landroid/graphics/Insets;
-static jclass sh_kbd_ins_cls;    // android/graphics/Insets
-static jfieldID sh_kbd_ins_bottom;
-static jclass sh_kbd_rect_cls;   // android/graphics/Rect
-static jmethodID sh_kbd_rect_init;
-static jfieldID sh_kbd_rect_bottom;
-static jclass sh_kbd_dm_cls;     // android/util/DisplayMetrics
-static jmethodID sh_kbd_dm_init;
-static jfieldID sh_kbd_dm_hpx;
-static int sh_kbd_exact_ok, sh_kbd_frame_ok, sh_kbd_resolved;
-static float sh_kbd_px;          // last reported overlap, px
-
-static void sh_kbd_resolve(JNIEnv* env) {
-    if (sh_kbd_resolved) return;
-    sh_kbd_resolved = 1;
-    #define SH_KBD_GR(dst, local) do { \
-        if (local) dst = (jclass)(*env)->NewGlobalRef(env, (local)); \
-        if (!(dst)) { (*env)->ExceptionClear(env); } \
-    } while (0)
-
-    jclass c = (*env)->FindClass(env, "android/view/View");
-    SH_KBD_GR(sh_kbd_view_cls, c);
-    if (sh_kbd_view_cls) {
-        sh_kbd_get_rwi = (*env)->GetMethodID(env, sh_kbd_view_cls,
-            "getRootWindowInsets", "()Landroid/view/WindowInsets;");
-        sh_kbd_get_vdf = (*env)->GetMethodID(env, sh_kbd_view_cls,
-            "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V");
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_get_rwi = NULL; sh_kbd_get_vdf = NULL; }
-    }
-    // exact route: all three pieces must resolve (below API 30 Type.ime()
-    // or getInsets(I) is missing → NoSuchMethodError → exact stays off)
-    jclass c_type = (*env)->FindClass(env, "android/view/WindowInsets$Type");
-    jmethodID m_ime = c_type
-        ? (*env)->GetStaticMethodID(env, c_type, "ime", "()I") : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_ime = NULL; }
-    jclass c_rwi = (*env)->FindClass(env, "android/view/WindowInsets");
-    SH_KBD_GR(sh_kbd_rwi_cls, c_rwi);
-    if (sh_kbd_rwi_cls) {
-        sh_kbd_get_insets = (*env)->GetMethodID(env, sh_kbd_rwi_cls,
-            "getInsets", "(I)Landroid/graphics/Insets;");
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_get_insets = NULL; }
-    }
-    jclass c_ins = (*env)->FindClass(env, "android/graphics/Insets");
-    SH_KBD_GR(sh_kbd_ins_cls, c_ins);
-    if (sh_kbd_ins_cls) {
-        sh_kbd_ins_bottom = (*env)->GetFieldID(env, sh_kbd_ins_cls, "bottom", "I");
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_ins_bottom = NULL; }
-    }
-    if (m_ime && c_type && sh_kbd_get_rwi && sh_kbd_get_insets &&
-        sh_kbd_ins_cls && sh_kbd_ins_bottom) {
-        SH_KBD_GR(sh_kbd_type_cls, c_type);
-        sh_kbd_ime = m_ime;
-        sh_kbd_exact_ok = 1;
-    }
-    // frame route (Rect + DisplayMetrics via the activity's WindowManager)
-    jclass c_rect = (*env)->FindClass(env, "android/graphics/Rect");
-    SH_KBD_GR(sh_kbd_rect_cls, c_rect);
-    if (sh_kbd_rect_cls) {
-        sh_kbd_rect_init = (*env)->GetMethodID(env, sh_kbd_rect_cls, "<init>", "()V");
-        sh_kbd_rect_bottom = (*env)->GetFieldID(env, sh_kbd_rect_cls, "bottom", "I");
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_rect_init = NULL; sh_kbd_rect_bottom = NULL; }
-    }
-    jclass c_dm = (*env)->FindClass(env, "android/util/DisplayMetrics");
-    SH_KBD_GR(sh_kbd_dm_cls, c_dm);
-    if (sh_kbd_dm_cls) {
-        sh_kbd_dm_init = (*env)->GetMethodID(env, sh_kbd_dm_cls, "<init>", "()V");
-        sh_kbd_dm_hpx = (*env)->GetFieldID(env, sh_kbd_dm_cls, "heightPixels", "I");
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); sh_kbd_dm_init = NULL; sh_kbd_dm_hpx = NULL; }
-    }
-    if (sh_kbd_get_vdf && sh_kbd_rect_cls && sh_kbd_rect_init &&
-        sh_kbd_rect_bottom && sh_kbd_dm_cls && sh_kbd_dm_init && sh_kbd_dm_hpx) {
-        sh_kbd_frame_ok = 1;
-    }
-    #undef SH_KBD_GR
-}
-
-// Keyboard/screen overlap in px; caches the last successful read (a
-// transient JNI failure must not flap the height to 0).
+// Keyboard/screen overlap in px: read of the UI-thread push
+// (EguiCrActivity.probeRefresh → shPushProbes, ~250 ms cadence). The
+// cache starts at 0 (hidden) and updates within ~250 ms of a change.
 static float sh_android_kbd_px(void) {
-    ANativeActivity* act = (ANativeActivity*)sapp_android_get_native_activity();
-    if (!act || !act->vm || !act->clazz) return sh_kbd_px;
-    JavaVM* vm = act->vm;
-    JNIEnv* env = NULL;
-    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
-        // The sokol loop thread is normally attached; attach-and-stay
-        // as a fallback (the thread lives as long as the app).
-        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return sh_kbd_px;
-    }
-    sh_kbd_resolve(env);
-    if (!sh_kbd_exact_ok && !sh_kbd_frame_ok) return sh_kbd_px;
-
-    // The probe creates a batch of local refs every call — wrap it in a
-    // local frame so nothing accumulates on this long-lived thread.
-    if ((*env)->PushLocalFrame(env, 16) != JNI_OK) { (*env)->ExceptionClear(env); return sh_kbd_px; }
-
-    jclass act_cls = (*env)->GetObjectClass(env, act->clazz);
-    jmethodID get_window = act_cls
-        ? (*env)->GetMethodID(env, act_cls, "getWindow", "()Landroid/view/Window;") : NULL;
-    jobject window = get_window ? (*env)->CallObjectMethod(env, act->clazz, get_window) : NULL;
-    jclass win_cls = window ? (*env)->GetObjectClass(env, window) : NULL;
-    jmethodID get_decor = win_cls
-        ? (*env)->GetMethodID(env, win_cls, "getDecorView", "()Landroid/view/View;") : NULL;
-    jobject decor = get_decor ? (*env)->CallObjectMethod(env, window, get_decor) : NULL;
-    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); decor = NULL; }
-    if (!decor) { (*env)->PopLocalFrame(env, NULL); return sh_kbd_px; }
-
-    // exact: root insets ime().bottom (0 with a hidden IME; non-zero only
-    // because the window is adjustNothing — a resized window reports 0)
-    if (sh_kbd_exact_ok) {
-        jobject rwi = (*env)->CallObjectMethod(env, decor, sh_kbd_get_rwi);
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); rwi = NULL; }
-        if (rwi) {
-            jint mask = (*env)->CallStaticIntMethod(env, sh_kbd_type_cls, sh_kbd_ime);
-            jobject ins = (*env)->CallObjectMethod(env, rwi, sh_kbd_get_insets, mask);
-            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ins = NULL; }
-            if (ins) {
-                jint px = (*env)->GetIntField(env, ins, sh_kbd_ins_bottom);
-                (*env)->PopLocalFrame(env, NULL);
-                sh_kbd_px = (float)px;
-                return sh_kbd_px;
-            }
-        }
-        // fall through to the frame diff on a null insets object
-    }
-
-    // fallback (API 28/29, or the exact read failing): visible display
-    // frame vs the real display height. When the IME is hidden the diff
-    // is the nav bar (or 0 in gesture mode) — thresholded away; when it
-    // is open the diff is keyboard + nav bar (the IME covers the bar), so
-    // the navigationBars inset from the safe-area probe is shaved back off.
-    if (sh_kbd_frame_ok) {
-        jobject rect = (*env)->NewObject(env, sh_kbd_rect_cls, sh_kbd_rect_init);
-        (*env)->CallVoidMethod(env, decor, sh_kbd_get_vdf, rect);
-        if ((*env)->ExceptionCheck(env) || !rect) {
-            (*env)->ExceptionClear(env);
-            (*env)->PopLocalFrame(env, NULL);
-            return sh_kbd_px;
-        }
-        jint bottom = (*env)->GetIntField(env, rect, sh_kbd_rect_bottom);
-        jmethodID get_wm = act_cls
-            ? (*env)->GetMethodID(env, act_cls, "getWindowManager", "()Landroid/view/WindowManager;") : NULL;
-        jobject wm = get_wm ? (*env)->CallObjectMethod(env, act->clazz, get_wm) : NULL;
-        jclass wm_cls = wm ? (*env)->GetObjectClass(env, wm) : NULL;
-        jmethodID get_disp = wm_cls
-            ? (*env)->GetMethodID(env, wm_cls, "getDefaultDisplay", "()Landroid/view/Display;") : NULL;
-        jobject disp = get_disp ? (*env)->CallObjectMethod(env, wm, get_disp) : NULL;
-        jclass disp_cls = disp ? (*env)->GetObjectClass(env, disp) : NULL;
-        jmethodID get_rm = disp_cls
-            ? (*env)->GetMethodID(env, disp_cls, "getRealMetrics", "(Landroid/util/DisplayMetrics;)V") : NULL;
-        jobject dm = sh_kbd_dm_cls ? (*env)->NewObject(env, sh_kbd_dm_cls, sh_kbd_dm_init) : NULL;
-        if (dm && get_rm && disp) {
-            (*env)->CallVoidMethod(env, disp, get_rm, dm);
-            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-            else {
-                jint hpx = (*env)->GetIntField(env, dm, sh_kbd_dm_hpx);
-                int diff = hpx - bottom;
-                if (diff < hpx / 8) {
-                    diff = 0; // hidden: the residual is the nav bar
-                } else {
-                    // IME open: subtract the bar it covers (safe-area
-                    // probe's navigationBars inset, points → px)
-                    sh_android_safe_area_refresh((float)sapp_width(), (float)sapp_height());
-                    float density = egui_cr_dpi_scale();
-                    if (density > 0.0f)
-                        diff -= (int)(sh_android_safe[2] * density + 0.5f);
-                    if (diff < 0) diff = 0;
-                }
-                sh_kbd_px = (float)diff;
-            }
-        }
-    }
-    (*env)->PopLocalFrame(env, NULL);
-    return sh_kbd_px;
+    return (float)sh_pv_kbd;
 }
 
 float egui_cr_keyboard_height(void) {
@@ -13335,25 +13285,41 @@ void egui_cr_cam_close(void* sp);
 
 // 1 granted / 0 not granted (the JNI helper only answers the binary
 // question — not-asked and denied look the same, requesting again is a
-// no-op once permanently denied).
-int egui_cr_cam_perm(void) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return -1;
+// no-op once permanently denied). Runs on the JNI worker (sh_jni_run):
+// the Crystal camera port polls it from MVC fibers.
+typedef struct { int which; int r; } sh_perm_t;
+
+static void sh_perm_run(JNIEnv* env, void* ctx) {
+    sh_perm_t* j = (sh_perm_t*)ctx;
     jclass cls = sh_act_class(env);
-    if (!cls) return -1;
-    jmethodID m = (*env)->GetStaticMethodID(env, cls, "hasCameraPermission", "()Z");
-    if (!m) return -1;
-    return (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    if (!cls) return;
+    const char* name = j->which == 0 ? "hasCameraPermission" : "hasMicPermission";
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, name, "()Z");
+    if (!m) return;
+    j->r = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+}
+
+int egui_cr_cam_perm(void) {
+    sh_perm_t j = { 0, -1 };
+    sh_jni_run(sh_perm_run, &j);
+    return j.r;
+}
+
+typedef struct { int which; } sh_perm_req_t;
+
+static void sh_perm_req_run(JNIEnv* env, void* ctx) {
+    int which = ((sh_perm_req_t*)ctx)->which;
+    jclass cls = sh_act_class(env);
+    if (!cls) return;
+    const char* name = which == 0 ? "requestCameraPermission" : "requestMicPermission";
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, name, "()V");
+    if (!m) return;
+    (*env)->CallStaticVoidMethod(env, cls, m);
 }
 
 void egui_cr_cam_perm_request(void) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
-    jclass cls = sh_act_class(env);
-    if (!cls) return;
-    jmethodID m = (*env)->GetStaticMethodID(env, cls, "requestCameraPermission", "()V");
-    if (!m) return;
-    (*env)->CallStaticVoidMethod(env, cls, m);
+    sh_perm_req_t j = { 0 };
+    sh_jni_run(sh_perm_req_run, &j);
 }
 
 // egui_cr_mic_perm / egui_cr_mic_perm_request для Android живут ниже,
@@ -14684,23 +14650,16 @@ void egui_cr_mic_perm_request(void) {
 // 1 granted / 0 not granted (the JNI helper only answers the binary
 // question — not-asked and denied look the same, see the camera note).
 int egui_cr_mic_perm(void) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return -1;
-    jclass cls = sh_act_class(env);
-    if (!cls) return -1;
-    jmethodID m = (*env)->GetStaticMethodID(env, cls, "hasMicPermission", "()Z");
-    if (!m) return -1;
-    return (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    // Runs on the JNI worker — see egui_cr_cam_perm above.
+    sh_perm_t j = { 1, -1 };
+    sh_jni_run(sh_perm_run, &j);
+    return j.r;
 }
 
 void egui_cr_mic_perm_request(void) {
-    JNIEnv* env = sh_sys_env();
-    if (!env) return;
-    jclass cls = sh_act_class(env);
-    if (!cls) return;
-    jmethodID m = (*env)->GetStaticMethodID(env, cls, "requestMicPermission", "()V");
-    if (!m) return;
-    (*env)->CallStaticVoidMethod(env, cls, m);
+    // Runs on the JNI worker — see egui_cr_cam_perm_request above.
+    sh_perm_req_t j = { 1 };
+    sh_jni_run(sh_perm_req_run, &j);
 }
 
 #else

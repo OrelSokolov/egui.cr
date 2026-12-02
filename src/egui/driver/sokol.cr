@@ -986,7 +986,12 @@ module Egui
       private def self.dbg_frame(kind : String, detail : String) : Nil
         return unless @@frame_debug
         now = dbg_now
-        if kind != @@dbg_kind
+        # EGUI_FRAME_DEBUG=2: verbose — one line per frame (event counts,
+        # move counts, timestamps for gap math). Diagnosing touch-scroll
+        # pacing needs the per-frame stream, not just kind transitions.
+        if ENV["EGUI_FRAME_DEBUG"]? == "2"
+          STDERR.puts "[frame] %8.3f #{kind}  #{detail}" % now
+        elsif kind != @@dbg_kind
           STDERR.puts "[frame] %8.3f #{kind}  #{detail}" % now
           @@dbg_kind = kind
           @@dbg_idle_since = now if kind == "idle"

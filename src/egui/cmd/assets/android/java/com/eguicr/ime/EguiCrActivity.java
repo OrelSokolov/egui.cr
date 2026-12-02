@@ -17,6 +17,7 @@
 package com.eguicr.ime;
 
 import android.app.AlertDialog;
+import android.app.DownloadManager;
 import android.app.NativeActivity;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -29,11 +30,20 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.provider.DocumentsContract;
 import android.os.Build;
+import android.content.res.Configuration;
+import android.graphics.Insets;
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
@@ -260,7 +270,97 @@ public class EguiCrActivity extends NativeActivity {
                 }
             });
         } catch (Exception e) { /* no clipboard service */ }
+
+        // Render-thread probes: refresh on the UI thread. getRootWindow
+        // Insets()/getResources()/getDecorView() are UI-thread APIs; the
+        // sokol render thread used to call them directly (per frame for the
+        // keyboard height) and raced the UI thread's layout passes — a
+        // SIGSEGV in framework code on a nulled ViewRootImpl member. The
+        // native probes now only READ these cached statics.
+        probeHandler.post(probeRefresh);
     }
+
+    // ---- Native probe cache (written on the UI thread only) -----------
+    static volatile int pSafeT, pSafeR, pSafeB, pSafeL; // px, t r b l
+    static volatile int pKbdPx;                          // px
+    static volatile float pFontScale = 1.0f;
+    static volatile int pReducedMotion;
+
+    // Deliver the cache to the native side as plain memory. The sokol
+    // render thread (and the MVC fibers the scheduler runs on it) must
+    // not call into Java: per-frame JNI attached that thread to ART,
+    // and ART's concurrent GC then walked its stack through JNI
+    // transition frames — a call made from a fiber stack lives outside
+    // the thread's registered native stack, the walk corrupted and the
+    // process died. Everything below is computed on THIS (UI) thread.
+    private static native void shPushProbes(int l, int t, int r, int b,
+            int kbdPx, int fontPct, int net, int reducedMotion);
+
+    // index 0..3 → top/right/bottom/left inset, px.
+    public static int probeInset(int i) {
+        switch (i) {
+            case 0: return pSafeT;
+            case 1: return pSafeR;
+            case 2: return pSafeB;
+            default: return pSafeL;
+        }
+    }
+    public static int probeKbdPx() { return pKbdPx; }
+    public static int probeFontScalePct() { return Math.round(pFontScale * 100f); }
+    public static int probeReducedMotion() { return pReducedMotion; }
+
+    private final Handler probeHandler = new Handler(Looper.getMainLooper());
+    private final Runnable probeRefresh = new Runnable() {
+        @Override public void run() {
+            try {
+                View decor = getWindow() != null ? getWindow().getDecorView() : null;
+                if (decor != null && decor.isAttachedToWindow()) {
+                    android.view.WindowInsets wi = decor.getRootWindowInsets();
+                    if (wi != null) {
+                        if (android.os.Build.VERSION.SDK_INT >= 29) {
+                            int m = android.view.WindowInsets.Type.statusBars()
+                                    | android.view.WindowInsets.Type.navigationBars()
+                                    | android.view.WindowInsets.Type.displayCutout();
+                            Insets ins = wi.getInsets(m);
+                            pSafeT = ins.top; pSafeR = ins.right;
+                            pSafeB = ins.bottom; pSafeL = ins.left;
+                            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                                pKbdPx = wi.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+                            } else {
+                                Rect r = new Rect();
+                                decor.getWindowVisibleDisplayFrame(r);
+                                android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                                getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+                                pKbdPx = Math.max(0, dm.heightPixels - r.bottom);
+                            }
+                        } else {
+                            Rect r = new Rect();
+                            decor.getWindowVisibleDisplayFrame(r);
+                            pSafeB = Math.max(0, getResources().getDisplayMetrics().heightPixels
+                                    - r.bottom);
+                        }
+                    }
+                }
+                Configuration cfg = getResources().getConfiguration();
+                if (cfg != null && cfg.fontScale > 0f) pFontScale = cfg.fontScale;
+                pReducedMotion = android.provider.Settings.Global.getFloat(
+                        getContentResolver(),
+                        android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+                        ? 1 : 0;
+            } catch (Throwable t) {
+                android.util.Log.i("egui_cr", "probe refresh failed: " + t);
+            }
+            try {
+                shPushProbes(pSafeL, pSafeT, pSafeR, pSafeB, pKbdPx,
+                        Math.round(pFontScale * 100f), netState(), pReducedMotion);
+            } catch (Throwable t) {
+                // UnsatifiedLinkError only — native side predates the
+                // export; the getters below still work as before.
+                android.util.Log.i("egui_cr", "probe push failed: " + t);
+            }
+            probeHandler.postDelayed(this, 250);
+        }
+    };
 
     // Screen rotation: with android:configChanges="orientation|screenSize"
     // (AndroidManifest.xml) the system reports flips here INSTEAD of
@@ -297,6 +397,29 @@ public class EguiCrActivity extends NativeActivity {
         }
     }
 
+    // RevealInFolder: ACTION_VIEW WITH the directory MIME type — the
+    // system DocumentsUI ("Files") has an intent filter for
+    // vnd.android.document/directory and opens the folder itself.
+    // The data-only openUrl form does NOT reach it: resolution without
+    // a type wanders into whatever wildcard handler likes the uri.
+    // Tree-scoped document uris from the folder picker work as-is; the
+    // grant is already ours, no FileProvider needed.
+    public static boolean viewDir(String uri) {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(Uri.parse(uri),
+                    DocumentsContract.Document.MIME_TYPE_DIR);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            a.startActivity(i);
+            return true;
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "viewDir failed: " + e);
+            return false;
+        }
+    }
+
     // FileOpen: ACTION_VIEW with the MIME type the ContentResolver
     // reports for the document — the default app for that type opens
     // it (the double-click behavior). The uri must be content:// (a
@@ -318,6 +441,24 @@ public class EguiCrActivity extends NativeActivity {
             return true;
         } catch (Exception e) {
             android.util.Log.i("egui_cr", "viewFile failed: " + e);
+            return false;
+        }
+    }
+
+    // The system "Downloads" screen (DownloadManager UI): the closest
+    // system surface for a "downloads folder" that lives in an
+    // app-private dir the file manager cannot see (Android/data is
+    // closed to it since Android 11).
+    public static boolean viewDownloads() {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            Intent i = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            a.startActivity(i);
+            return true;
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "viewDownloads failed: " + e);
             return false;
         }
     }
@@ -480,6 +621,41 @@ public class EguiCrActivity extends NativeActivity {
         return f == null ? null : f.getAbsolutePath();
     }
 
+    // SystemPorts::Network: connectivity as flags — 1 = connected via
+    // Wi-Fi, 2 = Wi-Fi radio on, 4 = online (any network). Pull-only
+    // and cheap (ConnectivityManager + WifiManager reads). Needs the
+    // ACCESS_NETWORK_STATE + ACCESS_WIFI_STATE permissions (octo
+    // "network_state"). NetworkCapabilities, not the deprecated
+    // getActiveNetworkInfo — the modern API since 21, the old one is
+    // slated for removal; isWifiEnabled has no replacement, stays.
+    public static int netState() {
+        int flags = 0;
+        EguiCrActivity a = instance;
+        if (a == null) return 0;
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                a.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network nw = cm.getActiveNetwork();
+                if (nw != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(nw);
+                    if (caps != null) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                            flags |= 4;
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+                            flags |= 1;
+                    }
+                }
+            }
+            WifiManager wm = (WifiManager) a.getApplicationContext()
+                .getSystemService(Context.WIFI_SERVICE);
+            if (wm != null && wm.isWifiEnabled()) flags |= 2;
+        } catch (Throwable t) {
+            android.util.Log.i("egui_cr", "netState failed: " + t);
+        }
+        return flags;
+    }
+
     // SAF pickers (the file dialogs): kind 1 ACTION_OPEN_DOCUMENT /
     // 2 ACTION_CREATE_DOCUMENT / 3 ACTION_OPEN_DOCUMENT_TREE /
     // 4 ACTION_OPEN_DOCUMENT + EXTRA_ALLOW_MULTIPLE (the picks arrive
@@ -598,9 +774,13 @@ public class EguiCrActivity extends NativeActivity {
     //   treeDelete(uri)   → boolean
     //   treeRename(uri, newDisplayName) → new uri, or null (unsupported)
     //
-    // All uri arguments are tree-scoped DOCUMENT uris (treeRoot converts the
-    // picker's tree uri once); docIdOf tolerates a raw tree uri, whose last
-    // path segment is the tree's root document id.
+    // Most uri arguments are tree-scoped DOCUMENT uris (treeRoot converts
+    // the picker's tree uri once); docIdOf tolerates a raw tree uri, whose
+    // last path segment is the tree's root document id. Exceptions, taking
+    // a PLAIN document uri (a file-picker result, no /tree/ segment):
+    // treeStat queries it as-is, treeRead/treeWrite already open streams
+    // on the raw uri — buildDocumentUriUsingTree throws "Invalid URI" on
+    // those, so they must not be routed through docUriOf.
     private static String docIdOf(Uri u) {
         java.util.List<String> seg = u.getPathSegments();
         return seg.isEmpty() ? null : seg.get(seg.size() - 1);
@@ -625,7 +805,10 @@ public class EguiCrActivity extends NativeActivity {
             return null;
         }
         try {
-            Uri doc = docUriOf(Uri.parse(uri));
+            Uri u = Uri.parse(uri);
+            // tree-scoped → document uri; plain document uri (file picker)
+            // queries as-is
+            Uri doc = DocumentsContract.isTreeUri(u) ? docUriOf(u) : u;
             if (doc == null) {
                 android.util.Log.i("egui_cr", "treeStat: no doc id in " + uri);
                 return null;
