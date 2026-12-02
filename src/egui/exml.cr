@@ -172,10 +172,12 @@
 # slot/action/field name, never a JS expression (a warned parse issue,
 # `Exml.warnings`). SPEC.md §7 carries the full subset table.
 #
-# Component-state branches — five RESERVED elements, the closed
-# lifecycle vocabulary STATE_WORDS (idle/loading/present/empty/error):
+# Component-state branches — RESERVED elements, the closed vocabulary
+# STATE_WORDS: the shared widget lifecycle (idle/loading/present/empty/
+# error) plus the design system's extra widget states (delete/
+# transfering — the mock screens' device-widget branches):
 #
-#   <state-idle|loading|present|empty|error in="key?">…</…>
+#   <state-idle|loading|present|empty|error|delete|transfering in="key?">…</…>
 #
 # Inline v-if semantics: the element is TRANSPARENT (its children flow
 # into the parent like a column's) and renders only while the state
@@ -223,11 +225,14 @@ module Egui
     # idea about aliases, so the map carries both). "exml" is the
     # grouping wrapper — a column, unwrapped at the top level.
     # "partial"/"use" are parse-time only: never reach the renderer.
-    # The CLOSED component-state vocabulary — the <state-*> branch words
-    # (the shared widget lifecycle; see the header section). The state
-    # VALUE lives in a string slot the app's controller writes; the
+    # The CLOSED component-state vocabulary — the <state-*> branch words:
+    # the shared widget lifecycle (idle/loading/present/empty/error) plus
+    # the design system's widget states delete/transfering (mock screens'
+    # device-widget branches: режим удаления и состояние передачи). The
+    # state VALUE lives in a string slot the app's controller writes; the
     # render gate (Renderer#visible?) compares it to the tag's word.
-    STATE_WORDS = {"idle", "loading", "present", "empty", "error"}
+    STATE_WORDS = {"idle", "loading", "present", "empty", "error",
+                   "delete", "transfering"}
 
     KIND_BY_NAME = {
       "page" => Kind::Page, "modal" => Kind::Modal,
@@ -266,18 +271,21 @@ module Egui
       "window-frame" => Kind::WindowFrame,
       "window-frame-custom" => Kind::WindowFrameCustom,
       "window-button" => Kind::WindowButton,
-      # `<state-idle|loading|present|empty|error>` — the component-state
-      # branch: a transparent wrapper whose children render only while
-      # the state slot equals the tag's word (STATE_WORDS). The gate is
+      # `<state-idle|loading|present|empty|error|delete|transfering>` —
+      # the component-state branch: a transparent wrapper whose children
+      # render only while the state slot equals the tag's word
+      # (STATE_WORDS). The gate is
       # Renderer#visible? (before the dispatch), the pass-through case
       # is in render_body — children flow like a column's. `in="devices"`
       # names the slot ("devices_state"); a bare <state-…> reads the
       # nearest scope's "state" slot.
-      "state-idle"    => Kind::State,
-      "state-loading" => Kind::State,
-      "state-present" => Kind::State,
-      "state-empty"   => Kind::State,
-      "state-error"   => Kind::State,
+      "state-idle"       => Kind::State,
+      "state-loading"    => Kind::State,
+      "state-present"    => Kind::State,
+      "state-empty"      => Kind::State,
+      "state-error"      => Kind::State,
+      "state-delete"     => Kind::State,
+      "state-transfering" => Kind::State,
     } of String => Kind
 
     # One parsed element: kind + attributes + children + the stable
