@@ -21,11 +21,43 @@
 #      идентичны, версия лишь расширяет допустимые диапазоны POSIX
 #      (час до 25), так что это ровно нужная «терпимость» без своего
 #      парсера TZif.
+#   3. Тот же парсер прикрыт и через точку входа по ИМЕНИ зоны:
+#      Location.load/load? на Android идут в stdlib
+#      load_from_android_tzdata — тот же жадный парсинг всех зон по
+#      алфавиту, та же Casablanca валит запрос ЛЮБОЙ другой зоны.
+#      Плюс %Z-парсинг внешних строк (Time.parse … "%Z"): имя зоны из
+#      чужих логов/дат не обязано существовать — stdlib роняет весь
+#      parse через Location.load → InvalidLocationNameError; выравнено
+#      с RFC-2822 веткой stdlib (молчаливый фолбэк на UTC).
+
+require "time/format"
 
 module Egui
   module TzCompat
     NAME_LEN = 40
     ENTRY_SIZE = NAME_LEN + 12
+
+    # Зоны не меняются в рантайме — кэш по имени, чтобы повторные
+    # load/load?/%Z-парсинги не перечитывали packed-файл (nil тоже
+    # кэшируется: битая зона остаётся битой).
+    @@zone_cache = {} of String => Time::Location?
+
+    # Запись *name* из bionic packed tzdata (первый существующий файл
+    # из stdlib-списка источников), лениво и терпимо.
+    def self.zone?(name : String) : Time::Location?
+      if @@zone_cache.has_key?(name)
+        @@zone_cache[name]
+      else
+        @@zone_cache[name] = zone_uncached?(name)
+      end
+    end
+
+    private def self.zone_uncached?(name : String) : Time::Location?
+      path = Time::Location.find_android_tzdata_file(
+        Crystal::System::Time.android_tzdata_sources)
+      return nil unless path
+      zone_from?(name, path)
+    end
 
     # Локальная зона устройства: persist.sys.timezone → ленивое чтение
     # искомой записи из bionic packed tzdata. nil — не Android или не
@@ -34,15 +66,6 @@ module Egui
       name = Crystal::System::Time.egui_system_timezone?
       return nil unless name
       zone?(name)
-    end
-
-    # Запись *name* из bionic packed tzdata (первый существующий файл
-    # из stdlib-списка источников), лениво и терпимо.
-    def self.zone?(name : String) : Time::Location?
-      path = Time::Location.find_android_tzdata_file(
-        Crystal::System::Time.android_tzdata_sources)
-      return nil unless path
-      zone_from?(name, path)
     end
 
     def self.zone_from?(name : String, path : String) : Time::Location?
@@ -142,5 +165,45 @@ class Time::Location
     {% else %}
       UTC
     {% end %}
+  rescue ex : Time::Location::InvalidLocationNameError
+    # Десктопный load_localtime выводит имя зоны из symlink /etc/localtime
+    # и зовёт Location.load — имя, которого нет в базе, раньше поднималось
+    # из load_local так же фатально.
+    STDERR.puts "tz_compat: stdlib load_local failed (#{ex.message}) — UTC fallback"
+    UTC
+  end
+
+  # Тот же баг, но вход через ИМЯ зоны: stdlib load/load? на Android
+  # парсят packed-файл жадно (все зоны по алфавиту — loader.cr
+  # load_from_android_tzdata), так что кривая Africa/Casablanca валит
+  # и запрос валидной зоны. previous_def сохраняет stdlib-семантику
+  # (InvalidLocationNameError на мусорные имена — валидация имён
+  # остаётся строгой); InvalidTZDataError уходит в ленивый ридер.
+  def self.load(name : String) : Location
+    previous_def
+  rescue ex : Time::Location::InvalidTZDataError
+    STDERR.puts "tz_compat: stdlib load(#{name}) failed (#{ex.message}) — lenient fallback"
+    Egui::TzCompat.zone?(name) || UTC
+  end
+
+  def self.load?(name : String) : Location?
+    previous_def
+  rescue ex : Time::Location::InvalidTZDataError
+    STDERR.puts "tz_compat: stdlib load?(#{name}) failed (#{ex.message}) — lenient fallback"
+    Egui::TzCompat.zone?(name)
+  end
+end
+
+# %Z при ПАРСИНГЕ внешних строк (логи, чужие даты): stdlib резолвит
+# имя зоны через Location.load и роняет весь Time.parse
+# InvalidLocationNameError'ом на любом неизвестном имени (см.
+# time/format/parser.cr time_zone_name). Его же RFC-2822 ветка на
+# неизвестные имена молча фолбэчится на UTC — делаем так же; битые
+# данные зоны уже перехвачены хуками Location.load выше.
+struct Time::Format::Parser
+  def time_zone_name(zone = false)
+    previous_def
+  rescue ex : Time::Location::InvalidLocationNameError
+    @location = Time::Location::UTC
   end
 end

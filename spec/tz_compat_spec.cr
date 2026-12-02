@@ -133,4 +133,39 @@ describe Egui::TzCompat do
   it "garbage input is nil, not a raise" do
     Egui::TzCompat.zone_from?("Europe/Minsk", __FILE__).should be_nil
   end
+
+  it "Location.load/load? survive corrupt zone data (same bug, name entry)" do
+    # stdlib читает зону по имени из ENV["TZDIR"] — подсовываем битый
+    # TZif (та же Casablanca v2 + v3-футер): без хуков это
+    # InvalidTZDataError из load и load?. Десктоп-фолбэк: nil / UTC.
+    dir = "/tmp/egui_tz_compat_spec_zoneinfo"
+    Dir.mkdir_p(File.join(dir, "Test"))
+    File.write(File.join(dir, "Test", "Broken"), CASABLANCA)
+    old_tzdir = ENV["TZDIR"]?
+    ENV["TZDIR"] = dir
+    begin
+      Time::Location.load?("Test/Broken").should be_nil
+      Time::Location.load("Test/Broken").should eq(Time::Location::UTC)
+    ensure
+      if old_tzdir
+        ENV["TZDIR"] = old_tzdir
+      else
+        ENV.delete("TZDIR")
+      end
+      File.delete?(File.join(dir, "Test", "Broken"))
+      Dir.delete(File.join(dir, "Test"))
+      Dir.delete(dir)
+    end
+  end
+
+  it "stdlib happy path still works through the hooks" do
+    Time::Location.load?("Europe/Berlin").should_not be_nil
+    Time::Location.load("Europe/Berlin").name.should eq("Europe/Berlin")
+  end
+
+  it "Time.parse %Z with an unknown zone name falls back to UTC, not a raise" do
+    t = Time.parse("2026-06-01 15:00 Europe/Knowhere",
+      "%Y-%m-%d %H:%M %Z", Time::Location::UTC)
+    t.offset.should eq(0)
+  end
 end
