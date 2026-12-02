@@ -1328,7 +1328,13 @@ module Egui
       end
 
       def self.load(path : String) : Document
-        text = File.read(path)
+        # disk first (live edits), then the compile-time embedded copy
+        # (Egui::Assets.embed — release builds without a file tree)
+        text = Assets.read?(path)
+        unless text
+          STDERR.puts "exml: cannot read #{path}: not on disk, not embedded (see Egui::Assets.embed)"
+          return Document.new([] of Node, path: path)
+        end
         doc = Exml.parse(text)
         doc.path = path
         doc

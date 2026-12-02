@@ -948,10 +948,15 @@ explicit id to persist element overrides"
         @applied_class = [] of {String, String?, String, String?, StyleValue?}
         @applied_element = [] of {Id, String?, String}
         @applied_keyframes = [] of {String, KeyframeTrack?}
-        return unless File.exists?(@path)
+        # disk first (live edits), then the compile-time embedded copy
+        # (Egui::Assets.embed — release builds without a file tree);
+        # the mtime journal only tracks the real file, so an embedded
+        # session simply never hot-reloads
+        text = Assets.read?(@path)
+        return unless text
         begin
           remember_stat
-          @doc = Doc.parse(File.read(@path))
+          @doc = Doc.parse(text)
           apply_doc
         rescue e
           STDERR.puts "ecss: failed to load #{@path}: #{e}"
