@@ -150,6 +150,20 @@ lib LibEguiCr
   # it.
   fun bench_set = egui_cr_bench_set(on : Int32)
 
+  # --logfps silent sampling (shim): turn the GPU timer query on for
+  # the app's own pass (the DIRECT path — macOS legacy loop; on the
+  # detached path the tick sampler already covers it), and fetch the
+  # per-frame GPU times (seconds, oldest→newest) for the report file
+  # (see sh_b_sample / egui_cr_bench_gpu in backend/sokol_shim.c).
+  fun bench_sample = egui_cr_bench_sample(on : Int32)
+  fun bench_gpu = egui_cr_bench_gpu(out : Float64*, max : Int32) : Int32
+
+  # Boost the CALLING thread to USER_INTERACTIVE QoS (Apple only,
+  # -1 elsewhere). The detached A worker inherits its creator's QoS —
+  # under the Metal loop that parks it on efficiency cores and the
+  # whole Crystal frame cost triples; a_loop calls this at startup.
+  fun thread_qos_boost = egui_cr_thread_qos_boost : Int32
+
   # detached render loop (shim, Linux + Win32 + macOS): the render
   # thread (on Linux/Win32 a C pthread; on macOS the AppKit main thread
   # in the inverted loop) presents FramePackets; the Crystal loop gets a
@@ -365,6 +379,14 @@ lib LibEguiCr
   # r, g, b, a — colors float-cast u8) cross the FFI once, instead of
   # one wrapper call per vertex (the quad-fan twin of text_quads).
   fun quad_fan = egui_cr_quad_fan(v : Float32*, nverts : Int32)
+  # One image quad: the whole per-image bracket (texture bind, alpha
+  # pipeline, begin/4 textured verts/end, texture off) crosses the FFI
+  # once — the ~11 wrapper calls per ImageCmd it replaces were the
+  # last per-vertex emit path (see egui_cr_image_quad).
+  fun image_quad = egui_cr_image_quad(view_id : UInt32,
+    x0 : Float32, y0 : Float32, x1 : Float32, y1 : Float32,
+    u0 : Float32, v0 : Float32, u1 : Float32, v1 : Float32,
+    r : UInt8, g : UInt8, b : UInt8, a : UInt8, nearest : Int32)
   # 3D mesh (Viewport3D): one batched SoA mesh under `mvp` (16 floats,
   # column-major) mapped onto the framebuffer-pixel viewport rect;
   # primitive 0 = triangles, 1 = lines. Self-contained: pushes a
@@ -932,14 +954,168 @@ module Egui
         end
 
         # End-of-full-frame bookkeeping (command count rides the same
-        # rings as a "phase").
-        def self.frame_done(commands : Int32) : Nil
+        # rings as a "phase"). `frame_ns` (the loop's bt0→now span,
+        # always measured) feeds the --logfps all-time stats when that
+        # flag is on — one class-var read and a handful of adds when
+        # it's not.
+        def self.frame_done(commands : Int32, frame_ns : Int64? = nil) : Nil
+          record_frame(frame_ns) if frame_ns
           return unless @@on
           a = (@@ns["cmds"] ||= [] of Int64)
           a << commands
           a.shift if a.size > HISTORY
           record_peak("cmds", commands.to_i64)
           @@frames &+= 1
+        end
+
+        # --logfps: the ALWAYS-ON half of the HUD's data (see cli.cr).
+        # While EGUI_BENCH paints an overlay (and forces repaints, so
+        # its own 0.3ms dev cost sits inside the number it displays),
+        # --logfps collects silently: the frame span each full frame
+        # feeds all-time best/worst/p50/p95/mean + produced fps, and
+        # #write_report drops/refreshes the report file — by default
+        # `.<program>_fps` in the working directory, rewritten every
+        # second while the app runs (so `timeout 3s ./app --logfps`
+        # leaves data behind even when the process is killed) and once
+        # more at exit. No HUD, no request_repaint — the measurement
+        # does not perturb the app (an idle on-demand app will simply
+        # produce few samples; pair with EGUI_BENCH when you want
+        # frames flooding in).
+        @@logfps = false
+        @@logfps_path : String? = nil
+        @@ft_count = 0_u64
+        @@ft_sum_ns = 0_u64
+        @@ft_min_ns = UInt64::MAX
+        @@ft_max_ns = 0_u64
+        @@ft_t0 : Time::Instant? = nil
+        @@ft_t1 : Time::Instant? = nil
+        @@ft_flushed : Time::Instant? = nil
+        # 8 buckets per octave of microseconds (bit_length + the three
+        # bits under the leading one): ~9% resolution, 256 slots cover
+        # 1µs…16ms and beyond — an O(1) insert and all-time percentiles
+        # without storing per-frame samples (a 60fps hour-long session
+        # would be 216k of them).
+        FT_HIST = 256
+        FT_FLUSH_S = 1.0
+        @@ft_hist = Array(Int32).new(FT_HIST, 0)
+
+        def self.logfps? : Bool
+          @@logfps
+        end
+
+        # Turn the collection on (idempotent) and arm the exit write.
+        # `path` = the explicit report file; nil picks the default
+        # `.<program>_fps` dotfile. Called from Sokol#run's CLI/env
+        # wiring.
+        def self.logfps_enable(path : String? = nil) : Nil
+          return if @@logfps
+          @@logfps = true
+          @@logfps_path = path
+          # GPU timer query around every pass (GL builds; no-op where
+          # the backend has no timer queries — the report then has no
+          # gpu line). Silent: no overlay, no per-tick graph.
+          LibEguiCr.bench_sample(1)
+          at_exit { FrameBench.write_report }
+        end
+
+        # One full frame observed (the loop's "frame" span, ns).
+        private def self.record_frame(ns : Int64) : Nil
+          return unless @@logfps
+          now = Time.instant
+          @@ft_t0 ||= now
+          @@ft_t1 = now
+          # Clamp into the histogram's range, then split into
+          # octave×8 buckets (see FT_HIST).
+          us = (ns // 1000).clamp(1_i64, 1_i64 << 28)
+          e = us.bit_length - 1
+          f = e >= 3 ? ((us >> (e - 3)) & 7) : ((us << (3 - e)) & 7)
+          b = e * 8 + f
+          @@ft_hist[b] += 1 if b < FT_HIST
+          v = ns.to_u64
+          @@ft_count += 1
+          @@ft_sum_ns += v
+          @@ft_min_ns = v if v < @@ft_min_ns
+          @@ft_max_ns = v if v > @@ft_max_ns
+          # Refresh the report ~1Hz: a `timeout Ns` kill still leaves
+          # the stats collected so far in the file.
+          if (last = @@ft_flushed).nil? ||
+             (now - last).total_seconds >= FT_FLUSH_S
+            @@ft_flushed = now
+            write_report
+          end
+        end
+
+        # Percentile from the histogram (bucket midpoint) — good to
+        # the bucket width, which is what "all-time p95" needs.
+        private def self.ft_percentile(q : Float64) : Float64
+          return 0.0 if @@ft_count.zero?
+          target = q * @@ft_count
+          acc = 0_u64
+          @@ft_hist.each_with_index do |count, b|
+            next if count.zero?
+            acc += count
+            if acc >= target
+              e = b // 8
+              f = (b % 8).to_f64
+              mid_us = (1_i64 << e).to_f64 * (1.0 + (2.0 * f + 1.0) / 16.0)
+              return mid_us * 1000.0
+            end
+          end
+          0.0
+        end
+
+        # The --logfps report: all-time frame stats (+ the last
+        # 240-frame phase table when the HUD collected anything), to
+        # the explicit path or `.<program>_fps` in the working
+        # directory. Written via .tmp + rename so a concurrent reader
+        # never sees a half file.
+        def self.write_report : Nil
+          return unless @@logfps && @@ft_count > 0
+          path = @@logfps_path || begin
+            exe = File.basename(Process.executable_path || "app")
+            ".#{exe}_fps"
+          end
+          t0 = @@ft_t0.not_nil!
+          t1 = @@ft_t1.not_nil!
+          wall = (t1 - t0).total_seconds
+          tmp = "#{path}.tmp"
+          File.write(tmp, String.build { |io|
+            io << "egui.cr --logfps — frame-time report\n"
+            io << "  app: " << (Sokol.app.try(&.class.name) || "?") << '\n'
+            io << "  frames " << @@ft_count
+            io << " over #{"%.1f" % wall}s"
+            io << " → #{"%.1f" % (@@ft_count / {wall, 1e-9}.max)} fps produced\n"
+            io << "  frame ms: best #{"%.2f" % (@@ft_min_ns / 1_000_000.0)}"
+            io << " · p50 #{"%.2f" % (ft_percentile(0.50) / 1_000_000.0)}"
+            io << " · p95 #{"%.2f" % (ft_percentile(0.95) / 1_000_000.0)}"
+            io << " · worst #{"%.2f" % (@@ft_max_ns / 1_000_000.0)}"
+            io << " · mean #{"%.2f" % (@@ft_sum_ns.to_f64 / @@ft_count / 1_000_000.0)}\n"
+            io << "  (full frames only — idle replay frames are free)\n"
+            # GPU frame time (GL timer query, C side — the bench
+            # graph's purple bar as text; samples where the query
+            # retired, zeros = unsupported/gaps).
+            buf = Slice(Float64).new(240)
+            if (n = LibEguiCr.bench_gpu(buf, buf.size)) > 0
+              vals = buf[0, n].select { |v| v > 0.0 }
+              unless vals.empty?
+                vals.sort!
+                gpu_p50 = vals[vals.size // 2] * 1000.0
+                gpu_p95 = vals[(vals.size * 0.95).to_i.clamp(0, vals.size - 1)] * 1000.0
+                gpu_max = vals.last * 1000.0
+                gpu_mean = vals.sum / vals.size * 1000.0
+                io << "  gpu frame ms: p50 #{"%.2f" % gpu_p50}" \
+                  " · p95 #{"%.2f" % gpu_p95}" \
+                  " · worst #{"%.2f" % gpu_max}" \
+                  " · mean #{"%.2f" % gpu_mean}" \
+                  " (#{vals.size} samples, GL timer query)\n"
+              end
+            end
+            # Where inside the frame it went, when the HUD was on too.
+            dump(io) if @@on && !@@ns.empty?
+          })
+          File.rename(tmp, path)
+        rescue err
+          STDERR.puts "--logfps: report failed: #{err}"
         end
 
         private def self.pct(a : Array(Int64), q : Float64) : Float64
@@ -1724,6 +1900,16 @@ module Egui
         # deep link) — the current page stays on screen forever,
         # nothing navigates away (Egui::Router#lock).
         app.ctx.router.lock if cli[:lock]
+        # --logfps [path] (EGUI_LOGFPS=1/=path): always-on all-time
+        # frame stats + the `.<program>_fps` report, refreshed ~1Hz
+        # while running (see FrameBench — no HUD, no forced repaints).
+        # Parsed before anything branches so every run mode sees it.
+        if cli[:logfps] || (env_lf = Egui::CLI.logfps) ||
+           (env_lf = ENV["EGUI_LOGFPS"]?.try(&.presence))
+          path = cli[:logfps_path] ||
+                 (env_lf.is_a?(String) && env_lf != "1" ? env_lf : nil)
+          FrameBench.logfps_enable(path)
+        end
         # --style-inspector / --page-inspector: force the corresponding
         # inspector panel open at launch, overriding the app's
         # run(inspector:) choice (a `inspector: :hidden` app launches
@@ -2007,6 +2193,16 @@ module Egui
             return if tag.nil? || tag == :quit
             tag = drain_pipe_once(pipe, doorbell)
           end
+          # This worker is the UI producer: it must run at interactive
+          # QoS, not whatever the creating context inherited (the
+          # Metal-side loop parks it on efficiency cores otherwise —
+          # the whole Crystal frame cost triples; see
+          # egui_cr_thread_qos_boost). produce_frame re-pins per frame
+          # in case the fiber migrated to a fresh pool thread.
+          {% if flag?(:darwin) %}
+            rc = LibEguiCr.thread_qos_boost
+            STDERR.puts "[qos] a_loop boost rc=#{rc}" if ENV["EGUI_QOS_DEBUG"]?
+          {% end %}
           on_init_detached
           # Phase ticker: same scheduler context as produce_frame —
           # see #phase_ticker.
@@ -2449,6 +2645,12 @@ module Egui
         private def self.produce_frame : Nil
           return if screenshot_delivery?
           selftest_poll
+          # Self-healing QoS: the produce fiber may migrate between the
+          # Concurrent pool's worker threads (each new worker inherits
+          # its creator's QoS — under the Metal loop that's efficiency
+          # cores, tripling the Crystal frame cost). One pthread call
+          # per frame re-pins whichever thread we landed on.
+          LibEguiCr.thread_qos_boost
           dbg_frame("full", "events=#{@@events.size} moves=#{@@dbg_moves}")
           frame_t0 = Time.instant if @@frame_debug
           bt0 = Time.instant # FrameBench "frame" span (see on_frame_inner)
@@ -2628,7 +2830,8 @@ module Egui
           Egui::Phase.set "paint_frame"
           paint_frame(app.ctx, fb_w, fb_h, commands, touch_fonts: true)
           FrameBench.span("frame", bt0)
-          FrameBench.frame_done(commands.size)
+          FrameBench.frame_done(commands.size,
+            (Time.instant - bt0).total_nanoseconds.to_i64)
           Egui::Phase.clear
 
           if (t0 = frame_t0) &&
@@ -3976,7 +4179,8 @@ module Egui
 
         paint_frame(app.ctx, fb_w, fb_h, commands, touch_fonts: true)
         FrameBench.span("frame", bt0)
-        FrameBench.frame_done(commands.size)
+        FrameBench.frame_done(commands.size,
+          (Time.instant - bt0).total_nanoseconds.to_i64)
 
         # Focus sits on / left a text widget → show/hide the Android soft
         # keyboard (debounced against the last request). After the frame:
@@ -4776,39 +4980,19 @@ module Egui
         r = cmd.rect
         uv = cmd.uv
         t = cmd.tint
-        # sgl_texture binds the texture for the following begin/end
-        # block — it must be called OUTSIDE begin/end (the sokol_gl
-        # assertion `!ctx->in_begin` enforces exactly that). sgl_texture
-        # alone does not enable texturing: at draw time sokol_gl uses
-        # cur_view/cur_smp only while texturing_enabled is set, so we
-        # enable it here and disable after sgl_end — otherwise later
-        # untextured geometry would sample this texture instead of the
-        # internal white fallback.
-        #
-        # The straight-alpha (text) BLEND pipeline: the sokol_gl DEFAULT
-        # pipeline has no blending, so an RGBA texture's transparent
-        # texels would overwrite the destination with black — an icon
-        # with soft/rounded edges would come out as a hard black box.
-        # The ALPHA pipeline (not the text one): its blend state is
-        # identical, but its shader stayed sgl's default — the TEXT
-        # pipeline's shader samples the R8 glyph atlas' red channel and
-        # would paint a texture's red as the alpha of the tint color.
-        LibEguiCr.sgl_bind_texture_nearest(cmd.texture_id.to_u32!) if cmd.nearest?
-        LibEguiCr.sgl_bind_texture(cmd.texture_id.to_u32!) unless cmd.nearest?
-        LibEguiCr.sgl_enable_texture
-        LibEguiCr.alpha_pipeline_push
-        LibEguiCr.sgl_begin_quads
-        LibEguiCr.sgl_v2f_t2f_c4b(r.min.x.to_f32, r.min.y.to_f32,
-          uv.min.x.to_f32, uv.min.y.to_f32, t.r, t.g, t.b, t.a)
-        LibEguiCr.sgl_v2f_t2f_c4b(r.max.x.to_f32, r.min.y.to_f32,
-          uv.max.x.to_f32, uv.min.y.to_f32, t.r, t.g, t.b, t.a)
-        LibEguiCr.sgl_v2f_t2f_c4b(r.max.x.to_f32, r.max.y.to_f32,
-          uv.max.x.to_f32, uv.max.y.to_f32, t.r, t.g, t.b, t.a)
-        LibEguiCr.sgl_v2f_t2f_c4b(r.min.x.to_f32, r.max.y.to_f32,
-          uv.min.x.to_f32, uv.max.y.to_f32, t.r, t.g, t.b, t.a)
-        LibEguiCr.sgl_end
-        LibEguiCr.alpha_pipeline_pop
-        LibEguiCr.sgl_disable_texture
+        # The whole bracket — texture bind, alpha pipeline, begin/4
+        # textured verts/end, texture off — crosses the FFI once
+        # (egui_cr_image_quad). The semantics are unchanged from the
+        # per-call sequence it replaces (kept verbatim in the comment
+        # block of the C twin): the bind must sit OUTSIDE begin/end;
+        # sgl_texture alone does not enable texturing, so the quad is
+        # bracketed by enable/disable; and the ALPHA pipeline (not the
+        # text one — its shader samples the R8 atlas' red channel)
+        # blends an RGBA texture's soft edges instead of boxing them.
+        LibEguiCr.image_quad(cmd.texture_id.to_u32!,
+          r.min.x.to_f32, r.min.y.to_f32, r.max.x.to_f32, r.max.y.to_f32,
+          uv.min.x.to_f32, uv.min.y.to_f32, uv.max.x.to_f32, uv.max.y.to_f32,
+          t.r, t.g, t.b, t.a, cmd.nearest? ? 1 : 0)
       end
 
       # Zero-copy video quad: the rect/clip ride the opstream as one

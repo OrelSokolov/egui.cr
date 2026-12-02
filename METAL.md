@@ -1,12 +1,14 @@
-# macOS: Metal как опция сборки (BACKEND=metal)
+# macOS: Metal как ОПЦИЯ сборки (BACKEND), по умолчанию Metal
 
-## Статус: сделано
+## Статус: Metal — дефолт macOS (с 2026-12)
 
-Metal — **опция при компиляции**, NSOpenGL (GL) остаётся бэкендом по
-умолчанию на macOS:
+Metal — **дефолтный бэкенд на macOS** (замеры arm64: GL→Metal трансляция
+удваивает GPU-время кадра, CPU-путь на паритете — native Metal выигрывает
+обе колонки). GL остаётся опцией:
 
-    BACKEND=metal rake build:release[hello]   # macOS + Metal (CAMetalLayer)
-    rake build:release                        # как раньше: Cocoa + NSOpenGL
+    rake build:release                          # macOS: Metal по умолчанию
+    BACKEND=gl rake build:release[hello]        # как раньше: Cocoa + NSOpenGL
+    BACKEND=metal rake build:release            # то же, что дефолт (явно)
 
 `BACKEND=metal` — только macOS (на Linux/Windows Rakefile отвергает
 значение; зеркально `BACKEND=vulkan`, который только Linux — VULKAN.md).
@@ -44,8 +46,13 @@ Vulkan-опцией Linux-сборки: один и тот же проект с�
     `desc.metal.disable_display_sync`, `swap_interval` держится ≥ 1;
   - скриншоты (`--screenshot`, EGUI_SHOT): вместо glReadPixels —
     CPU-чтение текстуры drawable (`sh_mtl_grab_rgba`, двухфазно: кадр N
-    retain'ит drawable, чтение на кадре N+1 — command buffer уже
-    завершён).
+    retain'ит drawable, чтение на кадре N+1). Чтение — через blit в
+    приватную текстуру собственным command buffer'ом
+    (`waitUntilCompleted`): прямое `getBytes` на drawable может
+    блокироваться навсегда (гонка с презентацией; наблюдено на arm64).
+    Drawable стэшится на ОБЕИХ путях — direct `egui_cr_begin_pass` и
+    detached `sh_replay` (иначе инвертированная петля не доносит кадр
+    до захвата).
 - **vendor/sokol/sokol_app.h** (патч egui-cr): `_sapp_macos_mtl_init`
   ставит `layer.framebufferOnly = false` — иначе CPU-чтение drawable
   запрещено и скриншотные пути не работают.

@@ -130,14 +130,18 @@ module Egui
         flags = [File.join(framework_dir, "lib", "libegui_cr_sokol.a"),
                  "-L#{File.join(framework_dir, "lib")}"]
         if macos?
-          # The Rakefile's darwin set: Cocoa (sokol_app), the GL
-          # backend framework, the camera section's AVFoundation/
-          # CoreMedia, IOKit; /opt/homebrew/lib covers the optional
-          # freetype accelerator's -L.
+          # The Rakefile's darwin set (metal default — see METAL.md):
+          # Cocoa (sokol_app), the render backend framework (Metal +
+          # CoreVideo; BACKEND=gl opts back to OpenGL), the camera
+          # section's AVFoundation/CoreMedia, IOKit; /opt/homebrew/lib
+          # covers the optional freetype accelerator's -L.
+          metal = (ENV["BACKEND"]? || "metal").downcase != "gl"
           flags << "-L/opt/homebrew/lib" <<
-                   "-framework Cocoa" << "-framework OpenGL" <<
+                   "-framework Cocoa" <<
+                   (metal ? "-framework Metal" : "-framework OpenGL") <<
                    "-framework QuartzCore" << "-framework AVFoundation" <<
                    "-framework CoreMedia" << "-framework IOKit"
+          flags << "-framework CoreVideo" if metal
         end
         flags.join(" ")
       end

@@ -4,14 +4,17 @@ require "monitor"
 
 WINDOWS    = Gem.win_platform?
 DARWIN     = RUBY_PLATFORM.include?("darwin")
-# Render backend for the native lib: "gl" (default everywhere), "vulkan"
-# (Linux only, see VULKAN.md — X11 window + Vulkan swapchain, immune to the
-# NVIDIA GLX userspace/kernel skew that breaks glXCreateContextAttribsARB
-# after an apt upgrade) or "metal" (macOS only, see METAL.md — Cocoa +
-# CAMetalLayer instead of NSOpenGL). Windows (WGL) stays GL regardless.
-#   BACKEND=vulkan rake build:release
-#   BACKEND=metal  rake build:release
-BACKEND    = ENV.fetch("BACKEND", "gl").downcase
+# Render backend for the native lib: "metal" is the macOS default
+# (see METAL.md — Cocoa + CAMetalLayer; measured on arm64: the GL
+# build's GL→Metal translation doubles GPU frame time and the metal
+# CPU path is at parity, so native Metal wins both columns).
+# "gl" everywhere else; "vulkan" (Linux only, see VULKAN.md — X11
+# window + Vulkan swapchain, immune to the NVIDIA GLX userspace/kernel
+# skew that breaks glXCreateContextAttribsARB after an apt upgrade).
+# Windows (WGL) stays GL regardless. Opt back out on macOS with
+#   BACKEND=gl    rake build:release
+#   BACKEND=vulkan rake build:release   (Linux)
+BACKEND    = ENV.fetch("BACKEND", DARWIN ? "metal" : "gl").downcase
 unless %w[gl vulkan metal].include?(BACKEND)
   raise "BACKEND must be gl, vulkan or metal (got: #{BACKEND})"
 end
@@ -53,7 +56,7 @@ BIN_APPS   = %w[
   logs_viewer mobile_gallery mobile_gallery_exml ios_settings ios_settings_exml
   egui_scroll fullscreen_demo android_modal back_forward_demo tv_demo
   inputs_oracle context_menu webfonts download_folder_open file_open
-  folder_gallery
+  folder_gallery scroll_anim
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase

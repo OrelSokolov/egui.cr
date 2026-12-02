@@ -45,7 +45,20 @@
 #
 # which prints every page the app registers (modals included), one
 # id per line on STDOUT, and quits — collected on the same windowless
-# frame loop, no walk (see egui/driver/headless.cr).
+# frame loop, no walk (see egui/driver/headless.cr). The frame-cost
+# telemetry flag,
+#
+#   --logfps              # report to .<program>_fps in the cwd
+#   --logfps=<path>       # …or an explicit report file
+#
+# turns on the always-cheap all-time frame-time collection (no HUD
+# overlay, no forced repaints — the measurement does not perturb the
+# app) and writes a report — refreshed every second while the app
+# runs and once more at exit, so `timeout 3s ./app --logfps` still
+# leaves data behind: frames, produced fps, and frame ms
+# best/p50/p95/worst/mean over the WHOLE run (EGUI_BENCH's HUD only
+# keeps the last 240 frames). EGUI_LOGFPS=1 / =<path> is the env
+# twin (handy where argv is awkward — adb/logcat launches).
 # Everything else (file arguments, app-specific flags like notepad's
 # `--theme`) passes through untouched, so apps keep their own ARGV
 # parsing.
@@ -70,6 +83,9 @@ module Egui
     # The inspector launch pair gets the same pre-parse survival.
     @@style_inspector = false
     @@page_inspector = false
+    # --logfps too (String | Bool | Nil semantics: nil = never seen,
+    # false = seen disabled — not used today, true/path = on).
+    @@logfps : (Bool | String)? = nil
 
     # True when --selftest was seen by ANY CLI.parse this process —
     # the framework's run reads this in addition to its own parse.
@@ -107,6 +123,13 @@ module Egui
       @@page_inspector
     end
 
+    # The --logfps choice from ANY CLI.parse (nil = off, true = on with
+    # the default report path, a String = on with that report path) —
+    # the framework's run reads this in addition to its own parse.
+    def self.logfps : (Bool | String)?
+      @@logfps
+    end
+
     # Spec hook: isolate test cases from each other's parses.
     def self.reset : Nil
       @@selftest = false
@@ -115,6 +138,7 @@ module Egui
       @@pages = false
       @@style_inspector = false
       @@page_inspector = false
+      @@logfps = nil
     end
 
     # Extract the framework flags from `argv` (usually ARGV):
@@ -123,6 +147,7 @@ module Egui
     #  pages: the --pages flag, lock: the --lock flag,
     #  style_inspector: the --style-inspector flag,
     #  page_inspector: the --page-inspector flag,
+    #  logfps: the --logfps flag, logfps_path: its =<path> value or nil,
     #  argv: the remaining arguments}. Parses
     # in place — ARGV is left holding only the app's own args (notepad's
     # file list still works). The LAST --page/--shots wins; a bare
@@ -137,6 +162,7 @@ module Egui
     def self.parse(argv : Array(String)) : NamedTuple(route: String?,
       selftest: Bool, headless: Bool, shots: String?, pages: Bool,
       lock: Bool, style_inspector: Bool, page_inspector: Bool,
+      logfps: Bool, logfps_path: String?,
       argv: Array(String))
       route : String? = nil
       selftest = false
@@ -152,6 +178,9 @@ module Egui
       style_inspector_seen = false
       page_inspector = false
       page_inspector_seen = false
+      logfps = false
+      logfps_seen = false
+      logfps_path : String? = nil
       rest = [] of String
       only_args = false
       i = 0
@@ -207,6 +236,14 @@ module Egui
         elsif arg.starts_with?("--page-inspector=")
           page_inspector = arg.split('=', 2)[1] != "0"
           page_inspector_seen = true
+        elsif arg == "--logfps"
+          logfps = true
+          logfps_seen = true
+        elsif arg.starts_with?("--logfps=")
+          value = arg.split('=', 2)[1]
+          logfps_path = value unless value.empty?
+          logfps = true
+          logfps_seen = true
         else
           rest << arg
         end
@@ -223,9 +260,11 @@ module Egui
       @@pages = pages if pages_seen
       @@style_inspector = style_inspector if style_inspector_seen
       @@page_inspector = page_inspector if page_inspector_seen
+      @@logfps = (logfps_path || logfps) if logfps_seen
       {route: route, selftest: selftest, headless: headless, shots: shots,
         pages: pages, lock: lock, style_inspector: style_inspector,
-        page_inspector: page_inspector, argv: rest}
+        page_inspector: page_inspector, logfps: logfps,
+        logfps_path: logfps_path, argv: rest}
     end
   end
 end

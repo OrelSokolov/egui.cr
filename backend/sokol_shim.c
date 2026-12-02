@@ -111,6 +111,10 @@ typedef _Atomic int SH_ATOMIC_INT;
 #include "stb_image.h"
 
 #include <stdlib.h> // getenv/strtol (EGUI_MSAA, EGUI_NOVSYNC overrides)
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h> // pthread_set_qos_class_self_np (egui_cr_thread_qos_boost)
+#endif
 #define SOKOL_FONTSTASH_IMPL
 #include "util/sokol_fontstash.h"
 
@@ -3242,6 +3246,9 @@ static id g_mtl_shot_drawable; // id<CAMetalDrawable>, retained between phases
 // The frame's own drawable (see egui_cr_begin_pass, which stashes it).
 static id g_mtl_frame_drawable; // id<CAMetalDrawable>
 static bool sh_mtl_grab_rgba(int w, int h, unsigned char* topdown_rgba) {
+    if (getenv("EGUI_SHOT_DEBUG"))
+        fprintf(stderr, "[shot] grab phase: shot_dw=%p frame_dw=%p\n",
+                (void*)g_mtl_shot_drawable, (void*)g_mtl_frame_drawable);
     if (g_mtl_shot_drawable == nil) {
         if (g_mtl_frame_drawable == nil) return false;
         g_mtl_shot_drawable = [g_mtl_frame_drawable retain];
@@ -3251,15 +3258,41 @@ static bool sh_mtl_grab_rgba(int w, int h, unsigned char* topdown_rgba) {
     id<MTLTexture> tex = [(id<CAMetalDrawable>)g_mtl_shot_drawable texture];
     if (tex != nil && (int)tex.width == w && (int)tex.height == h &&
         tex.pixelFormat == MTLPixelFormatBGRA8Unorm) {
-        MTLRegion region = MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h);
-        [tex getBytes:topdown_rgba bytesPerRow:(NSUInteger)w * 4
-            fromRegion:region mipmapLevel:0];
-        for (size_t i = 0; i < (size_t)w * h * 4; i += 4) { // BGRA → RGBA
-            unsigned char b = topdown_rgba[i];
-            topdown_rgba[i] = topdown_rgba[i + 2];
-            topdown_rgba[i + 2] = b;
+        // Blit the drawable into a private texture through OUR command
+        // buffer, then read the copy. A direct getBytes on the drawable
+        // texture can block FOREVER (observed on arm64: the read races
+        // the drawable's presentation/compositor usage — the blocking
+        // sync inside getBytes never returns). Our own buffer gives
+        // waitUntilCompleted a well-defined end; the blit itself runs
+        // long after the frame's GPU work finished (phase 2 is a frame
+        // later).
+        id<MTLDevice> dev = tex.device;
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+        id<MTLTexture> copy = [dev newTextureWithDescriptor:td];
+        id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
+        if (copy && q) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:tex toTexture:copy];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            MTLRegion region = MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h);
+            [copy getBytes:topdown_rgba bytesPerRow:(NSUInteger)w * 4
+                fromRegion:region mipmapLevel:0];
+            ok = true;
         }
-        ok = true;
+        [copy release];
+        [q release];
+        if (ok) {
+            for (size_t i = 0; i < (size_t)w * h * 4; i += 4) { // BGRA → RGBA
+                unsigned char b = topdown_rgba[i];
+                topdown_rgba[i] = topdown_rgba[i + 2];
+                topdown_rgba[i + 2] = b;
+            }
+        }
     }
     [g_mtl_shot_drawable release];
     g_mtl_shot_drawable = nil;
@@ -3395,6 +3428,14 @@ float egui_cr_dpi_scale(void) {
 // asserts on beginning a pass while the previous is still open.
 static bool g_pass_open;
 
+// --logfps GPU sampling (bodies live in the bench section far below,
+// next to the tick sampler they share): begin/end_pass on the DIRECT
+// path wrap the app's own pass in a GL_TIME_ELAPSED query.
+static int sh_bench_sampling(void);
+static void sh_gpu_drain_direct(void);
+static void sh_gpu_begin(void);
+static void sh_gpu_end(void);
+
 void egui_cr_begin_pass(int w, int h) {
     g_fb_w = w;
     g_fb_h = h;
@@ -3418,6 +3459,14 @@ void egui_cr_begin_pass(int w, int h) {
     // Refresh from the live dpi scale every frame.
     float d = egui_cr_dpi_scale();
     if (d > 0.0f) g_pkt_ppp = d;
+    // --logfps silent sampling (direct path): retire finished GPU
+    // queries into the ring, then open this frame's around the whole
+    // pass (begin_pass → end_pass's commit). Same query machinery the
+    // detached bench graph uses — the poll is non-blocking.
+    if (sh_bench_sampling()) {
+        sh_gpu_drain_direct();
+        sh_gpu_begin();
+    }
 #if defined(SH_IOS) && !defined(SOKOL_METAL)
     // sgl_draw() leaves the scissor box at the frame's last clip rect,
     // and on the GLES3 backend the pass clear respects the scissor —
@@ -3466,6 +3515,9 @@ void egui_cr_end_pass(void) {
     sg_end_pass();
     sg_commit();
     g_pass_open = false;
+    // --logfps: close this frame's GPU timer query (opened in
+    // begin_pass). Result retires on a later frame — sh_gpu_poll.
+    if (sh_bench_sampling()) sh_gpu_end();
     sh_screenshot_try(g_fb_w, g_fb_h);
     sh_shot_legacy();
 }
@@ -7406,6 +7458,25 @@ void egui_cr_quad_fan(const float* v, int nverts) {
     }
     sgl_end();
 }
+
+// Pass-through twin of the image-quad bracket (no packet path here).
+void egui_cr_image_quad(uint32_t view_id, float x0, float y0, float x1,
+                        float y1, float u0, float v0, float u1, float v1,
+                        unsigned char r, unsigned char g, unsigned char b,
+                        unsigned char a, int nearest) {
+    if (nearest) egui_cr_sgl_texture_nearest(view_id);
+    else egui_cr_sgl_texture(view_id);
+    sgl_enable_texture();
+    egui_cr_alpha_pipeline_push();
+    sgl_begin_quads();
+    sgl_v2f_t2f_c4b(x0, y0, u0, v0, r, g, b, a);
+    sgl_v2f_t2f_c4b(x1, y0, u1, v0, r, g, b, a);
+    sgl_v2f_t2f_c4b(x1, y1, u1, v1, r, g, b, a);
+    sgl_v2f_t2f_c4b(x0, y1, u0, v1, r, g, b, a);
+    sgl_end();
+    egui_cr_alpha_pipeline_pop();
+    sgl_disable_texture();
+}
 #endif
 
 // In-memory image decode, the C side of the Egui::ImageCodec seam
@@ -10182,16 +10253,32 @@ static void sh_grow(void** arr, int* cap, int need, size_t elem) {
     *cap = ncap;
 }
 
+static uint32_t sh_f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
+static float sh_u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
+
+// EGUI_FRAME_DEBUG: how much of the A-side emit span is C work —
+// sh_push_words is the funnel every packet op passes through, and
+// these accumulators (reset at pkt_begin, printed at publish) split
+// "C work" from the FFI marshaling around it. The flag is resolved
+// once: the two sh_now() calls must NEVER run unconditionally — at
+// ~13k pushes per heavy frame they cost ~1ms of pure observer effect
+// (they once masqueraded as a "Metal CPU regression").
+static double sh_push_ns;
+static int sh_push_dbg = -1;
+static int sh_push_dbg_on(void) {
+    if (sh_push_dbg < 0)
+        sh_push_dbg = (getenv("EGUI_FRAME_DEBUG") != NULL) ? 1 : 0;
+    return sh_push_dbg;
+}
 static void sh_push_words(const uint32_t* w, int n) {
+    double t0 = sh_push_dbg_on() ? sh_now() : 0.0;
     sh_build_ensure();
     sh_grow((void**)&g_build->ops, &g_build->ops_cap, g_build->ops_len + n,
             sizeof(uint32_t));
     memcpy(g_build->ops + g_build->ops_len, w, sizeof(uint32_t) * (size_t)n);
     g_build->ops_len += n;
+    if (t0) sh_push_ns += sh_now() - t0;
 }
-
-static uint32_t sh_f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
-static float sh_u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
 
 // Queue a texture delta into the current build (allocating it if no
 // frame is open — ops ride the next publish). Pre-ops coalesce per id:
@@ -10268,6 +10355,7 @@ static void egui_cr_pkt_begin(int fb_w, int fb_h) {
     g_build->clear[1] = g_clear[1];
     g_build->clear[2] = g_clear[2];
     g_build->clear[3] = g_clear[3];
+    sh_push_ns = 0.0; // EGUI_FRAME_DEBUG accumulator (see sh_push_words)
 }
 
 // Merge a superseded packet's texture ops (`src`, OLDER) into the
@@ -10298,8 +10386,10 @@ static void egui_cr_pkt_publish(void) {
     sh_packet_t* p = g_build;
     g_build = NULL;
     if (getenv("EGUI_FRAME_DEBUG"))
-        fprintf(stderr, "[pkt] publish ops=%d pre=%d post=%d fb=%dx%d\n",
-                p->ops_len, p->pre_n, p->post_n, p->fb_w, p->fb_h);
+        fprintf(stderr, "[pkt] publish ops=%d pre=%d post=%d fb=%dx%d"
+                " push=%.3fms\n",
+                p->ops_len, p->pre_n, p->post_n, p->fb_w, p->fb_h,
+                sh_push_ns * 1000.0);
     sh_mx_lock(&g_pkt_mx);
     if (g_pkt) { // superseded unconsumed packet: keep its texture ops —
         // creates/updates (pre) and evictions (post) must outlive the
@@ -10402,6 +10492,58 @@ static void egui_cr_pkt_vt(float x, float y, float u, float v, unsigned r, unsig
                       (r & 255u) | ((g & 255u) << 8) | ((b & 255u) << 16) |
                       ((a & 255u) << 24) };
     sh_push_words(o, 6);
+}
+
+// One image quad (paint_image on the Crystal side): the whole
+// per-image bracket — texture bind, alpha pipeline, begin/4 textured
+// verts/end, texture off — crosses the FFI once. The call sequence it
+// replaces was ~11 wrapper FFI calls per ImageCmd, the last
+// per-vertex emit path after text (egui_cr_text_quads) and quad fans
+// (egui_cr_quad_fan) went bulk; icon/gallery grids pay it per icon.
+// Vertex order matches the old sequence: (x0,y0) (x1,y0) (x1,y1)
+// (x0,y1) with the u/v corners in step. Lives here, after the packet
+// vertex encoders it shares, so SH_OP_VT/sh_f2u/sh_push_words are in
+// scope (the sgl wrappers it calls on the direct path sit above).
+void egui_cr_image_quad(uint32_t view_id, float x0, float y0, float x1,
+                        float y1, float u0, float v0, float u1, float v1,
+                        unsigned char r, unsigned char g, unsigned char b,
+                        unsigned char a, int nearest) {
+    if (!sh_run_direct()) {
+        egui_cr_pkt_tex(view_id, nearest ? 1 : 0);
+        egui_cr_pkt_tex_on();
+        egui_cr_pkt_pipe(0); // alpha pipeline (stencil twin resolved on R)
+        egui_cr_pkt_begin_quads();
+        uint32_t col = (uint32_t)r | ((uint32_t)g << 8) |
+                       ((uint32_t)b << 16) | ((uint32_t)a << 24);
+        uint32_t o[6] = { SH_OP_VT, sh_f2u(x0), sh_f2u(y0), sh_f2u(u0),
+                          sh_f2u(v0), col };
+        sh_push_words(o, 6);
+        o[1] = sh_f2u(x1); o[2] = sh_f2u(y0); o[3] = sh_f2u(u1);
+        o[4] = sh_f2u(v0);
+        sh_push_words(o, 6);
+        o[1] = sh_f2u(x1); o[2] = sh_f2u(y1); o[3] = sh_f2u(u1);
+        o[4] = sh_f2u(v1);
+        sh_push_words(o, 6);
+        o[1] = sh_f2u(x0); o[2] = sh_f2u(y1); o[3] = sh_f2u(u0);
+        o[4] = sh_f2u(v1);
+        sh_push_words(o, 6);
+        egui_cr_pkt_end_quads();
+        egui_cr_pkt_pipe_pop();
+        egui_cr_pkt_tex_off();
+        return;
+    }
+    if (nearest) egui_cr_sgl_texture_nearest(view_id);
+    else egui_cr_sgl_texture(view_id);
+    sgl_enable_texture();
+    egui_cr_alpha_pipeline_push();
+    sgl_begin_quads();
+    sgl_v2f_t2f_c4b(x0, y0, u0, v0, r, g, b, a);
+    sgl_v2f_t2f_c4b(x1, y0, u1, v0, r, g, b, a);
+    sgl_v2f_t2f_c4b(x1, y1, u1, v1, r, g, b, a);
+    sgl_v2f_t2f_c4b(x0, y1, u0, v1, r, g, b, a);
+    sgl_end();
+    egui_cr_alpha_pipeline_pop();
+    sgl_disable_texture();
 }
 
 // One 3D mesh per op — mvp (16 words) + flags + viewport + count, then
@@ -11076,6 +11218,57 @@ static int sh_b_n, sh_b_head;
 static double sh_b_last_entry, sh_b_tex_acc, sh_b_rep_acc, sh_b_gpu_acc;
 static int sh_b_verts_acc;
 
+// --logfps's SILENT sampling (FrameBench.logfps_enable →
+// egui_cr_bench_sample): the tick sampler above only runs on the
+// DETACHED path (sh_rt_frame_cb), but --logfps must work everywhere.
+// On the DIRECT path (the macOS legacy loop) it drives the same GL
+// timer query around the app's own pass (egui_cr_begin/end_pass) and
+// keeps this ring of per-frame GPU times. No overlay, no graph — the
+// numbers leave through egui_cr_bench_gpu into the Crystal-side
+// report file.
+static int sh_b_sample = 0;
+static double sh_dgpu[SH_BN];
+static int sh_dgpu_n, sh_dgpu_head;
+
+static int sh_bench_sampling(void) {
+    return sh_b_on > 0 || sh_b_sample > 0;
+}
+
+// Runtime switch from the A thread (logfps on/off). Called before the
+// loop starts — begin/end_pass read it on the render/main thread.
+void egui_cr_bench_sample(int on) {
+    sh_b_sample = on ? 1 : 0;
+    sh_dgpu_n = 0;
+    sh_dgpu_head = 0;
+    if (getenv("EGUI_LOGFPS_DEBUG"))
+        fprintf(stderr, "[logfps] bench_sample=%d\n", sh_b_sample);
+}
+
+// Per-frame GPU times (SECONDS, oldest→newest) for the --logfps
+// report: the direct-path ring, or — on the detached path, where the
+// tick sampler already harvests the queries — its per-tick gpu ring.
+// Returns the sample count written (≤ max). Diagnostic-grade locking:
+// on the detached path this reads the render thread's ring without a
+// lock (rare torn doubles are acceptable for a report; on the direct
+// path both sides run on the same thread).
+int egui_cr_bench_gpu(double* out, int max) {
+    if (sh_dgpu_n > 0) {
+        int n = sh_dgpu_n < max ? sh_dgpu_n : max;
+        int start = (sh_dgpu_head - n + SH_BN) % SH_BN;
+        for (int i = 0; i < n; i++)
+            out[i] = sh_dgpu[(start + i) % SH_BN];
+        return n;
+    }
+    if (sh_b_n > 0) {
+        int n = sh_b_n < max ? sh_b_n : max;
+        int start = (sh_b_head - n + SH_BN) % SH_BN;
+        for (int i = 0; i < n; i++)
+            out[i] = sh_b_gpu[(start + i) % SH_BN];
+        return n;
+    }
+    return 0;
+}
+
 static int sh_gpu_supported(void); // GL timer queries (section below)
 
 static int sh_bench_on(void) {
@@ -11107,6 +11300,21 @@ static int sh_bench_on(void) {
 // is its own flag.
 void egui_cr_bench_set(int on) {
     sh_b_req = on ? 1 : 0;
+}
+
+// Boost the CALLING thread to USER_INTERACTIVE QoS. The detached A
+// worker (Crystal's Concurrent EC thread) inherits whatever QoS the
+// creating context had — under the Metal loop that lands it on
+// efficiency cores, tripling the whole Crystal-side frame cost (the
+// GL binary's A thread happens to stay on P-cores). a_loop calls this
+// once at startup: the UI producer is interactive by definition.
+// No-op off Apple (returns -1).
+int egui_cr_thread_qos_boost(void) {
+#if defined(__APPLE__)
+    return (int)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#else
+    return -1;
+#endif
 }
 
 static void sh_bench_quad(float x, float y, float w, float h,
@@ -11269,6 +11477,8 @@ static void sh_gpu_poll(void) {
         if (!done) continue;
         unsigned int ns = 0;
         glGetQueryObjectuiv(sh_gpu_q[i], GL_QUERY_RESULT, &ns);
+        if (getenv("EGUI_LOGFPS_DEBUG"))
+            fprintf(stderr, "[logfps] gpu query retired: %u ns\n", ns);
         sh_b_gpu_acc += (double)ns * 1e-9;
         sh_gpu_q_pending[i] = 0;
     }
@@ -11279,6 +11489,21 @@ static void sh_gpu_begin(void) { }
 static void sh_gpu_end(void) { }
 static void sh_gpu_poll(void) { }
 #endif
+
+// Direct-path --logfps tick: retire finished GPU queries and fold the
+// harvested seconds into the sh_dgpu ring — one slot per frame. (A
+// harvested sum can briefly spike when several queries retire on the
+// same frame — same caveat as the graph's purple bar.) Defined here,
+// after the query section, so sh_gpu_poll is in scope.
+static void sh_gpu_drain_direct(void) {
+    sh_gpu_poll();
+    if (sh_b_gpu_acc > 0.0) {
+        sh_dgpu[sh_dgpu_head] = sh_b_gpu_acc;
+        sh_dgpu_head = (sh_dgpu_head + 1) % SH_BN;
+        if (sh_dgpu_n < SH_BN) sh_dgpu_n++;
+        sh_b_gpu_acc = 0.0;
+    }
+}
 
 // Record the overlay as one fresh sgl layer AFTER every replay pass —
 // sh_sdf_frame's layer walk then draws it last, over the frame. Called
@@ -11748,14 +11973,12 @@ static void sh_replay(sh_packet_t* p) {
     // context.
     sh_video_flush();
 #endif
-    // EGUI_BENCH_GRAPH: time the whole sokol_gfx frame on the GPU
-    // (query result retires on a later tick — see sh_gpu_poll) and make
-    // sure the legend's baked font atlas exists (outside the pass).
-    if (sh_b_on > 0) {
-        sh_gpu_begin();
-        sh_bench_font_ensure();
-    }
-    sg_begin_pass(&(sg_pass){
+    // EGUI_BENCH_GRAPH / --logfps: time the whole sokol_gfx frame on
+    // the GPU (query result retires on a later tick — see sh_gpu_poll).
+    // The legend's baked font atlas only exists for the overlay.
+    if (sh_bench_sampling()) sh_gpu_begin();
+    if (sh_b_on > 0) sh_bench_font_ensure();
+    sg_pass pass = {
         .swapchain = sglue_swapchain(),
         .action = {
             .colors[0] = {
@@ -11763,7 +11986,19 @@ static void sh_replay(sh_packet_t* p) {
                 .clear_value = { p->clear[0], p->clear[1], p->clear[2], p->clear[3] },
             },
         },
-    });
+    };
+#if defined(SOKOL_METAL) && defined(__APPLE__) && !defined(SH_IOS)
+    // The replay-path twin of egui_cr_begin_pass's stash: the capture
+    // paths (--screenshot, EGUI_SHOT) read the frame's drawable CPU-side
+    // (sh_mtl_grab_rgba); without this the detached loop never fills
+    // g_mtl_frame_drawable and the two-phase grab waits forever.
+    if (pass.swapchain.metal.current_drawable) {
+        [g_mtl_frame_drawable release];
+        g_mtl_frame_drawable =
+            [(id<CAMetalDrawable>)pass.swapchain.metal.current_drawable retain];
+    }
+#endif
+    sg_begin_pass(&pass);
     // Base pass: the packet 1:1 at its own size (GL clips it to the
     // window when the window shrank).
     sh_replay_pass(p, p->fb_w, p->fb_h, 0);
@@ -11788,7 +12023,7 @@ static void sh_replay(sh_packet_t* p) {
     sh_sdf_frame((float)p->fb_w / p->ppp, (float)p->fb_h / p->ppp);
     sg_end_pass();
     sg_commit();
-    if (sh_b_on > 0) sh_gpu_end();
+    if (sh_bench_sampling()) sh_gpu_end();
     sh_resize_dbg_check(p);
 }
 
@@ -12009,6 +12244,9 @@ static void sh_screenshot_try(int w, int h) {
             if (d >= 0.0) at = d;
         }
     }
+    if (getenv("EGUI_SHOT_DEBUG"))
+        fprintf(stderr, "[shot] try w=%d h=%d dt=%.2f at=%.2f\n",
+                w, h, sh_now() - sh_shot_t0, at);
     if (sh_now() - sh_shot_t0 < at) return;
 #if defined(SOKOL_METAL) && defined(__APPLE__) && !defined(SH_IOS)
     // First call only retains the drawable (sh_mtl_grab_rgba's two-phase
@@ -12277,12 +12515,14 @@ static void sh_rt_frame_cb(void) {
         fprintf(stderr, "[bench] sokol-side overlay %s (runtime toggle)\n",
                 sh_b_on ? "on" : "off");
     }
-    // EGUI_BENCH_GRAPH: open this tick's slot (gap vs the previous
-    // entry, last tick's accumulated tex/rep samples); the in-callback
-    // time lands in the same slot after the work below.
+    // EGUI_BENCH_GRAPH / --logfps sampling: open this tick's slot (gap
+    // vs the previous entry, last tick's accumulated tex/rep samples);
+    // the in-callback time lands in the same slot after the work
+    // below. Graph mode (sh_b_on) paints the overlay on top; --logfps
+    // (sh_b_sample) collects silently for its report file.
     int slot = -1;
     double enter = 0.0;
-    if (sh_bench_on()) {
+    if (sh_bench_sampling()) {
         enter = sh_now();
         sh_gpu_poll(); // retire finished GPU queries into sh_b_gpu_acc
         if (sh_b_last_entry > 0.0) {

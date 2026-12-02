@@ -656,6 +656,29 @@ describe Egui::CLI do
     Egui::CLI.parse(["--lock=0"])[:lock].should be_false
     Egui::CLI.parse(["a.txt"])[:lock].should be_false
   end
+
+  it "extracts --logfps, bare and =<path>, and remembers it module-wide" do
+    out = Egui::CLI.parse(["--logfps", "a.txt"])
+    out[:logfps].should be_true
+    out[:logfps_path].should be_nil
+    out[:argv].should eq(["a.txt"])
+
+    out = Egui::CLI.parse(["--logfps=/tmp/fps.txt"])
+    out[:logfps].should be_true
+    out[:logfps_path].should eq("/tmp/fps.txt")
+    out[:argv].should be_empty
+
+    # module-wide survival: a pre-parse by the app still reaches the
+    # framework-side re-parse of the cleaned ARGV.
+    Egui::CLI.reset
+    Egui::CLI.parse(["--logfps"])
+    Egui::CLI.parse(["a.txt"])
+    Egui::CLI.logfps.should be_true
+    Egui::CLI.reset
+    Egui::CLI.logfps.should be_nil
+
+    Egui::CLI.parse(["a.txt"])[:logfps].should be_false
+  end
 end
 
 describe "router navigation lock" do
