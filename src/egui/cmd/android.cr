@@ -442,10 +442,42 @@ module Egui
           ensure_device
         end
         serial = target_serial
-        Cmd.run(adb, "-s", serial, "install", "-r", apk)
+        install_apk(serial, apk)
         Cmd.log("launching #{config.id}/#{activity_name}")
         Cmd.run(adb, "-s", serial, "shell", "am", "start", "-n", "#{config.id}/#{activity_name}")
         puts "logcat: #{adb} -s #{serial} logcat -s egui_cr"
+      end
+
+      # `adb install` fails while the phone's screen is locked (the
+      # device cannot show its install confirmation), so it is retried
+      # with an exponential backoff — the yellow warning asks the user
+      # to unlock the screen. 4 retries: 1s, 2s, 4s, 8s.
+      private def install_apk(serial : String, apk : String) : Nil
+        backoff = {1, 2, 4, 8}
+        attempt = 1
+        backoff.each do |delay|
+          return if install_once(serial, apk)
+          attempt += 1
+          Cmd.warning("install failed — please unlock the screen on the phone; retry #{attempt}/#{backoff.size + 1} in #{delay}s")
+          sleep delay.seconds
+        end
+        return if install_once(serial, apk)
+        raise "install failed on #{serial} after #{backoff.size + 1} attempts — unlock the screen / see the adb diagnostics above and retry"
+      end
+
+      # One install attempt: true on success. adb's own output ("Success"
+      # or the failure reason) passes through, so diagnostics stay
+      # visible. Some devices exit 0 even on a failed install, so the
+      # output is checked for adb's "failed to install"/pm "Failure" too.
+      private def install_once(serial : String, apk : String) : Bool
+        Cmd.log("adb -s #{serial} install -r #{apk}")
+        out_io = IO::Memory.new
+        err_io = IO::Memory.new
+        status = Process.run(adb, ["-s", serial, "install", "-r", apk],
+          output: out_io, error: err_io)
+        adb_out = "#{out_io.to_s}\n#{err_io.to_s}".strip
+        puts adb_out unless adb_out.empty?
+        status.success? && !adb_out.matches?(/[Ff]ail/)
       end
 
       # The device the runner talks to: the OCTO_ANDROID_SERIAL pin →

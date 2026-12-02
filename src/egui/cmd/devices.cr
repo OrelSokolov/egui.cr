@@ -7,6 +7,10 @@
 #   octo devices search            scan adb / simctl / devicectl for hardware
 #   octo device add <addr> <name>  register: ip, adb serial or Apple UDID
 #                                  (the platform is auto-detected)
+#   octo device add android <name> [ip:port] <code>
+#                                  wifi pairing: `adb pair` with the one-time
+#                                  code from the phone's pairing dialog, then
+#                                  register — same wifi network only
 #   octo device rm <name>          forget a device
 #   octo device serial <name>      print the resolved connection id (scripts)
 #
@@ -39,6 +43,7 @@ module Egui
       alias Transport = NamedTuple(serial: String, state: String, model: String?)
       alias Sim = NamedTuple(name: String, udid: String, state: String)
       alias Phone = NamedTuple(name: String, udid: String)
+      alias Mdns = NamedTuple(name: String, type: String, addr: String)
 
       struct Entry
         getter name : String
@@ -245,6 +250,28 @@ module Egui
         list
       end
 
+      # `adb mdns services` rows: the mDNS services adb sees on this
+      # network — `_adb-tls-pairing._tcp` while a phone shows its
+      # pairing dialog, `_adb-tls-connect._tcp` for the (rotating)
+      # port a paired phone listens on. Same wifi network only.
+      def self.mdns_services : Array(Mdns)
+        list = [] of Mdns
+        out = begin
+          Cmd.capture(adb, "mdns", "services")
+        rescue
+          return list
+        end
+        out.each_line do |line|
+          parts = line.split(/\t|\s{2,}/).reject(&.empty?)
+          next unless parts.size >= 3
+          next unless parts[1] =~ /^_adb-tls-(pairing|connect)\._tcp$/
+          next unless parts[2] =~ /^(\d{1,3}\.){3}\d{1,3}:\d+$/
+          list << {name: parts[0], type: parts[1], addr: parts[2]}
+        end
+        list
+      end
+
+
       def self.connected_emulators : Array(String)
         transports.select { |t| t[:serial].starts_with?("emulator") && t[:state] == "device" }
           .map(&.[:serial])
@@ -306,6 +333,83 @@ module Egui
         puts "added #{name}: #{entry.platform} #{entry.desc}"
         puts "  octo run #{name}    # build + install + launch"
         puts "  octo deploy #{name} # release build onto live hardware"
+      end
+
+      # `octo device add android <name> [<ip:port>] <code>` — pair a
+      # phone over wifi and register it. The pairing address: the
+      # explicit one, else the single `_adb-tls-pairing._tcp` service
+      # adb sees right now (the pairing dialog advertises it via mDNS —
+      # same wifi network only). Pairing and connect ports differ, so
+      # after `adb pair` the phone is waited for on its current
+      # `_adb-tls-connect._tcp` port (`adb connect`), then saved by
+      # host + model like any other wifi entry. The code is one-time
+      # and is never stored.
+      def self.pair_add(name : String, pair_addr : String?, code : String) : Nil
+        validate_name(name)
+        raise "bad pairing code: #{code.inspect} (the digits from the phone's pairing dialog)" unless code =~ /^\d{4,8}$/
+        if addr = pair_addr
+          raise "bad pairing address: #{addr} (expected the ip:port shown in the phone's pairing dialog)" unless addr =~ /^(\d{1,3}\.){3}\d{1,3}:\d+$/
+        else
+          addr = wait_for_pair_addr!
+        end
+        host = addr.split(':', 2)[0]
+        entries = load
+        if (old = entries[name]?)
+          raise "device name already used: #{name} (#{old.desc}) — `octo device rm #{name}` first"
+        end
+
+        out_io = IO::Memory.new
+        err_io = IO::Memory.new
+        status = Process.run(adb, ["pair", addr, code], output: out_io, error: err_io)
+        out = "#{out_io.to_s}\n#{err_io.to_s}".strip
+        Cmd.log("adb pair #{addr} — #{out.presence || "exit #{status.exit_code}"}")
+        unless out.includes?("Successfully paired")
+          raise "pairing failed at #{addr} — #{out.presence || "exit #{status.exit_code}"} (the code is one-time: reopen the pairing dialog on the phone and retry)"
+        end
+
+        transport = wait_for_wifi_transport!(host)
+        entries[name] = Entry.new(name, "android", ip: host,
+          port: transport[:serial].split(':', 2)[1]?, model: transport[:model])
+        save(entries)
+        puts "added #{name}: android #{entries[name].addr}#{transport[:model] ? " (#{transport[:model]})" : ""}"
+        puts "  octo run #{name}    # build + install + launch"
+        puts "  octo deploy #{name} # release build onto live hardware"
+      end
+
+      # The one pairing service visible right now, when no address was
+      # passed — the phone's pairing dialog must be open. adb notices
+      # the mDNS service a few seconds AFTER the dialog opens, so poll
+      # instead of failing on the first, empty look.
+      private def self.wait_for_pair_addr! : String
+        Cmd.log("waiting for the phone's pairing service (mDNS) — open the pairing dialog on the phone if it is closed")
+        10.times do |i|
+          services = mdns_services.select { |s| s[:type] == "_adb-tls-pairing._tcp" }
+          if services.size == 1
+            return services.first[:addr]
+          elsif services.size > 1
+            raise "several phones are pairing right now: #{services.map(&.[:addr]).join(", ")} — pass the one to keep: octo device add android <name> <ip:port> <code>"
+          end
+          sleep 1.seconds unless i == 9
+        end
+        raise "no wifi pairing service visible after 10s — adb needs a few seconds after the dialog opens (same wifi network?); or pass the address from the dialog explicitly: octo device add android <name> <ip:port> <code>"
+      end
+
+      # The ip:port transport of a just-paired host: adb may already
+      # carry it (auto-connect), else the phone's current connect port
+      # is taken from mDNS and `adb connect`ed — that port rotates
+      # every session, so a few seconds of polling is expected.
+      private def self.wait_for_wifi_transport!(host : String) : Transport
+        12.times do |i|
+          if (t = transports.find { |x| x[:serial] == host || x[:serial].starts_with?("#{host}:") })
+            raise "#{host} attached as #{t[:serial]} but is #{t[:state]} — see `octo devices list`" unless t[:state] == "device"
+            return t
+          end
+          if (s = mdns_services.find { |x| x[:type] == "_adb-tls-connect._tcp" && x[:addr].starts_with?("#{host}:") })
+            connect_if_wifi(s[:addr])
+          end
+          sleep 1.seconds unless i == 11
+        end
+        raise "paired, but #{host} never attached to adb — check Wireless debugging on the phone; the device was NOT saved (retry `octo device add android` with a fresh code)"
       end
 
       # What <addr> is: an ip/ip:port means a wifi android (matched
@@ -391,7 +495,9 @@ module Egui
         else
           puts "named devices (#{PATH}):"
           entries.each do |name, e|
-            printf "  %-16s %-8s %s\n", name, e.platform, status_of(e)
+            status = status_of(e)
+            printf "  %-16s %-8s %s\n", name, e.platform,
+              status.sub(/^connected/, Cmd.green("connected"))
           end
         end
 
@@ -487,6 +593,11 @@ module Egui
         end
         puts "  — none —" unless any
         puts "  wireless: octo device add <ip> <name>  (paired phones auto-connect via mDNS)"
+
+        unless (pairings = mdns_services.select { |s| s[:type] == "_adb-tls-pairing._tcp" }).empty?
+          puts "\nwifi pairing (the phone shows its pairing dialog right now):"
+          pairings.each { |s| puts "  android  #{s[:addr]}  — octo device add android <name> #{s[:addr]} <code>" }
+        end
 
         puts "\nios physical (devicectl):"
         any = false

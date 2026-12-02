@@ -15,6 +15,11 @@ module Egui
       printf "\e[1;35m▶ %s\e[0m\n", msg
     end
 
+    # Green text — the "connected" state in `octo devices list`.
+    def self.green(msg : String) : String
+      "\e[32m#{msg}\e[0m"
+    end
+
     # Yellow ▲ line — non-fatal problems: the build continues with a
     # documented fallback (e.g. an unusable assets:appicon).
     def self.warning(msg : String) : Nil

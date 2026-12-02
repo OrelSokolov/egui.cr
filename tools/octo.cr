@@ -11,9 +11,11 @@
 #   octo run <device> [--release]                 …on a named device
 #   octo deploy <android|iphone|vagrant>          release build onto LIVE hardware
 #   octo deploy <device>                          …addressed by name
+#   octo deploy now <platform|device>             install + launch the LAST build (no rebuild)
 #   octo installer <android|ios|macos|…>          shippable signed artifacts
 #   octo devices list / search                    ~/.octo/devices.yml + live scan
 #   octo device add <ip|serial|udid> <name>       register a named device
+#   octo device add android <name> [ip:port] <code> pair over wifi (adb pair)
 #
 # build/run default to desktop. android: APK on the connected device
 # (or a booted emulator — one is started when none is attached).
@@ -49,10 +51,12 @@ module Egui
         octo run <device> [--release]                 …on a named device
         octo deploy <android|iphone|vagrant>          release onto live hardware
         octo deploy <device>                          …addressed by name
+        octo deploy now <platform|device>             install+launch the last build
         octo installer <android|ios|macos|debian|…>   signed installable artifact
         octo devices list                             named devices + status + built-ins
         octo devices search                           scan adb/simctl/devicectl for hardware
         octo device add <ip|serial|udid> <name>       register in ~/.octo/devices.yml
+        octo device add android <name> [ip:port] <code> pair over wifi (pairing dialog)
         octo device rm <name> / serial <name>         forget one / print its id
         octo screens init                             scaffold screens/ mockup sources
         octo screens gen                              partials → screens/html (+ fragments)
@@ -62,7 +66,9 @@ module Egui
       desktop; android installs on the connected device (boots an
       emulator when none is attached), ios runs in the simulator.
       deploy targets a LIVE phone (release build; no emulator fallback
-      — vagrant/VM targets are a planned stub). installer always signs:
+      — vagrant/VM targets are a planned stub). `deploy now <target>`
+      (or `<target> --now`) skips the build and installs the artifact
+      of the previous one. installer always signs:
       android uses the release keystore (OCTO_ANDROID_KEYSTORE /
       _ALIAS / _KEYSTORE_PASS), ios packs a development-signed .ipa
       (OCTO_IOS_IDENTITY / OCTO_IOS_PROFILE); desktop packagers
@@ -203,9 +209,14 @@ module Egui
 
     # deploy <platform|device-name> [flags] — argv[0] is the target (a
     # platform name, or a device from ~/.octo/devices.yml; it is not
-    # optional, unlike build/run which default to desktop).
+    # optional, unlike build/run which default to desktop). `deploy
+    # now <target>` is the flag-first spelling of `<target> --now`.
     private def self.deploy_cmd(argv : Array(String)) : Nil
-      target = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant|device-name>"
+      target = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant|device-name> [--now]"
+      if target == "now"
+        target = argv.shift? || raise "usage: octo deploy now <android|iphone|device-name>"
+        argv.unshift("--now")
+      end
       config = Config.load
       if Devices.known?(target)
         resolved = Devices.resolve(target)
@@ -277,10 +288,26 @@ module Egui
       sub = argv.shift? || raise "usage: octo device <add|rm|serial> …"
       case sub
       when "add"
-        addr = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
-        name = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
-        raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
-        Devices.add(addr, name)
+        # `octo device add android <name> [ip:port] <code>` — wifi
+        # pairing (adb pair) with the one-time code from the phone's
+        # pairing dialog; the plain 2-arg form stays as it was.
+        if argv.first? == "android"
+          argv.shift
+          name = argv.shift? || raise "usage: octo device add android <name> [ip:port] <code>"
+          case argv.size
+          when 0    then raise "missing pairing code — usage: octo device add android <name> [ip:port] <code>"
+          when 1    then Devices.pair_add(name, nil, argv[0])
+          when 2    then Devices.pair_add(name, argv[0], argv[1])
+          else raise "unexpected extra args: #{argv.skip(2).join(" ")}"
+          end
+        elsif argv.first? == "ios"
+          raise "ios devices have no pairing code — add by UDID: octo device add <udid> <name>"
+        else
+          addr = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
+          name = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
+          raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+          Devices.add(addr, name)
+        end
       when "rm"
         name = argv.shift? || raise "usage: octo device rm <name>"
         raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
