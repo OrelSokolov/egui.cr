@@ -30,7 +30,7 @@ hijack-нутый шедулер DEFAULT) спит в `ThreadPool::Parked#wait`.
 | Win32 | detached по умолчанию (R = C-pthread) | безопасна |
 | Linux/Win32 (легаси) | `EGUI_RENDER_THREAD=0` или фейл detached → `sapp_run` на root-файбере | Win32: очередь сообщений окна привязана к потоку-создателю, API пере-аттача нет → замороженное окно; X11: GLX/соединение на старом потоке |
 | iOS | **detached (инвертированный, фаза 1)**: UIApplicationMain владеет main (R-реплей в CADisplayLink-тике), A — воркер «egui-a»; легаси — fallback `EGUI_RENDER_THREAD=0` | исключена по построению; симулятор проверен, устройство — pending |
-| Android | легаси всегда (sapp_run = no-op, петлю создаёт `ANativeActivity_onCreate`) | фатально, ANR — **закрыто интерим-фиксом** (см. ниже) + фаза 0-гард детектирует залёты в dev |
+| Android | **detached (инвертированный, фаза 2)**: C-петля sokol (поток ANativeActivity) — чистый C (R), Crystal бутится на raw-pthread, A — воркер «egui-a»; легаси — fallback `EGUI_RENDER_THREAD=0` / фейл бута | исключена по построению; эмулятор проверен 2026-12-02, устройство — pending |
 
 Интерим-фикс (уже в репо): self-healing перепривязка в
 `vendor/sokol/sokol_app.h` — петля сверяет `pthread_self()` с
@@ -205,6 +205,65 @@ main=0` из A-петли + KeyboardUI поднят в логе. КЛАВИАТ�
 looper», ноль `FIBER_MIGRATED`); передача при свёрнутом приложении;
 пауза/резюм без потери поверхности; спеки + smoke-скриншоты страниц.
 
+Статус реализации (2026-12-02, эмулятор):
+
+1. **Бут на raw-pthread**: `sh_android_detached_boot` (backend/
+   sokol_shim.c) — открывает doorbell ДО старта потока (режим не может
+   «провалиться» после бута — Crystal спрашивает его обратно через
+   `egui_cr_android_detached`/`egui_cr_android_doorbell`, согласие
+   сторон по построению), поднимает raw-pthread (16 МБ стек, detached)
+   с `egui_cr_android_boot` (GC.init на нём — Boehm-main, та же
+   регистрация по построению), ставит `g_detached` и сразу делает
+   R-инициализацию (`gfx_init`/`text_pipeline_init`/`ensure_pipelines`,
+   wake INIT). Никакого рукопожатия-ожидания: байт INIT лежит в пайпе,
+   лупер продолжает обслуживать сообщения весь бут Crystal. Фейл
+   pipe/pthread → легаси-инлайн-бут на потоке петли (исторический путь).
+   `EGUI_RENDER_THREAD=0` — тот же легаси-выход по env.
+2. **Режим-флаг вместо desc**: статичный desc `sokol_main` прежний;
+   `sh_frame_cb` → `sh_rt_frame_cb`, `sh_event_cb` → `sh_rt_event_cb`,
+   `sh_cleanup_cb` → GL-teardown (R-роль), когда `sh_detached()` — тот
+   же инвертированный контракт, что у macOS/iOS. Detached-секции шима
+   (primitives/doorbell/ring/pkt-builder/replay/mailbox/sgl-роутинг)
+   расширены на `_SAPP_ANDROID`; легаси-заглушки «one thread» из
+   12612-секции для Android исключены (mailbox-маршруты вместо них).
+3. **События через кольцо**: тач-синтез (pointer/scroll/pinch) идёт
+   через `sh_android_emit` — легаси → g_event, detached → кольцо +
+   doorbell; KEY/RESIZED/SUSPENDED/RESUMED/FOCUSED/UNFOCUSED — через
+   `sh_rt_event_cb` (focus-трекинг, resize-дедуп-стэмп, SUSPENDED→
+   iconified для 1-fps-гейта). IME-синк и BACK-арбитраж перенесены в
+   `produce_frame` с легаси-петли (iOS-образец); `Android.pump`
+   (SAF/msgbox-кольцо) — туда же.
+4. **Lifecycle**: потеря EGL-поверхности пережита (SUSPENDED без
+   крэша, RESUMED продолжает рендер тем же процессом — проверено
+   home/возврат на эмуляторе); шатдаун — легаси-путь ОС (destroy →
+   cleanup R-роль → exit), BACK-выход через mailbox→`sapp_quit`→
+   `_exit(0)` проверен (двойное нажатие, тост первой фазы).
+5. **Каденс**: choreographer тикает R; present-ack (`SH_WAKE_PRESENT`)
+   в конце каждого тика кадра — A читает частоту дисплея как на десктопе.
+   Idle: R не реплеит (1-fps-гейт) и ставит `egui_cr_android_skip_swap`
+   (MiTV-фликер) — дрейф пикселей в idle = 0 (два скриншота подряд
+   идентичны).
+6. **Сборочные**: octo (src/egui/cmd/android.cr) больше НЕ передаёт
+   `-Dwithout_mt` (он вырезает `Fiber::ExecutionContext`, нужный
+   Concurrent-контексту «egui-a»; GL/JNI-аффинность, которую флаг
+   лечил, исчезает по построению detached) — вместо него явно
+   `-Dexecution_context`; rake-пайплайн unchanged (1.21+ даёт EC по
+   умолчанию). Трап со stale-объектами шима (см. ниже) в силе.
+
+Проверено в эмуляторе (test_avd/Pixel 7): `ANDROID_DETACHED_BOOT a_fd=…`
+в логе, sg_setup на потоке петли (tid R), атлас-крейте на `egui-a-0`;
+рендер живой (скриншот с контентом, тёмная тема); тач доставлен (тап
+Info → нативный message box открылся — JNI с A-воркера); Confirm-цикл —
+ответ «no» вернулся через sys-кольцо в produce_frame (статус-строка
+обновилась); home → SUSPENDED/потеря поверхности → возврат → рендер
+продолжается тем же pid; BACK-дабл-пресс → тост → выход; logcat:
+ноль «not attached to a looper», ноль `FIBER_MIGRATED`, ноль ANR/FATAL.
+Регресс: шим компилируется для Android/macOS(Metal+GL)/iOS, десктопная
+сборка hello + loop_guard-спека зелёные, мак-смоук (скриншот+self-quit)
+жив. Осталось по критериям: прогон на **устройстве** (Vivo V2320 —
+тапы/скролл/ANR-мониторинг руками), IME-набор текста руками и
+легаси-фолбэк `EGUI_RENDER_THREAD=0` на устройстве.
+
 ## Сборочные ловушки (проверено на своей шкуре)
 
 - Правила сборки шима сверяют mtime только с `.c`, а не с include-
@@ -218,10 +277,11 @@ looper», ноль `FIBER_MIGRATED`); передача при свёрнутом
 
 ## Порядок и обоснование
 
-0 → 1 → 2 (0 сделана 2026-12-02). Гард закрывает практический остаток
-немедленно; iOS даёт обкатанный образец «мобила на инвертированной
-петле» без самой хрупкой части (бут NativeActivity); Android добавляет
-только её и lifecycle.
+0 → 1 → 2 (все три фазы сделаны; 0 — 2026-12-02, 1 — 2026-12-02
+симулятор, 2 — 2026-12-02 эмулятор; хвосты — ручные прогоны на
+устройствах). Гард закрывает практический остаток немедленно; iOS дала
+обкатанный образец «мобила на инвертированной петле»; Android добавил
+только бут NativeActivity и lifecycle.
 ALooper-перепривязка из интерим-фикса не удаляется — страховка на случай
 любого блокирующего IO на петле до полного перехода и после (legacy
 fallback-путь остаётся в коде как режим).

@@ -66,16 +66,20 @@ module Egui
         #    link — see Rakefile run:android for the reasoning; octo.yml
         #    openssl: true opts out: the app then links its own static
         #    libs through android_libs)
-        # -Dwithout_mt: the classic single-thread scheduler. Crystal
-        #    1.21's default execution context runs fibers on a pthread
-        #    pool, so GL- and JNI-touching fibers land on workers where
-        #    the EGL context is not current / ART cannot walk the fiber
-        #    stacks — sg_make_image asserts, CheckJNI aborts. The sokol
-        #    android backend drives the whole scheduler from the render
-        #    thread's frame pump, single-threaded by design.
+        # NO -Dwithout_mt (FULL_DETACHED.md phase 2): the detached loop
+        #    is the Android default now and needs Fiber::ExecutionContext
+        #    (the A loop runs in the Concurrent "egui-a" context; A-side
+        #    spawns — MVC/AsyncJob/Http — live there too). without_mt
+        #    compiles ExecutionContext out entirely. The GL/JNI
+        #    thread-affinity problems the flag papered over (fibers on
+        #    pool workers with no EGL context / ART-unwalkable stacks)
+        #    are gone by construction under the detached split: A never
+        #    touches GL, JNI rides its dedicated worker (sh_jni_run), and
+        #    the OS C loop thread runs pure C. The legacy fallback
+        #    (EGUI_RENDER_THREAD=0) is still available for bisects.
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{TRIPLE}",
-                "-Duse_pcre2", "-Dwithout_mt"]
+                "-Duse_pcre2", "-Dexecution_context"]
         args << "-Dwithout_openssl" unless config.openssl
         args << "--release" if release
         args << "-o" << app_o << config.entry

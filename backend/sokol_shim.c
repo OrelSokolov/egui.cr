@@ -131,8 +131,16 @@ typedef void (*cr_event_cb)(int type, float mx, float my, float sx, float sy,
 
 #if defined(__ANDROID__)
 // Implemented in Crystal (src/egui/backend/android_boot.cr); called from
-// sh_init_cb — the first code sokol runs on its event-loop thread.
+// sh_init_cb — on the LEGACY loop it boots the runtime on the loop thread
+// itself; under the detached boot (sh_android_detached_boot below) it runs
+// on the dedicated raw boot pthread instead.
 extern void egui_cr_android_boot(void);
+// FULL_DETACHED.md phase 2 — the detached Android boot (defined with the
+// detached section below): decides the mode (EGUI_RENDER_THREAD=0 keeps
+// the legacy single-thread loop), opens the doorbell, spawns the boot
+// pthread and runs the R-side GL init. Returns 1 when the detached loop
+// owns the app — sh_init_cb then returns without running any Crystal.
+static int sh_android_detached_boot(void);
 
 #include <android/configuration.h>
 #include <android/native_activity.h>
@@ -1657,16 +1665,18 @@ int egui_cr_scroll_offsets(const uint64_t* ids, double* offs, int n);
 // Clear-on-read: R applied a scroll delta A has not adopted yet.
 int egui_cr_scroll_dirty(void);
 #if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
-    defined(_SAPP_IOS)
-#if defined(_SAPP_MACOS) || defined(_SAPP_IOS)
-// macOS/iOS detached loop (inverted threads): the OS UI framework keeps
-// the main thread (AppKit's display link / UIKit's CADisplayLink tick),
-// and that tick plays the R role — the callbacks the render thread
-// installs on Linux/Win32 (defined near the end of this file) are
-// installed on the main thread instead (egui_cr_sapp_run's detached
-// branch). Forward decls so the branch above their definitions compiles;
-// sh_wake_a is the doorbell writer, sh_mac_pinch the detached-aware
-// trackpad-pinch emitter (both defined with the doorbell/ring section).
+    defined(_SAPP_IOS) || defined(_SAPP_ANDROID)
+#if defined(_SAPP_MACOS) || defined(_SAPP_IOS) || defined(_SAPP_ANDROID)
+// macOS/iOS/Android inverted loop: the OS UI framework keeps the main
+// thread (AppKit's display link / UIKit's CADisplayLink tick) — or, on
+// Android, the ANativeActivity C loop is already running on its own
+// thread — and that thread plays the R role: the callbacks the render
+// thread installs on Linux/Win32 (defined near the end of this file)
+// are installed on the C loop's thread instead (egui_cr_sapp_run's
+// detached branch / the static desc's mode flag). Forward decls so the
+// branches above their definitions compile; sh_wake_a is the doorbell
+// writer, sh_mac_pinch the detached-aware trackpad-pinch emitter (both
+// defined with the doorbell/ring section).
 static void sh_rt_init_cb(void);
 static void sh_rt_frame_cb(void);
 static void sh_rt_event_cb(const sapp_event* ev);
@@ -1844,16 +1854,25 @@ static void sh_redirect_stdio_to_logcat(void) {
 static void sh_init_cb(void) {
 #if defined(__ANDROID__)
     // First code sokol runs on its event-loop thread: make stdout/stderr
-    // visible (logcat), then boot the Crystal program NOW (user
-    // top-level → Sokol.run → registers g_init and friends below), so
-    // the runtime's per-thread state (fiber TLS, GC registration) binds
-    // to the thread every callback runs on.
+    // visible (logcat), then boot the Crystal program. FULL_DETACHED.md
+    // phase 2 — the detached boot: a dedicated raw pthread runs the
+    // Crystal runtime (the scheduler hijacks IT, never this thread), so
+    // the thread owning the OS C loop stays pure C forever — ALooper and
+    // the input queue can never be carried away by a fiber migration.
+    // Falls back to the legacy inline boot (runtime on the loop thread)
+    // when EGUI_RENDER_THREAD=0 or the boot machinery fails.
     sh_redirect_stdio_to_logcat();
     // Symbolized exception backtraces (Exception::CallStack reads this
     // at startup): the .so ships with debug info, but on Android dladdr
     // alone yields '??' frames without it.
     setenv("CRYSTAL_LOAD_DEBUG_INFO", "1", 1);
     sh_android_init_ppp();
+    if (sh_android_detached_boot()) {
+        // R role from here on: sh_frame_cb/sh_event_cb take their
+        // detached branches (replay/ring), and this thread never calls
+        // into Crystal again.
+        return;
+    }
     egui_cr_android_boot();
 #endif
     // X11 borderless is applied before the window is mapped (the
@@ -2174,6 +2193,15 @@ static void sh_frame_cb(void) {
 #if defined(SH_IOS)
     sh_ios_sync_dims(); // before anything paints — see the comment there
 #endif
+#if defined(__ANDROID__)
+    // FULL_DETACHED phase 2: the R role — replay the last FramePacket
+    // (or the backdrop clear) and ack A with a present doorbell. The
+    // legacy branch below (g_frame → Crystal) is the single-thread loop.
+    if (sh_detached()) {
+        sh_rt_frame_cb();
+        return;
+    }
+#endif
     egui_cr_wd_on_frame_begin();
     g_frame();
     egui_cr_wd_on_frame_end();
@@ -2186,6 +2214,18 @@ static void sh_frame_cb(void) {
 #endif
 }
 static void sh_cleanup_cb(void){
+#if defined(__ANDROID__)
+    // FULL_DETACHED phase 2: the R role — GL teardown only. The Crystal
+    // cleanup never runs on this thread (the A worker owns it; the
+    // Android exit path is the hard _exit(0) in _sapp_android_frame /
+    // ANativeActivity_on_destroy anyway).
+    if (sh_detached()) {
+        sgl_shutdown();
+        sg_shutdown();
+        g_sg_down = 1;
+        return;
+    }
+#endif
     g_cleanup();
     // legacy loop: the same Vulkan/GL object teardown as the render
     // thread's sh_rt_cleanup_cb (see the note there)
@@ -2244,6 +2284,14 @@ static void sh_mac_pinch(float factor);
 #endif
 
 #if defined(__ANDROID__)
+// Android twin of sh_ios_emit (defined next to it, with the event ring —
+// declared here because the touch synthesis below precedes the ring):
+// legacy single-thread loop → Crystal's callback; the detached loop →
+// the event ring + a doorbell wake for A's worker.
+static void sh_android_emit(int type, float mx, float my, float sx, float sy);
+#endif
+
+#if defined(__ANDROID__)
 // ---- Touch → pointer/scroll mapping (phase 5, ANDROID_SUPPORT_PLAN.md) --
 // sokol delivers TOUCHES_* with positions in framebuffer pixels and no
 // synthesized mouse events. We re-emit them through the same flattened
@@ -2265,11 +2313,11 @@ static float     g_tch_pan_x, g_tch_pan_y; // last 2-finger centroid (fb px)
 static float     g_tch_dist = 0.0f;        // last 2-finger distance (fb px)
 
 static void sh_tch_pointer(int type, float x, float y) {
-    g_event(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f, 0, 0, 0, 0);
+    sh_android_emit(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f);
 }
 static void sh_tch_scroll(float dx_px, float dy_px) {
-    g_event(SAPP_EVENTTYPE_MOUSE_SCROLL, 0.0f, 0.0f,
-            dx_px / g_android_ppp, dy_px / g_android_ppp, 0, 0, 0, 0);
+    sh_android_emit(SAPP_EVENTTYPE_MOUSE_SCROLL, 0.0f, 0.0f,
+                     dx_px / g_android_ppp, dy_px / g_android_ppp);
 }
 
 static void sh_handle_touch(const sapp_event* ev) {
@@ -2308,8 +2356,8 @@ static void sh_handle_touch(const sapp_event* ev) {
                 // pinch: spread ratio → zoom factor around the centroid
                 float d = sh_pinch_dist(&ev->touches[0], &ev->touches[1]);
                 if (g_tch_dist > 1.0f) {
-                    g_event(SH_EVENT_PINCH, cx, cy, d / g_tch_dist,
-                            0.0f, 0, 0, 0, 0);
+                    sh_android_emit(SH_EVENT_PINCH, cx, cy, d / g_tch_dist,
+                                    0.0f);
                 }
                 g_tch_dist = d;
             }
@@ -2705,6 +2753,14 @@ static void sh_event_cb(const sapp_event* ev) {
     if (ev->type >= SAPP_EVENTTYPE_TOUCHES_BEGAN &&
         ev->type <= SAPP_EVENTTYPE_TOUCHES_CANCELLED) {
         sh_handle_touch(ev);
+        return;
+    }
+    // FULL_DETACHED phase 2: the R role — every non-touch event lands in
+    // the ring for A's worker (focus tracking, the resize stamp and the
+    // QUIT/generic tail live in sh_rt_event_cb; the touch synthesis
+    // above already routed through sh_android_emit).
+    if (sh_detached()) {
+        sh_rt_event_cb(ev);
         return;
     }
 #endif
@@ -3522,10 +3578,11 @@ void egui_cr_set_transparent(void) {}
 #endif
 
 #if defined(__ANDROID__)
-// Android runs the legacy direct loop only (no detached render thread),
-// and drag&drop does not exist there — but Crystal binds the payload
-// free unconditionally, so the symbol must exist.
-void egui_cr_drop_payload_free(void* payload) { (void)payload; }
+// drag&drop does not exist there, but under the detached loop the real
+// egui_cr_drop_payload_free comes with the event ring (detached section);
+// on the legacy Android loop the ring is compiled out only for
+// non-detached platforms — Android always has it now, so no stub is
+// needed here.
 #endif
 
 // Present the backdrop color once, right after gfx init and BEFORE the
@@ -7164,7 +7221,7 @@ void egui_cr_sgl_disable_texture(void) {
 // the replay and everything else becomes packet ops; on the legacy path
 // they are pass-throughs.
 #if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
-    defined(_SAPP_IOS)
+    defined(_SAPP_IOS) || defined(_SAPP_ANDROID)
 void egui_cr_sgl_viewport(int x, int y, int w, int h, bool origin_top_left) {
     if (!sh_run_direct()) return; // set by the replay
     sgl_viewport(x, y, w, h, origin_top_left);
@@ -9231,7 +9288,7 @@ void egui_cr_set_window_icon(const unsigned char* rgba, int w, int h) {
 // on Linux/Win32) keeps the direct paths: every routed function checks
 // sh_detached() and falls through to the original body.
 #if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
-    defined(_SAPP_IOS) // detached section (primitives / doorbell / ring)
+    defined(_SAPP_IOS) || defined(_SAPP_ANDROID) // detached section (primitives / doorbell / ring)
 
 // --- portable primitives (thread / sync / atomics / doorbell) -----------------
 //
@@ -9244,7 +9301,8 @@ void egui_cr_set_window_icon(const unsigned char* rgba, int w, int h) {
 // — anonymous pipes don't do overlapped IO, and Crystal's win32 scheduler
 // (IOCP) adopts existing sockets only when they were created with
 // WSA_FLAG_OVERLAPPED (see Socket's fd-constructor note in stdlib).
-#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS) || defined(_SAPP_IOS)
+#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS) || defined(_SAPP_IOS) || \
+    defined(_SAPP_ANDROID)
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -9384,7 +9442,8 @@ static void sh_shot_legacy(void);
 // writes: a full pipe/socket just means A is behind and will drain
 // everything in one read anyway.
 
-#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS) || defined(_SAPP_IOS)
+#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS) || defined(_SAPP_IOS) || \
+    defined(_SAPP_ANDROID)
 static int g_a_pipe[2] = {-1, -1}; // [0] = A's read end, [1] = R's write
 static void sh_wake_a(unsigned char tag) {
     if (g_a_pipe[1] < 0) return;
@@ -9622,6 +9681,28 @@ static void sh_ios_emit(int type, float mx, float my, float sx, float sy) {
 }
 #endif
 
+#if defined(__ANDROID__)
+// The definition of the touch-synthesis router declared above (the twin
+// of sh_ios_emit): legacy — straight into Crystal's callback; the
+// detached loop — into the event ring (this runs on sokol's C loop
+// thread, A's worker drains the ring).
+static void sh_android_emit(int type, float mx, float my, float sx, float sy) {
+    if (sh_detached()) {
+        sh_event_rec_t rec;
+        memset(&rec, 0, sizeof rec);
+        rec.type = type;
+        rec.mx = mx;
+        rec.my = my;
+        rec.sx = sx;
+        rec.sy = sy;
+        sh_ring_push(&rec);
+        sh_wake_a(SH_WAKE_EVENTS);
+        return;
+    }
+    if (g_event) g_event(type, mx, my, sx, sy, 0, 0, 0, 0);
+}
+#endif
+
 // Time of the last RESIZED event (R thread only — event_cb and
 // frame_cb both run there). While fresh, sh_rt_frame waits a few ms
 // for A's real-size packet instead of presenting a stale-size frame.
@@ -9707,6 +9788,14 @@ static void sh_rt_event_cb(const sapp_event* ev) {
         case SAPP_EVENTTYPE_UNFOCUSED: g_win_focused = 0;   break;
         case SAPP_EVENTTYPE_ICONIFIED: g_win_iconified = 1; break;
         case SAPP_EVENTTYPE_RESTORED:  g_win_iconified = 0; break;
+#if defined(__ANDROID__)
+        // Android has no ICONIFIED/RESTORED: the background/suspend pair
+        // is SUSPENDED/RESUMED. While suspended the choreographer stops
+        // anyway (should_update false); mapping them keeps the unfocused
+        // gate honest for the suspended-but-still-ticking window edge.
+        case SAPP_EVENTTYPE_SUSPENDED: g_win_iconified = 1; break;
+        case SAPP_EVENTTYPE_RESUMED:   g_win_iconified = 0; break;
+#endif
         default: break;
     }
 #if defined(__APPLE__) && !defined(SH_IOS)
@@ -10277,7 +10366,7 @@ void egui_cr_pkt_video(float x, float y, float w, float h,
 #endif
 }
 #if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
-    defined(_SAPP_IOS) // pkt builder continues
+    defined(_SAPP_IOS) || defined(_SAPP_ANDROID) // pkt builder continues
 
 static void egui_cr_pkt_scissor(float x, float y, float w, float h) {
     uint32_t o[5] = { SH_OP_SCISSOR, sh_f2u(x), sh_f2u(y), sh_f2u(w), sh_f2u(h) };
@@ -10818,7 +10907,7 @@ static void sh_text_run(uint32_t view_id, const float* v, int count,
     sgl_disable_texture();
 }
 #if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
-    defined(_SAPP_IOS) // pkt replay continues
+    defined(_SAPP_IOS) || defined(_SAPP_ANDROID) // pkt replay continues
 
 static void sh_tex_upload(sh_tex_t* t, const void* data, size_t size) {
     sg_image_data d;
@@ -11854,7 +11943,7 @@ static int g_post_pending_n;
 // Android) — single-threaded direct rendering — need no real atomics:
 // plain loads/stores replace the ones above.
 #if !defined(_SAPP_LINUX) && !defined(_SAPP_WIN32) && !defined(_SAPP_MACOS) && \
-    !defined(_SAPP_IOS)
+    !defined(_SAPP_IOS) && !defined(_SAPP_ANDROID)
 #include <time.h>
 typedef int sh_atom_i;
 static int sh_ai_load(sh_atom_i* v) { return *v; }
@@ -11955,7 +12044,7 @@ static void sh_screenshot_try(int w, int h) { (void)w; (void)h; }
 #endif
 
 #if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
-    defined(_SAPP_IOS) // detached mailbox continues
+    defined(_SAPP_IOS) || defined(_SAPP_ANDROID) // detached mailbox continues
 // Window position cache: R refreshes it every few ticks (on its own
 // connection / window thread) so A reads a slightly stale position
 // instead of a condvar roundtrip. Without the cache a per-frame position
@@ -12111,6 +12200,15 @@ static void sh_rt_frame(void) {
             }
             sh_screenshot_try(g_pkt_last->fb_w, g_pkt_last->fb_h);
             sh_shot(g_pkt_last);
+        } else {
+#if defined(__ANDROID__)
+            // Idle-swap skip (the MiTV full-rate flicker — the legacy
+            // loop's egui_cr_android_skip_swap_set contract, now set C-side
+            // by the R role): nothing was drawn this tick, so sokol's
+            // eglSwapBuffers would present the stale back buffer. Skip it;
+            // the compositor keeps the last latched buffer.
+            egui_cr_android_skip_swap_set(1);
+#endif
         }
     } else {
         // No packet yet (before the first Crystal frame): present the
@@ -12301,12 +12399,16 @@ intptr_t egui_cr_start(const char* title, int width, int height, int borderless,
     g_borderless = borderless;
     g_transparent = transparent;
     g_msaa = sh_msaa_resolve(msaa);
-#if defined(_SAPP_MACOS) || defined(_SAPP_IOS)
-    // macOS/iOS inversion: the OS UI framework owns the main thread, so
-    // there is no render thread to spawn. Crystal calls egui_cr_sapp_run
-    // itself on the main thread (the detached branch installs the R
-    // callbacks — sapp_run descends into AppKit / UIApplicationMain) and
-    // runs the A loop on its worker thread.
+#if defined(_SAPP_MACOS) || defined(_SAPP_IOS) || defined(_SAPP_ANDROID)
+    // macOS/iOS/Android inversion: the OS UI framework (AppKit/UIKit) —
+    // or, on Android, the already-running ANativeActivity loop — owns
+    // the C event loop, so there is no render thread to spawn. macOS/iOS:
+    // Crystal calls egui_cr_sapp_run itself on the main thread (the
+    // detached branch installs the R callbacks — sapp_run descends into
+    // AppKit / UIApplicationMain) and runs the A loop on its worker
+    // thread. Android: the doorbell opens in sh_init_cb BEFORE the boot
+    // thread starts, so egui_cr_start is never called there — this
+    // branch only keeps the render-thread spawn below out of the build.
     (void)title; (void)width; (void)height; (void)swap_interval;
     sh_ai_store(&g_app_dead, 0);
     sh_ai_store(&g_detached, 1);
@@ -12337,12 +12439,99 @@ intptr_t egui_cr_start(const char* title, int width, int height, int borderless,
 
 void egui_cr_join(void) {
     if (sh_ai_xchg(&g_detached, 0) != 0) {
-#if !defined(_SAPP_MACOS) && !defined(_SAPP_IOS)
+#if !defined(_SAPP_MACOS) && !defined(_SAPP_IOS) && !defined(_SAPP_ANDROID)
         sh_thread_join(g_render_thread);
 #endif
         sh_doorbell_close_a(-1); // close R's end; A's end is Crystal's IO
     }
 }
+
+#if defined(__ANDROID__)
+// ---- Android detached boot (FULL_DETACHED.md phase 2) ----------------------
+//
+// The thread owning the OS C loop (sokol's _sapp_android_loop, spawned by
+// ANativeActivity_onCreate) must never execute Crystal code: the runtime
+// hijacks whatever thread runs __crystal_main as a DEFAULT-context
+// worker, and a fiber blocking in a syscall there detaches the thread —
+// the scheduler hands it to the pool and the whole C loop (ALooper,
+// input queue, choreographer — all thread-local) migrates with it. That
+// is the ANR class FULL_DETACHED.md documents. So sh_init_cb — the first
+// code the loop thread runs — calls THIS instead of egui_cr_android_boot
+// directly: a dedicated raw pthread boots Crystal there (the boot thread
+// is the DEFAULT worker for the app's lifetime; its root fiber parks in
+// Sokol.run's quit.receive), while the loop thread stays pure C (the R
+// role: packet replay + ring/doorbell + sg).
+//
+// The desc cannot be swapped after the fact (sokol_main's static desc is
+// already installed), so the mode is this flag: sh_frame_cb/sh_event_cb
+// branch "legacy: call g_frame/g_event" vs "detached: replay / ring".
+//
+// No boot handshake: the doorbell is opened and g_detached flipped BEFORE
+// the boot thread starts (pthread_create is the barrier), the R-side GL
+// init needs nothing from Crystal, and the INIT doorbell byte waits
+// durably in the pipe until A's worker reads it — the looper keeps
+// servicing messages through the whole Crystal boot.
+static int g_android_detached;   // mode flag, queried by Crystal (run)
+static intptr_t g_android_a_fd;  // A's doorbell end (opened C-side)
+
+int      egui_cr_android_detached(void) { return g_android_detached; }
+intptr_t egui_cr_android_doorbell(void) { return g_android_a_fd; }
+
+static void* sh_android_boot_thread(void* unused) {
+    (void)unused;
+    // egui_cr_android_boot (GC.init + init_runtime + __crystal_main) —
+    // GC.init HERE makes the boot thread Boehm's main thread, the same
+    // registration-by-construction the legacy boot had on the sokol
+    // pthread. 16 MB stack set by the spawner (deep Crystal/JNI chains).
+    egui_cr_android_boot();
+    return NULL; // reached only at app quit — the process exits then
+}
+
+static int sh_android_detached_boot(void) {
+    const char* rt = getenv("EGUI_RENDER_THREAD");
+    if (rt && strcmp(rt, "0") == 0) return 0; // legacy single-thread loop
+    intptr_t a = sh_doorbell_open();
+    if (a < 0) return 0;
+    g_android_a_fd = a;
+    // Flip the mode BEFORE the boot thread can read it (Sokol.run queries
+    // egui_cr_android_detached to pick its loop shape); reset on failure.
+    g_android_detached = 1;
+    sh_ai_store(&g_app_dead, 0);
+    sh_ai_store(&g_detached, 1);
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    // 16 MB virtual (lazy pages) — the same size ANativeActivity's loop
+    // thread gets: deep Crystal call chains entering Java via JNI
+    // overflow bionic's ~1 MB default.
+    pthread_attr_setstacksize(&attr, 16 * 1024 * 1024);
+    int ok = pthread_create(&t, &attr, sh_android_boot_thread, NULL) == 0;
+    pthread_attr_destroy(&attr);
+    if (!ok) {
+        __android_log_print(ANDROID_LOG_WARN, "egui_cr_io",
+            "detached boot failed (pthread_create) — legacy loop");
+        g_android_detached = 0;
+        sh_ai_store(&g_detached, 0);
+        sh_doorbell_close_a(a);
+        g_android_a_fd = -1;
+        return 0;
+    }
+    // R-side init (the sh_rt_init_cb contract): GL belongs to R — the A
+    // worker's on_init_detached skips all of this. The EGL display,
+    // context and surface are live already (MSG_CREATE /
+    // SET_NATIVE_WINDOW ran before the first frame).
+    sh_on_render_thread = 1;
+    egui_cr_gfx_init();
+    egui_cr_text_pipeline_init();
+    sh_ensure_pipelines();
+    sh_wake_a(SH_WAKE_INIT);
+    __android_log_print(ANDROID_LOG_INFO, "egui_cr_io",
+        "ANDROID_DETACHED_BOOT a_fd=%d (loop thread = pure C)",
+        (int)a);
+    return 1;
+}
+#endif // __ANDROID__
 
 // A-side non-blocking doorbell drain (see sh_doorbell_drain): up to cap
 // bytes into buf, returns the total drained. Exposed so the same Crystal
@@ -12609,10 +12798,14 @@ void egui_cr_set_hide_on_close(int flag) {
 
 #endif // _SAPP_LINUX || _SAPP_WIN32 || _SAPP_MACOS || _SAPP_IOS
 
-#if !defined(_SAPP_LINUX) && !defined(_SAPP_WIN32) && !defined(_SAPP_MACOS)
+#if !defined(_SAPP_LINUX) && !defined(_SAPP_WIN32) && !defined(_SAPP_MACOS) && \
+    !defined(_SAPP_ANDROID)
 // Legacy-path entry points that the detached section above defines for
-// Linux/Win32/macOS: on iOS/Android everything runs on the one thread,
-// so they are plain sapp pass-throughs.
+// Linux/Win32/macOS: on iOS everything runs on the one thread, so they
+// are plain sapp pass-throughs. (Android is excluded too: the detached
+// section provides the mailbox-routed versions since FULL_DETACHED
+// phase 2 — the plain pass-throughs there would be a duplicate
+// definition.)
 #if defined(SH_IOS)
 #include <stdlib.h>
 #include <dispatch/dispatch.h> // main-queue hops (detached A worker calls)

@@ -230,6 +230,13 @@ lib LibEguiCr
     # vsync tick skips eglSwapBuffers instead of presenting the stale
     # back buffer (the MiTV full-rate flicker).
     fun android_skip_swap_set = egui_cr_android_skip_swap_set(v : Int32) : Void
+    # FULL_DETACHED phase 2 — the detached Android boot (backend/
+    # sokol_shim.c sh_android_detached_boot): the mode flag the C side
+    # decided BEFORE the boot pthread started (EGUI_RENDER_THREAD=0 keeps
+    # the legacy single-thread loop), and A's doorbell end (the pair was
+    # opened C-side — the mode cannot fail after the boot began).
+    fun android_detached = egui_cr_android_detached : Int32
+    fun android_doorbell = egui_cr_android_doorbell : Int64
   {% end %}
   # Idle display-link pause (GLKViewController.paused, GL backend):
   # stops the 60 Hz drawRect train while idle; ios_wake unpauses from
@@ -1884,12 +1891,27 @@ module Egui
         # replays packets in its display-link tick) while the Crystal
         # A loop runs on a worker thread — run_detached_mac. iOS: the
         # same inverted shape (UIKit's CADisplayLink keeps the main
-        # thread) — run_detached_ios, FULL_DETACHED.md phase 1.
+        # thread) — run_detached_ios, FULL_DETACHED.md phase 1. Android:
+        # run_detached_android, FULL_DETACHED.md phase 2 — the C loop was
+        # already started by ANativeActivity before Crystal booted, so
+        # the shape differs slightly (no sapp_run descent; the C side's
+        # mode flag drives it).
         # Disable with EGUI_RENDER_THREAD=0 (bisecting / regression
-        # hunting). Android also stays on the legacy path — sokol owns
-        # the event loop and called our sokol_main up the stack; note
-        # flag?(:linux) is true on the aarch64-linux-android target
-        # (the triple's vendor), so it must be excluded explicitly.
+        # hunting) — every platform then falls back to the legacy loop:
+        # sapp_run on the root fiber (Android: the loop thread runs the
+        # whole runtime, the historical shape). Note flag?(:linux) is
+        # true on the aarch64-linux-android target (the triple's
+        # vendor), so it must be excluded explicitly below.
+        {% if flag?(:android) %}
+          # The C side decides the mode (sh_init_cb reads EGUI_RENDER_
+          # THREAD before spawning the boot pthread) — asking it back
+          # keeps both sides in agreement by construction.
+          if LibEguiCr.android_detached != 0
+            @@loop_started = true
+            run_detached_android(init, frame, event, cleanup)
+            return
+          end
+        {% end %}
         {% if (flag?(:linux) && !flag?(:android)) || flag?(:win32) %}
           if ENV["EGUI_RENDER_THREAD"]? != "0"
             @@loop_started = true
@@ -2271,6 +2293,51 @@ module Egui
           true
         end
 
+        # Android, inverted threads — the third twin (FULL_DETACHED.md
+        # phase 2). The C event loop (sokol's _sapp_android_loop) was
+        # started by ANativeActivity_onCreate long before Crystal booted
+        # and plays the R role (sh_frame_cb/sh_event_cb branch on the
+        # shim's detached flag: packet replay / event ring); the Crystal
+        # runtime booted on a dedicated raw pthread — THIS thread, whose
+        # DEFAULT context it hijacked — and the A loop runs on a worker
+        # of the Concurrent "egui-a" context. The boot thread's root
+        # fiber parks in the quit.receive below for the app's lifetime:
+        # the thread stays a DEFAULT worker for app fibers, and the OS C
+        # loop thread never executes Crystal code, so the scheduler can
+        # never migrate the loop (the ANR class FULL_DETACHED documents).
+        # No failure path: the doorbell was opened C-side before the boot
+        # pthread started — egui_cr_android_detached != 0 implies it.
+        private def self.run_detached_android(init, frame, event, cleanup) : Nil
+          # Registration only: on Android egui_cr_sapp_run installs
+          # g_init/g_frame/g_event/g_cleanup (the legacy loop's callbacks)
+          # and returns — no sapp_run descent (ANativeActivity owns the
+          # loop; the static desc from sokol_main drives it).
+          LibEguiCr.sapp_run(init, frame, event, cleanup, "".to_unsafe,
+            0, 0, 0, 0, 0, 0)
+          handle = LibEguiCr.android_doorbell
+          pipe = IO::FileDescriptor.new(handle.to_i32)
+          @@detached_pipe = {pipe, handle}
+          detached_flags
+          # Concurrent, NOT Isolated — same reasoning as
+          # run_detached_mac/run_detached_ios (MVC/AsyncJob/Http spawns
+          # from the A side must live in this context; the DEFAULT worker
+          # is the boot thread, parked in quit.receive below).
+          quit = Channel(Nil).new
+          @@detached_worker = Fiber::ExecutionContext::Concurrent.new("egui-a")
+          @@detached_worker.not_nil!.spawn do
+            a_loop
+            quit.close
+          end
+          # R already ran its init (gfx_init on the C loop thread, woken
+          # with the INIT doorbell before this thread even existed — the
+          # byte waits in the pipe); A's on_init_detached runs as soon as
+          # its first doorbell read drains it.
+          # Park the root fiber: __crystal_main never returns while the
+          # app lives, so the boot thread never exits — it keeps serving
+          # DEFAULT-context fibers (app boot spawns, at_exit at quit).
+          quit.receive
+        end
+
         # One blocking read of the doorbell; returns the highest tag seen
         # this pass (nil when nothing arrived / the handle closed).
         private def self.drain_pipe_once(pipe : IO, buf : Bytes) : Symbol?
@@ -2424,6 +2491,12 @@ module Egui
 
           time = (Time.instant - @@start).total_seconds
           time = 5.0 if @@pause # детерминированный кадр (см. @@pause)
+          {% if flag?(:android) %}
+            # IME records queued by the Java InputConnection (UI thread) —
+            # the #on_frame_inner twin: must land in @@events BEFORE the
+            # raw input is built so typing always drives a full frame.
+            drain_android_ime
+          {% end %}
           raw = Egui::RawInput.new(
             Egui::Rect.from_min_size(Egui::Pos2.zero,
               Egui::Vec2.new(fb_w.to_f64 / @@pixels_per_point,
@@ -2457,6 +2530,12 @@ module Egui
             # the UIKit run loop (the legacy loop drains them in
             # #on_frame_inner — same contract here, from the A worker).
             Egui::SystemPorts::Ios.pump
+          {% end %}
+          {% if flag?(:android) %}
+            # SAF picks / confirm answers queued by the Java UI thread —
+            # the #on_frame_inner twin (a completion forces this frame to
+            # be full, like the fiber deliveries below).
+            Egui::SystemPorts::Android.pump
           {% end %}
 
           Egui::Phase.set "begin_frame"
@@ -2505,6 +2584,35 @@ module Egui
             if want_kb != @@kb_shown
               @@kb_shown = want_kb
               LibEguiCr.show_keyboard(want_kb ? 1 : 0)
+            end
+          {% end %}
+
+          {% if flag?(:android) %}
+            # Android IME sync + BACK arbitration — the #on_frame_inner
+            # twins (they lived only on the legacy loop; the detached
+            # produce path carries its own copy): egui_cr_android_ime_
+            # set_state/editor hop through the JNI worker (thread-safe
+            # from the A worker — see sh_jni_run in the shim).
+            sync_android_ime(app.ctx)
+            if (n = LibEguiCr.android_back_count) != @@back_count_seen
+              @@back_count_seen = n
+              unless app.ctx.input.consumed_keys.includes?(KeyCode::Escape)
+                if (router = app.ctx.router?) && router.can_back?
+                  router.back
+                else
+                  hint = app.ctx.android_back_exit_hint
+                  armed = @@back_exit_at &&
+                          (Time.instant - @@back_exit_at.not_nil!)
+                            .total_seconds < BACK_EXIT_WINDOW
+                  if armed || hint.nil?
+                    LibEguiCr.request_quit
+                  else
+                    @@back_exit_at = Time.instant
+                    LibEguiCr.android_toast(hint.to_unsafe, 1)
+                    egui_android_log("back: exit armed (double-press window)")
+                  end
+                end
+              end
             end
           {% end %}
 
