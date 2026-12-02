@@ -6,14 +6,18 @@
 # Windows calls `ShellExecuteW` (shell32) directly — the documented way
 # to launch a URL or folder with the default handler. Linux/BSD shells
 # out to `xdg-open`, macOS to `open` / `open -R`. Android resolves the
-# URL through an ACTION_VIEW Intent (sysport JNI bridge); FileOpen
-# goes through viewFile — ACTION_VIEW with the MIME type the
-# ContentResolver reports for a content:// document uri (a SAF file
-# pick) and the read grant forwarded to the viewer, so the default app
-# for the type opens the file; real paths stay unlaunchable (file://
-# URIs are FileUriExposedException, a FileProvider needs manifest +
-# res/xml wiring) and return false; RevealInFolder would need the same
-# content:// route — not wired (returns false). iOS opens URLs
+# URL through an ACTION_VIEW Intent (sysport JNI bridge); RevealInFolder
+# goes through the same bridge with the directory MIME type set, which
+# the system DocumentsUI ("Files") handles — the tree-scoped document
+# uri from the folder picker works as-is (the grant is already ours, no
+# FileProvider), while real paths stay unviewable (app-private dirs are
+# closed to the file manager) and return false. FileOpen goes through
+# viewFile — ACTION_VIEW with the MIME type the ContentResolver reports
+# for a content:// document uri (a SAF file pick) and the read grant
+# forwarded to the viewer, so the default app for the type opens the
+# file; real paths stay unlaunchable (file:// URIs are
+# FileUriExposedException, a FileProvider needs manifest + res/xml
+# wiring) and return false. iOS opens URLs
 # through UIApplication (UIKit bridge); RevealInFolder/FileOpen have no
 # iOS counterpart (no user-visible file manager for sandbox paths) —
 # not wired (returns false). The call blocks only
@@ -67,9 +71,12 @@ module Egui
           return false unless Dialogs.which("open")
           Dialogs.run?("open", ["-R", File.expand_path(path)])
         {% elsif flag?(:android) %}
-          # No ACTION_VIEW equivalent without a content:// URI — see the
-          # module comment.
-          false
+          # Document uri → the system "Files" app stands on the folder
+          # (ACTION_VIEW + the directory MIME type, see the module
+          # comment); a real path is unviewable — app dirs live under
+          # Android/data, closed to the file manager since Android 11.
+          Egui::SystemPorts::Storage.content_uri?(path) &&
+            Android.view_dir(path)
         {% else %}
           return false unless Dialogs.which("xdg-open")
           Dialogs.run?("xdg-open", [File.dirname(File.expand_path(path))])

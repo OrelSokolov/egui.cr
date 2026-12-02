@@ -734,6 +734,73 @@ describe Egui::SystemPorts::Storage do
   end
 end
 
+# FileImport port shorthand for the describe below.
+SPIMPORT = Egui::SystemPorts::FileImport
+
+describe Egui::SystemPorts::FileImport do
+  # Desktop branch: real temp dirs on both sides of the copy — same
+  # contract the SAF branch routes through the tree* bridge.
+
+  it "imports a file and reports its name in the folder" do
+    storage_tmpdir do |src|
+      storage_tmpdir do |dst|
+        File.write(File.join(src, "photo.jpg"), "data")
+        SPIMPORT.import(File.join(src, "photo.jpg"), dst)
+          .should eq("photo.jpg")
+        File.read(File.join(dst, "photo.jpg")).should eq("data")
+      end
+    end
+  end
+
+  it "streams chunk-crossing files whole (size is verified)" do
+    storage_tmpdir do |src|
+      storage_tmpdir do |dst|
+        path = File.join(src, "big.bin")
+        File.write(path, Bytes.new(3 * Egui::SystemPorts::FileImport::CHUNK // 2))
+        SPIMPORT.import(path, dst).should eq("big.bin")
+        SPSTORAGE.stat(File.join(dst, "big.bin")).not_nil!
+          .size.should eq(3 * Egui::SystemPorts::FileImport::CHUNK // 2)
+      end
+    end
+  end
+
+  it "imports a zero-byte source (no chunks to stream)" do
+    storage_tmpdir do |src|
+      storage_tmpdir do |dst|
+        path = File.join(src, "empty.txt")
+        File.touch(path)
+        SPIMPORT.import(path, dst).should eq("empty.txt")
+        SPSTORAGE.stat(File.join(dst, "empty.txt")).not_nil!.size.should eq(0)
+      end
+    end
+  end
+
+  it "suffixes name collisions (extension kept)" do
+    storage_tmpdir do |src|
+      storage_tmpdir do |dst|
+        File.write(File.join(src, "a.txt"), "one")
+        File.write(File.join(dst, "a.txt"), "old")
+        File.write(File.join(dst, "a 2.txt"), "older")
+        SPIMPORT.import(File.join(src, "a.txt"), dst).should eq("a 3.txt")
+        File.read(File.join(dst, "a 3.txt")).should eq("one")
+        File.read(File.join(dst, "a.txt")).should eq("old") # untouched
+      end
+    end
+  end
+
+  it "fail-soft: missing source, source dir, dst not a dir" do
+    storage_tmpdir do |src|
+      storage_tmpdir do |dst|
+        SPIMPORT.import(File.join(src, "nope"), dst).should be_nil
+        SPIMPORT.import(src, dst).should be_nil
+        SPIMPORT.import(src, File.join(dst, "missing")).should be_nil
+      end
+    end
+  end
+end
+
+
+
 # Network port shorthand for the describe below.
 SPNET = Egui::SystemPorts::Network
 

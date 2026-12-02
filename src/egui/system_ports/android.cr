@@ -50,7 +50,9 @@ module Egui
 
           fun notify = egui_cr_android_notify(title : UInt8*, body : UInt8*) : Void
           fun open_url = egui_cr_android_open_url(url : UInt8*) : Int32
+          fun view_dir = egui_cr_android_view_dir(uri : UInt8*) : Int32
           fun view_file = egui_cr_android_view_file(uri : UInt8*) : Int32
+          fun view_downloads = egui_cr_android_view_downloads : Int32
           fun msgbox = egui_cr_android_msgbox(level : Int32, title : UInt8*, msg : UInt8*, confirm : Int32) : Void
           fun clipboard_set = egui_cr_android_clipboard_set(text : UInt8*) : Void
           fun clipboard_get = egui_cr_android_clipboard_get : UInt8*
@@ -87,12 +89,27 @@ module Egui
           LibAndroidSys.open_url(url.to_unsafe) != 0
         end
 
+        # Shell port RevealInFolder: ACTION_VIEW with the directory
+        # MIME type — the system DocumentsUI ("Files") opens the folder
+        # itself; the data-only OpenUrl form resolves elsewhere.
+        def self.view_dir(uri : String) : Bool
+          uri.to_unsafe
+          LibAndroidSys.view_dir(uri.to_unsafe) != 0
+        end
+
         # Shell port FileOpen: ACTION_VIEW with the MIME type the
         # ContentResolver reports for the document — the default app
         # for that type opens the file (the double-click behavior).
         def self.view_file(uri : String) : Bool
           uri.to_unsafe
           LibAndroidSys.view_file(uri.to_unsafe) != 0
+        end
+
+        # The system "Downloads" screen (DownloadManager UI) — the
+        # fallback for folders in app-private dirs the file manager
+        # cannot see (Android/data is closed to it since Android 11).
+        def self.view_downloads : Bool
+          LibAndroidSys.view_downloads != 0
         end
 
         # MessageBox level ids (EguiCrActivity.showMessageBox).
