@@ -14,9 +14,14 @@
 #     scheduler pass per frame, like `AsyncDialogs.pump_pass`).
 #
 # The default fetcher is the Crystal stdlib `HTTP::Client` (blocking
-# IO — fiber-safe; 10 s connect/read timeouts, up to 5 redirects
-# followed manually — this stdlib has no built-in redirect support).
-# Specs and alternative backends swap it through `Http.use_fetcher`.
+# IO — fiber-safe; 10 s connect/read deadlines on every socket, up to
+# 5 redirects followed manually — this stdlib has no built-in redirect
+# support). A transport-level failure (connection reset, timeout —
+# typically the OS tearing TCP down around system sleep/wake) is
+# retried twice with a growing pause before it is reported: these are
+# idempotent GETs, and a spinner for 2.5 s beats a permanently broken
+# image after the device woke up. Specs and alternative backends swap
+# it through `Http.use_fetcher`.
 #
 #   Egui::Http.get("https://example.com/api") do |result|
 #     if result.success?
@@ -99,6 +104,16 @@ module Egui
 
     # --- stdlib transport ------------------------------------------------
 
+    # Deadlines the module comment promises: without them a socket
+    # half-torn by system sleep blocks the worker fiber's recv forever.
+    CONNECT_TIMEOUT = 10.seconds
+    READ_TIMEOUT    = 10.seconds
+
+    # Pacing of the transport retry (see #default_fetch): short first
+    # pause covers a lost packet, the longer one the radio/DNS coming
+    # back after wake.
+    RETRY_DELAYS = {0.5.seconds, 2.seconds}
+
     def self.default_fetch(url : String, headers : HTTP::Headers?) : Result
       # Many CDNs answer 403/400 to a UA-less request; send one unless
       # the caller set their own (copy first — never mutate caller's).
@@ -106,20 +121,42 @@ module Egui
         headers = (headers || HTTP::Headers.new).dup
         headers["User-Agent"] = "egui-cr/0.2"
       end
+      result = fetch_once(url, headers)
+      RETRY_DELAYS.each do |delay|
+        break unless result.error && result.status.zero?
+        sleep delay
+        result = fetch_once(url, headers)
+      end
+      result
+    end
+
+    # One full attempt (the redirect chain included).
+    private def self.fetch_once(url : String, headers : HTTP::Headers?) : Result
       current = url
       redirects = 0
       loop do
         location = nil
         status = 0
         body = Bytes.empty
-        HTTP::Client.get(current, headers) do |response|
-          status = response.status.code
-          if response.status.redirection? &&
-             (loc = response.headers["Location"]?)
-            location = loc
-          else
-            body = response.body_io.getb_to_end
+        uri = URI.parse(current)
+        client = HTTP::Client.new(uri)
+        begin
+          # Class-level HTTP::Client.get has no timeout knobs — the
+          # client is opened by hand so connect and every read carry
+          # deadlines (semantics otherwise identical to the helper).
+          client.connect_timeout = CONNECT_TIMEOUT
+          client.read_timeout = READ_TIMEOUT
+          client.get(uri.request_target, headers) do |response|
+            status = response.status.code
+            if response.status.redirection? &&
+               (loc = response.headers["Location"]?)
+              location = loc
+            else
+              body = response.body_io.getb_to_end
+            end
           end
+        ensure
+          client.close
         end
         if location
           return Result.new(status, Bytes.empty,
