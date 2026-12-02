@@ -190,7 +190,14 @@ module Egui
       class_vars = style_vars(ui, id)
       style = effective_style(ui, id, class_vars)
       sp = style.spacing
-      thickness = sp.interact_size.y
+      # The rail row must also FIT the resting knob: a preset whose
+      # interact_size is thinner than 2×handle_size (or a styled bigger
+      # handle) under-reserves — the knob then paints past the widget
+      # rect and the "knob exceeds widget" warning fires on every
+      # slider of that style. Hover's growth past the RESTING size
+      # stays intentional (see the knob comment at the paint site).
+      knob_2r = 2.0 * (class_vars.f64?("handle_size") || HANDLE_R)
+      thickness = {sp.interact_size.y, knob_2r}.max
 
       # The label is part of the widget: it sits on its own line ABOVE
       # the rail (not beside it) — stacked sliders then read as
@@ -219,7 +226,15 @@ module Egui
       tick_h = (tick && (both || @ticks == :down)) ? TIP_GAP + tick.height : 0.0
       tips_h = tips ? TIP_GAP + {tips[0].height, tips[1].height}.max : 0.0
 
-      width = {sp.slider_width, ui.available_width}.max
+      # Width: in a horizontal ROW the rail is an intrinsic-width item —
+      # upstream wraps the slider in its own `ui.horizontal`, so the
+      # rail never stretches to the parent's width. Filling the
+      # REMAINING row width here would eat the whole line and starve
+      # the siblings after it (they wrap past the parent's bottom and
+      # clamp to zero-size rects). A block context (vertical flow)
+      # keeps the fill: max(slider_width, available_width).
+      width = ui.layout.horizontal? ? sp.slider_width :
+        {sp.slider_width, ui.available_width}.max
       outer_size = Vec2.new(width,
         above_h + label_h + thickness + tick_h + tips_h)
       outer_size = styled_size(outer_size, class_vars, ui, id)
@@ -301,9 +316,16 @@ module Egui
       knob_box = Rect.from_min_size(
         Pos2.new(handle_x - handle_r, rail_y - handle_r),
         Vec2.new(2 * handle_r, 2 * handle_r))
-      unless outer.min.x <= knob_box.min.x && outer.max.x >= knob_box.max.x &&
-             outer.min.y <= knob_box.min.y && outer.max.y >= knob_box.max.y
-        warn_knob_exceeds(id, knob_box, outer)
+      # The containment check runs against the widget's OWN reserved
+      # extent (the requested outer_size anchored at the allocation),
+      # not the parent-clamped `outer`: a fixed-height panel clamps the
+      # allocation all the time, and that is ordinary overflow (clipped
+      # like any widget), not a handle bigger than its own rules
+      # reserved. The warning keeps meaning what it says above.
+      reserved = Rect.from_min_size(outer.min, outer_size)
+      unless reserved.min.x <= knob_box.min.x && reserved.max.x >= knob_box.max.x &&
+             reserved.min.y <= knob_box.min.y && reserved.max.y >= knob_box.max.y
+        warn_knob_exceeds(id, knob_box, reserved)
         ui.min_rect = ui.min_rect.union(knob_box)
       end
       saved_clip = ui.painter.clip
@@ -361,12 +383,12 @@ module Egui
     # would spam the console.
     @@knob_warned = {} of UInt64 => Bool
 
-    private def warn_knob_exceeds(id : Id, knob : Rect, outer : Rect) : Nil
+    private def warn_knob_exceeds(id : Id, knob : Rect, reserved : Rect) : Nil
       return if @@knob_warned[id.value]?
       @@knob_warned[id.value] = true
       Log.warn "slider knob #{knob.width.round(1)}x" \
                "#{knob.height.round(1)} exceeds widget " \
-               "#{outer.width.round(0)}x#{outer.height.round(0)} " \
+               "#{reserved.width.round(0)}x#{reserved.height.round(0)} " \
                "(превышен размер виджета, id=#{id.short_label}) — " \
                "the knob paints past the widget rect"
     end

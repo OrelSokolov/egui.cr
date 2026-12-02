@@ -79,7 +79,11 @@ module Egui
       style = effective_style(ui, id, class_vars)
       sp = style.spacing
       thickness = sp.interact_size.y
-      width = {sp.slider_width, ui.available_width}.max
+      # Same row-width policy as `slider.cr`: an intrinsic `slider_width`
+      # item in a horizontal row (filling the remaining row width would
+      # starve the siblings after it), full-width block in a vertical flow.
+      width = ui.layout.horizontal? ? sp.slider_width :
+        {sp.slider_width, ui.available_width}.max
       size = styled_size(Vec2.new(width, thickness), class_vars, ui, id)
       rect = ui.allocate_at_least(size)
       response = ui.interact(rect, id, Sense.drag | Sense::Focusable)

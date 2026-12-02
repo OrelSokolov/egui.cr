@@ -189,7 +189,11 @@ class ScrollAnimApp < Egui::App
     ctx.request_repaint # the HUD is live every frame
 
     # --- controls ------------------------------------------------------
-    ctx.top_panel("anim_bar", height: 92.0) do |ui|
+    # 106 fits BOTH rows at their real heights: the mode row (~29) and
+    # the controls row, whose height the slider sets (~42: the label
+    # line above its rail) — at 92 the rail row sat past the panel's
+    # bottom edge and clipped away.
+    ctx.top_panel("anim_bar", height: 106.0) do |ui|
       # Two wrapped rows (the panel's own LTR flow does not wrap — ten
       # widgets in one line squeezed SNAP/PAUSE/RESET into strips).
       ui.horizontal do |row|
