@@ -242,8 +242,11 @@ module Egui
           "  <uses-permission android:name=\"android.permission.VIBRATE\" />"
         when "internet"
           "  <uses-permission android:name=\"android.permission.INTERNET\" />"
+        when "network_state"
+          "  <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n" \
+          "  <uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\" />"
         else
-          raise "unknown octo.yml permission: #{name} (known: notifications, camera, record_audio, vibrate, internet)"
+          raise "unknown octo.yml permission: #{name} (known: notifications, camera, record_audio, vibrate, internet, network_state)"
         end
       end
 

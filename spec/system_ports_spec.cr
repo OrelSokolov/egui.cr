@@ -734,3 +734,35 @@ describe Egui::SystemPorts::Storage do
   end
 end
 
+# Network port shorthand for the describe below.
+SPNET = Egui::SystemPorts::Network
+
+describe Egui::SystemPorts::Network do
+  it "maps the Android bridge flags" do
+    SPNET.from_android_flags(-1).should eq(Egui::SystemPorts::Network::State::Unknown)
+    SPNET.from_android_flags(0).should eq(Egui::SystemPorts::Network::State::Offline)
+    # radio on but not associated is not a connection
+    SPNET.from_android_flags(Egui::SystemPorts::Android::NET_WIFI_RADIO)
+         .should eq(Egui::SystemPorts::Network::State::Offline)
+    # online without Wi-Fi (cellular, adapter) → Other
+    SPNET.from_android_flags(Egui::SystemPorts::Android::NET_ONLINE)
+         .should eq(Egui::SystemPorts::Network::State::Other)
+    # associated Wi-Fi wins over "just online"
+    SPNET.from_android_flags(Egui::SystemPorts::Android::NET_ONLINE |
+                             Egui::SystemPorts::Android::NET_WIFI_CONNECTED |
+                             Egui::SystemPorts::Android::NET_WIFI_RADIO)
+         .should eq(Egui::SystemPorts::Network::State::Wifi)
+  end
+
+  it "state polls the platform and the helpers agree with it" do
+    state = SPNET.state
+    {% if flag?(:ios) %}
+      state.should eq(Egui::SystemPorts::Network::State::Unknown)
+    {% end %}
+    SPNET.online?.should eq(
+      state.in?(Egui::SystemPorts::Network::State::Wifi, Egui::SystemPorts::Network::State::Wired, Egui::SystemPorts::Network::State::Other))
+    SPNET.wifi?.should eq(state == Egui::SystemPorts::Network::State::Wifi)
+    # wifi_enabled? is Bool or nil — never raises
+    (SPNET.wifi_enabled?.nil? || SPNET.wifi_enabled?.is_a?(Bool)).should be_true
+  end
+end

@@ -32,6 +32,13 @@ module Egui
       DIR_MUSIC      = 6
       DIR_VIDEOS     = 7
 
+      # netState flags (SystemPorts::Network): bit flags of the
+      # connectivity report — Wi-Fi association, radio switch, any
+      # connection.
+      NET_WIFI_CONNECTED = 1
+      NET_WIFI_RADIO     = 2
+      NET_ONLINE         = 4
+
       {% if flag?(:android) %}
         lib LibAndroidSys
           struct SysRec
@@ -48,6 +55,7 @@ module Egui
           fun clipboard_set = egui_cr_android_clipboard_set(text : UInt8*) : Void
           fun clipboard_get = egui_cr_android_clipboard_get : UInt8*
           fun saf_start = egui_cr_android_saf_start(seq : Int32, kind : Int32, title : UInt8*, mime : UInt8*, default_name : UInt8*) : Int32
+          fun net_state = egui_cr_android_net_state : Int32
           fun sys_pop = egui_cr_android_sys_pop(out : SysRec*, cap : Int32) : Int32
           fun dir = egui_cr_android_dir(which : Int32, out : UInt8*, cap : Int32) : Int32
           fun read_uri_text = egui_cr_android_read_uri_text(uri : UInt8*) : UInt8*
@@ -138,6 +146,14 @@ module Egui
           buf = StaticArray(UInt8, 512).new(0)
           return nil if LibAndroidSys.dir(which, buf.to_unsafe, 512) == 0
           String.new(buf.to_unsafe)
+        end
+
+        # Network (SystemPorts::Network): connectivity flags —
+        # NET_WIFI_CONNECTED / NET_WIFI_RADIO / NET_ONLINE bit-or'd;
+        # negative when the JNI surface is unavailable. Pull-only, cheap
+        # enough to call from update.
+        def self.net_state : Int32
+          LibAndroidSys.net_state
         end
 
         # Up to ~64 KB of a content:// document as text; nil when the

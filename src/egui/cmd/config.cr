@@ -13,7 +13,8 @@
 #                  checkout that owns this octo binary)
 #   permissions:   capability list mapped to the Android manifest
 #                  (notifications, camera, record_audio, vibrate,
-#                  internet); iOS needs none of these for v1
+#                  internet, network_state); iOS needs none of these
+#                  for v1
 #   openssl:       true when the app uses OpenSSL (require "openssl"):
 #                  the Android build then keeps the LibSSL/LibCrypto
 #                  bindings and links the static libs from android_libs
