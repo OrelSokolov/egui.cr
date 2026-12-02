@@ -12,6 +12,7 @@
 # library consumers never pull native code through this file.
 
 require "./driver/scroll_recorder"
+require "./driver/loop_guard"
 require "./driver/sokol"
 
 module Egui
