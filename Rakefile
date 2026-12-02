@@ -53,6 +53,7 @@ BIN_APPS   = %w[
   logs_viewer mobile_gallery mobile_gallery_exml ios_settings ios_settings_exml
   egui_scroll fullscreen_demo android_modal back_forward_demo tv_demo
   inputs_oracle context_menu webfonts download_folder_open file_open
+  folder_gallery
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase

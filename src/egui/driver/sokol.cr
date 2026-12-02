@@ -1201,7 +1201,13 @@ module Egui
           ptr = LibEguiCr.decode_rgba_mem(bytes.to_unsafe, bytes.size,
             pointerof(w), pointerof(h))
           return nil if ptr.null? || w <= 0 || h <= 0
-          rgba = Bytes.new(w * h * 4) { |i| ptr[i] }
+          # memcpy, НЕ Bytes.new { |i| ptr[i] }: блочная инициализация
+          # звала блок на КАЖДЫЙ байт — 80 млн вызовов на фото 12 Мп
+          # (секунды на кадр, окно получало beach ball). Один copy_from
+          # делает то же самое за миллисекунды.
+          size = w.to_i64 * h.to_i64 * 4
+          rgba = Bytes.new(size)
+          rgba.to_unsafe.copy_from(ptr, size)
           LibEguiCr.mem_free(ptr)
           Egui::ImageCodec::Frame.new(width: w, height: h, rgba: rgba)
         end
