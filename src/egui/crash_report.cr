@@ -68,6 +68,29 @@ module Egui
       InputLog.reset
     end
 
+    # A raise inside a spawned fiber (egui/fiber_crash.cr wraps every
+    # spawned block to land here, before stdlib's Fiber#run rescue
+    # prints and swallows it). The classic STDERR report stays
+    # (logcat greppability), and the exception enters the standard
+    # crash flow: captured here, drawn by the next frame — the green
+    # bug + full backtrace, exactly like a mid-update raise.
+    # The first crash wins: a later fiber crash (often fallout of the
+    # first) still prints to STDERR but must not clobber the report
+    # the window is already showing.
+    def self.on_fiber_exception(ex : Exception, name : String?) : Nil
+      STDERR.puts(name ?
+        "Unhandled exception in spawn(name: #{name}) — showing the crash window:" :
+        "Unhandled exception in spawn — showing the crash window:")
+      ex.inspect_with_backtrace(STDERR)
+      capture(ex) unless captured?
+      # Ring the driver doorbell (the same one async completions use):
+      # a background fiber crashing between frames must force a frame,
+      # or the report waits for the next user input. Without a driver
+      # (headless, pre-boot) the capture stays pending — the first
+      # frame of a later Egui.run picks it up.
+      Egui::Driver::Base.current.try &.run_on_main { }
+    end
+
     # The full text report (class, message, backtrace, cause chain)
     # plus the input context (last page, last input, the recent-click
     # trail — see egui/input_log.cr) — one string for the clipboard
