@@ -72,6 +72,12 @@ module Egui
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{target}"]
         args << "-Dwithout_openssl" unless config.openssl
+        # The detached iOS loop (FULL_DETACHED phase 1) runs its A loop in
+        # a Fiber::ExecutionContext::Concurrent on a worker thread while
+        # main is parked in UIApplicationMain — the iOS Crystal (1.20)
+        # still gates EC behind these flags (desktop macOS gets them from
+        # the 1.21 compiler / build_examples).
+        args.concat(["-Dpreview_mt", "-Dexecution_context"])
         args << "--release" if release
         args << "-o" << app_o << config.entry
         Cmd.run_args(crystal, args, cwd: project_dir,

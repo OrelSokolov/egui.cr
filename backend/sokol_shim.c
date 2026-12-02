@@ -1656,11 +1656,13 @@ void egui_cr_pkt_blocker(float x, float y, float w, float h, float z,
 int egui_cr_scroll_offsets(const uint64_t* ids, double* offs, int n);
 // Clear-on-read: R applied a scroll delta A has not adopted yet.
 int egui_cr_scroll_dirty(void);
-#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS)
-#if defined(_SAPP_MACOS)
-// macOS detached loop (inverted threads): AppKit keeps the main thread,
-// and its display-link tick plays the R role — the callbacks the render
-// thread installs on Linux/Win32 (defined near the end of this file) are
+#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
+    defined(_SAPP_IOS)
+#if defined(_SAPP_MACOS) || defined(_SAPP_IOS)
+// macOS/iOS detached loop (inverted threads): the OS UI framework keeps
+// the main thread (AppKit's display link / UIKit's CADisplayLink tick),
+// and that tick plays the R role — the callbacks the render thread
+// installs on Linux/Win32 (defined near the end of this file) are
 // installed on the main thread instead (egui_cr_sapp_run's detached
 // branch). Forward decls so the branch above their definitions compiles;
 // sh_wake_a is the doorbell writer, sh_mac_pinch the detached-aware
@@ -1670,7 +1672,9 @@ static void sh_rt_frame_cb(void);
 static void sh_rt_event_cb(const sapp_event* ev);
 static void sh_rt_cleanup_cb(void);
 static void sh_wake_a(unsigned char tag);
+#if !defined(SH_IOS)
 static void sh_mac_pinch(float factor);
+#endif
 // Detached state the sapp_run branch touches. The real definitions with
 // initializers live in the detached section below — same types on this
 // arm (sh_atom_i = _Atomic int), the later definitions supersede these
@@ -2104,6 +2108,13 @@ void egui_cr_wd_produce_end(void)   { }
 #endif
 
 #if defined(SH_IOS)
+// Detached-aware event emit (defined after the event ring, next to
+// sh_mac_pinch): legacy single-thread loop → Crystal's callback; the
+// detached loop → the ring + a doorbell wake for A's worker.
+static void sh_ios_emit(int type, float mx, float my, float sx, float sy);
+#endif
+
+#if defined(SH_IOS)
 // ---- Interface rotation (sokol's UIKit backend is portrait-fixed) ---
 // sokol derives the window/framebuffer dims from UIScreen.bounds, which
 // NEVER rotates on iOS (native portrait on iPhone) — after a device
@@ -2153,7 +2164,9 @@ static void sh_ios_sync_dims(void) {
     // Mark the frame non-idle and surface :window_resized — the same
     // tuple sh_event_cb emits for sokol's own RESIZED (the driver
     // ignores the event's coordinate fields and reads the live dims).
-    if (g_event) g_event((int)SAPP_EVENTTYPE_RESIZED, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0);
+    // Detached: into the ring (this runs on the UIKit main thread, A's
+    // worker drains it) — see sh_ios_emit.
+    sh_ios_emit((int)SAPP_EVENTTYPE_RESIZED, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 #endif
 
@@ -2358,7 +2371,7 @@ static bool      g_ios_pinch = false;
 static float     g_ios_dist = 0.0f;       // last 2-finger distance (fb px)
 
 static void sh_ios_pointer(int type, float x, float y) {
-    g_event(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f, 0, 0, 0, 0);
+    sh_ios_emit(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f);
 }
 
 static void sh_ios_handle_touch(const sapp_event* ev) {
@@ -2390,8 +2403,7 @@ static void sh_ios_handle_touch(const sapp_event* ev) {
             float cy = (ev->touches[0].pos_y + ev->touches[1].pos_y) * 0.5f;
             float d = sh_pinch_dist(&ev->touches[0], &ev->touches[1]);
             if (g_ios_dist > 1.0f) {
-                g_event(SH_EVENT_PINCH, cx, cy, d / g_ios_dist,
-                        0.0f, 0, 0, 0, 0);
+                sh_ios_emit(SH_EVENT_PINCH, cx, cy, d / g_ios_dist, 0.0f);
             }
             g_ios_dist = d;
         } else if (n == 1 && !g_ios_pinch) {
@@ -2464,7 +2476,39 @@ static UIWindow* sh_ios_safe_window(void) {
     return cached;
 }
 
+// Detached-loop probe cache (FULL_DETACHED): egui_cr_safe_area /
+// egui_cr_system_prefs are polled EVERY produce frame from the A worker,
+// but UIKit state is main-thread-only. R refreshes this cache at the top
+// of every display-link tick (sh_rt_frame_cb → sh_ios_probe_refresh,
+// main thread); the worker reads the plain statics — the Android twin of
+// the same contract (UI-thread pushes, render-side reads). The direct
+// path below stays authoritative on the main thread / legacy loop.
+static float sh_ios_safe_cache[4] = { 0, 0, 0, 0 }; // t r b l, points
+static float sh_ios_font_cache = 1.0f;
+static int sh_ios_rm_cache;
+static float sh_ios_font_scale_of(NSString* cat); // system-prefs section below
+
+static void sh_ios_probe_refresh(void) {
+    UIWindow* win = sh_ios_safe_window();
+    if (win) {
+        UIEdgeInsets i = win.safeAreaInsets;
+        sh_ios_safe_cache[0] = i.top;
+        sh_ios_safe_cache[1] = i.right;
+        sh_ios_safe_cache[2] = i.bottom;
+        sh_ios_safe_cache[3] = i.left;
+        sh_safe_top = i.top; sh_safe_right = i.right; // R-side bench mirror
+    }
+    sh_ios_rm_cache = UIAccessibilityIsReduceMotionEnabled() ? 1 : 0;
+    sh_ios_font_cache = sh_ios_font_scale_of(
+        [UIApplication sharedApplication].preferredContentSizeCategory);
+}
+
 void egui_cr_safe_area(float* top, float* right, float* bottom, float* left) {
+    if (sh_detached() && ![NSThread isMainThread]) {
+        *top = sh_ios_safe_cache[0]; *right = sh_ios_safe_cache[1];
+        *bottom = sh_ios_safe_cache[2]; *left = sh_ios_safe_cache[3];
+        return;
+    }
     UIWindow* win = sh_ios_safe_window();
     if (win == nil) { *top = *right = *bottom = *left = 0.0f; return; }
     UIEdgeInsets i = win.safeAreaInsets;
@@ -2508,22 +2552,36 @@ void egui_cr_safe_area(float* top, float* right, float* bottom, float* left) {
 // Dynamic Type mapped to a multiplier of the Large baseline (Apple's
 // published body sizes: Large body = 17pt). Acessibility tiers go up
 // to ~3.1x; Context clamps to its own 0.5..4.0 range.
+static float sh_ios_font_scale_of(NSString* cat);
 void egui_cr_system_prefs(float* font_scale, int* reduced_motion) {
+    // Detached loop: the A worker reads the R-side probe cache (see
+    // sh_ios_probe_refresh) — preferredContentSizeCategory is
+    // main-thread-only.
+    if (sh_detached() && ![NSThread isMainThread]) {
+        *font_scale = sh_ios_font_cache;
+        *reduced_motion = sh_ios_rm_cache;
+        return;
+    }
     *font_scale = 1.0f;
     *reduced_motion = UIAccessibilityIsReduceMotionEnabled() ? 1 : 0;
     NSString* cat = [UIApplication sharedApplication].preferredContentSizeCategory;
-    if (!cat) return;
-    if ([cat isEqualToString:UIContentSizeCategoryExtraSmall]) *font_scale = 14.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategorySmall]) *font_scale = 15.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryMedium]) *font_scale = 16.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryExtraLarge]) *font_scale = 19.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryExtraExtraLarge]) *font_scale = 21.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryExtraExtraExtraLarge]) *font_scale = 23.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryAccessibilityMedium]) *font_scale = 28.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryAccessibilityLarge]) *font_scale = 33.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryAccessibilityExtraLarge]) *font_scale = 38.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryAccessibilityExtraExtraLarge]) *font_scale = 44.0f / 17.0f;
-    else if ([cat isEqualToString:UIContentSizeCategoryAccessibilityExtraExtraExtraLarge]) *font_scale = 53.0f / 17.0f;
+    *font_scale = sh_ios_font_scale_of(cat);
+}
+
+static float sh_ios_font_scale_of(NSString* cat) {
+    if (!cat) return 1.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryExtraSmall]) return 14.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategorySmall]) return 15.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryMedium]) return 16.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryExtraLarge]) return 19.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryExtraExtraLarge]) return 21.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryExtraExtraExtraLarge]) return 23.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryAccessibilityMedium]) return 28.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryAccessibilityLarge]) return 33.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryAccessibilityExtraLarge]) return 38.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryAccessibilityExtraExtraLarge]) return 44.0f / 17.0f;
+    if ([cat isEqualToString:UIContentSizeCategoryAccessibilityExtraExtraExtraLarge]) return 53.0f / 17.0f;
+    return 1.0f;
 }
 #elif defined(__ANDROID__)
 #include <jni.h>
@@ -2720,15 +2778,16 @@ void egui_cr_sapp_run(cr_init_cb init, cr_frame_cb frame, cr_event_cb event,
     g_mtl_no_vsync = (swap_interval == 0);
     if (swap_interval < 1) swap_interval = 1;
 #endif
-#if defined(_SAPP_MACOS)
+#if defined(_SAPP_MACOS) || defined(_SAPP_IOS)
     if (sh_detached()) {
-        // Detached macOS loop (inverted threads): the main thread plays
-        // the R role — sokol's display-link tick replays FramePackets
-        // and presents (sh_rt_frame_cb), events land in the ring for
-        // A's worker (sh_rt_event_cb, incl. the composited-scroll wheel
-        // interception). Crystal runs its produce loop on its worker
-        // thread and never touches sg/AppKit directly. Same desc shape
-        // as the legacy main loop below — only the callbacks differ.
+        // Detached macOS/iOS loop (inverted threads): the main thread
+        // plays the R role — sokol's display-link tick replays
+        // FramePackets and presents (sh_rt_frame_cb), events land in the
+        // ring for A's worker (sh_rt_event_cb, incl. the composited-scroll
+        // wheel interception and iOS touch synthesis). Crystal runs its
+        // produce loop on its worker thread and never touches sg/UIKit
+        // directly. Same desc shape as the legacy main loop below — only
+        // the callbacks differ.
         sh_on_render_thread = 1; // mailbox calls in R role take the direct path
         g_main_desc = (sapp_desc){
             .init_cb = sh_rt_init_cb,
@@ -7104,7 +7163,8 @@ void egui_cr_sgl_disable_texture(void) {
 // detached path the per-frame setup (viewport/ortho/matrices) is done by
 // the replay and everything else becomes packet ops; on the legacy path
 // they are pass-throughs.
-#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS)
+#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
+    defined(_SAPP_IOS)
 void egui_cr_sgl_viewport(int x, int y, int w, int h, bool origin_top_left) {
     if (!sh_run_direct()) return; // set by the replay
     sgl_viewport(x, y, w, h, origin_top_left);
@@ -9170,7 +9230,8 @@ void egui_cr_set_window_icon(const unsigned char* rgba, int w, int h) {
 // only on R). Legacy single-thread mode (macOS, or EGUI_RENDER_THREAD=0
 // on Linux/Win32) keeps the direct paths: every routed function checks
 // sh_detached() and falls through to the original body.
-#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS)
+#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
+    defined(_SAPP_IOS) // detached section (primitives / doorbell / ring)
 
 // --- portable primitives (thread / sync / atomics / doorbell) -----------------
 //
@@ -9183,7 +9244,7 @@ void egui_cr_set_window_icon(const unsigned char* rgba, int w, int h) {
 // — anonymous pipes don't do overlapped IO, and Crystal's win32 scheduler
 // (IOCP) adopts existing sockets only when they were created with
 // WSA_FLAG_OVERLAPPED (see Socket's fd-constructor note in stdlib).
-#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS)
+#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS) || defined(_SAPP_IOS)
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -9323,7 +9384,7 @@ static void sh_shot_legacy(void);
 // writes: a full pipe/socket just means A is behind and will drain
 // everything in one read anyway.
 
-#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS)
+#if defined(_SAPP_LINUX) || defined(_SAPP_MACOS) || defined(_SAPP_IOS)
 static int g_a_pipe[2] = {-1, -1}; // [0] = A's read end, [1] = R's write
 static void sh_wake_a(unsigned char tag) {
     if (g_a_pipe[1] < 0) return;
@@ -9538,6 +9599,29 @@ static void sh_mac_pinch(float factor) {
 }
 #endif
 
+#if defined(SH_IOS)
+// The iOS twin of sh_mac_pinch's routing: every synthesized touch /
+// pointer / pinch / resize event goes straight to Crystal's callback on
+// the legacy single-thread loop, into the event ring (plus a doorbell
+// wake) when detached — this runs on the UIKit main thread either way,
+// A's worker drains the ring.
+static void sh_ios_emit(int type, float mx, float my, float sx, float sy) {
+    if (sh_detached()) {
+        sh_event_rec_t rec;
+        memset(&rec, 0, sizeof rec);
+        rec.type = type;
+        rec.mx = mx;
+        rec.my = my;
+        rec.sx = sx;
+        rec.sy = sy;
+        sh_ring_push(&rec);
+        sh_wake_a(SH_WAKE_EVENTS);
+        return;
+    }
+    if (g_event) g_event(type, mx, my, sx, sy, 0, 0, 0, 0);
+}
+#endif
+
 // Time of the last RESIZED event (R thread only — event_cb and
 // frame_cb both run there). While fresh, sh_rt_frame waits a few ms
 // for A's real-size packet instead of presenting a stale-size frame.
@@ -9565,7 +9649,39 @@ static int g_pkt_refresh = 0;
 static int sh_scroll_consume(const sapp_event* ev);
 static void sh_scroll_fling_tick(void);
 
+#if defined(SH_IOS)
+// iOS detached helpers (defined with the iOS sysports section below):
+// the any-thread display-link unpause, and its public wake entry.
+static void sh_ios_unpause(void);
+void egui_cr_ios_wake(void);
+#endif
+
 static void sh_rt_event_cb(const sapp_event* ev) {
+#if defined(SH_IOS)
+    // iOS twin of sh_event_cb's pre-pass: touch synthesis (the synthesized
+    // pointer/pinch events route through sh_ios_emit into the ring) and
+    // the RESIZED dedupe (sokol's UIKit backend repeats RESIZED while its
+    // portrait-derived dims disagree with the rotated drawable — the real
+    // change is emitted by sh_ios_sync_dims). Any event also un-pauses the
+    // display link: A is about to produce a frame for it, and a paused R
+    // would never present that frame.
+    if (ev->type >= SAPP_EVENTTYPE_TOUCHES_BEGAN &&
+        ev->type <= SAPP_EVENTTYPE_TOUCHES_CANCELLED) {
+        sh_ios_handle_touch(ev);
+        sh_ios_unpause();
+        return;
+    }
+    if (ev->type == SAPP_EVENTTYPE_RESIZED) {
+        static int seen_w = -1, seen_h = -1;
+        if ((int)ev->window_width == seen_w &&
+            (int)ev->window_height == seen_h) {
+            return;
+        }
+        seen_w = (int)ev->window_width;
+        seen_h = (int)ev->window_height;
+    }
+    sh_ios_unpause();
+#endif
     // Composited scroll: a wheel over a scroll layer is consumed HERE
     // — the replay translates by the applied offset and A gets a wake
     // (not the event) for its catch-up frame. Ctrl+wheel, blockers
@@ -10160,7 +10276,8 @@ void egui_cr_pkt_video(float x, float y, float w, float h,
     (void)cx; (void)cy; (void)cw; (void)ch; (void)vid; (void)rot;
 #endif
 }
-#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) // pkt builder continues
+#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
+    defined(_SAPP_IOS) // pkt builder continues
 
 static void egui_cr_pkt_scissor(float x, float y, float w, float h) {
     uint32_t o[5] = { SH_OP_SCISSOR, sh_f2u(x), sh_f2u(y), sh_f2u(w), sh_f2u(h) };
@@ -10700,7 +10817,8 @@ static void sh_text_run(uint32_t view_id, const float* v, int count,
     sgl_pop_pipeline();
     sgl_disable_texture();
 }
-#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) // pkt replay continues
+#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
+    defined(_SAPP_IOS) // pkt replay continues
 
 static void sh_tex_upload(sh_tex_t* t, const void* data, size_t size) {
     sg_image_data d;
@@ -11735,7 +11853,8 @@ static int g_post_pending_n;
 // detached-mailbox guard. Platforms without the detached section (iOS,
 // Android) — single-threaded direct rendering — need no real atomics:
 // plain loads/stores replace the ones above.
-#if !defined(_SAPP_LINUX) && !defined(_SAPP_WIN32) && !defined(_SAPP_MACOS)
+#if !defined(_SAPP_LINUX) && !defined(_SAPP_WIN32) && !defined(_SAPP_MACOS) && \
+    !defined(_SAPP_IOS)
 #include <time.h>
 typedef int sh_atom_i;
 static int sh_ai_load(sh_atom_i* v) { return *v; }
@@ -11835,7 +11954,8 @@ void egui_cr_screenshot_free(void) {}
 static void sh_screenshot_try(int w, int h) { (void)w; (void)h; }
 #endif
 
-#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) // detached mailbox continues
+#if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
+    defined(_SAPP_IOS) // detached mailbox continues
 // Window position cache: R refreshes it every few ticks (on its own
 // connection / window thread) so A reads a slightly stale position
 // instead of a condvar roundtrip. Without the cache a per-frame position
@@ -12014,10 +12134,24 @@ static void sh_rt_init_cb(void) {
     egui_cr_gfx_init();     // sg_setup + sgl_setup — GL objects on R
     egui_cr_text_pipeline_init();
     sh_ensure_pipelines();
+#if defined(SH_IOS)
+    // Seed the safe-area / system-prefs probe cache before A wakes on
+    // the INIT doorbell — its first produce frame already polls them
+    // from the worker thread (see sh_ios_probe_refresh).
+    sh_ios_probe_refresh();
+#endif
     sh_wake_a(SH_WAKE_INIT);
 }
 
 static void sh_rt_frame_cb(void) {
+#if defined(SH_IOS)
+    // Before anything paints/replays: re-sync the live dims from the VIEW
+    // (rotation — see the legacy twin in sh_frame_cb) and refresh the
+    // safe-area / system-prefs cache A's per-frame polls read (they run
+    // on the worker thread now; UIKit state is main-thread-only).
+    sh_ios_sync_dims();
+    sh_ios_probe_refresh();
+#endif
 #if defined(SH_VIDEO_DXZC)
     // DX interop probe on the first frame that WANTS it: the A side
     // raises g_dx_probe_req when a video open asks for the device, and
@@ -12167,11 +12301,12 @@ intptr_t egui_cr_start(const char* title, int width, int height, int borderless,
     g_borderless = borderless;
     g_transparent = transparent;
     g_msaa = sh_msaa_resolve(msaa);
-#if defined(_SAPP_MACOS)
-    // macOS inversion: AppKit owns the main thread, so there is no
-    // render thread to spawn. Crystal calls egui_cr_sapp_run itself on
-    // the main thread (the detached branch installs the R callbacks)
-    // and runs the A loop on its worker thread.
+#if defined(_SAPP_MACOS) || defined(_SAPP_IOS)
+    // macOS/iOS inversion: the OS UI framework owns the main thread, so
+    // there is no render thread to spawn. Crystal calls egui_cr_sapp_run
+    // itself on the main thread (the detached branch installs the R
+    // callbacks — sapp_run descends into AppKit / UIApplicationMain) and
+    // runs the A loop on its worker thread.
     (void)title; (void)width; (void)height; (void)swap_interval;
     sh_ai_store(&g_app_dead, 0);
     sh_ai_store(&g_detached, 1);
@@ -12202,7 +12337,7 @@ intptr_t egui_cr_start(const char* title, int width, int height, int borderless,
 
 void egui_cr_join(void) {
     if (sh_ai_xchg(&g_detached, 0) != 0) {
-#if !defined(_SAPP_MACOS)
+#if !defined(_SAPP_MACOS) && !defined(_SAPP_IOS)
         sh_thread_join(g_render_thread);
 #endif
         sh_doorbell_close_a(-1); // close R's end; A's end is Crystal's IO
@@ -12320,6 +12455,9 @@ void sh_post_clear_color(void) {
                       4 * sizeof(float));
 }
 
+// iOS keeps its own (simpler, UIKit-marshaled) versions of these in the
+// sysports section below — the mailbox roundtrips are desktop plumbing.
+#if !defined(SH_IOS)
 void egui_cr_set_window_title(const char* title) {
     if (sh_run_direct()) { sapp_set_window_title(title); return; }
     sh_cmd_post_async(SH_CMD_TITLE, 0, 0, 0, 0, 0.f, sh_strdup_n(title), 0);
@@ -12329,6 +12467,7 @@ void egui_cr_clipboard_set(const char* text) {
     if (sh_run_direct()) { sapp_set_clipboard_string(text); return; }
     sh_cmd_post_async(SH_CMD_CLIP_SET, 0, 0, 0, 0, 0.f, sh_strdup_n(text), 0);
 }
+#endif // !SH_IOS
 
 #if defined(_SAPP_LINUX)
 // Clipboard READ on the caller's (A's) thread through a private X
@@ -12387,6 +12526,10 @@ static char* sh_clipboard_get_x11(void) {
 #endif // _SAPP_LINUX
 
 // malloc'd strdup (free with egui_cr_mem_free); NULL when empty/failed.
+// iOS keeps the sokol pass-through (the sysports section below provides
+// the UIPasteboard-backed egui_cr_ios_clipboard_* pair the driver binds)
+// — desktop-only mailbox plumbing stays out.
+#if !defined(SH_IOS)
 char* egui_cr_clipboard_get(void) {
 #if defined(_SAPP_LINUX)
     // Detached A thread: read through the private connection above.
@@ -12417,7 +12560,9 @@ char* egui_cr_clipboard_get(void) {
     if (rc != 0) return NULL;
     return s;
 }
+#endif // !SH_IOS
 
+#if !defined(SH_IOS)
 void egui_cr_toggle_fullscreen(void) {
     if (sh_run_direct()) { sapp_toggle_fullscreen(); return; }
     sh_cmd_post_async(SH_CMD_TOGGLE_FS, 0, 0, 0, 0, 0.f, NULL, 0);
@@ -12460,8 +12605,9 @@ void egui_cr_set_hide_on_close(int flag) {
     if (sh_run_direct()) { g_hide_on_close = flag; return; }
     sh_cmd_post_async(SH_CMD_HIDE_ON_CLOSE, flag, 0, 0, 0, 0.f, NULL, 0);
 }
+#endif // !SH_IOS
 
-#endif // _SAPP_LINUX || _SAPP_WIN32
+#endif // _SAPP_LINUX || _SAPP_WIN32 || _SAPP_MACOS || _SAPP_IOS
 
 #if !defined(_SAPP_LINUX) && !defined(_SAPP_WIN32) && !defined(_SAPP_MACOS)
 // Legacy-path entry points that the detached section above defines for
@@ -12469,6 +12615,7 @@ void egui_cr_set_hide_on_close(int flag) {
 // so they are plain sapp pass-throughs.
 #if defined(SH_IOS)
 #include <stdlib.h>
+#include <dispatch/dispatch.h> // main-queue hops (detached A worker calls)
 #endif
 void egui_cr_set_window_title(const char* title) { sapp_set_window_title(title); }
 void egui_cr_clipboard_set(const char* text) { sapp_set_clipboard_string(text); }
@@ -12489,10 +12636,22 @@ int egui_cr_fullscreen_q_rt(void) { return sapp_is_fullscreen(); }
 // raises the system keyboard, and its delegate maps input to CHAR /
 // KEY_DOWN(Enter, Space, Backspace) events.
 void egui_cr_show_keyboard(int shown) {
+#if defined(SH_IOS)
+    // Detached loop: the caller (focus tracking) runs on the A worker —
+    // the hidden textfield's first-responder dance is main-thread-only.
+    fprintf(stderr, "[kb] egui_cr_show_keyboard(%d) main=%d\n", shown,
+            (int)[NSThread isMainThread]);
+    if ([NSThread isMainThread]) { sapp_show_keyboard(shown != 0); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        sapp_show_keyboard(shown != 0);
+    });
+#else
     sapp_show_keyboard(shown != 0);
+#endif
 }
 
 #if defined(SH_IOS)
+#include <dispatch/dispatch.h> // main-queue hops (detached A worker calls)
 // ---------------------------------------------------------------------------
 // Soft-keyboard profile (Egui::TextInputKind / TextInputAction, mirror
 // of the Android IME bridge): applied to sokol's hidden textfield at
@@ -12536,7 +12695,12 @@ void sh_ios_kb_apply(UITextField* tf) {
 void egui_cr_ios_kb_profile(int kind, int action) {
     sh_kb_kind = kind;
     sh_kb_action = action;
-    sh_ios_kb_apply(_sapp.ios.textfield);
+    // Detached loop: the caller is the A worker — UIKit state (the
+    // hidden textfield) is main-thread-only, apply on the main queue.
+    if ([NSThread isMainThread]) { sh_ios_kb_apply(_sapp.ios.textfield); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        sh_ios_kb_apply(_sapp.ios.textfield);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -12644,12 +12808,22 @@ int egui_cr_ios_share(const char* subject, const char* text) {
 
 // WakeLock (SystemPorts::WakeLock): kill the auto-lock while on.
 void egui_cr_ios_idle_timer(int on) {
-    [UIApplication sharedApplication].idleTimerDisabled = on ? YES : NO;
+    // UIApplication state is main-thread-only; the detached loop calls
+    // this from the A worker.
+    void (^set)(void) = ^{
+        [UIApplication sharedApplication].idleTimerDisabled = on ? YES : NO;
+    };
+    if ([NSThread isMainThread]) { set(); return; }
+    dispatch_async(dispatch_get_main_queue(), set);
 }
 
 // Badge (SystemPorts::Badge): the home-screen icon's number.
 void egui_cr_ios_badge_set(int count) {
-    [UIApplication sharedApplication].applicationIconBadgeNumber = count;
+    void (^set)(void) = ^{
+        [UIApplication sharedApplication].applicationIconBadgeNumber = count;
+    };
+    if ([NSThread isMainThread]) { set(); return; }
+    dispatch_async(dispatch_get_main_queue(), set);
 }
 #endif // SH_IOS
 
@@ -12677,9 +12851,10 @@ void egui_cr_set_hide_on_close(int flag) { (void)flag; }
 // asCopy:YES makes the system copy the pick into the app sandbox, so the
 // returned path stays readable with no security-scope bookkeeping. No
 // Info.plist permission entries needed — the pick itself is the grant.
-// The app is single-threaded; delegate callbacks land between frames on
-// UIKit's run loop, while the Crystal worker fiber sleep-polls
-// egui_cr_docpick_done (the frame loop keeps rendering meanwhile).
+// Delegate callbacks land between frames on UIKit's run loop, while the
+// Crystal picker fiber sleep-polls egui_cr_docpick_done (the produce
+// loop keeps rendering meanwhile); under the detached loop the present
+// call hops to the main queue (see egui_cr_docpick_start).
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 @interface sh_docpick_delegate : NSObject <UIDocumentPickerDelegate>
@@ -12780,7 +12955,13 @@ int egui_cr_docpick_start(int mode, const char* comma_exts,
         if (mode == 3) picker.allowsMultipleSelection = YES;
     }
     picker.delegate = sh_docpick_dlg;
-    [_sapp.ios.view_ctrl presentViewController:picker animated:YES completion:nil];
+    // Presenting is main-thread-only; the detached loop calls this from
+    // the A worker (the dialog port's picker fiber).
+    UIViewController* ctrl = _sapp.ios.view_ctrl;
+    void (^present)(void) = ^{ [ctrl presentViewController:picker
+                                                 animated:YES completion:nil]; };
+    if ([NSThread isMainThread]) present();
+    else dispatch_async(dispatch_get_main_queue(), present);
     return 0;
 }
 
@@ -12802,10 +12983,11 @@ void egui_cr_docpick_free(char* s) { free(s); }
 // ---------------------------------------------------------------------------
 // iOS system ports (the UIKit counterpart of the Android sysport section
 // above): clipboard (sokol_app has none on iOS), MessageBox via
-// UIAlertController, OpenUrl via UIApplication. The app is
-// single-threaded — UIKit delegate callbacks land between frames on the
-// main run loop, so results travel through plain statics polled by
-// Sokol#on_frame (SystemPorts::Ios.pump), no mutex ring needed.
+// UIAlertController, OpenUrl via UIApplication. UIKit delegate callbacks
+// land between frames on the main run loop, so results travel through
+// plain statics polled by the produce loop (SystemPorts::Ios.pump), no
+// mutex ring needed; entry points that touch UIKit state hop to the main
+// queue when called off-main (the detached A worker).
 int egui_cr_ios_clipboard_set(const char* utf8) {
     [UIPasteboard generalPasteboard].string =
         [NSString stringWithUTF8String:utf8 ? utf8 : ""];
@@ -12824,8 +13006,16 @@ int egui_cr_ios_open_url(const char* url) {
     if (nil == u) return 0;
     // No canOpenURL: it needs LSApplicationQueriesSchemes entries; the
     // system itself reports "cannot open" when no handler exists.
-    [[UIApplication sharedApplication] openURL:u options:@{}
-                             completionHandler:nil];
+    // openURL: is main-thread-only — hop when called from the A worker.
+    if ([NSThread isMainThread]) {
+        [[UIApplication sharedApplication] openURL:u options:@{}
+                                 completionHandler:nil];
+        return 1;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[UIApplication sharedApplication] openURL:u options:@{}
+                                 completionHandler:nil];
+    });
     return 1;
 }
 
@@ -12843,7 +13033,18 @@ int egui_cr_ios_open_url(const char* url) {
 // orientation reports, repaint requests).
 #include <dispatch/dispatch.h> // dispatch_async wake (main queue)
 
-void egui_cr_ios_pause(int v) {
+// Direct unpause — MAIN THREAD ONLY (the display link / view controller
+// are main-thread state). sh_rt_event_cb calls it synchronously; the
+// public egui_cr_ios_wake hops from any thread.
+static void sh_ios_unpause(void) {
+#if defined(SOKOL_METAL)
+    if (nil != _sapp.mtl.display_link) _sapp.mtl.display_link.paused = NO;
+#else
+    if (nil != _sapp.ios.view_ctrl) _sapp.ios.view_ctrl.paused = NO;
+#endif
+}
+
+static void sh_ios_pause_impl(int v) {
 #if defined(SOKOL_METAL)
     if (nil == _sapp.mtl.display_link) return;
     _sapp.mtl.display_link.paused = (v != 0);
@@ -12853,18 +13054,21 @@ void egui_cr_ios_pause(int v) {
 #endif
 }
 
+// Detached loop: called from the A worker (produce-side idle gating) —
+// hop to the main queue; on the legacy loop the caller is main already.
+void egui_cr_ios_pause(int v) {
+    if ([NSThread isMainThread]) { sh_ios_pause_impl(v); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ sh_ios_pause_impl(v); });
+}
+
+// Any-thread wake: un-pause the display link AND ring A's doorbell —
+// under the detached loop a paused R also stops the present-acks, so
+// the produce side must be woken explicitly (it re-checks its pending
+// flags and produces when the completion demands a frame).
 void egui_cr_ios_wake(void) {
-#if defined(SOKOL_METAL)
-    if (nil == _sapp.mtl.display_link) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (nil != _sapp.mtl.display_link) _sapp.mtl.display_link.paused = NO;
-    });
-#else
-    if (nil == _sapp.ios.view_ctrl) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (nil != _sapp.ios.view_ctrl) _sapp.ios.view_ctrl.paused = NO;
-    });
-#endif
+    if (sh_detached()) sh_wake_a(SH_WAKE_EVENTS);
+    if ([NSThread isMainThread]) { sh_ios_unpause(); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ sh_ios_unpause(); });
 }
 
 static int sh_msgbox_answer = 0; // 0 none yet, 1 OK, 2 Cancel
@@ -12895,7 +13099,13 @@ void egui_cr_ios_msgbox(const char* title, const char* msg, int confirm) {
                                                     egui_cr_ios_wake();
                                                 }]];
     }
-    [_sapp.ios.view_ctrl presentViewController:alert animated:YES completion:nil];
+    // Presenting is main-thread-only; the detached loop calls this from
+    // the A worker (SystemPorts::Ios.pump runs in the produce loop).
+    UIViewController* ctrl = _sapp.ios.view_ctrl;
+    void (^present)(void) = ^{ [ctrl presentViewController:alert
+                                                 animated:YES completion:nil]; };
+    if ([NSThread isMainThread]) { present(); return; }
+    dispatch_async(dispatch_get_main_queue(), present);
 }
 
 int egui_cr_ios_msgbox_take(void) {
@@ -12926,6 +13136,10 @@ static volatile int sh_orientation_new = 0; // 0 none, 1 portrait, 2 landscape
 @end
 
 void egui_cr_ios_orientation_watch(void) {
+    // Registration is called once from the produce loop — under the
+    // detached loop that is the A worker; hop to main (the observer
+    // block runs on the posting thread = main either way).
+    dispatch_async(dispatch_get_main_queue(), ^{
     UIDevice* device = [UIDevice currentDevice];
     [device beginGeneratingDeviceOrientationNotifications];
     id token = [[NSNotificationCenter defaultCenter]
@@ -12991,6 +13205,7 @@ void egui_cr_ios_orientation_watch(void) {
             }
         }];
     (void)token; // app lifetime; never removed
+    }); // main-queue hop (see the comment at the top)
 }
 
 int egui_cr_ios_orientation_take(void) {

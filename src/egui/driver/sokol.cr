@@ -157,7 +157,7 @@ lib LibEguiCr
   # Win32); events arrive through a ring (#events_pop), frames leave
   # through the packet builder (#begin_pass/#end_pass route there
   # automatically).
-  {% if flag?(:linux) || flag?(:win32) || (flag?(:darwin) && !flag?(:ios)) %}
+  {% if flag?(:linux) || flag?(:win32) || flag?(:darwin) %}
     fun start = egui_cr_start(title : UInt8*, width : Int32, height : Int32,
                               borderless : Int32, transparent : Int32,
                               msaa : Int32, swap_interval : Int32) : Int64
@@ -585,18 +585,21 @@ module Egui
         end
 
         def wake : Nil
-          # Idle display-link pause (iOS, on_frame_inner): a repaint
-          # requested between frames (fiber completion, dialog answer)
-          # must bring the link back — egui_cr_ios_wake dispatches to
-          # the main queue, so this is safe from any thread.
+          # Idle display-link pause (iOS, on_frame_inner / the detached
+          # a_loop): a repaint requested between frames (fiber
+          # completion, dialog answer) must bring the link back —
+          # egui_cr_ios_wake dispatches to the main queue (and, on the
+          # detached loop, rings A's doorbell), so this is safe from any
+          # thread.
           {% if flag?(:ios) %}
             LibEguiCr.ios_wake
           {% end %}
           # The doorbell exists in the detached-loop builds (Linux/Win32
-          # and the inverted macOS loop — see run_detached); elsewhere
-          # the loop ticks every vsync on its own and wake is a no-op.
+          # and the inverted macOS/iOS loops — see run_detached);
+          # elsewhere the loop ticks every vsync on its own and wake is
+          # a no-op.
           {% if (flag?(:linux) && !flag?(:android)) || flag?(:win32) ||
-                (flag?(:darwin) && !flag?(:ios)) %}
+                flag?(:darwin) %}
             LibEguiCr.wake_main if Sokol.natural_scheduler?
           {% end %}
         end
@@ -1087,15 +1090,15 @@ module Egui
         @@doorbell_peer : TCPSocket? = nil
       {% end %}
       # Detached loop state shared between the setup (main thread) and
-      # the A loop (worker thread on the inverted macOS loop): the
+      # the A loop (worker thread on the inverted macOS/iOS loops): the
       # doorbell pair and the worker itself (joined after sapp_run
       # returns).
-      {% if flag?(:linux) || flag?(:win32) || (flag?(:darwin) && !flag?(:ios)) %}
+      {% if flag?(:linux) || flag?(:win32) || flag?(:darwin) %}
         @@detached_pipe : {TCPSocket | IO::FileDescriptor, Int64}? = nil
       {% end %}
-      # The A loop's execution context (inverted macOS loop only —
+      # The A loop's execution context (inverted macOS/iOS loops only —
       # Linux/Win32 run the A loop on the process main thread).
-      {% if flag?(:darwin) && !flag?(:ios) %}
+      {% if flag?(:darwin) %}
         @@detached_worker : Fiber::ExecutionContext? = nil
       {% end %}
       # Debug-clock epoch (Time::Instant — the monotonic clock has no
@@ -1810,16 +1813,24 @@ module Egui
           bg.r.to_f32 / 255.0f32, bg.g.to_f32 / 255.0f32,
           bg.b.to_f32 / 255.0f32, bg.a.to_f32 / 255.0f32)
 
-        init = -> { on_init }
-        frame = -> { on_frame }
+        # FULL_DETACHED.md, фаза 0: брекет петлевого файбера вокруг
+        # C-колбэков легаси-петли (на detached-путях эти проки не
+        # зовутся — там C-петля вообще не заходит в Crystal). Внутри
+        # брекета блокирующее IO кидает LoopGuard::BlockingIOError.
+        init = -> { Egui::LoopGuard.bracket { on_init } }
+        frame = -> { Egui::LoopGuard.bracket { on_frame } }
         event = ->(t : Int32, mx : Float32, my : Float32, sx : Float32, sy : Float32, mods : UInt32, btn : UInt32, key : UInt32, chr : UInt32) {
-          translate_event(t, mx, my, sx, sy, mods, btn, key, chr,
-            Pointer(Void).null)
+          Egui::LoopGuard.bracket do
+            translate_event(t, mx, my, sx, sy, mods, btn, key, chr,
+              Pointer(Void).null)
+          end
         }
         cleanup = -> {
-          # Release the tray's native surface (status item, menu) before
-          # the process tears down AppKit.
-          Egui::SystemPorts::Tray.quit
+          Egui::LoopGuard.bracket do
+            # Release the tray's native surface (status item, menu) before
+            # the process tears down AppKit.
+            Egui::SystemPorts::Tray.quit
+          end
         }
 
         # Keep proc objects referenced (GC) and enter the sapp loop.
@@ -1839,7 +1850,9 @@ module Egui
         # thread keeps the Crystal scheduler, producing FramePackets.
         # macOS (inverted): AppKit keeps the main thread (the C side
         # replays packets in its display-link tick) while the Crystal
-        # A loop runs on a worker thread — run_detached_mac.
+        # A loop runs on a worker thread — run_detached_mac. iOS: the
+        # same inverted shape (UIKit's CADisplayLink keeps the main
+        # thread) — run_detached_ios, FULL_DETACHED.md phase 1.
         # Disable with EGUI_RENDER_THREAD=0 (bisecting / regression
         # hunting). Android also stays on the legacy path — sokol owns
         # the event loop and called our sokol_main up the stack; note
@@ -1859,6 +1872,13 @@ module Egui
               transparent, msaa, vsync, init, frame, event, cleanup)
             # start failed — fall through to the legacy loop below
           end
+        {% elsif flag?(:ios) %}
+          if ENV["EGUI_RENDER_THREAD"]? != "0"
+            @@loop_started = true
+            return if run_detached_ios(title, width, height, decorations,
+              transparent, msaa, vsync, init, frame, event, cleanup)
+            # start failed — fall through to the legacy loop below
+          end
         {% end %}
 
         @@loop_started = true
@@ -1868,7 +1888,7 @@ module Egui
           msaa, vsync ? 1 : 0)
       end
 
-      {% if flag?(:linux) || flag?(:win32) || (flag?(:darwin) && !flag?(:ios)) %}
+      {% if flag?(:linux) || flag?(:win32) || flag?(:darwin) %}
         # Doorbell acquisition: Win32 needs a Crystal-made loopback pair
         # (IOCP can't adopt a foreign socket), Linux/macOS take the fd
         # the C side opens. Returns nil when #start failed.
@@ -2100,6 +2120,21 @@ module Egui
             else
               busy = false
               dbg_frame("idle", "moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?}")
+              {% if flag?(:ios) %}
+                # Idle display-link pause — the legacy on_frame_inner
+                # contract, now from the A worker (egui_cr_ios_pause hops
+                # to the main queue): a paused CADisplayLink stops the
+                # replay ticks AND the present-acks, so only pause with
+                # nothing pending at all; every wake path (input events,
+                # repaint requests, msgbox/orientation completions via
+                # egui_cr_ios_wake) un-pauses again.
+                if !Egui::Http.pending? &&
+                   !Egui::SystemPorts::AsyncDialogs.pending? &&
+                   !Egui::Mvc.pending? &&
+                   Egui::Driver::Base.frame_scheduler_pass.nil?
+                  LibEguiCr.ios_pause(1)
+                end
+              {% end %}
             end
           end
           LibEguiCr.join
@@ -2168,6 +2203,39 @@ module Egui
             width, height, decorations ? 0 : 1, transparent ? 1 : 0,
             msaa, vsync ? 1 : 0)
           quit.receive # a_loop saw QUIT and finished — nothing left to do
+          true
+        end
+
+        # iOS, inverted threads — the twin of run_detached_mac (FULL_DETACHED
+        # phase 1): UIApplicationMain owns the main thread (sapp_run descends
+        # into it and never returns; the R callbacks — init/frame/event —
+        # run on UIKit's CADisplayLink tick there), while THIS worker thread
+        # runs the A loop. The root fiber stays parked in raw C forever: the
+        # thread owning the OS C loop never executes Crystal code, so the
+        # scheduler can never migrate the loop. Returns true when the
+        # detached cycle ran; false when #start failed — the caller falls
+        # back to the legacy loop.
+        private def self.run_detached_ios(title, width, height, decorations,
+                                          transparent, msaa, vsync,
+                                          init, frame, event, cleanup) : Bool
+          return false unless (pair = detached_pipe(title, width, height,
+            decorations, transparent, msaa, vsync))
+          @@detached_pipe = pair
+          detached_flags
+          # Concurrent, NOT Isolated — same reasoning as run_detached_mac
+          # (MVC/AsyncJob/Http spawns from the A side must live in this
+          # context; the DEFAULT worker is the main thread, parked inside
+          # UIApplicationMain).
+          quit = Channel(Nil).new
+          @@detached_worker = Fiber::ExecutionContext::Concurrent.new("egui-a")
+          @@detached_worker.not_nil!.spawn do
+            a_loop
+            quit.close
+          end
+          LibEguiCr.sapp_run(init, frame, event, cleanup, title.to_unsafe,
+            width, height, decorations ? 0 : 1, transparent ? 1 : 0,
+            msaa, vsync ? 1 : 0)
+          quit.receive
           true
         end
 
@@ -2352,6 +2420,12 @@ module Egui
           # when visibility changed through the intercepted close or a
           # dock/taskbar click.
           Egui::SystemPorts::Tray.sync_default_items
+          {% if flag?(:ios) %}
+            # MessageBox confirm answers + orientation reports queued by
+            # the UIKit run loop (the legacy loop drains them in
+            # #on_frame_inner — same contract here, from the A worker).
+            Egui::SystemPorts::Ios.pump
+          {% end %}
 
           Egui::Phase.set "begin_frame"
           bt = Time.instant
@@ -2379,6 +2453,28 @@ module Egui
           # wheel events over them instead of consuming them for a
           # scroll layer (see sh_scroll_consume).
           push_scroll_blockers(app.ctx)
+
+          {% if flag?(:ios) %}
+            # Text focus drives the on-screen keyboard — the same IME
+            # sync #on_frame_inner does on the legacy loop (it lives
+            # there only, so the detached produce path must carry its
+            # own copy or the keyboard never appears: the hidden
+            # UITextField never becomes first responder). egui_cr_show_
+            # keyboard / egui_cr_ios_kb_profile hop to the main queue
+            # from this worker (see the shim).
+            if (ti = app.ctx.memory.focused_text_input)
+              profile = {ti[:kind], ti[:action]}
+              if profile != @@kb_profile
+                @@kb_profile = profile
+                LibEguiCr.ios_kb_profile(ti[:kind].value, ti[:action].value)
+              end
+            end
+            want_kb = app.ctx.memory.focus.wants_text_input?
+            if want_kb != @@kb_shown
+              @@kb_shown = want_kb
+              LibEguiCr.show_keyboard(want_kb ? 1 : 0)
+            end
+          {% end %}
 
           @@last_commands = commands
           @@last_fb_w = fb_w
@@ -2967,11 +3063,13 @@ module Egui
                                          btn : UInt32, key : UInt32,
                                          chr : UInt32,
                                          payload : Void*) : Nil
-        # iOS idle pause (on_frame_inner): any input brings the display
-        # link back BEFORE the frame that processes it — UIKit delivers
-        # touches while GLKView is paused, the frames do not. This
-        # callback runs on the main thread (the event delivery thread),
-        # so the direct pause-off is legal.
+        # iOS idle pause: any input brings the display link back BEFORE the
+        # frame that processes it — UIKit delivers touches while the link is
+        # paused, the frames do not. On the legacy loop this callback runs
+        # on the main thread (the event delivery thread) and the pause-off
+        # is direct; on the detached loop it runs on the A worker — the C
+        # side hops to the main queue (and sh_rt_event_cb has unpaused
+        # synchronously already).
         {% if flag?(:ios) %}
           LibEguiCr.ios_pause(0)
         {% end %}

@@ -29,8 +29,8 @@ hijack-нутый шедулер DEFAULT) спит в `ThreadPool::Parked#wait`.
 | Linux | detached по умолчанию (R = C-pthread) | безопасна |
 | Win32 | detached по умолчанию (R = C-pthread) | безопасна |
 | Linux/Win32 (легаси) | `EGUI_RENDER_THREAD=0` или фейл detached → `sapp_run` на root-файбере | Win32: очередь сообщений окна привязана к потоку-создателю, API пере-аттача нет → замороженное окно; X11: GLX/соединение на старом потоке |
-| iOS | легаси: `g_frame` на root-файбере main внутри `UIApplicationMain` | та же гонка, фейл-мода — нарушения «UIKit только с main» (краши/ассерты); исключена из detached в src/egui/driver/sokol.cr:1849 |
-| Android | легаси всегда (sapp_run = no-op, петлю создаёт `ANativeActivity_onCreate`) | фатально, ANR — **закрыто интерим-фиксом** (см. ниже) |
+| iOS | **detached (инвертированный, фаза 1)**: UIApplicationMain владеет main (R-реплей в CADisplayLink-тике), A — воркер «egui-a»; легаси — fallback `EGUI_RENDER_THREAD=0` | исключена по построению; симулятор проверен, устройство — pending |
+| Android | легаси всегда (sapp_run = no-op, петлю создаёт `ANativeActivity_onCreate`) | фатально, ANR — **закрыто интерим-фиксом** (см. ниже) + фаза 0-гард детектирует залёты в dev |
 
 Интерим-фикс (уже в репо): self-healing перепривязка в
 `vendor/sokol/sokol_app.h` — петля сверяет `pthread_self()` с
@@ -44,20 +44,48 @@ Win32-очереди сообщений и GLX его нет). Покрывае�
 застрянет на старом потоке, рендер заморожен) — её исключает только
 фаза 0/2.
 
-## Фаза 0 — фрейм-гард (часы; закрывает остаток сразу везде)
+## Фаза 0 — фрейм-гард (часы; закрывает остаток сразу везде) — ✅ сделана 2026-12-02
 
 Механический запрет блокирующего Crystal-IO на петлевом файбере — тот же
 принцип, что у «no DB queries in view» в Rails. Флаг «я в петле» ставится
-на входе C-колбэков (sh_init/sh_frame/sh_event и R-реплей-путь macOS);
-обвязка в точке прохода IO (событийный слой шедулера: путь
-`Scheduler#syscall`) кидает исключение «blocking IO on loop fiber» в
-debug-сборках. Любой будущий залёт (в т.ч. в колбэках AppKit на macOS и
-бут-миграция на iOS) ловится сразу, а не ANR-ом/крашем на устройстве.
+брекетом вокруг init/frame/event/cleanup-проков, которые C зовёт на
+потоке петли (Sokol.run, src/egui/driver/sokol.cr); обвязка в точке
+прохода IO (событийный слой шедулера: путь `Scheduler#syscall` — все
+сырые блокирующие сисколлы stdlib заворачиваются в `Fiber.syscall`,
+маркер, по которому монитор шедулера 1.21+ мигрирует поток) кидает
+исключение «blocking IO on loop fiber» в debug-сборках. Любой будущий
+залёт ловится сразу, а не ANR-ом/крашем на устройстве.
 
-Критерий: спека/проба, дёргающая File.read из update → исключение;
-обычный прогон приложения на macOS + Android — зелёный.
+Реализация: `src/egui/driver/loop_guard.cr` (гвард + переоткрытие
+`Fiber#syscall` через `previous_def`), подключается через
+`driver_selector.cr` — headless `require "egui"` его не тянет, спеки
+чисты. Особенности:
 
-## Фаза 1 — iOS detached (дни; следующий шаг)
+- `--release` компилируется без переоткрытия вовсе (ноль накладных и
+  ноль риска превратить случайный IO у клиента в краш); debug-сборку
+  можно погасить на лету: `EGUI_LOOP_GUARD=0` (бисекты).
+- Detached-пути гард не накрывает by design: R-реплей macOS — чистый C
+  (в Crystal не заходит), A-петля на воркере IO делать МОЖЕТ (там живут
+  MVC/AsyncJob/Http). Брекеты стоят ровно на легаси-петле: Android
+  всегда, iOS, macOS/Linux/Win32 fallback (`EGUI_RENDER_THREAD=0`).
+- Проверка — сравнение файберов (`Fiber.current`), не глобальный флаг:
+  другие файберы того же потока под гард не попадают.
+- Шрифты бут не простреливают: Fonts.raw_read (freetype.cr/crystalfonts.cr)
+  читает мимо Crystal-IO — тот же workaround, что уже жил в репо.
+
+Критерии: спека `spec/loop_guard_spec.cr` (File.read из update внутри
+брекета → исключение; спавн с тем же IO — можно; после колбэка флаг
+снят) — зелёная. macOS: `hello` (detached) — жив, 0 срабатываний;
+позитивный контроль (probe с File.read из update на легаси-петле
+`EGUI_RENDER_THREAD=0`) — гард поднял `BlockingIOError` прямо в
+`sh_frame_cb → drawRect`, перехвачено `frame_crash` (приложение живо,
+crash-report показывает причину). Android (эмулятор test_avd/Pixel 7,
+`rake run:android:android_demo`): бут живой, гард скомпилирован в
+libegui_cr_android.so, `adb shell input tap` доставляется (процесс жив,
+logcat: ноль срабатываний гарда, ноль «not attached to a looper», ноль
+`FIBER_MIGRATED`) — прогон 2026-12-02.
+
+## Фаза 1 — iOS detached (дни; следующий шаг) — ✅ сделана 2026-12-02 (симулятор)
 
 Форма совпадает с инвертированным macOS один в один — образец
 `run_detached_mac` (src/egui/driver/sokol.cr:2134). Бут проще андроидного:
@@ -85,6 +113,60 @@ debug-сборках. Любой будущий залёт (в т.ч. в кол�
 
 Критерии: симулятор + устройство — инпут/IME/ротация/бэкграунд живые;
 миграций нет; спеки фронтенда (capybara) зелёные.
+
+Статус реализации (2026-12-02, симулятор):
+
+1. **desc-ветка** — `egui_cr_sapp_run` (backend/sokol_shim.c): guard
+   `_SAPP_MACOS || _SAPP_IOS`, R-колбэки `sh_rt_*`, Metal по CAMetalLayer
+   тем же реплеем, что macOS. Все detached-секции шима (primitives,
+   doorbell-пайп, кольцо, pkt builder/replay, mailbox) расширены на
+   `_SAPP_IOS`; `egui_cr_start`/`egui_cr_join` — инвертированная ветка
+   (без render-thread), как на macOS.
+2. **`run_detached_ios`** (src/egui/driver/sokol.cr) — копия
+   `run_detached_mac`: A-петля в Concurrent-контексте «egui-a», sapp_run
+   на main → UIApplicationMain навсегда. Guard'ы detached-пути в
+   драйвере включают `flag?(:ios)`.
+3. **События в кольцо**: тач-синтез/пinch/RESIZED из `sh_ios_sync_dims`
+   идут через `sh_ios_emit` (legacy → g_event, detached → кольцо +
+   doorbell); `sh_rt_event_cb` несёт тач-синтез и RESIZE-дедуп (твин
+   легаси-пре-pass в `sh_event_cb`), SUSPENDED/RESUMED приходят от
+   vendor-сцены как обычные события в кольцо. UIKit-точки, вызываемые из
+   A-воркера (kb_profile, show_keyboard, idle_timer, badge, open_url,
+   msgbox, docpick, orientation_watch, pause) маршализуются на main;
+   safe-area/system_prefs кэшируются на R-тике (`sh_ios_probe_refresh`)
+   по образцу Android-проб.
+4. **idle**: `a_loop` на idle ставит `ios_pause(1)` (main-хоп в C),
+   `egui_cr_ios_wake` будит и display-link, и doorbell A;
+   `sh_rt_event_cb` снимает паузу синхронно на main.
+5. Fallback: `EGUI_RENDER_THREAD=0` → легаси-петля — проверен в
+   симуляторе (hello жив, рендер идёт).
+
+Сборка: iOS-Crystal 1.20 требует `-Dpreview_mt -Dexecution_context`
+для `Fiber::ExecutionContext` (мас 1.21 даёт их компилятором) — флаги
+добавлены во все пайплайны (octo `src/egui/cmd/ios.cr`, tmp/ios/*
+build-скрипты) и в линк `-framework Metal` (шим на iOS всегда Metal).
+
+Проверено в симуляторе (iPhone 17 Pro, iOS 26.5): ios_demo — рендер
+живой (скриншот с контентом), `[pkt] publish` → `[pkt] render thread
+took packet` идут, RESIZED-событие доходит через кольцо
+(`[event] type=14` из A), статичная проба — 0,1% CPU в idle (пауза
+display-link работает), legacy-fallback жив. Осталось по критериям:
+устройство (инпут/IME/ротация/бэкграунд руками), живой тач в симе —
+только глазами (GUI-симулятор в этой сессии не поднимался, тапов
+программно нет — RESIZED через кольцо доказывает событийный путь, но
+тач-синтез стоит потрогать руками). Спеки фронтенда: capybara, flex —
+зелёные (macOS).
+
+Дофикс (2026-12-02, по репорту «не могу ввести текст в форму»):
+IME-синк «фокус → show_keyboard + kb_profile» жил только в
+`on_frame_inner` (легаси-петля) — в `produce_frame` его не было, так
+что в detached-режиме скрытый UITextField никогда не становился
+first responder: ни экранная клавиатура не поднималась, ни события
+ввода не генерились. Блок перенесён в `produce_frame` (iOS-флаг;
+вызовы хопают на main-очередь из A-воркера). Проверка пробой
+автофокуса (`tmp/ios/kb_probe`): `[kb] egui_cr_show_keyboard(1)
+main=0` из A-петли + KeyboardUI поднят в логе. КЛАВИАТУРНЫЕ события
+(CHAR/KEY) приходят тем же кольцом, что и RESIZED.
 
 ## Фаза 2 — Android detached (последняя; поверх обкатанного на iOS)
 
@@ -136,9 +218,10 @@ looper», ноль `FIBER_MIGRATED`); передача при свёрнутом
 
 ## Порядок и обоснование
 
-0 → 1 → 2. Гард закрывает практический остаток немедленно; iOS даёт
-обкатанный образец «мобила на инвертированной петле» без самой хрупкой
-части (бут NativeActivity); Android добавляет только её и lifecycle.
+0 → 1 → 2 (0 сделана 2026-12-02). Гард закрывает практический остаток
+немедленно; iOS даёт обкатанный образец «мобила на инвертированной
+петле» без самой хрупкой части (бут NativeActivity); Android добавляет
+только её и lifecycle.
 ALooper-перепривязка из интерим-фикса не удаляется — страховка на случай
 любого блокирующего IO на петле до полного перехода и после (legacy
 fallback-путь остаётся в коде как режим).
