@@ -198,20 +198,44 @@ module Egui
     def self.socket_path(app_id : String) : String?
       {% if flag?(:android) || flag?(:ios) %}
         nil
-      {% elsif flag?(:win32) %}
-        base = ENV["LOCALAPPDATA"]? || ENV["TEMP"]? || Dir.tempdir
-        File.join(base, "egui-#{slug(app_id)}.sock")
+      {% else %}
+        base = socket_dir
+        name = capped_name(base, app_id)
+        File.join(base, name)
+      {% end %}
+    end
+
+    # AF_UNIX sun_path ceiling: 104 bytes incl NUL on macOS — the
+    # strictest of the three desktops — so 103 usable for the whole
+    # path. A slug that would push the joined path over it is SHRUNK
+    # here instead of failing the bind: a long or localized app id
+    # must not silently kill the gate with ENAMETOOLONG (the slug is
+    # pure ASCII, so byte truncation cannot split a character).
+    MAX_SOCKET_PATH = 103
+
+    private def self.socket_dir : String
+      {% if flag?(:win32) %}
+        ENV["LOCALAPPDATA"]? || ENV["TEMP"]? || Dir.tempdir
       {% elsif flag?(:darwin) %}
-        base = ENV["TMPDIR"]? || Dir.tempdir
-        File.join(base, "egui-#{slug(app_id)}.sock")
+        ENV["TMPDIR"]? || Dir.tempdir
       {% else %}
         # uid namespacing: the /tmp fallback (no XDG_RUNTIME_DIR —
         # containers, exotic init) is user-shared, unlike the
         # runtime dir, which systemd scopes per user.
-        base = ENV["XDG_RUNTIME_DIR"]? ||
-               File.join(Dir.tempdir, "egui-cr-#{LibC.getuid}")
-        File.join(base, "egui-#{slug(app_id)}.sock")
+        ENV["XDG_RUNTIME_DIR"]? ||
+          File.join(Dir.tempdir, "egui-cr-#{LibC.getuid}")
       {% end %}
+    end
+
+    private def self.capped_name(base : String, app_id : String) : String
+      name = "egui-#{slug(app_id)}.sock"
+      overflow = File.join(base, name).bytesize - MAX_SOCKET_PATH
+      return name if overflow <= 0
+      keep = name.bytesize - overflow
+      # Degenerate base (≥ the whole budget alone): a 1-char name; the
+      # bind still fails and #acquire's rescue fails open — backstop.
+      keep = 1 if keep < 1
+      name[0, keep]
     end
 
     private def self.handle(lines : Array(String)) : Nil

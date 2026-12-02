@@ -1629,16 +1629,21 @@ module Egui
         # opens a window, grabs the camera or spins audio. ON by default:
         # `single_instance: false` opts out explicitly (EGUI_NO_SINGLE_
         # INSTANCE=1 does the same from the environment — tooling that
-        # runs copies side by side). `true` keys the lock on the title;
-        # pass a String for an explicit app id (two apps sharing a
-        # default title would collide). A second copy forwards "focus" +
+        # runs copies side by side). `true` keys the lock on the BINARY
+        # name (File.basename(PROGRAM_NAME) — short, ASCII, stable however
+        # the binary is invoked; the ecss session precedent). The title
+        # is NOT a key: it is display copy, often dynamic (chat_100k
+        # embeds its N, other apps set_title at runtime) and long
+        # localized titles overflow the OS socket-path limit. Pass a
+        # String for an explicit app id (renamed/copied binaries share
+        # one slot — the same app). A second copy forwards "focus" +
         # its ARGV to the first, prints an error to stderr and exits 0.
         si = single_instance
         si = false if ENV["EGUI_NO_SINGLE_INSTANCE"]? == "1"
         if si
           app_id = case si
                     when String then si
-                    else             title
+                    else             File.basename(PROGRAM_NAME)
                     end
           unless Egui::SingleInstance.acquire(app_id)
             Egui::SingleInstance.forward(app_id, ARGV)
