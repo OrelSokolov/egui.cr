@@ -119,14 +119,14 @@ module Egui
         res = @mx.synchronize { @finished.shift? }
         break unless res
         if res.w > 0
-          t0 = Time.monotonic
+          t0 = Time.instant
           id = ctx.textures.register_rgba(res.w, res.h, res.rgba)
           # the upload IS the render-side cost: memcpy into the
           # sokol texture + GPU packet (the per-frame draw of a ready
           # image is one quad — noise)
           LOG_MX.synchronize do
             STDERR.puts("[img] upload #{File.basename(res.path)}: " \
-                        "#{(Time.monotonic - t0).total_milliseconds.round(2)}ms " \
+                        "#{(Time.instant - t0).total_milliseconds.round(2)}ms " \
                         "(#{res.w}x#{res.h}) → tex #{id}")
           end
           if id > 0_u64
@@ -182,15 +182,15 @@ module Egui
     # Times hit STDERR (read and decode separately — the two halves
     # have different fixers).
     private def decode(job : Job) : Finished?
-      t0 = Time.monotonic
+      t0 = Time.instant
       stat = Egui::SystemPorts::Storage.stat(job.path)
       return nil unless stat && !stat.dir && stat.size <= READ_CAP
       bytes = Egui::SystemPorts::Storage.read_bytes(job.path, cap: READ_CAP)
-      t_read = Time.monotonic
+      t_read = Time.instant
       return nil unless bytes
       if (result = ImageCodec.decode_with_engine(bytes, job.box_w, job.box_h))
         frame = result.frame
-        dt = Time.monotonic
+        dt = Time.instant
         LOG_MX.synchronize do
           STDERR.puts("[img] decode #{File.basename(job.path)}: " \
                       "read #{(t_read - t0).total_milliseconds.round(1)}ms, " \

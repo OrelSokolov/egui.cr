@@ -16,7 +16,9 @@
 # cross-compile target and from the off-frame ImageLoader thread)
 # and the installable provider (stb_image on the sokol backend —
 # JPEG/PNG/GIF/BMP), installed with `ImageCodec.use`, exactly like
-# SystemPorts. SVG is the third, shared fallback (NanoSvgCr).
+# SystemPorts. The crystal layer (images-decode shard) covers PNG/
+# QOI/BMP/GIF too, so headless builds see identical answers. SVG is
+# the third, shared fallback (NanoSvgCr).
 #
 # Layer ORDER is a compile-time switch (`-Degui_img_c`, set by the
 # dev build in the Rakefile): with it the C provider answers FIRST —
@@ -25,10 +27,11 @@
 # Release and headless builds keep the images.cr layer first (JPEG
 # without a backend shim, identical answers on every target).
 #
-# The core stays headless: with no provider installed, JPEG and SVG
-# still decode (the images.cr and NanoSvgCr layers need no backend).
+# The core stays headless: with no provider installed, JPEG, PNG,
+# QOI, BMP, GIF and SVG still decode (the images-decode and NanoSvgCr
+# layers need no backend).
 
-require "images"
+require "images-decode"
 
 module Egui
   module ImageCodec
@@ -101,19 +104,20 @@ module Egui
     end
 
     # Pixel dimensions without decoding the pixels — nil = unknown.
-    # Same layer order as #decode (the images.cr probe is
+    # Same layer order as #decode (the images-decode probe is
     # header-only, pure Crystal).
     def self.image_size(bytes : Bytes) : Vec2?
       images_size(bytes) || implementation.image_size(bytes) || svg_image_size(bytes)
     end
 
-    # The images.cr layer: JPEG only (the pure-Crystal PNG/BMP/GIF
-    # ports are the library's roadmap; until they land the provider
-    # covers those formats). The box goes to decode_at_least — the
-    # scaled step that still covers it.
+    # The images-decode layer: pure-Crystal bitmap decoding — JPEG
+    # (the zune-jpeg port) plus PNG/QOI/BMP/GIF since 0.2.0 — so
+    # headless builds (no sokol shim → no stb provider) decode
+    # raster images too: the WPT runner's support PNGs, specs and
+    # screenshot tools. The box goes to decode_at_least — the scaled
+    # step that still covers it.
     private def self.images_decode(bytes : Bytes, box_w : Int32?,
                                    box_h : Int32?) : Frame?
-      return nil unless sniff(bytes) == :jpeg
       frame = if box_w && box_h
         Images.decode_at_least(bytes, box_w, box_h)
       else

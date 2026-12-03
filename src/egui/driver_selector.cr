@@ -19,8 +19,21 @@ module Egui
   # Run an app under the compiled-in driver. All options forward to
   # the driver (`Driver::Sokol.run` stays public for sokol-specific
   # knobs — chrome styles, detached-mode env).
+  #
+  # Spec binaries: a live spec (file_open_spec, download_folder_open_spec,
+  # mobile_gallery_exml_live_spec, …) requires whole single-file examples,
+  # whose top-level `Egui.run` then executes at require time — a real
+  # window would pop up mid-suite and block it until closed. When the
+  # program was compiled with `require "spec"` in it (EGUI_EMBEDDED unset —
+  # that env keeps the driver out of the spec binary entirely), Egui.run
+  # is a no-op instead: requiring an example from a spec never opens
+  # windows.
   def self.run(app : App, **opts) : Nil
-    Driver::Sokol.run(app, **opts)
+    {% if @top_level.has_constant?("Spec") %}
+      # spec binary — no-op (see above)
+    {% else %}
+      Driver::Sokol.run(app, **opts)
+    {% end %}
   end
 
   # Runtime frame pacing (floating_fps.md) — thin delegates to the

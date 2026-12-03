@@ -3576,6 +3576,7 @@ module Egui
       # row: markup hotkeys and refs of a culled subtree lapse for the
       # culled frames, and its Memory state (hover) may be pruned —
       # invisible widgets have none of that anyway.
+
       @culled = {} of String => Tuple(Float64, Float64, UInt64)
 
       # `position: sticky` subtree memo (the render cull bypass above):

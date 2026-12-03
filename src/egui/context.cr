@@ -1244,7 +1244,7 @@ module Egui
     # installed — the headless default).
     def load_image(path : String) : UInt64
       @texture_cache[path] ||= begin
-        t0 = Time.monotonic
+        t0 = Time.instant
         result = read_image_bytes(path).try { |b| ImageCodec.decode_with_engine(b) }
         frame = result.try(&.frame)
         id = if (f = frame)
@@ -1254,7 +1254,7 @@ module Egui
         end
         Egui::ImageLoader::LOG_MX.synchronize do
           STDERR.puts("[img] sync #{File.basename(path)}: " \
-                      "#{(Time.monotonic - t0).total_milliseconds.round(1)}ms " \
+                      "#{(Time.instant - t0).total_milliseconds.round(1)}ms " \
                       "(#{frame ? "#{frame.width}x#{frame.height}" : "undecodable"}" \
                       "#{result ? " — #{result.way}" : ""}) → tex #{id}")
         end
