@@ -245,3 +245,38 @@ describe "ui.box class stroke_width" do
     cmd.stroke_width.should eq(2.0)
   end
 end
+
+# CSS `background: transparent` under a border: an alpha-0 fill is NO
+# background — the overlay decomposition must not engage, or the outer
+# border plate stays visible as a filled disk (the ring is painted by
+# the plain stroke path). Symmetric to the alpha-0 border guard above.
+describe "border_overlay_layers transparent background" do
+  rc = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(50.0, 50.0))
+  ring = Egui::RectCmd.new(rc, rc, 25.0,
+    Egui::Color32.rgba(0, 0, 0, 0), Egui::Color32.rgba(255, 255, 255, 102),
+    1.0)
+
+  it "an alpha-0 flat fill decomposes to nothing (the plain ring path)" do
+    Egui.border_overlay_layers(ring).should be_nil
+  end
+
+  it "an alpha-0 fill2 alone is not a background either" do
+    cmd = Egui::RectCmd.new(rc, rc, 25.0, nil,
+      Egui::Color32.rgba(255, 255, 255, 102), 1.0,
+      Egui::Color32.rgba(0, 0, 0, 0))
+    Egui.border_overlay_layers(cmd).should be_nil
+  end
+
+  it "a fill2 with alpha keeps the pair a background (fade gradient)" do
+    cmd = Egui::RectCmd.new(rc, rc, 25.0, nil,
+      Egui::Color32.rgba(255, 255, 255, 102), 1.0,
+      Egui::Color32.rgba(255, 255, 255, 60))
+    Egui.border_overlay_layers(cmd).should_not be_nil
+  end
+
+  it "an opaque fill still decomposes (the standard bordered background)" do
+    cmd = Egui::RectCmd.new(rc, rc, 25.0, Egui::Color32.rgb(10, 10, 10),
+      Egui::Color32.rgba(255, 255, 255, 102), 1.0)
+    Egui.border_overlay_layers(cmd).should_not be_nil
+  end
+end

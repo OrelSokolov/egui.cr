@@ -274,7 +274,13 @@ module Egui
                       (sides.right.on? && sides.right.color.a > 0) ||
                       (sides.bottom.on? && sides.bottom.color.a > 0) ||
                       (sides.left.on? && sides.left.color.a > 0)
-    return nil unless cmd.fill || cmd.fill2 || cmd.gradient
+    # Symmetric guard for the background: an alpha-0 fill is NO
+    # background (CSS `background: transparent` under a border — the
+    # ring shows the page through). Without this the outer border
+    # plate stays visible as a filled disk.
+    fill = cmd.fill.try { |c| c.a > 0 ? c : nil }
+    fill2 = cmd.fill2.try { |c| c.a > 0 ? c : nil }
+    return nil unless fill || fill2 || cmd.gradient
 
     base = cmd.corners || CornerRadii.uniform(cmd.rounding)
     rect = cmd.rect
