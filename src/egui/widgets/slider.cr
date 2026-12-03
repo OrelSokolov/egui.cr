@@ -240,6 +240,13 @@ module Egui
       outer_size = styled_size(outer_size, class_vars, ui, id)
       width = outer_size.x
       outer = ui.allocate_at_least(outer_size)
+      # The GRANTED allocation rules the rail. An exact-size cell
+      # (#add_sized — the video app's full-width seek strip) stretches
+      # the rail to the cell width: the upstream "widget fills the
+      # cell" contract, and the natural intrinsic width never overrides
+      # it. A flow context grants the requested size (the row-sibling
+      # contract of e08ce12), a clamped one paints what it got.
+      width = outer.width
       # The rail row sits under the label line and the up-tick band, at
       # the same offset from the outer rect's top every frame.
       rect = Rect.from_min_size(
