@@ -87,6 +87,30 @@ describe "ui.box per-side stroke" do
       .find { |c| c.stroke_color == Egui::Color32.rgb(5, 5, 5) }.not_nil!
     cmd.stroke_sides.should be_nil
   end
+
+  it "a per-side class key with no uniform width underlines ONE side" do
+    # CSS `border-bottom: 1px solid` (an ecss `stroke_width.bottom`
+    # rule with no scalar): the untouched sides are OFF, not at the
+    # 1.0 uniform default — the box must not come out framed.
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule("group-title", Egui::StyleVars{
+      "stroke"               => Egui::Color32.rgb(42, 46, 56),
+      "stroke_width.bottom"  => 1.0,
+    })
+    ctx.begin_frame(Egui::RawInput.new(BS_SCREEN, [] of Egui::Event, 0.016))
+    ctx.window("w") do |ui|
+      ui.box(:column, style_class: "group-title") { |b| b.label("t") }
+    end
+    ctx.end_frame
+    cmd = ctx.painter.commands.select(Egui::RectCmd)
+      .find { |c| c.stroke_sides }.not_nil!
+    s = cmd.stroke_sides.not_nil!
+    s.bottom.width.should eq(1.0)
+    s.bottom.on?.should be_true
+    s.top.on?.should be_false
+    s.right.on?.should be_false
+    s.left.on?.should be_false
+  end
 end
 
 describe "styled frames pick up per-side rules" do

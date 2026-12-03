@@ -20,6 +20,12 @@ module Egui
       "\e[32m#{msg}\e[0m"
     end
 
+    # Red text — fatal errors (`error: …` must always stand out in the
+    # build log, the counterpart of the yellow ▲ warning).
+    def self.red(msg : String) : String
+      "\e[31m#{msg}\e[0m"
+    end
+
     # Yellow ▲ line — non-fatal problems: the build continues with a
     # documented fallback (e.g. an unusable assets:appicon).
     def self.warning(msg : String) : Nil

@@ -137,6 +137,21 @@ def align_replay(ref, cap):
     return warped, jitter
 
 
+def time_labels(tmax, w, y_base, dy=12):
+    """Bottom-axis time labels on a 100 ms grid, alternating between two
+    rows (y_base / y_base + dy) so neighbours never overlap: at 100 ms
+    cells a 960px axis is ~24px per tick — tighter than the '1000ms'
+    text width."""
+    out, t, i = [], 0.0, 0
+    while t <= tmax:
+        out.append(f'<text x="{t/tmax*w:.1f}" y="{y_base + (i % 2) * dy}" '
+                   f'font-size="10" fill="#666" text-anchor="middle">'
+                   f'{t*1000:.0f}ms</text>')
+        t += 0.1
+        i += 1
+    return "".join(out)
+
+
 def svg_path(points, w, h, color, ymin, ymax, tmax):
     if not points:
         return ""
@@ -184,10 +199,8 @@ def chart_offset(recs, tmax=None, w=960, h=300):
         x = t / tmax * w
         grid.append(f'<line x1="{x:.1f}" y1="0" x2="{x:.1f}" y2="{h}" '
                     f'stroke="#e4e4e4"/>')
-        grid.append(f'<text x="{x:.1f}" y="{h+14}" font-size="10" '
-                    f'fill="#666" text-anchor="middle">'
-                    f'{t*1000:.0f}ms</text>')
         t += step
+    grid.append(time_labels(tmax, w, h + 14))
     # horizontal cells with px labels
     ystep = (ymax - ymin) / 6
     for i in range(7):
@@ -197,7 +210,7 @@ def chart_offset(recs, tmax=None, w=960, h=300):
         grid.append(f'<text x="4" y="{y-3:.1f}" font-size="10" fill="#666">'
                     f'{ymin + i * ystep:.0f}px</text>')
     return f'''<h2>Offset vs time (cells: {step*1000:.0f} ms × {ystep:.0f} px)</h2>
-<svg width="100%" height="auto" viewBox="0 0 {w} {h+22}" style="border:1px solid #999;background:#fff;display:block">
+<svg width="100%" height="auto" viewBox="0 0 {w} {h+34}" style="border:1px solid #999;background:#fff;display:block">
 {grid}{body}</svg>
 <p>x cells: {step*1000:.0f} ms, y cells: {ystep:.0f} px, t range: 0 … {tmax:.2f} s</p>'''
 
@@ -237,9 +250,8 @@ def chart_diff(recs, tmax, w=960, h=160):
         x = t / tmax * w
         grid.append(f'<line x1="{x:.1f}" y1="0" x2="{x:.1f}" y2="{h}" '
                     f'stroke="#e8e8e8"/>')
-        grid.append(f'<text x="{x:.1f}" y="{h-3}" font-size="10" '
-                    f'fill="#666" text-anchor="middle">{t*1000:.0f}ms</text>')
         t += 0.1
+    grid.append(time_labels(tmax, w, h - 15))
     hi = max(pts, key=lambda p: p[1])
     lo = min(pts, key=lambda p: p[1])
     stats = (f'difference (red − blue): max +{hi[1]:.1f}px @ {hi[0]*1000:.0f}ms, '
@@ -280,11 +292,10 @@ def chart_events(recs, tmax, w=960, h=220):
         x = t / tmax * w
         grid.append(f'<line x1="{x:.1f}" y1="0" x2="{x:.1f}" y2="{h}" '
                     f'stroke="#e8e8e8"/>')
-        grid.append(f'<text x="{x:.1f}" y="{h+13}" font-size="10" '
-                    f'fill="#666" text-anchor="middle">{t*1000:.0f}ms</text>')
         t += 0.1
+    grid.append(time_labels(tmax, w, h + 13))
     return ('<h2>Event ticks — shared axis (cells: 100 ms)</h2>'
-            f'<svg width="100%" height="auto" viewBox="0 0 {w} {h+20}" '
+            f'<svg width="100%" height="auto" viewBox="0 0 {w} {h+32}" '
             f'style="border:1px solid #999;background:#fafafa;display:block">'
             f'{"".join(grid)}{"".join(body)}{"".join(labels)}</svg>')
 
@@ -315,9 +326,8 @@ def chart_jitter(jitter, sched_t, tmax, w=960, h=120):
         x = t / tmax * w
         grid.append(f'<line x1="{x:.1f}" y1="0" x2="{x:.1f}" y2="{h}" '
                     f'stroke="#e8e8e8"/>')
-        grid.append(f'<text x="{x:.1f}" y="{h-3}" font-size="10" '
-                    f'fill="#666" text-anchor="middle">{t*1000:.0f}ms</text>')
         t += 0.1
+    grid.append(time_labels(tmax, w, h - 15))
     stats = (f'injection jitter: max +{max(jitter)*1000:.1f} / '
              f'−{-min(jitter)*1000:.1f} ms')
     return ('<h2>Injection jitter (actual fire time − schedule time, '

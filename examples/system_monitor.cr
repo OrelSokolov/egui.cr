@@ -8,8 +8,10 @@
 # a DEVELOPMENT dependency of egui-cr: demos may require it, the
 # framework itself never does (see shard.yml). RAM, per-core busy% and
 # network rates all come from there, so the demo is cross-platform
-# (Linux / macOS / Windows); on other platforms the graphs stay flat
-# at zero.
+# (Linux / macOS / Windows). On Android /proc/stat and /proc/net/dev
+# are SELinux-denied to apps: sysinfo's cpufreq fallback keeps the
+# per-core graphs alive as frequency utilization (avg freq over max),
+# RAM keeps working, the network graphs stay flat at zero.
 #
 # MVC-миграция (plans/frontend-backend-split.md фаза 4): сэмплирование
 # — джоба Mvc::AsyncJob (§6.1), контрольная плоскость —

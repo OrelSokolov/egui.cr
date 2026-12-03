@@ -94,8 +94,7 @@ module Egui
       # "Markdown"), the letter+gradient icon (examples declare no
       # appicon, so the builders' no-appicon fallback picks the palette
       # by the label's first letter; the framework "E" shows only when
-      # the host has no SVG rasterizer), package
-      # dev.egui.example_<name>. project_dir is the framework
+      # the host has no SVG rasterizer), package dev.egui.example_<name>. project_dir is the framework
       # checkout itself (build/ and builds/ land next to examples/),
       # so the command works from any directory.
       def self.example(argv : Array(String)) : Nil

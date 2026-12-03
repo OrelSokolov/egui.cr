@@ -107,11 +107,11 @@ module Egui
       when "device"    then device_cmd(argv)
       when "help", "--help", "-h" then puts USAGE
       else
-        STDERR.puts "unknown command: #{command}\n\n#{USAGE}"
+        STDERR.puts Cmd.red("error: unknown command: #{command}\n\n#{USAGE}")
         exit 1
       end
     rescue e : Exception
-      STDERR.puts "error: #{e.message}"
+      STDERR.puts Cmd.red("error: #{e.message}")
       exit 1
     end
 
