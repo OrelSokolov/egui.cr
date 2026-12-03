@@ -57,6 +57,7 @@ BIN_APPS   = %w[
   egui_scroll fullscreen_demo android_modal back_forward_demo tv_demo
   inputs_oracle context_menu webfonts download_folder_open file_open
   folder_gallery scroll_anim appicon_gallery style_tag_demo
+  very_long_scroll
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase
@@ -667,10 +668,10 @@ task "build:dev", [:name] => ["build:native"] do |_, args|
   opt = "#{opt} " unless opt.empty?
   # Dev binaries decode bitmaps through the C provider: -Degui_img_c
   # flips ImageCodec's layer order (stb first, the pure-Crystal
-  # images.cr layer as fallback) — an unoptimized Crystal JPEG decode
-  # is 10-100x slower and folder_gallery crawls. Release and headless
-  # builds keep the images.cr layer first. Part of opt so the cache
-  # warm-up compiles the same units the examples will.
+  # images-decode layer as fallback) — an unoptimized Crystal JPEG
+  # decode is 10-100x slower and folder_gallery crawls. Release and
+  # headless builds keep the images-decode layer first. Part of opt so
+  # the cache warm-up compiles the same units the examples will.
   opt = "#{opt}-Degui_img_c "
   build_examples(example_names_for(args), opt,
                  "dev#{opt.empty? ? "" : " #{opt.strip}"}")
@@ -888,9 +889,87 @@ task "download:ffmpeg" do
   puts "vendor/ffmpeg: FFmpeg 7.1.5 win64 shared SDK (license: vendor/ffmpeg/LICENSE.txt)"
 end
 
-desc "Run the spec suite (headless — no GPU needed)"
+desc "Run the spec suite (headless — no GPU needed; EGUI_EMBEDDED=1" \
+  " keeps the window driver out of spec binaries — live specs require" \
+  " single-file examples whose top-level Egui.run would otherwise open" \
+  " a window)"
 task spec: ["build:native"] do
-  sh "crystal spec"
+  sh "EGUI_EMBEDDED=1 crystal spec"
+end
+
+desc "Sparse-clone web-platform-tests into wpt/ (css/CSS2 reftests," \
+  " ~84MB on disk; no-op when already cloned)"
+task "wpt:clone" do
+  if File.directory?("wpt/css/CSS2")
+    puts "wpt: clone already present (wpt/css/CSS2)"
+  else
+    sh "git clone --depth 1 --filter=blob:none --sparse " \
+      "https://github.com/web-platform-tests/wpt.git wpt"
+    sh "git -C wpt sparse-checkout set css/CSS2"
+  end
+end
+
+# Shared build+run plumbing of the wpt:* tasks.
+WPT_FAILS = "tmp/wpt_fails.txt"
+
+task "wpt:build" do
+  if !File.exist?("bin/wpt_runner") ||
+     File.mtime("tools/wpt_runner.cr") > File.mtime("bin/wpt_runner")
+    sh "crystal build --release tools/wpt_runner.cr -o bin/wpt_runner"
+  end
+end
+
+# The runner reports its own verdict (summary line, exit code): red
+# runs and Ctrl+C (exit 130) must not be buried under rake's abort
+# backtrace. The INT trap keeps rake itself alive — the runner
+# catches the same signal, prints the partial summary and exits on
+# its own.
+def wpt_run(args)
+  cmd = ["bin/wpt_runner"].concat(args).join(" ")
+  puts cmd
+  trap("INT") { }
+  system(cmd)
+  code = $?.exitstatus
+  exit code if code && code != 0
+end
+
+desc "Run WPT reftests through the native HTML renderer — one line" \
+  " per test, green or red (exit 1 on any red). The red list" \
+  " (fails+crashes) is saved to #{WPT_FAILS} for wpt:lastfails." \
+  " Runner args via WPT_ARGS: WPT_ARGS='--filter bidi --limit 20'" \
+  " rake wpt:verify (also --shots tmp/wpt, --fuzzy 0.5). Slicing" \
+  " for parallel workers, 100 tests per group: rake 'wpt:verify[100]'" \
+  " runs tests 100..199, [200] → 200..299 … Ctrl+C" \
+  " prints the partial percent summary and exits 130 (saving no" \
+  " red list). Release build: the suite is thousands of CPU" \
+  " rasters, debug is ~10x slower"
+task "wpt:verify", [:slice] => ["wpt:clone", "wpt:build"] do |_, args|
+  argv = (ENV["WPT_ARGS"] || "").split
+  unless argv.include?("--save-fails")
+    argv.concat(["--save-fails", WPT_FAILS])
+  end
+  if slice = args[:slice]
+    argv.concat(["--offset", slice, "--limit", "100"])
+  end
+  wpt_run(argv)
+end
+
+desc "Re-run the tests that were red in the last wpt:verify" \
+  " (#{WPT_FAILS}), in the saved order — after engine fixes the" \
+  " greens stay green, the rest is the work list. Sharding for" \
+  " PARALLEL workers via WPT_ARGS (slices never overlap):" \
+  " WPT_ARGS='--offset 0   --limit 100' rake wpt:lastfails" \
+  " WPT_ARGS='--offset 100 --limit 100' rake wpt:lastfails …" \
+  " Full re-run: WPT_ARGS='--offset 0' rake wpt:lastfails"
+task "wpt:lastfails" => ["wpt:build"] do
+  unless File.exist?(WPT_FAILS)
+    abort "wpt: no #{WPT_FAILS} — run rake wpt:verify first"
+  end
+  reds = File.readlines(WPT_FAILS).map(&:strip)
+    .reject { |l| l.empty? || l.start_with?("#") }
+  puts "wpt: #{reds.size} red test(s) from #{WPT_FAILS}"
+  args = (ENV["WPT_ARGS"] || "").split
+  wpt_run(["--from-file", WPT_FAILS].concat(args))
 end
 
 desc "Refresh icons/bootstrap from upstream (SVG set + MIT license)"

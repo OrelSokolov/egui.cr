@@ -73,3 +73,6 @@ tmp/
 
 # root debug-symbol artifact (same class as bin/*.dwarf)
 /egui.dwarf
+
+# Web Platform Tests sparse clone (browser conformance suite, on-disk only)
+/wpt/
