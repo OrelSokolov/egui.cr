@@ -21,7 +21,8 @@
 # `octo deploy example <name> [<device>]` — no project at all: an
 # example from the framework's examples/ dir IS the app. The identity
 # is derived on the fly (markdown → launcher label "Markdown", the
-# framework's default icon, package dev.egui.example_<name> so
+# letter+gradient icon from the label's first letter, package
+# dev.egui.example_<name> so
 # several examples coexist on the phone); the build flags are exactly
 # the android app pipeline's.
 
@@ -87,9 +88,11 @@ module Egui
       #
       # No octo.yml is consulted: the Config is synthesized here —
       # launcher label from the example name on the fly (markdown →
-      # "Markdown"), the default framework icon (examples have no
-      # appicon, so stage_res passes the built-in "E" set through),
-      # package dev.egui.example_<name>. project_dir is the framework
+      # "Markdown"), the letter+gradient icon (examples declare no
+      # appicon, so the builders' no-appicon fallback picks the palette
+      # by the label's first letter; the framework "E" shows only when
+      # the host has no SVG rasterizer), package
+      # dev.egui.example_<name>. project_dir is the framework
       # checkout itself (build/ and builds/ land next to examples/),
       # so the command works from any directory.
       def self.example(argv : Array(String)) : Nil

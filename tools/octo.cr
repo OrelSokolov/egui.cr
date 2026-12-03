@@ -38,6 +38,10 @@ require "../src/egui/cmd/installer"
 require "../src/egui/cmd/screens"
 require "../src/egui/cmd/devices"
 require "../src/egui/cmd/generate"
+# Набор градиентов для иконок-букв (src/octo/gradients.cr): ревью
+# завершено, данные заморожены; билдеры запекают их в PNG
+# (AppIcon.gradient_png), когда у проекта нет своего appicon.
+require "../src/octo/gradients"
 
 module Egui
   module Cmd

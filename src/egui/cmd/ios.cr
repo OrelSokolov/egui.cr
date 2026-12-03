@@ -149,9 +149,10 @@ module Egui
             }
           ))
         # home-screen icon: the project's appicon (shard.yml
-        # `assets: appicon:` — the carat key), else the framework's
-        # fallback "E"
+        # `assets: appicon:` — the carat key), else the letter+gradient
+        # icon (AppIcon.gradient_png), else the framework's "E"
         icon_src = AppIcon.resolve(project_dir) ||
+                   AppIcon.gradient_png(config.display_name, build_root) ||
                    File.join(framework_dir, "assets", "icon.png")
         icons(icon_src, app_dir)
 

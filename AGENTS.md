@@ -28,12 +28,30 @@ simctl, бут эмулятора/симулятора при отсутстви
 (`scripts/build_ios_deps.sh`). Иконка приложения — `assets: appicon:`
 в shard.yml проекта (ключ carat): `octo build android/ios` рендерит
 mipmap/AppIcon из PNG (`src/egui/cmd/appicon.cr`), без ключа —
-fallback-иконка фреймворка. `octo deploy example <name> [<device>]` —
+иконка-буква с градиентом (раздел «appicon-градиенты» ниже; «E»
+фреймворка остаётся только если на хосте нет SVG-растеризатора).
+`octo deploy example <name> [<device>]` —
 пример из `examples/` как готовое приложение на телефоне (без
 octo.yml: конфиг синтезируется на лету — заголовок из имени
-markdown → «Markdown», пакет `dev.egui.example_<name>`, дефолтная
-иконка; работает из любой директории). Изменения CLI — проверять сборкой
+markdown → «Markdown», пакет `dev.egui.example_<name>`, иконка-буква
+из заголовка; работает из любой директории). Изменения CLI — проверять сборкой
 `bin/octo` и тестовым проектом (`octo create` в tmp/), не скриптами.
+
+## appicon-градиенты (иконки-буквы)
+
+Когда у приложения нет своего `assets: appicon:`, иконка генерируется
+из первой буквы имени + фиксированного градиента: курируемый набор —
+69 палитр в `src/octo/gradients.cr` (stdlib-only, отдельный
+верхнеуровневый путь `src/octo/`, подключается и в `tools/octo.cr`,
+и в приложения напрямую — `require "../src/octo/gradients"`;
+буква A–Z/А–Я/0–9 → палитра по индексу, `Octo::Gradients::svg`
+собирает иконку для запекания в SVG/PNG/ICO; билдеры octo запекают
+её в PNG сами — `AppIcon.gradient_png` (`src/egui/cmd/appicon.cr`,
+растеризация host-тулом: qlmanage на macOS, rsvg-convert/inkscape/
+ImageMagick на Linux, кэш `build/<platform>/appicon.png`). Источник палитр —
+открытая коллекция uiGradients; набор заморожен по итогам ревью —
+HTML-дубликат для сверки: `gradient_icons.html` в корне, живой
+ревью-стенд: `examples/appicon_gallery.cr` (`rake appicon_gallery`).
 
 ## screens / mock (HTML-мокапы)
 

@@ -1,0 +1,184 @@
+/* appicon_gallery.ecss — 1:1 порт стилей gradient_icons.html
+   (тёмная ревью-страница). Ключи — движковые: box — background/
+   stroke/stroke_width/rounding/padding.*/margin.*/shadow.*/width/
+   height; label — font_size/font_weight/text_color/text_align/
+   text_transform/letter_spacing/font_family; button — то же +
+   фон/рамка. Селекторы — скоупы «box-class.widget», как в
+   spaces_arena.ecss. */
+
+/* ── страница ─────────────────────────────────────────────────── */
+page {
+  padding.top: 40;
+  padding.bottom: 80;
+  padding.left: 32;
+  padding.right: 32;
+}
+
+page.heading {
+  font_size: 26;
+  font_weight: 700;
+  text_color: #e8eaf0;
+}
+
+subhead.label {
+  font_size: 14;
+  text_color: #8a8f9c;
+}
+
+foot.label {
+  font_size: 12;
+  text_color: #8a8f9c;
+}
+
+/* ── легенда: пилюли-переключатели групп ──────────────────────── */
+legend.button {
+  background: #1d2027;
+  stroke: #2a2e38;
+  stroke_width: 1;
+  rounding: 999;
+  padding.top: 7;
+  padding.bottom: 7;
+  padding.left: 16;
+  padding.right: 16;
+  font_size: 13;
+  text_color: #e8eaf0;
+}
+legend.button:hover {
+  stroke: #6fb1fc;
+  text_color: #6fb1fc;
+}
+
+/* ── секция группы ────────────────────────────────────────────── */
+group {
+  margin.top: 36;
+}
+
+group-title {
+  stroke: #2a2e38;
+  stroke_width.bottom: 1;
+  padding.bottom: 8;
+  margin.bottom: 14;
+}
+group-title.label {
+  font_size: 12;
+  font_weight: 700;
+  text_transform: uppercase;
+  letter_spacing: 1.4;
+  text_color: #8a8f9c;
+}
+
+/* ── плитка-карточка ──────────────────────────────────────────── */
+tile {
+  margin.right: 12;
+  margin.bottom: 12;
+  background: #1d2027;
+  stroke: #2a2e38;
+  stroke_width: 1;
+  rounding: 16;
+  padding.top: 18;
+  padding.bottom: 12;
+  padding.left: 14;
+  padding.right: 14;
+  width: 172;
+}
+tile:hover {
+  stroke: #3a3f4c;
+}
+
+/* иконка: 92×92, r22, тень 0 6px 16px rgba(0,0,0,.35) */
+appicon {
+  shadow.color: #00000059;
+  shadow.y: 6;
+  shadow.blur: 16;
+}
+
+letter-dark.label {
+  font_size: 44;
+  font_weight: 700;
+  text_color: #20242e;
+}
+letter-light.label {
+  font_size: 44;
+  font_weight: 700;
+  text_color: #ffffff;
+}
+
+tile-name {
+  margin.top: 4;
+}
+tile-name.label {
+  font_size: 13;
+  font_weight: 600;
+  text_color: #e8eaf0;
+  text_align: center;
+  width: 100%;
+}
+
+tile-hex.label {
+  font_size: 11;
+  text_color: #8a8f9c;
+  text_align: center;
+  width: 100%;
+}
+
+/* невидимый сенсор «клик = скопировать CSS» (вся плитка) */
+hit.button {
+  background: #00000000;
+  stroke_width: 0;
+  bevel_light: #00000000;
+  bevel_dark: #00000000;
+  width: 100%;
+  height: 100%;
+}
+
+/* порядковый номер набора (как в gradient_icons.html) */
+tile-idx {
+  background: #14161b;
+  stroke: #2a2e38;
+  stroke_width: 1;
+  rounding: 999;
+  padding.top: 1;
+  padding.bottom: 1;
+  padding.left: 7;
+  padding.right: 7;
+}
+tile-idx.label {
+  font_size: 10;
+  text_color: #8a8f9c;
+}
+
+/* ✕ / ↺ — вычеркнуть/вернуть вариант */
+tile-dead.button {
+  background: #14161b;
+  stroke: #2a2e38;
+  stroke_width: 1;
+  rounding: 999;
+  padding.top: 1;
+  padding.bottom: 1;
+  padding.left: 7;
+  padding.right: 7;
+  font_size: 10;
+  text_color: #8a8f9c;
+}
+tile-dead.button:hover {
+  stroke: #e2504c;
+  text_color: #e2504c;
+}
+
+/* ── тост «Скопировано» ───────────────────────────────────────── */
+toast {
+  background: #2a2e38;
+  stroke: #3a3f4c;
+  stroke_width: 1;
+  rounding: 12;
+  padding.top: 10;
+  padding.bottom: 10;
+  padding.left: 20;
+  padding.right: 20;
+  margin.left: auto;
+  margin.right: auto;
+}
+toast.label {
+  font_size: 13;
+  text_color: #e8eaf0;
+}

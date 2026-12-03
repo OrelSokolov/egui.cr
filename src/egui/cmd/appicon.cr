@@ -10,9 +10,14 @@
 # ImageMagick on Linux) — the CLI is stdlib-only and carries no SVG
 # rasterizer, so an SVG appicon warns and the builders fall back to
 # the framework icon (carat's Linux desktop can still use the SVG).
+#
+# The no-appicon fallback is the «letter + gradient» icon (the curated
+# uiGradients set in src/octo/gradients.cr): the first letter of the
+# app's display name on a fixed gradient — see gradient_png.
 
 require "yaml"
 require "./shell"
+require "../../octo/gradients"
 
 module Egui
   module Cmd
@@ -58,6 +63,55 @@ module Egui
         else
           raise "no PNG rescaler for the app icon (tried sips, convert, magick) — install ImageMagick"
         end
+      end
+
+      # The «letter + gradient» fallback for apps without an
+      # `assets: appicon:`: the palette is picked by the first letter
+      # of the display name (Octo::Gradients.for_name), baked to a
+      # 512px PNG and cached as <bdir>/appicon.png. The SVG→PNG
+      # rasterization is best-effort with the host tools (qlmanage on
+      # macOS, rsvg-convert / inkscape / ImageMagick elsewhere — the
+      # CLI stays stdlib-only, no NanoSVG); nil when the host has no
+      # rasterizer and the caller keeps the framework "E" (warned).
+      def self.gradient_png(display_name : String, bdir : String) : String?
+        Dir.mkdir_p(bdir)
+        svg = File.join(bdir, "appicon.svg")
+        png = File.join(bdir, "appicon.png")
+        svg_text = Octo::Gradients.svg(Octo::Gradients.for_name(display_name), 512)
+        File.write(svg, svg_text) unless File.file?(svg) && File.read(svg) == svg_text
+        return png if File.file?(png) &&
+                      File.info(png).modification_time > File.info(svg).modification_time
+        return png if rasterize_svg(svg, png, 512)
+        Cmd.warning("no SVG rasterizer for the gradient app icon (tried qlmanage, rsvg-convert, inkscape, magick, convert) — building with the framework icon")
+        nil
+      end
+
+      # Bake an SVG to px×px PNG with the first working host tool
+      # (qlmanage writes <svg>.png next to the source — renamed into
+      # place). True when a valid PNG sits at `png` afterwards.
+      private def self.rasterize_svg(svg : String, png : String, px : Int32) : Bool
+        candidates = [] of Tuple(String, Array(String))
+        if {{ flag?(:darwin) }} && (ql = Cmd.which("qlmanage"))
+          candidates << {ql, ["-t", "-s", px.to_s, "-o", File.dirname(svg), svg]}
+        end
+        if rsvg = Cmd.which("rsvg-convert")
+          candidates << {rsvg, ["-w", px.to_s, "-h", px.to_s, "-o", png, svg]}
+        end
+        if inkscape = Cmd.which("inkscape")
+          candidates << {inkscape, ["--export-type=png",
+                                    "--export-filename=#{png}",
+                                    "--export-width=#{px}", svg]}
+        end
+        if magick = Cmd.which("magick") || Cmd.which("convert")
+          candidates << {magick, [svg, "-resize", "#{px}x#{px}", png]}
+        end
+        candidates.each do |tool, args|
+          next unless Process.run(tool, args, output: IO::Memory.new).success?
+          thumb = "#{svg}.png"
+          File.rename(thumb, png) if File.file?(thumb)
+          return png?(png) if File.file?(png)
+        end
+        false
       end
     end
   end

@@ -10,7 +10,9 @@
 #     → builds/<name>.apk
 #
 # The launcher/splash icon set renders from shard.yml `assets:appicon:`
-# (stage_res); the framework's "E" icon is only the fallback.
+# (stage_res); without one the letter+gradient icon (src/octo/gradients.cr,
+# AppIcon.gradient_png), and the framework's "E" only when the host has
+# no SVG rasterizer at all.
 #
 # `octo run android` (AndroidRunner) installs on a connected device or
 # boots an emulator when none is attached, then launches the activity.
@@ -234,7 +236,8 @@ module Egui
       # default "E" set passes through unchanged.
       private def stage_res(bdir : String) : String
         framework_res = File.join(assets_dir, "android", "res")
-        icon = AppIcon.resolve(project_dir)
+        icon = AppIcon.resolve(project_dir) ||
+               AppIcon.gradient_png(config.display_name, bdir)
         return framework_res unless icon
 
         res = File.join(bdir, "res")

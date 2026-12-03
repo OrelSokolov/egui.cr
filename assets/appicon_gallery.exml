@@ -1,0 +1,276 @@
+<!-- appicon_gallery.exml — ревью-стенд «буква + градиент», 1:1 порт
+     gradient_icons.html (тёмная страница, группы по тональности,
+     легенда-переключатели, копирование CSS по клику, вычёркивание
+     ✕/↺, тост). Данные — Octo::Gradients (src/octo/gradients.cr):
+     приложение публикует строки групп в rt.rows["g_*"], стили —
+     assets/appicon_gallery.ecss.
+
+     Карта слотов:
+       rows g_purple…g_multi   строки групп (letter_dark/letter_light/
+                               name/stops/grad/idx/dead_btn)
+       show_g_*                видимость секции (легенда)
+       legend_g_*              текст кнопки легенды
+       view_h                  высота вьюпорта скролла (публикует app)
+       toast_on/toast_text     тост «Скопировано» (гаснет через 1.2с) -->
+<exml>
+  <page id="root/root">
+    <central>
+      <vscroll id="appicon_grid" height="{view_h}">
+        <box class="page" position="relative">
+          <heading text="Иконки-буквы на градиентах · 69"/>
+          <box class="subhead">
+            <label text="Идея: если у приложения нет иконки — генерируем «буква + градиент»."/>
+            <label text="Палитры из открытой коллекции uiGradients (github.com/ghosh/uiGradients)."/>
+            <label text="Клик по плитке — скопировать CSS, кнопка × — вычеркнуть вариант (+ вернёт)."/>
+            <label text="Цель — выбрать ~32."/>
+          </box>
+
+          <box class="legend" flex="true" direction="row" wrap="wrap" gap="16">
+            <button text="{legend_g_purple}" on_click="toggle_g_purple"/>
+            <button text="{legend_g_blue}"   on_click="toggle_g_blue"/>
+            <button text="{legend_g_dark}"   on_click="toggle_g_dark"/>
+            <button text="{legend_g_teal}"   on_click="toggle_g_teal"/>
+            <button text="{legend_g_green}"  on_click="toggle_g_green"/>
+            <button text="{legend_g_yellow}" on_click="toggle_g_yellow"/>
+            <button text="{legend_g_red}"    on_click="toggle_g_red"/>
+            <button text="{legend_g_multi}"  on_click="toggle_g_multi"/>
+          </box>
+
+          <box class="group" if="show_g_purple">
+            <box class="group-title"><label text="Фиолетовые — 12"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_purple">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_purple"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_purple"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="group" if="show_g_blue">
+            <box class="group-title"><label text="Синие — 9"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_blue">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_blue"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_blue"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="group" if="show_g_dark">
+            <box class="group-title"><label text="Тёмные — 5"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_dark">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_dark"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_dark"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="group" if="show_g_teal">
+            <box class="group-title"><label text="Бирюзовые — 7"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_teal">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_teal"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_teal"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="group" if="show_g_green">
+            <box class="group-title"><label text="Зелёные — 8"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_green">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_green"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_green"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="group" if="show_g_yellow">
+            <box class="group-title"><label text="Жёлтые и оранжевые — 8"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_yellow">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_yellow"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_yellow"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="group" if="show_g_red">
+            <box class="group-title"><label text="Красные и розовые — 12"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_red">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_red"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_red"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="group" if="show_g_multi">
+            <box class="group-title"><label text="Многоцветные — 8"/></box>
+            <box class="grid" direction="row">
+              <repeat for="pal" in="g_multi">
+                <box class="tile" width="172" position="relative">
+                  <box class="icon-wrap" flex="true" direction="row" justify="center">
+                    <box class="appicon" flex="true" width="92" height="92" rounding="22"
+                         fill="{pal.grad}" justify="center" align="center">
+                      <box class="letter-dark"><label text="{pal.letter_dark}"/></box>
+                      <box class="letter-light"><label text="{pal.letter_light}"/></box>
+                    </box>
+                  </box>
+                  <box class="tile-name"><label text="{pal.name}"/></box>
+                  <box class="tile-hex"><label text="{pal.stops}"/></box>
+                  <box class="hit" position="absolute" top="0" left="0" right="0" bottom="0">
+                    <button text="" on_click="copy_g_multi"/>
+                  </box>
+                  <box class="tile-idx" position="absolute" top="4" right="8">
+                    <label text="{pal.idx}"/>
+                  </box>
+                  <box class="tile-dead" position="absolute" top="4" left="8">
+                    <button text="{pal.dead_btn}" on_click="dead_g_multi"/>
+                  </box>
+                </box>
+              </repeat>
+            </box>
+          </box>
+
+          <box class="foot">
+            <label text="Цвет буквы подбирается автоматически по яркости градиента (тёмная буква на светлых палитрах)."/>
+            <label text="Направление градиента — 135°, как в иконках iOS."/>
+          </box>
+        </box>
+      </vscroll>
+    </central>
+
+    <!-- тост «Скопировано» — фиксированный к низу окна, авто-скрытие -->
+    <box if="toast_on" class="toast" position="fixed" bottom="28" left="0" right="0" z="10">
+      <label text="{toast_text}"/>
+    </box>
+  </page>
+</exml>
