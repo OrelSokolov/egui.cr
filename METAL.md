@@ -37,6 +37,12 @@ Vulkan-опцией Linux-сборки: один и тот же проект с�
   (`_sgl_shd_*_metal_macos`), ничего компилировать не нужно. GL-специфика
   изолирована `#ifdef`-ами по образцу Vulkan:
   - `sh_gl_ok()` (guard macOS-26 nil-контекста) — только под GLCORE;
+  - rounded-clip маска: MSL-двойник `SH_SDF_MASK_VS/FS_MTL`
+    (рантайм-компиляция, как у видео-пайплайна) в `sh_sdf_ensure` —
+    интерфейс как у SPIR-V-двойника Vulkan (backend/shaders/
+    sdf_mask.*); полный SDF-батч-путь остаётся GLSL-only (EGUI_SDF
+    держит тесселлированный фолбэк), маски достаточно для стенсил-
+    брекетов;
   - прозрачность: `CAMetalLayer.opaque = NO` вместо
     `NSOpenGLContextParameterSurfaceOpacity`;
   - `present_clear`: end_default_pass сам презентует drawable — без
@@ -59,10 +65,6 @@ Vulkan-опцией Linux-сборки: один и тот же проект с�
 
 ## Известные ограничения (деградации как у Vulkan-опции)
 
-- SDF/rounded-clip маска: MSL-двойника шейдера sdf_mask нет —
-  скруглённые клипы деградируют до прямоугольного scissor (у попапов
-  квадратные углы). Порт = MSL-source в `sg_shader_desc` (sokol_gfx
-  умеет) или AIR в `backend/shaders/`.
 - GPU-сегмент EGUI_BENCH (GL_TIME_ELAPSED): недоступен, фиолетового
   бара нет. Metal-замена — GPUStart/GPUEnd у MTLCommandBuffer (sg не
   экспонирует command buffer).

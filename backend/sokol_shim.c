@@ -4238,6 +4238,64 @@ static int g_mask_state;
 // GL backends compile the same interface from the GLSL strings below.
 #include "sdf_mask_spv.h"
 #endif
+#if defined(SOKOL_METAL)
+// Metal: runtime-compiled MSL twins of the same rounded-clip mask —
+// the interface mirrors the Vulkan SPIR-V twin (backend/shaders/
+// sdf_mask.*): VS block 0 = mvp, block 1 = {rect, radii, mparam}; the
+// FS evaluates the SDF rounded-rect coverage and the pipelines write
+// stencil only (color mask off). Entry "_main" — sokol's Metal default
+// (see _sg_shader_desc_defaults), same as the video MSL twins.
+static const char SH_SDF_MASK_VS_MTL[] =
+    "#include <metal_stdlib>\n"
+    "#include <simd/simd.h>\n"
+    "using namespace metal;\n"
+    "struct mask_vs_mvp_t { float4x4 mvp; };\n"
+    "struct mask_vs_shape_t {\n"
+    "    float4 rect;   // center.xy, half.xy (points)\n"
+    "    float4 radii;  // tl, tr, br, bl (points)\n"
+    "    float4 mparam; // shape half xy, -, ppp\n"
+    "};\n"
+    "struct vs_in { float2 corner [[attribute(0)]]; };\n"
+    "struct vs_out { float4 pos [[position]];\n"
+    "                float2 v_p;    // corner * half (points)\n"
+    "                float2 v_half; // uniform per draw — interpolation-neutral\n"
+    "                float4 v_radii;\n"
+    "                float v_ppp; };\n"
+    "vertex vs_out _main(vs_in in [[stage_in]],\n"
+    "                    constant mask_vs_mvp_t& um [[buffer(0)]],\n"
+    "                    constant mask_vs_shape_t& us [[buffer(1)]]) {\n"
+    "    vs_out o;\n"
+    "    o.v_p = in.corner * us.rect.zw;\n"
+    "    o.v_half = us.mparam.xy;\n"
+    "    o.v_radii = us.radii;\n"
+    "    o.v_ppp = us.mparam.w;\n"
+    "    o.pos = um.mvp * float4(us.rect.xy + o.v_p, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+static const char SH_SDF_MASK_FS_MTL[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct fs_in { float4 pos [[position]];\n"
+    "               float2 v_p;\n"
+    "               float2 v_half;\n"
+    "               float4 v_radii;\n"
+    "               float v_ppp; };\n"
+    "static float sd_round_box(float2 p, float2 half_size, float4 radii) {\n"
+    "    float r = p.x < 0.0 ? (p.y < 0.0 ? radii.x : radii.w)\n"
+    "                        : (p.y < 0.0 ? radii.y : radii.z);\n"
+    "    r = min(r, min(half_size.x, half_size.y));\n"
+    "    float2 q = abs(p) - half_size + r;\n"
+    "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+    "}\n"
+    "fragment float4 _main(fs_in in [[stage_in]]) {\n"
+    "    float ppp = max(in.v_ppp, 1.0);\n"
+    "    float d = sd_round_box(in.v_p, in.v_half, in.v_radii) * ppp;\n"
+    "    float cov = 1.0 - smoothstep(-1.0, 1.0, d);\n"
+    "    if (cov <= 0.0) discard_fragment();\n"
+    "    return float4(1.0);\n"
+    "}\n";
+#endif
 static int g_sdf_drawn; // draws this frame (EGUI_DRAW_STATS)
 
 #if defined(SOKOL_GLCORE)
@@ -4931,7 +4989,74 @@ static void sh_sdf_ensure(void) {
     g_sdf_state = -1;
     g_mask_state = (g_sdf_quad.id && g_sdf_mask_shd.id &&
                     g_sdf_mask_pip.id && g_sdf_unmask_pip.id) ? 1 : -1;
-#else // D3D11/Metal/WGPU: no GLSL source path — SDF unavailable
+#elif defined(SOKOL_METAL)
+    // Runtime-compiled MSL (the video pipeline's route — see
+    // SH_VIDEO_VS_MTL): the rounded-clip MASK subset only, the full SDF
+    // batch path stays GLSL-only (g_sdf_state -1 → EGUI_SDF keeps its
+    // tessellated fallback). Same shader interface as the Vulkan SPIR-V
+    // twin, same pipelines — sh_stencil_ok() lights up and the bracket
+    // works like on GL/Vulkan.
+    static const float quad[12] = {
+        -1.0f, -1.0f,  1.0f, -1.0f,  1.0f,  1.0f,
+        -1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,
+    };
+    g_sdf_quad = sg_make_buffer(&(sg_buffer_desc){
+        .size = sizeof quad,
+        .usage = {.vertex_buffer = true, .immutable = true},
+        .data = {.ptr = quad, .size = sizeof quad},
+        .label = "egui-cr-sdf-quad",
+    });
+    sg_shader_desc sd;
+    memset(&sd, 0, sizeof sd);
+    // MSL bind slots (see SH_SDF_MASK_VS_MTL): VS mvp at buffer(0), the
+    // shape block at buffer(1) — mirrors sh_draw_seg_mask's
+    // sg_apply_uniforms(0/1) calls.
+    sd.uniform_blocks[0].stage = SG_SHADERSTAGE_VERTEX;
+    sd.uniform_blocks[0].size = 64;
+    sd.uniform_blocks[0].msl_buffer_n = 0;
+    sd.uniform_blocks[1].stage = SG_SHADERSTAGE_VERTEX;
+    sd.uniform_blocks[1].size = 48;
+    sd.uniform_blocks[1].msl_buffer_n = 1;
+    sd.vertex_func.source = SH_SDF_MASK_VS_MTL;
+    sd.fragment_func.source = SH_SDF_MASK_FS_MTL;
+    sd.label = "egui-cr-sdf-mask-shader";
+    g_sdf_mask_shd = sg_make_shader(&sd);
+    // NOT sglue_swapchain(): the Vulkan comment — a second acquire on a
+    // frame that already holds one asserts. sglue_environment() carries
+    // the same formats/sample count with no swapchain side effects.
+    sg_environment env = sglue_environment();
+    sg_pipeline_desc pd;
+    memset(&pd, 0, sizeof pd);
+    pd.shader = g_sdf_mask_shd;
+    pd.index_type = SG_INDEXTYPE_NONE;
+    pd.sample_count = env.defaults.sample_count;
+    pd.depth.pixel_format = env.defaults.depth_format;
+    pd.colors[0].pixel_format = env.defaults.color_format;
+    pd.colors[0].write_mask = SG_COLORMASK_NONE;
+    pd.colors[0].blend.enabled = false;
+    pd.layout.buffers[0].stride = 8; // static quad: 2 floats, no instances
+    pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
+    pd.stencil = (sg_stencil_state){
+        .enabled = true,
+        .front = { .compare = SG_COMPAREFUNC_ALWAYS,
+                   .fail_op = SG_STENCILOP_KEEP,
+                   .depth_fail_op = SG_STENCILOP_KEEP,
+                   .pass_op = SG_STENCILOP_REPLACE },
+        .back = { .compare = SG_COMPAREFUNC_ALWAYS,
+                  .fail_op = SG_STENCILOP_KEEP,
+                  .depth_fail_op = SG_STENCILOP_KEEP,
+                  .pass_op = SG_STENCILOP_REPLACE },
+        .read_mask = 0xFF, .write_mask = 0xFF, .ref = 1,
+    };
+    pd.label = "egui-cr-sdf-mask-pip";
+    g_sdf_mask_pip = sg_make_pipeline(&pd);
+    pd.stencil.ref = 0;
+    pd.label = "egui-cr-sdf-unmask-pip";
+    g_sdf_unmask_pip = sg_make_pipeline(&pd);
+    g_sdf_state = -1;
+    g_mask_state = (g_sdf_quad.id && g_sdf_mask_shd.id &&
+                    g_sdf_mask_pip.id && g_sdf_unmask_pip.id) ? 1 : -1;
+#else // D3D11/WGPU: no source path — SDF unavailable
     g_sdf_state = g_mask_state = -1;
 #endif
     SH_LAZY_UNLOCK();
