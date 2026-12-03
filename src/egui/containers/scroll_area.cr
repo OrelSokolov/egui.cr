@@ -136,11 +136,89 @@ module Egui
                    @hbar : Symbol? = nil,
                    @id : Id? = nil,
                    @virtual : Bool = false,
-                   @composited : Bool = false)
+                   @composited : Bool = false,
+                   # CSS `scroll-snap-type` (a fixed step, slidesPerView-auto
+                   # style): on release/glide end the offset settles onto the
+                   # nearest multiple, clamped to the scrollable range.
+                   @snap_step : Float64? = nil,
+                   # `scrollbar-width: none`: no reserved strips, no bars —
+                   # the viewport takes the full extent (Swiper-style bands).
+                   @show_bars : Bool = true)
     end
 
     def classic? : Bool
       @scrollbar == :classic
+    end
+
+    # ── host API (the `id:` contract) ──────────────────────────────
+    # ScrollArea state lives in Memory keyed by the widget's STABLE
+    # `id:` (the constructor parameter) — hosts may reach it WITHOUT
+    # a frame of their own (arrow buttons, snap controllers, tests).
+    # Slot layout (see #render): the offset is the id itself, the
+    # measured content size is child(CONTENT_SALT), the horizontal
+    # kinetic velocity is child(HKIN_SALT), the programmatic scroll
+    # target set by .scroll_to is child(TARGET_SALT) (NaN = none).
+    CONTENT_SALT = 0_u64
+    VKIN_SALT    = 3_u64
+    HKIN_SALT    = 6_u64
+    TARGET_SALT  = 11_u64
+    VIEWPORT_SALT = 12_u64
+    # Programmatic settle duration (Swiper speed default: 300ms).
+    SCROLL_SETTLE = 0.3
+
+    # The current scroll offset (zero until the first render).
+    def self.offset(ctx : Context, id : Id) : Vec2
+      ctx.memory.data.get_vec2(id, Vec2.zero)
+    end
+
+    # The measured content size (nil until the first rendered frame —
+    # the sentinel is negative).
+    def self.content_size(ctx : Context, id : Id) : Vec2?
+      c = ctx.memory.data.get_vec2(id.child(CONTENT_SALT),
+        Vec2.new(-1.0, -1.0))
+      c.x >= 0.0 ? c : nil
+    end
+
+    # The last rendered viewport size (nil before the first frame).
+    def self.viewport_size(ctx : Context, id : Id) : Vec2?
+      ctx.memory.data.get_vec2(id.child(VIEWPORT_SALT),
+        Vec2.new(-1.0, -1.0))
+      .try { |v| v.x >= 0.0 ? v : nil }
+    end
+
+    # The horizontal scrollable extent: content − viewport (0 while
+    # unmeasured, or when everything fits).
+    def self.max_offset(ctx : Context, id : Id) : Float64
+      return 0.0 unless (c = content_size(ctx, id)) &&
+                       (v = viewport_size(ctx, id))
+      {c.x - v.x, 0.0}.max
+    end
+
+    # The horizontal kinetic velocity (glide/fling estimate, px/s).
+    def self.h_velocity(ctx : Context, id : Id) : Float64
+      ctx.memory.data.get_f64(id.child(HKIN_SALT), 0.0)
+    end
+
+    # Jump to `x` with no animation; kills the horizontal glide.
+    def self.set_offset(ctx : Context, id : Id, x : Float64) : Nil
+      ctx.memory.data.set_vec2(id, Vec2.new(x, offset(ctx, id).y))
+      ctx.memory.data.set_f64(id.child(HKIN_SALT), 0.0)
+      ctx.memory.data.set_f64(id.child(TARGET_SALT), Float64::NAN)
+      ctx.request_repaint
+    end
+
+    # Programmatic smooth scroll (the arrows' scrollBy): eases from
+    # the current offset over SCROLL_SETTLE seconds. Clamped to the
+    # scrollable range as the animation runs (#render).
+    def self.scroll_to(ctx : Context, id : Id, x : Float64) : Nil
+      anim = id.child(TARGET_SALT)
+      # Seed the animation FROM the current offset (the manager's
+      # first call would otherwise snap: Anim is born at its target),
+      # then retarget — the Pager's release trick.
+      ctx.animate_value_with_time(anim, offset(ctx, id).x, 0.0)
+      ctx.animate_value_with_time(anim, x, SCROLL_SETTLE)
+      ctx.memory.data.set_f64(anim, x)
+      ctx.request_repaint
     end
 
     # `show` stays yield-style (uncaptured): callers' blocks keep
@@ -168,9 +246,11 @@ module Egui
       # not the bars are currently scrollable, and the content never
       # sees an available_width/height that includes the bar. A
       # left/top bar shifts the viewport in; a right/bottom one is
-      # carved out of its far edge.
-      vbar_w = bar_w
-      hbar_h = @hbar ? bar_w : 0.0
+      # carved out of its far edge. `show_bars: false` reserves
+      # nothing at all (scrollbar-width: none) — the viewport takes
+      # the full extent.
+      vbar_w = @show_bars ? bar_w : 0.0
+      hbar_h = (@hbar && @show_bars) ? bar_w : 0.0
       viewport = Rect.from_min_size(
         Pos2.new(ui.cursor.x + (vbar_left? ? bar_w : 0.0),
           ui.cursor.y + (hbar_top? ? bar_w : 0.0)),
@@ -191,14 +271,22 @@ module Egui
       kbd_view_h = {viewport.height - kbd_cut, 0.0}.max
 
       offset = memory.data.get_vec2(id, Vec2.zero)
+      # Host-API slot: the viewport size for max_offset readers.
+      memory.data.set_vec2(id.child(VIEWPORT_SALT), viewport.size)
+      memory.use_id(id.child(VIEWPORT_SALT)) # survives the end-frame prune
       # Sentinel content (negative) = first frame: the real content size
       # is written at the END of the first render, so "never measured"
       # must count as scrollable (the sink registers from frame one).
       prev_content = memory.data.get_vec2(id.child(0), Vec2.new(-1.0, -1.0))
       kin_id = id.child(3)
       h_kin_id = id.child(6)
+      target_id = id.child(TARGET_SALT)
       memory.use_id(kin_id)
       memory.use_id(h_kin_id) if @hbar
+      memory.use_id(target_id) if @hbar
+      # Any user-driven horizontal input this frame (wheel/precise/
+      # canvas drag): cancels a running programmatic target below.
+      user_h_input = false
 
       # Kinetic scrolling (both axes run their own scroller): the
       # offset's History estimates a release velocity while direct
@@ -266,12 +354,14 @@ module Egui
         dx = input.scroll.y if input.scroll.x.zero? && to_h
         if canvas_drag && @hbar
           hk.input(-memory.canvas_drag_delta(id).x, input.time, max_h_prev)
+          user_h_input = true
         elsif active && !dx.zero?
           if input.scroll_precise?
             hk.direct(dx * PRECISE_SCALE, max_h_prev)
           else
             hk.input(dx * style.scroll_speed, input.time, max_h_prev)
           end
+          user_h_input = true
         else
           hk.glide(input.dt, max_h_prev, ui.ctx)
         end
@@ -313,7 +403,45 @@ module Egui
           end
         end
       end
-      offset = Vec2.new(h_kin.try(&.offset) || 0.0, v_kin.offset)
+      # ── programmatic target + snap (the horizontal axis) ──────────
+      # A target set by ScrollArea.scroll_to (or by the snap below)
+      # owns the offset until the ease settles; any user input this
+      # frame (wheel/precise/canvas drag) cancels it — the thumb path
+      # writes the offset itself later in the bar section and clears
+      # the cell there.
+      h_offset = h_kin.try(&.offset) || 0.0
+      if @hbar
+        tgt = memory.data.get_f64(target_id, Float64::NAN)
+        if !tgt.nan? && !user_h_input && !canvas_drag
+          val = ui.ctx.animate_value_with_time(target_id, tgt,
+            SCROLL_SETTLE).clamp(0.0, max_h_prev)
+          h_offset = val
+          # The ease is done (also when clamped short of an oversized
+          # target): hand the offset back to the kinetics.
+          unless ui.ctx.memory.animations.running?(target_id, input.time)
+            memory.data.set_f64(target_id, Float64::NAN)
+          end
+        elsif !tgt.nan?
+          memory.data.set_f64(target_id, Float64::NAN) # user took over
+        end
+
+        # scroll-snap (a fixed step): once the glide has bled off and
+        # no finger holds the strip, settle onto the nearest snap
+        # position (clamped to the range — the Swiper snapGrid tail).
+        # Runs INSIDE the frame that ends the glide, so no extra wake
+        # is needed (the animation requests its own repaints).
+        if (step = @snap_step) && step > 0.0 && tgt.nan? &&
+           !user_h_input && !canvas_drag &&
+           !ui.ctx.input.pointer_down? &&
+           (hk = h_kin) && hk.velocity.abs < 1.0
+          near = snap_nearest(h_offset, step, max_h_prev)
+          if (near - h_offset).abs > 0.5
+            ui.ctx.animate_value_with_time(target_id, h_offset, 0.0)
+            memory.data.set_f64(target_id, near)
+          end
+        end
+      end
+      offset = Vec2.new(h_offset, v_kin.offset)
 
       # Draw offset on the physical pixel grid: the backend snaps glyph
       # quads to whole framebuffer pixels (sokol `paint_text` rounds
@@ -482,13 +610,15 @@ module Egui
       # drag / arrows / paging) — direct control kills inertia. The
       # reserved strips are always part of the covering min_rect, so
       # the widget's bounds stay stable whether the bars show or not.
-      covering = viewport.union(vbar_rect(viewport))
-      covering = covering.union(hbar_rect(viewport)) if @hbar
+      # `show_bars: false` skips them entirely (scrollbar-width: none).
+      covering = @show_bars ? viewport.union(vbar_rect(viewport)) : viewport
+      covering = covering.union(hbar_rect(viewport)) if @hbar && @show_bars
       v_direct = false
       # Same knife-edge guard as TextArea's bar: content_size carries
       # ~1e-13 of layout float dust — a bare `>` blinks the bar on an
       # exactly-fitting page.
-      if content_size.y > viewport.height + 0.5 && viewport.height > 0.0
+      if @show_bars && content_size.y > viewport.height + 0.5 &&
+         viewport.height > 0.0
         if classic?
           _bar, v_direct = classic_vbar(ui, id, viewport, content_size.y,
             max_v, offset, v_kin)
@@ -496,14 +626,15 @@ module Egui
           v_direct = overlay_vbar(ui, id, viewport, content_size.y,
             max_v, offset, v_kin)
         end
-      elsif classic?
+      elsif @show_bars && classic?
         # Nothing to scroll: the column stays (stable layout) with a
         # disabled look — groove + dimmed arrows, no thumb, no clicks.
         classic_vbar_disabled(ui, viewport)
       end
       h_direct = false
       if (hk = h_kin)
-        if content_size.x > viewport.width + 0.5 && viewport.width > 0.0
+        if @show_bars && content_size.x > viewport.width + 0.5 &&
+           viewport.width > 0.0
           if classic?
             _bar, h_direct = classic_hbar(ui, id, viewport, content_size.x,
               max_h, offset, hk)
@@ -511,7 +642,11 @@ module Egui
             h_direct = overlay_hbar(ui, id, viewport, content_size.x,
               max_h, offset, hk)
           end
-        elsif classic?
+          # A thumb drag owns the offset — cancel a programmatic
+          # target (it would fight the finger next frame).
+          memory.data.set_f64(id.child(TARGET_SALT),
+            Float64::NAN) if h_direct
+        elsif @show_bars && classic?
           classic_hbar_disabled(ui, viewport)
         end
       end
@@ -529,6 +664,14 @@ module Egui
 
     private def hbar_top? : Bool
       @hbar == :top
+    end
+
+    # scroll-snap: the nearest multiple of the step, clamped into the
+    # scrollable range (the tail collapses onto max, like the Swiper
+    # snapGrid — the last slide right-aligns with the viewport edge).
+    private def snap_nearest(off : Float64, step : Float64,
+                             max_off : Float64) : Float64
+      ((off / step).round * step).clamp(0.0, max_off)
     end
 
     # The reserved strip's thickness (px) — the only geometric
