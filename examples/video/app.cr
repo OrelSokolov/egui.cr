@@ -150,6 +150,10 @@ class VideoApp < Egui::App
   end
 
   def open_video(path : String) : Nil
+    {% if flag?(:android) %}
+      # logcat breadcrumb (STDERR goes to /dev/null on Android)
+      egui_android_log("video: open #{path}")
+    {% end %}
     if @player.open(path)
       @status = File.basename(path)
       @seek_drag = false
@@ -162,6 +166,9 @@ class VideoApp < Egui::App
                   "dur=#{@player.duration}") if ENV["EGUI_VIDEO_DEBUG"]?
     else
       @status = "#{File.basename(path)}: #{@player.error || "cannot open"}"
+      {% if flag?(:android) %}
+        egui_android_log("video: open FAILED: #{@player.error}")
+      {% end %}
       STDERR.puts("video: open FAILED: #{@player.error}") if ENV["EGUI_VIDEO_DEBUG"]?
     end
   end

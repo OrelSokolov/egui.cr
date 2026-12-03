@@ -12,10 +12,12 @@
 # the chosen destination and returns that path; pick-folder returns a
 # folder URL (security-scoped). Android runs the SAF pickers
 # (ACTION_OPEN_DOCUMENT &c) through the sysport JNI bridge
-# (system_ports/android.cr) — the result is a content:// URI delivered
-# on a later frame. SAF URIs are never paths: route them through
-# `SystemPorts::Storage` (resolve_pick + the proxied tree ops), which
-# owns all non-app-dir storage access on Android.
+# (system_ports/android.cr) — open picks are copied into the app's
+# cache dir and delivered as local file paths (the desktop contract;
+# a content:// URI arrives only as the copy-failure fallback).
+# Save/tree results stay URIs: SAF URIs are never paths — route them
+# through `SystemPorts::Storage` (resolve_pick + the proxied tree
+# ops), which owns all non-app-dir storage access on Android.
 #
 # The call is NEVER blocking: `show` only starts a request and returns
 # immediately. The dialog itself runs in its own fiber (`AsyncDialogs`)
@@ -47,9 +49,12 @@ module Egui
                     &on_done : String? ->) : Nil
         cb = on_done # block args don't resolve through {% if %} branches
         {% if flag?(:android) %}
-          # SAF picker (ACTION_OPEN_DOCUMENT); the pick arrives via the
-          # sysport ring as a content:// URI — read it with
-          # Android.read_uri_text. `directory` is not mappable to SAF
+          # SAF picker (ACTION_OPEN_DOCUMENT); the Java side copies the
+          # picked document into the app's cache dir (background thread)
+          # and the pick arrives via the sysport ring as a LOCAL file
+          # path — the same contract as the desktop dialog. A
+          # content:// URI only ever arrives as the copy-failure
+          # fallback. `directory` is not mappable to SAF
           # (EXTRA_INITIAL_URI needs a document tree grant) — ignored.
           req = AsyncDialogs.start_detached(cb)
           Android.saf_open(Android::SAF_OPEN, title,
@@ -73,15 +78,17 @@ module Egui
       # array (never empty — cancel / no dialog tool gives nil). The
       # backends transport the picks as one newline-joined string (the
       # AsyncDialogs wire format never changes); Android delivers
-      # content:// URIs the same way, one per line.
+      # local cache-copy paths the same way, one per line.
       def self.show_multiple(title : String = "Open files",
                              filters : Array(String) = [] of String,
                              directory : String? = nil,
                              &on_done : Array(String)? ->) : Nil
         cb = on_done # block args don't resolve through {% if %} branches
         {% if flag?(:android) %}
-          # SAF picker with EXTRA_ALLOW_MULTIPLE; the picks arrive via
-          # the sysport ring as newline-joined content:// URIs.
+          # SAF picker with EXTRA_ALLOW_MULTIPLE; the Java side copies
+          # each picked document into the cache dir (background thread)
+          # and the picks arrive via the sysport ring as newline-joined
+          # LOCAL file paths.
           req = AsyncDialogs.start_detached(->(joined : String?) do
             cb.call(split_paths(joined))
           end)

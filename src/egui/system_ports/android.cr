@@ -59,6 +59,7 @@ module Egui
           fun saf_start = egui_cr_android_saf_start(seq : Int32, kind : Int32, title : UInt8*, mime : UInt8*, default_name : UInt8*) : Int32
           fun net_state = egui_cr_android_net_state : Int32
           fun sys_pop = egui_cr_android_sys_pop(out : SysRec*, cap : Int32) : Int32
+          fun sys_pending = egui_cr_android_sys_pending : Int32
           fun dir = egui_cr_android_dir(which : Int32, out : UInt8*, cap : Int32) : Int32
           fun read_uri_text = egui_cr_android_read_uri_text(uri : UInt8*) : UInt8*
           fun mem_free = egui_cr_mem_free(p : Void*) : Void
@@ -173,9 +174,9 @@ module Egui
           LibAndroidSys.net_state
         end
 
-        # Up to ~64 KB of a content:// document as text; nil when the
-        # content resolver refuses. The SAF pickers return URIs, not
-        # paths — this is how app code reads what was picked.
+        # Up to ~64 KB of a content:// document OR a local file path (the
+        # open-pick results are local paths) as text; nil when the
+        # resolver/filesystem refuses.
         def self.read_uri_text(uri : String) : String?
           ptr = LibAndroidSys.read_uri_text(uri.to_unsafe)
           return nil if ptr.null?
@@ -307,6 +308,8 @@ module Egui
               r = recs[i]
               case r.type
               when 1 # SAF result
+                egui_android_log("saf result: seq=#{r.seq} ok=#{r.value} " \
+                                 "open=#{@@saf.size}")
                 if (req = @@saf.delete(r.seq))
                   AsyncDialogs.complete(req,
                     r.value == 1 ? String.new(r.path.to_unsafe) : nil)

@@ -307,6 +307,23 @@ class VideoPlayer
       close
       return false
     end
+    # Android's hw decode lives in ffmpeg's *_mediacodec WRAPPER decoders
+    # (avcodec_find_decoder returns the software one). OFF by default:
+    # the NDK wrapper can wedge the A loop FOREVER when a vendor codec
+    # stalls its reply (repro: the emulator's goldfish c2 decoder hangs
+    # in MediaCodec::dequeueInputBuffer on the first packet), and the
+    # Java path attaches the calling thread to ART — the A loop runs on
+    # a Crystal fiber whose malloc'd stack breaks ART's stack-protect
+    # (SIGSEGV in art::Thread::ProtectStack). Software decode (NEON)
+    # handles ≤1080p fine. Flip -Degui_video_mc in the android build to
+    # experiment; the plumbing is complete.
+    sw_codec = Pointer(Void).null
+    {% if flag?(:android) && flag?(:egui_video_mc) %}
+      sw_codec = codec
+      if (mc = mediacodec_decoder_for(par.codec_id)) && !mc.null?
+        codec = mc
+      end
+    {% end %}
     cctx = LibFF.avcodec_alloc_context3(codec)
     if LibFF.avcodec_parameters_to_context(cctx, st.value.codecpar) < 0
       @error = "decoder init failed"
@@ -393,7 +410,7 @@ class VideoPlayer
           @video_texture_id = @video_id.to_u64
           STDERR.puts("video: zero-copy path (D3D11VA + VP), fixed pool") if ENV["EGUI_VIDEO_DEBUG"]?
         end
-      elsif (dev = @hw_device)
+      elsif !{{ flag?(:android) }} && (dev = @hw_device)
         # The pool must match what the DECODER will output: probe it by
         # decoding one frame (see #probe_hw_params) — a wrong sw_format
         # guess makes ffmpeg drop our fixed pool for a dynamic one.
@@ -428,6 +445,33 @@ class VideoPlayer
       if hw && LibFF.avcodec_open2(cctx, codec, nil) < 0
         hw = false
       end
+      {% if flag?(:android) %}
+        # The mediacodec wrapper refused (device, size or profile) —
+        # rebuild the context on the plain software decoder before
+        # giving up; detaching hw alone cannot turn a wrapper sw.
+        if !hw && !sw_codec.null? && codec != sw_codec
+          LibFF.avcodec_free_context(pointerof(cctx))
+          codec = sw_codec
+          cctx = LibFF.avcodec_alloc_context3(codec)
+          sw_ok = false
+          unless cctx.null?
+            sw_ok = LibFF.avcodec_parameters_to_context(
+              cctx, st.value.codecpar) >= 0
+            if sw_ok
+              cctx.value.pkt_timebase = @time_base
+              cctx.value.thread_count = 0
+              cctx.value.thread_type = 1
+              sw_ok = LibFF.avcodec_open2(cctx, codec, nil) >= 0
+            end
+          end
+          unless sw_ok
+            @error = "decoder init failed"
+            LibFF.avcodec_free_context(pointerof(cctx)) unless cctx.null?
+            close
+            return false
+          end
+        end
+      {% end %}
       unless hw
         @error = "decoder init failed"
         LibFF.avcodec_free_context(pointerof(cctx))
@@ -993,12 +1037,66 @@ class VideoPlayer
   # macOS: VideoToolbox (no device path — the session is implicit; the
   # hw pix fmt comes from the decoder's hw config — ffmpeg's pix-fmt
   # name table has no "videotoolbox" entry on this build).
+  # Android: MediaCodec through the *_mediacodec wrapper decoders (the
+  # codec itself is swapped in #open — plain decoders are software-only
+  # there; the copy-back model matches macOS).
   # Linux: VAAPI through the DRM render node.
   # Windows: D3D11VA on the shim's shared D3D11 device (egui_cr_dx_device
   # — the ONE device GL samples through WGL_NV_DX_interop2; no
   # cross-device sharing, no keyed mutexes, see backend/video_pool.c).
+  {% if flag?(:android) %}
+    # The ffmpeg *_mediacodec wrapper decoder for an AVCodecID (hw
+    # MediaCodec decode), or nil when the codec has no wrapper / the
+    # build left it out.
+    private def mediacodec_decoder_for(codec_id : Int32) : Void*?
+      name = case FF.codec_name(codec_id)
+             when "h264"       then "h264_mediacodec"
+             when "hevc"       then "hevc_mediacodec"
+             when "mpeg4"      then "mpeg4_mediacodec"
+             when "mpeg2video" then "mpeg2_mediacodec"
+             when "vp8"        then "vp8_mediacodec"
+             when "vp9"        then "vp9_mediacodec"
+             end
+      return nil unless name
+      dec = LibFF.avcodec_find_decoder_by_name(name.to_unsafe)
+      dec.null? ? nil : dec
+    end
+  {% end %}
+
   private def setup_hw(cctx : LibFF::AVCodecContext*, codec : Void*) : Bool
     return false if ENV["EGUI_VIDEO_HW"]? == "0"
+    if {{ flag?(:android) }}
+      # MediaCodec through the *_mediacodec wrapper decoder: the hw
+      # config advertises the MEDIACODEC device type (the device itself
+      # needs no path), frames come back via av_hwframe_transfer_data as
+      # NV12 — the VideoToolbox copy-back model, the GPU does the decode
+      # (sw HEVC at phone resolutions is seconds per frame, not
+      # playback). The JavaVM JNI_OnLoad in backend/video_pool.c
+      # registers the VM ffmpeg's ff_jni layer needs.
+      hwfmt = -1
+      i = 0
+      while !(conf = LibFF.avcodec_get_hw_config(codec, i)).null?
+        if conf.value.device_type == LibFF::AV_HWDEVICE_TYPE_MEDIACODEC
+          hwfmt = conf.value.pix_fmt
+          break
+        end
+        i += 1
+      end
+      return false if hwfmt < 0
+      dev = Pointer(UInt8).null
+      code = LibFF.av_hwdevice_ctx_create(pointerof(dev),
+        LibFF::AV_HWDEVICE_TYPE_MEDIACODEC, Pointer(UInt8).null, nil, 0)
+      return false if code < 0 || dev.null?
+      @@hw_pix_fmt = hwfmt
+      # sw formats av_hwframe_transfer_data lands for MediaCodec frames
+      @@nv12_fmt = LibFF.av_get_pix_fmt("nv12".to_unsafe)
+      @@p010_fmt = LibFF.av_get_pix_fmt("p010le".to_unsafe)
+      @hw_device = dev
+      @hw_transfer = true
+      cctx.value.hw_device_ctx = dev
+      cctx.value.get_format = HW_GET_FORMAT
+      return true
+    end
     if {{ flag?(:darwin) }}
       hwfmt = -1
       i = 0
@@ -1817,8 +1915,10 @@ class VideoPlayer
     # always take the direct full-res transfer — macOS needs no scaling
     # hop, the upload path pays no per-pixel CPU cost. Windows too: the
     # zero-copy path scales inside the VideoProcessor, and a copy-back
-    # fallback would find no avfilter hw filter for d3d11 anyway
-    graph_capable = !{{ flag?(:darwin) }} && !{{ flag?(:windows) }}
+    # fallback would find no avfilter hw filter for d3d11 anyway.
+    # Android likewise: no vaapi filters — direct transfer (NV12).
+    graph_capable = !{{ flag?(:darwin) }} && !{{ flag?(:windows) }} &&
+                    !{{ flag?(:android) }}
     if graph_capable && frame.value.format == @@hw_pix_fmt &&
        hw_graph_ensure(frame) &&
        (src = @buffersrc) && (sink = @buffersink)

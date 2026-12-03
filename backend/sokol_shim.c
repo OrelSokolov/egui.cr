@@ -133,6 +133,15 @@ typedef void (*cr_event_cb)(int type, float mx, float my, float sx, float sy,
 #define SH_WAKE_QUIT   3
 #define SH_WAKE_PRESENT 4 // R completed a render tick (≈ one present)
 
+// The doorbell writer. Forward-declared here (not only in the detached
+// section below) because the JNI SAF-result callback near the top calls
+// it long before either platform definition; without this clang treats
+// that call as an implicit non-static declaration and the later static
+// prototype/definition errors out ("static declaration follows
+// non-static declaration"). Both definitions (pipe and Win32 socket)
+// are static with this exact signature.
+static void sh_wake_a(unsigned char tag);
+
 #if defined(__ANDROID__)
 // Implemented in Crystal (src/egui/backend/android_boot.cr); called from
 // sh_init_cb — on the LEGACY loop it boots the runtime on the loop thread
@@ -512,8 +521,9 @@ typedef struct {
     int type;        // EGUI_SYS_*
     int seq;         // SAF: request id (Crystal's registry key)
     int value;       // SAF: 1 = picked; MSGBOX: 1 = confirmed
-    char path[4096]; // SAF: content:// uri utf8 (newline-JOINED uris
-                     // for a multi pick — still truncated, not lost)
+    char path[4096]; // SAF: open picks = local cache-copy path; tree/save
+                     // = content:// uri (newline-JOINED for a multi pick
+                     // — still truncated, not lost)
 } egui_sys_rec_t;
 
 #define EGUI_SYS_RING 32
@@ -538,6 +548,17 @@ int egui_cr_android_sys_pop(egui_sys_rec_t* out, int cap) {
         out[n++] = g_sys_ring[g_sys_tail];
         g_sys_tail = (g_sys_tail + 1) % EGUI_SYS_RING;
     }
+    pthread_mutex_unlock(&g_sys_mu);
+    return n;
+}
+
+// Undelivered sys records (SAF picks that arrived while the loop was
+// parked — the a_loop's frame_pending? polls this so the record's wake
+// doorbell actually produces the frame whose pump drains it; without
+// the check the loop wakes, finds no pending work and parks again).
+int egui_cr_android_sys_pending(void) {
+    pthread_mutex_lock(&g_sys_mu);
+    int n = (g_sys_head - g_sys_tail + EGUI_SYS_RING) % EGUI_SYS_RING;
     pthread_mutex_unlock(&g_sys_mu);
     return n;
 }
@@ -579,6 +600,37 @@ static JNIEnv* sh_sys_env(void) {
 
 static jclass sh_act_class(JNIEnv* env) {
     return (*env)->GetObjectClass(env, g_ime_act->clazz);
+}
+
+// ---- Fullscreen (SystemPorts::Window, Android branch) --------------------
+// sokol_app.h's _sapp_android_toggle_fullscreen flips _sapp.fullscreen (the
+// state sapp_is_fullscreen reports) and calls this; the actual bar work is
+// EguiCrActivity.setFullscreen — a UI-thread Java call. Rides the JNI worker
+// like every other sys call: the toggle command can execute on the sokol
+// loop thread's mailbox drain or, in the legacy single-thread mode, on a
+// Crystal fiber stack, and neither may hold JNI transition frames (see the
+// worker section below).
+static void sh_fs_java_run(JNIEnv* env, void* ctx) {
+    int on = *(int*)ctx;
+    jclass cls = (*env)->GetObjectClass(env, g_ime_act->clazz);
+    if (!cls) {
+        (*env)->ExceptionClear(env);
+        return;
+    }
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, "setFullscreen", "(I)V");
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)on);
+    if ((*env)->ExceptionCheck(env)) {
+        __android_log_print(4, "egui_cr", "fs: setFullscreen java exception cleared");
+        (*env)->ExceptionClear(env);
+    }
+}
+
+void egui_cr_android_apply_fullscreen(int on) {
+    if (!sh_jvm_ready()) {
+        __android_log_print(4, "egui_cr", "fs: no activity/vm");
+        return;
+    }
+    sh_jni_run(sh_fs_java_run, &on);
 }
 
 // ---- Probe push (UI thread → C globals; no render-thread JNI) ---------
@@ -1352,6 +1404,12 @@ char* egui_cr_android_tree_read(const char* uri, long long offset, int len,
 }
 
 // --- Java UI thread → sokol loop thread (results) --------------------------
+// SAF results may arrive from the COPY thread (open picks are copied
+// into the cache dir in the background — see EguiCrActivity) well after
+// the activity resumed, when the loop has parked in its doorbell read.
+// Push + wake: the byte makes the loop produce a frame, and that frame's
+// sysport pump drains the record (without it the pick sits in the ring
+// until the next input event).
 JNIEXPORT void JNICALL
 Java_com_eguicr_ime_EguiCrActivity_nativeSafResult(JNIEnv* env, jclass cls,
                                                    jint seq, jint ok,
@@ -1364,6 +1422,7 @@ Java_com_eguicr_ime_EguiCrActivity_nativeSafResult(JNIEnv* env, jclass cls,
     rec.value = ok ? 1 : 0;
     if (uri) sh_ime_jstr_utf8(env, uri, rec.path, sizeof(rec.path));
     sh_sys_push(&rec);
+    sh_wake_a(SH_WAKE_EVENTS);
 }
 
 JNIEXPORT void JNICALL
@@ -8868,7 +8927,9 @@ void egui_cr_set_cursor_image(const unsigned char* rgba, int w, int h, int hx, i
 // System ports that sokol_app does not expose itself: resize, move,
 // minimize/maximize/restore and the primary screen size. Title, fullscreen
 // and clipboard go straight to sokol_app from Crystal (its exported
-// functions are linked from this static lib).
+// functions are linked from this static lib); on iOS/Android the fullscreen
+// toggle hides/shows the system bars — sokol_app's branches call back into
+// this shim (egui_cr_android_apply_fullscreen below / the UIKit hop).
 //
 //   X11: core protocol calls + _NET_WM_STATE client messages (EWMH).
 //   Win32: SetWindowPos / ShowWindow / GetSystemMetrics.

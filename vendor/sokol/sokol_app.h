@@ -2506,6 +2506,7 @@ inline void sapp_run(const sapp_desc& desc) { return sapp_run(&desc); }
         #endif
     #elif defined(_SAPP_IOS)
         #import <UIKit/UIKit.h>
+        #import <dispatch/dispatch.h>
         #if defined(SOKOL_METAL)
             #import <Metal/Metal.h>
             #import <QuartzCore/CAMetalLayer.h>
@@ -6971,6 +6972,30 @@ _SOKOL_PRIVATE void _sapp_ios_mtl_stop_display_link(void) {
     }
 }
 
+/* egui.cr fullscreen (SystemPorts::Window): the window already covers the
+   screen on iOS — the mode hides/shows the system bars (status bar + home
+   indicator). Status bar appearance is view-controller based (the Info
+   plist does not opt out), so the root vc is this subclass whose prefers*
+   reads _sapp.fullscreen; _sapp_ios_toggle_fullscreen flips the flag and
+   nudges UIKit on the main thread (the shim's A worker calls the toggle
+   off-main). The GLES3 path keeps its GLKViewController: this project
+   builds iOS with SOKOL_METAL (backend/sokol_shim.c), so only the Metal
+   path needs the subclass today.
+*/
+@interface _sapp_egui_fs_view_ctrl : UIViewController
+- (BOOL)prefersStatusBarHidden;
+- (BOOL)prefersHomeIndicatorAutoHidden;
+@end
+
+@implementation _sapp_egui_fs_view_ctrl
+- (BOOL)prefersStatusBarHidden {
+    return _sapp.fullscreen;
+}
+- (BOOL)prefersHomeIndicatorAutoHidden {
+    return _sapp.fullscreen;
+}
+@end
+
 _SOKOL_PRIVATE void _sapp_ios_mtl_init(UIWindowScene* windowScene) {
     _sapp.mtl.device = MTLCreateSystemDefaultDevice();
 
@@ -7000,7 +7025,7 @@ _SOKOL_PRIVATE void _sapp_ios_mtl_init(UIWindowScene* windowScene) {
 
     [_sapp.ios.view.layer addSublayer:_sapp.mtl.layer];
 
-    _sapp.ios.view_ctrl = [[UIViewController alloc] init];
+    _sapp.ios.view_ctrl = [[_sapp_egui_fs_view_ctrl alloc] init];
     _sapp.ios.view_ctrl.modalPresentationStyle = UIModalPresentationFullScreen;
     _sapp.ios.view_ctrl.view = _sapp.ios.view;
     _sapp.ios.window.rootViewController = _sapp.ios.view_ctrl;
@@ -7015,6 +7040,22 @@ _SOKOL_PRIVATE void _sapp_ios_mtl_discard_state(void) {
     _SAPP_OBJC_RELEASE(_sapp.mtl.layer);
     _SAPP_OBJC_RELEASE(_sapp.ios.view_ctrl);
     _SAPP_OBJC_RELEASE(_sapp.mtl.device);
+}
+
+/* egui.cr fullscreen — flip the mode, then tell UIKit to re-evaluate the
+   system-bar preferences (prefersStatusBarHidden / prefersHomeIndicator-
+   AutoHidden on the _sapp_egui_fs_view_ctrl subclass above). UIKit calls
+   are main-thread only, and the shim may invoke this from its A worker,
+   hence the dispatch hop. sapp_is_fullscreen() reports _sapp.fullscreen
+   the moment it flips, so the app's per-frame polls stay consistent with
+   the requested mode.
+*/
+_SOKOL_PRIVATE void _sapp_ios_toggle_fullscreen(void) {
+    _sapp.fullscreen = !_sapp.fullscreen;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_sapp.ios.view_ctrl setNeedsStatusBarAppearanceUpdate];
+        [_sapp.ios.view_ctrl setNeedsUpdateOfHomeIndicatorAutoHidden];
+    });
 }
 
 _SOKOL_PRIVATE bool _sapp_ios_mtl_update_framebuffer_dimensions(CGRect screen_rect) {
@@ -11125,6 +11166,22 @@ _SOKOL_PRIVATE void _sapp_android_app_event(sapp_event_type type) {
     }
 }
 
+/* egui.cr fullscreen (egui.cr SystemPorts::Window): the window is always
+   fullscreen on Android — the mode hides/shows the SYSTEM BARS (immersive).
+   sapp_toggle_fullscreen()'s Android branch flips _sapp.fullscreen (the
+   state sapp_is_fullscreen() reports, same contract as the desktop
+   backends) and hands the actual bar work to the shim, which hops to the
+   activity's UI thread (EguiCrActivity.setFullscreen via the JNI worker —
+   the toggle can arrive on the Crystal fiber stack, which must not call
+   JNI directly; see backend/sokol_shim.c).
+*/
+extern void egui_cr_android_apply_fullscreen(int fullscreen);
+
+_SOKOL_PRIVATE void _sapp_android_toggle_fullscreen(void) {
+    _sapp.fullscreen = !_sapp.fullscreen;
+    egui_cr_android_apply_fullscreen(_sapp.fullscreen ? 1 : 0);
+}
+
 _SOKOL_PRIVATE void _sapp_android_update_dimensions(ANativeWindow* window, bool force_update) {
     SOKOL_ASSERT(_sapp.android.display != EGL_NO_DISPLAY);
     SOKOL_ASSERT(_sapp.android.context != EGL_NO_CONTEXT);
@@ -15172,6 +15229,10 @@ SOKOL_API_IMPL void sapp_toggle_fullscreen(void) {
     _sapp_x11_toggle_fullscreen();
     #elif defined(_SAPP_EMSCRIPTEN)
     _sapp_emsc_toggle_fullscreen();
+    #elif defined(_SAPP_IOS)
+    _sapp_ios_toggle_fullscreen();
+    #elif defined(_SAPP_ANDROID)
+    _sapp_android_toggle_fullscreen();
     #endif
 }
 

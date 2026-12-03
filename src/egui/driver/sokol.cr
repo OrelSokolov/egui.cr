@@ -2617,6 +2617,14 @@ module Egui
           # from update, so the frame that follows their arrival must
           # be full.
           return true if Egui::SystemPorts::Events.pending?
+          {% if flag?(:android) %}
+            # Undelivered sysport records (a SAF pick that arrived while
+            # the loop was parked): its wake doorbell re-checks THIS
+            # predicate, so the record must force the produce — the
+            # pump that delivers it runs inside produce_frame.
+            return true if Egui::SystemPorts::Android::LibAndroidSys
+                             .sys_pending != 0
+          {% end %}
           # Composited scroll: the render thread applied deltas A has
           # not adopted — produce a catch-up frame (clear-on-read).
           return true if @@composited && LibEguiCr.scroll_dirty != 0

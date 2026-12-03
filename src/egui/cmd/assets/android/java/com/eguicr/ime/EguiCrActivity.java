@@ -55,11 +55,18 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Toast;
+import android.provider.OpenableColumns;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -673,8 +680,18 @@ public class EguiCrActivity extends NativeActivity {
     // arrives in onActivityResult → nativeSafResult, keyed by
     // requestCode = 1000 + seq. `defaultName` pre-fills the save
     // dialog's suggested name (EXTRA_TITLE).
+    //
+    // Open picks (kinds 1/4) are translated to LOCAL file paths: the
+    // picks copy into the cache dir on a background thread and the
+    // callback receives a plain path — the cross-platform dialog
+    // contract ("a path you can open") that desktop keeps natively.
+    // Save/tree picks deliver the document/tree URI as-is: that URI IS
+    // the writable handle the tree VFS works through.
+    static final Map<Integer, Integer> s_safKind = new ConcurrentHashMap<Integer, Integer>();
+
     public static void safStart(final int seq, final int kind, final String title,
                                 final String mime, final String defaultName) {
+        s_safKind.put(seq, kind);
         final EguiCrActivity a = instance;
         if (a == null) return;
         a.runOnUiThread(new Runnable() {
@@ -708,31 +725,32 @@ public class EguiCrActivity extends NativeActivity {
         super.onActivityResult(requestCode, resultCode, data);
         int seq = requestCode - 1000;
         if (seq < 0 || seq > 1000000) return; // not ours
-        String uri = null;
-        if (resultCode == RESULT_OK && data != null) {
-            // EXTRA_ALLOW_MULTIPLE picks arrive as clip items, not the
-            // data URI — join them with newlines (the multi wire
-            // format the Crystal side splits back apart).
-            ClipData clip = data.getClipData();
-            if (clip != null && clip.getItemCount() > 0) {
-                StringBuilder sb = new StringBuilder();
-                for (int k = 0; k < clip.getItemCount(); k++) {
-                    Uri u = clip.getItemAt(k).getUri();
-                    if (u == null) continue;
-                    if (sb.length() > 0) sb.append('\n');
-                    sb.append(u.toString());
-                }
-                uri = sb.length() > 0 ? sb.toString() : null;
-            } else if (data.getData() != null) {
-                uri = data.getData().toString();
-                // Storage proxy: persist the grant for single picks (tree /
-                // save / open) so the content URI stays usable after a
-                // process restart. Clip-item picks stay transient — the
-                // persistable-grant slots are limited and multi-open reads
-                // happen right away.
+        Integer k = s_safKind.remove(seq);
+        int kind = k == null ? 1 : k;
+        if (resultCode != RESULT_OK || data == null) {
+            nativeSafResult(seq, 0, null);
+            return;
+        }
+        // The picks: EXTRA_ALLOW_MULTIPLE delivers clip items, single
+        // picks the data URI.
+        List<Uri> picks = new ArrayList<Uri>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) picks.add(u);
+            }
+        } else if (data.getData() != null) {
+            picks.add(data.getData());
+            // Storage proxy: persist the grant for save/tree picks so the
+            // content URI stays usable after a process restart (open picks
+            // don't need it — they land in our cache dir as plain files;
+            // clip-item picks stay transient — the persistable-grant slots
+            // are limited and multi-open reads happen right away).
+            if (kind == 2 || kind == 3) {
                 try {
                     getContentResolver().takePersistableUriPermission(
-                            Uri.parse(uri),
+                            picks.get(0),
                             Intent.FLAG_GRANT_READ_URI_PERMISSION
                                     | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 } catch (Exception e) {
@@ -742,16 +760,108 @@ public class EguiCrActivity extends NativeActivity {
                 }
             }
         }
-        nativeSafResult(seq, uri != null ? 1 : 0, uri);
+        if (picks.isEmpty()) {
+            nativeSafResult(seq, 0, null);
+            return;
+        }
+        if (kind == 1 || kind == 4) {
+            // Open picks → local paths. The copy runs OFF the UI thread (a
+            // movie is hundreds of MB) and off the native loop thread (the
+            // frame must keep rendering); nativeSafResult is mutex-queued,
+            // so any thread may push. The dialog completes only when the
+            // copy finishes.
+            final int fseq = seq;
+            final List<Uri> furis = picks;
+            final EguiCrActivity a = this;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    StringBuilder sb = new StringBuilder();
+                    for (Uri u : furis) {
+                        String p = a.copyUriToCache(u);
+                        if (p == null) p = u.toString(); // copy failed: uri as-is
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(p);
+                    }
+                    nativeSafResult(fseq, 1, sb.toString());
+                }
+            }).start();
+        } else {
+            // save/tree: the URI is the handle (tree_write &c) — pass through
+            StringBuilder sb = new StringBuilder();
+            for (Uri u : picks) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(u.toString());
+            }
+            nativeSafResult(seq, 1, sb.toString());
+        }
     }
 
-    // Read up to 64 KB of a content:// document as UTF-8 text — the demo's
-    // "open file" preview. Null when the resolver refuses.
+    // Stream a picked document into the cache dir; the LOCAL path on
+    // success, null when the resolver refuses (the caller then falls back
+    // to the content:// URI). Scoped storage gives apps no readable POSIX
+    // path for picked documents, and native code (FFmpeg, minaudio, …)
+    // wants exactly that — this is the open-pickers' half of the
+    // cross-platform "the dialog returns a path" contract.
+    private String copyUriToCache(Uri u) {
+        String name = null;
+        try {
+            Cursor c = getContentResolver().query(u, null, null, null, null);
+            if (c != null) {
+                try {
+                    int ci = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (ci >= 0 && c.moveToFirst() && !c.isNull(ci))
+                        name = c.getString(ci);
+                } finally {
+                    c.close();
+                }
+            }
+        } catch (Exception e) {
+            // display name is best-effort — query may not be supported
+        }
+        if (name == null || name.length() == 0) name = "pick";
+        name = name.replace('/', '_').replace('\\', '_');
+        File f = new File(getCacheDir(), name);
+        // uniquify: name.ext → name-1.ext, name-2.ext …
+        String base = name, ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
+        for (int i = 1; f.exists(); i++)
+            f = new File(getCacheDir(), base + "-" + i + ext);
+        try {
+            InputStream in = getContentResolver().openInputStream(u);
+            if (in == null) return null;
+            try {
+                OutputStream out = new FileOutputStream(f);
+                try {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                } finally {
+                    out.close();
+                }
+            } finally {
+                in.close();
+            }
+            android.util.Log.i("egui_cr", "saf pick cached: " + f.getAbsolutePath()
+                    + " (" + f.length() + " bytes)");
+            return f.getAbsolutePath();
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "copyUriToCache failed: " + e);
+            f.delete();
+            return null;
+        }
+    }
+
+    // Read up to 64 KB of a content:// document — or a local file path
+    // (open-pick results are local paths since the cache-copy landing)
+    // — as UTF-8 text. Null when the resolver/filesystem refuses.
     public static String readUriText(String uri) {
         EguiCrActivity a = instance;
         if (a == null) return null;
         try {
-            InputStream in = a.getContentResolver().openInputStream(Uri.parse(uri));
+            InputStream in = uri != null && uri.startsWith("content://")
+                    ? a.getContentResolver().openInputStream(Uri.parse(uri))
+                    : new FileInputStream(uri);
             if (in == null) return null;
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
@@ -1061,6 +1171,65 @@ public class EguiCrActivity extends NativeActivity {
         });
     }
 
+    // ---- Fullscreen (SystemPorts::Window) ----------------------------------
+    // egui_cr's sokol backend owns the mode state (_sapp.fullscreen, what
+    // Window.fullscreen? reports); when it flips, the shim calls this via
+    // the JNI worker. "Fullscreen" on a phone = immersive: system bars
+    // hidden, content already edge-to-edge. The system CLEARS immersive on
+    // dialogs/permission prompts — onWindowFocusChanged re-applies while
+    // the mode is on (same pattern as the keyboard's keyboardWanted).
+    // minSdk 28: WindowInsetsController is API 30+, the legacy
+    // setSystemUiVisibility path covers 28-29.
+    static volatile boolean fullscreenWanted = false;
+
+    public static void setFullscreen(final int on) {
+        fullscreenWanted = on != 0;
+        android.util.Log.i("egui_cr", "fs: setFullscreen on=" + fullscreenWanted);
+        final EguiCrActivity a = instance;
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() {
+            @Override public void run() { a.applyFullscreen(fullscreenWanted); }
+        });
+    }
+
+    private void applyFullscreen(boolean on) {
+        try {
+            android.view.Window w = getWindow();
+            if (w == null) return;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController c = w.getInsetsController();
+                if (c == null) return;
+                final int bars = android.view.WindowInsets.Type.statusBars()
+                        | android.view.WindowInsets.Type.navigationBars();
+                if (on) {
+                    w.setDecorFitsSystemWindows(false);
+                    c.hide(bars);
+                    c.setSystemBarsBehavior(
+                        android.view.WindowInsetsController
+                            .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                } else {
+                    c.show(bars);
+                    w.setDecorFitsSystemWindows(true);
+                }
+            } else {
+                android.view.View decor = w.getDecorView();
+                if (on) {
+                    decor.setSystemUiVisibility(
+                        android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+                } else {
+                    decor.setSystemUiVisibility(0);
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.i("egui_cr", "applyFullscreen failed: " + t);
+        }
+    }
+
     private boolean keyboardWanted = false; // last request was show
     private int showRetries = 0;
     private int pendingKind = KIND_PLAIN, pendingAction = ACTION_DONE;
@@ -1148,6 +1317,8 @@ public class EguiCrActivity extends NativeActivity {
                 @Override public void run() { tryShow(); }
             });
         }
+        // Immersive is cleared by system dialogs — re-apply the mode.
+        if (hasFocus && fullscreenWanted) applyFullscreen(true);
     }
 
     private void hideInternal() {

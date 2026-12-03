@@ -126,7 +126,10 @@ module Egui
           version: "0.1.0",
           id: "dev.egui.example_#{name.gsub('-', '_')}",
           entry: "examples/#{name}.cr",
-          framework: FRAMEWORK_ROOT
+          framework: FRAMEWORK_ROOT,
+          # the video example is FFmpeg-backed (minaudio + egui_video):
+          # the Android link needs the FFmpeg statics etc/arm64-v8a/ffmpeg
+          video: name == "video"
         )
 
         if d = device

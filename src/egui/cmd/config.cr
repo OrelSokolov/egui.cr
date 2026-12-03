@@ -20,6 +20,11 @@
 #                  bindings and links the static libs from android_libs
 #                  instead of passing -Dwithout_openssl; the iOS build
 #                  keeps the bindings too and links ios_libs
+#   video:         true when the app is FFmpeg-backed (require "minaudio"
+#                  + the egui_video pool, like examples/video): the
+#                  Android build links the FFmpeg static libs
+#                  (etc/arm64-v8a/ffmpeg — scripts/build_android_ffmpeg.sh)
+#                  and the minaudio Android object into the .so
 #   android_libs:  extra link inputs for the Android .so — paths of
 #                  .o/.a files (static libs cross-built for
 #                  aarch64-android) relative to the project root
@@ -58,6 +63,7 @@ module Egui
       getter ios_identity : String?
       getter ios_profile : String?
       getter openssl : Bool
+      getter video : Bool
       getter android_libs : Array(String)
       getter ios_libs : Array(String)
 
@@ -70,6 +76,7 @@ module Egui
                      @ios_identity : String? = nil,
                      @ios_profile : String? = nil,
                      @openssl : Bool = false,
+                     @video : Bool = false,
                      @android_libs : Array(String) = [] of String,
                      @ios_libs : Array(String) = [] of String)
       end
@@ -121,6 +128,7 @@ module Egui
           ios_identity: raw["ios_identity"]?.try(&.to_s),
           ios_profile: raw["ios_profile"]?.try(&.to_s),
           openssl: raw["openssl"]?.try(&.to_s) == "true",
+          video: raw["video"]?.try(&.to_s) == "true",
           android_libs: android_libs,
           ios_libs: ios_libs,
         )

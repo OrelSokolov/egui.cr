@@ -167,6 +167,8 @@ lib LibFF
 
   # --- libavcodec ---
   fun avcodec_find_decoder = avcodec_find_decoder(id : Int32) : Void*
+  fun avcodec_find_decoder_by_name = avcodec_find_decoder_by_name(
+    name : UInt8*) : Void*
   fun avcodec_get_name = avcodec_get_name(id : Int32) : UInt8*
   fun avcodec_alloc_context3 = avcodec_alloc_context3(codec : Void*) : AVCodecContext*
   fun avcodec_parameters_to_context = avcodec_parameters_to_context(
@@ -365,6 +367,7 @@ lib LibFF
   AVMEDIA_TYPE_AUDIO = 1
   AV_HWDEVICE_TYPE_VAAPI = 3
   AV_HWDEVICE_TYPE_VIDEOTOOLBOX = 6
+  AV_HWDEVICE_TYPE_MEDIACODEC = 10
   AVSEEK_FLAG_BACKWARD = 1
   SWS_BILINEAR = 2
   AV_LOG_ERROR = 16

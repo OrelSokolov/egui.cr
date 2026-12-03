@@ -105,6 +105,36 @@ module Egui
                   "-c", nanosvg_c, "-o", nanosvg_o)
         end
 
+        # 2b) the video stack (octo.yml video: true — the FFmpeg-backed
+        #     player shape, examples/video): the egui_video pool helper
+        #     (backend/video_pool.c; its VAAPI/D3D11 hw paths compile out
+        #     on Android — sw decode only), the minaudio Android object
+        #     (the audio examples' rake build:android) and the FFmpeg
+        #     static libs. The system-FFmpeg desktop link has no Android
+        #     counterpart: without these the .so dlopens with ~40
+        #     undefined av* symbols.
+        video_inputs = [] of String
+        ffmpeg = File.join(framework_dir, "etc", "arm64-v8a", "ffmpeg")
+        if config.video
+          unless File.file?(File.join(ffmpeg, "lib", "libavcodec.a"))
+            raise "video stack: no Android FFmpeg in #{ffmpeg} — run scripts/build_android_ffmpeg.sh first"
+          end
+          vp_o = File.join(bdir, "video_pool_android.o")
+          vp_c = File.join(framework_dir, "backend", "video_pool.c")
+          if stale?(vp_o, vp_c)
+            Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
+                    "-I#{File.join(ffmpeg, "include")}",
+                    "-c", vp_c, "-o", vp_o)
+          end
+          ma = File.join(framework_dir, "lib", "minaudio", "ext",
+                         "miniaudio_android.o")
+          unless File.file?(ma)
+            Cmd.run("rake", "build:android",
+                    cwd: File.join(framework_dir, "lib", "minaudio"))
+          end
+          video_inputs << vp_o << ma
+        end
+
         # 3) link the shared library — the fixed name (see class doc).
         #    android_libs (octo.yml): app-owned cross-built .o/.a inputs
         #    (e.g. static sqlite/openssl) — paths relative to the project.
@@ -114,13 +144,20 @@ module Egui
             raise "android_libs entry not found: #{path}" unless File.file?(path)
           end
         end
+        # FFmpeg statics: dependents before dependencies (the linker pulls
+        # archive members left-to-right)
+        ffmpeg_libs = config.video ?
+          ["-L#{File.join(ffmpeg, "lib")}", "-lavformat", "-lavcodec",
+           "-lavfilter", "-lswscale", "-lswresample", "-lavutil"] : [] of String
         Cmd.run_args(cc, ["--target=#{TRIPLE}#{API}", "-shared",
                 "-u", "ANativeActivity_onCreate",
-                "-o", so, app_o, sokol_o, nanosvg_o] + extra_libs + [
+                "-o", so, app_o, sokol_o, nanosvg_o] + extra_libs +
+                video_inputs + [
                 "-L#{File.join(framework_dir, "etc", "arm64-v8a")}",
                 "-lgc", "-lpcre2-8", "-levent",
                 "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lz",
-                "-lcamera2ndk", "-lmediandk", "-laaudio", "-lOpenSLES", "-lm"])
+                "-lcamera2ndk", "-lmediandk", "-laaudio", "-lOpenSLES",
+                "-lm"] + ffmpeg_libs)
 
         # 4) IME bridge → classes.dex (javac --release 8; d8 from
         #    build-tools 35 when present — the 34 R8 crashes on some

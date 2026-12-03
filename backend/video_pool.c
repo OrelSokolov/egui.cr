@@ -12,7 +12,7 @@
 #include <libavutil/hwcontext_d3d11va.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 #include <unistd.h> // close(2) on the exported dmabuf fds
 #endif
 
@@ -104,7 +104,9 @@ int egui_video_stream_rotation(const void* stream) {
     return q & 3;
 }
 
-#if defined(__linux__)
+// VAAPI zero-copy is desktop Linux only: Android defines __linux__ but
+// has no libva (the extern va* symbols below would dlopen-fail there).
+#if defined(__linux__) && !defined(__ANDROID__)
 // libva-dev is not on the box — declare the ABI instead: VADisplay is a
 // pointer, VASurfaceID / VAStatus are plain ints. AVVAAPIDeviceContext
 // (libavutil 59, "Allocated as AVHWDeviceContext.hwctx") is JUST the
@@ -154,7 +156,7 @@ static void* zc_va_display(void* device_ref) {
 // dozen times per file, too rarely to order the decode). surface_id =
 // the frame's VASurfaceID (AVFrame.data[3]). Returns 0 on success.
 int egui_video_sync_surface(void* device_ref, unsigned int surface_id) {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     void* display = zc_va_display(device_ref);
     if (!display || (int)surface_id < 0 /* VA_INVALID_SURFACE */)
         return -1;
@@ -182,7 +184,7 @@ int egui_video_sync_surface(void* device_ref, unsigned int surface_id) {
 // Returns 0 on success.
 int egui_video_export_surface(void* device_ref, unsigned int surface_id,
                               long long* out) {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     void* display = zc_va_display(device_ref);
     if (!display) return -1;
     ZcPrimeDesc d;
@@ -643,3 +645,17 @@ int egui_video_dx_frame(void* device_ref, void* frame,
 }
 void egui_video_dx_pipeline_free(void) {}
 #endif // _WIN32
+
+#if defined(__ANDROID__)
+// NOTE: no av_jni_set_java_vm registration — deliberately. With a VM
+// registered, ffmpeg's MediaCodec path switches to the JAVA wrapper
+// (mediacodecdec.c: use_ndk_codec = !av_jni_get_java_vm), which attaches
+// the CALLING thread to ART. Our A loop runs on a Crystal fiber whose
+// stack is malloc'd far outside the pthread bounds ART computes, so
+// AttachCurrentThread crashes inside art::Thread::ProtectStack (SIGSEGV
+// / "stack corruption detected"). Without a VM the path stays NDK
+// (AMediaCodec via libmediandk binder — pure native): the codec list
+// probe fails benignly and ff_AMediaCodec_createDecoderByType picks the
+// decoder. --enable-jni stays in the build script only because
+// configure requires it for --enable-mediacodec.
+#endif // __ANDROID__
