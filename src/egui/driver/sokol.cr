@@ -142,6 +142,12 @@ lib LibEguiCr
   fun set_frame_divisor = egui_cr_set_frame_divisor(n : Int32)
   fun refresh_rate = egui_cr_refresh_rate : Int32
 
+  # EGUI_PRESENT_LOG instrumentation (backend/sokol_shim.c): stamp the
+  # packet being produced with an app-chosen marker (the scroll offset
+  # under measurement); the render thread logs (tick, stamp) per
+  # present — the visible staircase from the screen side.
+  fun pkt_stamp_set = egui_cr_pkt_stamp_set(v : Float64)
+
   # The sokol-side bar graph's runtime toggle (EGUI_BENCH_GRAPH's
   # runtime half, see sh_bench_on / sh_rt_frame_cb in
   # backend/sokol_shim.c): records the request; the render thread
@@ -732,6 +738,94 @@ module Egui
       @@last_fb_w = 0
       @@last_fb_h = 0
       @@start = Time.instant
+      # Fix Your Timestep (gafferongames.com/post/fix_your_timestep/):
+      # the frame clock advances on a fixed grid of 1/refresh quanta.
+      # Real elapsed time feeds an accumulator; the frame's simulation
+      # time (raw.time → ctx.input.time → input.dt) consumes it in
+      # whole quanta, so input.dt is always 1/2/3… quanta — never the
+      # raw 21–41 ms produce spacing. Every dt consumer (kinetics,
+      # springs, animations) then steps in exact quanta and motion
+      # speed is correct at ANY produce rate: a slow dev-build frame
+      # just samples the grid less often. The backlog clamp is the
+      # spiral-of-death guard — after a stall (fonts, debugger) one
+      # frame absorbs at most GRID_MAX_QUANTA and the rest is dropped
+      # (the sim slows momentarily instead of catching up in a burst).
+      #
+      # The rate itself comes from the system (egui_cr_refresh_rate:
+      # CGDisplay / EnumDisplaySettings; 0 = unknown → 60) and is
+      # re-queried every GRID_RECHECK_S so dragging the window to a
+      # display with a different refresh picks the new grid up.
+      GRID_DT_FALLBACK = 1.0 / 60.0
+      GRID_MAX_QUANTA  = 4.0
+      GRID_RECHECK_S   = 2.0
+      @@grid_real : Float64? = nil
+      @@grid_acc : Float64 = 0.0
+      @@grid_t : Float64 = 0.0
+      @@grid_dt : Float64 = GRID_DT_FALLBACK
+      @@grid_rate_checked : Float64 = -1e9
+
+      # The current grid quantum (s) — 1/system-refresh, 60 fallback.
+      def self.grid_dt : Float64
+        now = (Time.instant - @@start).total_seconds
+        if now - @@grid_rate_checked >= GRID_RECHECK_S
+          @@grid_rate_checked = now
+          hz = LibEguiCr.refresh_rate
+          @@grid_dt = 1.0 / hz if hz >= 30 && hz <= 500
+          if @@frame_debug
+            STDERR.puts "[grid] display refresh: #{hz > 0 ? hz : "?"} Hz " \
+                        "(dt #{(@@grid_dt * 1000.0).round(2)} ms)"
+          end
+        end
+        @@grid_dt
+      end
+
+      # The frame's simulation time on the fixed grid — both loop
+      # flavors call this where they used to read the raw clock
+      # (produce_frame / on_frame_inner). PAUSE freezes it at 5.0.
+      private def self.frame_clock : Float64
+        real = (Time.instant - @@start).total_seconds
+        return 5.0 if @@pause
+        dt = grid_dt
+        if (last = @@grid_real)
+          frame = (real - last).clamp(0.0, 0.25) # Fiedler's stall clamp
+          @@grid_acc += frame
+          quanta = (@@grid_acc / dt).floor
+          if quanta > GRID_MAX_QUANTA
+            quanta = GRID_MAX_QUANTA
+            @@grid_acc = 0.0 # drop the backlog: slow down, don't spiral
+          else
+            @@grid_acc -= quanta * dt
+          end
+          @@grid_t += quanta * dt
+        end
+        @@grid_real = real
+        @@grid_t
+      end
+
+      # Read-only twin of #frame_clock: the grid time a produce would
+      # land on RIGHT NOW, without consuming the accumulator. The
+      # detached A loop gates production on it — one frame per grid
+      # quantum (Chromium's input framing: events arriving mid-quantum
+      # coalesce into the next tick's frame instead of publishing a
+      # zero-dt twin packet that would race the moved one in the
+      # latest-wins mailbox — visible as every-other-tick freezes).
+      private def self.frame_clock_peek : Float64
+        return 5.0 if @@pause
+        dt = grid_dt
+        t = @@grid_t
+        if (last = @@grid_real)
+          frame = ((Time.instant - @@start).total_seconds - last).clamp(0.0, 0.25)
+          quanta = ((@@grid_acc + frame) / dt).floor
+          quanta = GRID_MAX_QUANTA if quanta > GRID_MAX_QUANTA
+          t += quanta * dt
+        end
+        t
+      end
+
+      # The grid time the last produce landed on (post-frame_clock).
+      def self.grid_time : Float64
+        @@grid_t
+      end
       @@cursor : Egui::CursorIcon? = nil
       # Last applied bitmap cursor — holds the object alive too, so the
       # buffer pointer #same? dedupes against can't be GC-recycled.
@@ -2229,6 +2323,7 @@ module Egui
           # unfocused/minimized (IDLE_NOT_FOCUSED.md — recomputed per
           # iteration inside the loop).
           last_produce = Time.instant - 1.second
+          last_grid = -1e9
           busy = false
           {% if flag?(:win32) %}
             # Win32: the doorbell read must NOT carry a read timeout.
@@ -2278,7 +2373,7 @@ module Egui
             # stream's decode pump and audio feed run inside
             # app.update, throttling them stalls playback.
             fallback = Egui::Driver::Sokol.window_focused? ||
-                       app.ctx.media_active? ? 1.0 / 60.0 : 1.0
+                       app.ctx.media_active? ? grid_dt : 1.0
             {% if flag?(:win32) %}
               fallback_mu.synchronize do
                 fallback_due = busy ? last_produce + fallback.seconds : nil
@@ -2322,11 +2417,16 @@ module Egui
               # offset curve has its input curve alongside.
               due_replay.each do |ev|
                 ScrollRecorder.record_event(-ev.scroll.y, ev.scroll.x,
-                  ev.scroll_precise?, false, false, injected: true)
+                  ev.scroll_precise?, ev.scroll_momentum?, ev.scroll_gesture?,
+                  injected: true)
               end
               @@events.concat(due_replay)
               events_n += due_replay.size
             end
+            # Schedule just ran out and the final batch is recorded
+            # above — stop the capture here, not inside #replay_due
+            # (it returned the batch BEFORE the recording happened).
+            ScrollRecorder.replay_capture_stop
             # Replay pointer pin: the wheel delta goes to the sink under
             # the pointer, and during a replay the physical pointer
             # usually sits on the toolbar — outside the oracle scroll
@@ -2362,23 +2462,41 @@ module Egui
                     tray_input ||
                     (Time.instant - last_produce) >= fallback.seconds
               if due
-                last_produce = Time.instant
-                # Watchdog bracket: a hang inside produce_frame (update,
-                # layout, rasterize — the logos-freeze class of bug) is
-                # invisible to Crystal — see #spawn_frame_watchdog.
-                wd_frame_begin
-                LibEguiCr.watchdog_produce_begin
-                Egui::Phase.produce_open!
-                begin
-                  produce_frame
-                rescue ex : Exception
-                  frame_crash(ex)
-                ensure
-                  Egui::Phase.produce_close!
-                  LibEguiCr.watchdog_produce_end
-                  wd_frame_end
+                # One produce per grid quantum (Fix Your Timestep —
+                # Chromium's input framing): event wakes inside an
+                # already-produced quantum defer to the next tick —
+                # their deltas stay in @@events and coalesce into that
+                # frame. A mid-quantum produce would publish a dt=0
+                # twin packet (the frame clock didn't advance — the
+                # scroll offset can't move) that the latest-wins
+                # mailbox can put LAST before the present: the screen
+                # then shows a frozen offset on a tick that had motion
+                # (the every-other-tick judder). PAUSE bypasses: the
+                # frozen clock never advances, gating would stall.
+                if @@pause || frame_clock_peek > last_grid
+                  last_produce = Time.instant
+                  # Watchdog bracket: a hang inside produce_frame (update,
+                  # layout, rasterize — the logos-freeze class of bug) is
+                  # invisible to Crystal — see #spawn_frame_watchdog.
+                  wd_frame_begin
+                  LibEguiCr.watchdog_produce_begin
+                  Egui::Phase.produce_open!
+                  begin
+                    produce_frame
+                  rescue ex : Exception
+                    frame_crash(ex)
+                  ensure
+                    Egui::Phase.produce_close!
+                    LibEguiCr.watchdog_produce_end
+                    wd_frame_end
+                  end
+                  last_grid = grid_time
+                  busy = app.ctx.needs_repaint?
+                else
+                  # Deferred to the next quantum — the present-ack (or
+                  # the busy fallback deadline) wakes us into it.
+                  busy = true
                 end
-                busy = app.ctx.needs_repaint?
               else
                 busy = true # throttled — retry on the 1 Hz deadline
               end
@@ -2714,8 +2832,9 @@ module Egui
           # scroller from fighting the render thread's fling.
           adopt_composited_offsets(app)
 
-          time = (Time.instant - @@start).total_seconds
-          time = 5.0 if @@pause # детерминированный кадр (см. @@pause)
+          # Fixed-timestep grid clock (see #frame_clock): input.dt is a
+          # whole grid quantum multiple, never the raw produce spacing.
+          time = frame_clock
           {% if flag?(:android) %}
             # IME records queued by the Java InputConnection (UI thread) —
             # the #on_frame_inner twin: must land in @@events BEFORE the
@@ -4134,11 +4253,10 @@ module Egui
         frame_t0 = Time.instant if @@frame_debug
         bt0 = Time.instant # FrameBench "frame" span (see produce_frame)
 
-        time = (Time.instant - @@start).total_seconds
+        time = frame_clock
         # PAUSE=1: константное время — все анимации (mesh, vis, appear)
         # замирают на воспроизводимой фазе, кадр не зависит от момента
         # запуска (5 с — appear-волны карточек уже закончились).
-        time = 5.0 if @@pause
         raw = Egui::RawInput.new(
           Egui::Rect.from_min_size(Egui::Pos2.zero,
             Egui::Vec2.new(fb_w.to_f64 / @@pixels_per_point,

@@ -371,6 +371,12 @@ module Egui
     # The first gesture event of a NEW touch arrived this frame (see
     # Event#scroll_began?) — a fresh finger contact.
     getter? scroll_began : Bool
+    # The frame's wheel sum from MOMENTUM-phase events ONLY (the
+    # lift-off cluster merges the last finger delta + marker + first
+    # tail delta into one input.scroll sum; the release path needs the
+    # tail's part alone to latch its glide — see
+    # KineticScroller#momentum_release).
+    getter momentum_scroll : Vec2
     # The idle counter: seconds elapsed since the last USER activity —
     # pointer move/press/release, key, wheel, pinch, text input (in
     # EITHER direction: a release counts, so does a key-up). Framework
@@ -406,7 +412,8 @@ module Egui
                    @scroll_gesture : Bool = false,
                    @scroll_momentum : Bool = false,
                    @scroll_end : Bool = false,
-                   @scroll_began : Bool = false)
+                   @scroll_began : Bool = false,
+                   @momentum_scroll : Vec2 = Vec2.zero)
       @consumed_keys = Set(KeyCode).new
     end
 
@@ -492,6 +499,7 @@ module Egui
       scroll_momentum = false
       scroll_end = false
       scroll_began = false
+      momentum_scroll = Vec2.zero
       moved = false
 
       raw.events.each do |e|
@@ -532,6 +540,7 @@ module Egui
           scroll_momentum ||= e.scroll_momentum?
           scroll_end ||= e.scroll_end?
           scroll_began ||= e.scroll_began?
+          momentum_scroll = momentum_scroll + e.scroll if e.scroll_momentum?
         in .window_resized?
           # handled via screen_rect
         in .key_pressed?
@@ -585,7 +594,8 @@ module Egui
         extra1_pressed, extra2_pressed,
         dropped_files, zoom_delta, zoom_pos, touch_pointer,
         seconds_since_activity, scroll_precise,
-        scroll_gesture, scroll_momentum, scroll_end, scroll_began)
+        scroll_gesture, scroll_momentum, scroll_end, scroll_began,
+        momentum_scroll)
     end
   end
 end

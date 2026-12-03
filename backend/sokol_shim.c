@@ -1691,6 +1691,13 @@ static void sh_screenshot_try(int w, int h);
 // 3D draw, and a stale 0 made that matrix NaN (every 2D draw after the
 // first mesh3d in a frame silently vanished; macOS-only bug).
 static float g_pkt_ppp;
+// EGUI_PRESENT_LOG instrumentation: the A side stamps every produced
+// frame with an app-chosen marker (the scroll offset being measured);
+// the stamp rides the packet to the render thread, which logs
+// (tick time, stamp) per present tick — the visible staircase, seen
+// from the screen side. Plain double: a single A thread writes it.
+static double g_pkt_stamp;
+void egui_cr_pkt_stamp_set(double v) { g_pkt_stamp = v; }
 static void egui_cr_pkt_pipe(int kind);
 static void egui_cr_pkt_pipe_pop(void);
 static void egui_cr_pkt_xform(const float* m);
@@ -11047,6 +11054,8 @@ typedef struct {
     sh_texop_t* pre;  int pre_n,  pre_cap;   // before the pass
     sh_texop_t* post; int post_n, post_cap;  // after the next pass
     sh_scroll_t* scrolls; int scrolls_n, scrolls_cap; // scroll-layer descriptors
+    double stamp;         // A-side marker (EGUI_PRESENT_LOG) — see
+                          // g_pkt_stamp; rides the mailbox with the packet
 } sh_packet_t;
 
 static sh_packet_t* g_build;    // A-side builder (between publishes)
@@ -11212,6 +11221,7 @@ static void egui_cr_pkt_publish(void) {
     if (!g_build) return;
     sh_packet_t* p = g_build;
     g_build = NULL;
+    p->stamp = g_pkt_stamp;
     if (getenv("EGUI_FRAME_DEBUG"))
         fprintf(stderr, "[pkt] publish ops=%d pre=%d post=%d fb=%dx%d"
                 " push=%.3fms\n",
@@ -12546,12 +12556,24 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
                 // then bound it by every enclosing effective window
                 // (screen-fixed). A fully-scissored-away rect clamps
                 // to empty and draws nothing, like the A-side culling.
-                x -= scr_dx;
-                y -= scr_dy;
+                //
+                // UNIT MISMATCH: the scissor op is framebuffer pixels
+                // (the emitter scales the point-space clip by ppp —
+                // see scissor_rect in the Crystal driver), while the
+                // bracket window/deltas are points (the descriptor
+                // contract). Intersecting them raw clamps the content
+                // to the top-left ppp²- shrunken quarter of the
+                // window — invisible on ppp=1 (Linux X11), broken on
+                // every HiDPI backend (macOS Metal, ppp=2). Convert
+                // the bracket side to device pixels first.
+                float q = p->ppp > 0.0f ? p->ppp : 1.0f;
+                x -= scr_dx * q;
+                y -= scr_dy * q;
                 for (int i = 0; i < scr_n; i++) {
-                    float x0 = scr[i].ex, y0 = scr[i].ey;
-                    float x1 = scr[i].ex + scr[i].ew;
-                    float y1 = scr[i].ey + scr[i].eh;
+                    float x0 = scr[i].ex * q;
+                    float y0 = scr[i].ey * q;
+                    float x1 = x0 + scr[i].ew * q;
+                    float y1 = y0 + scr[i].eh * q;
                     if (x < x0) { sw -= x0 - x; x = x0; }
                     if (y < y0) { sh -= y0 - y; y = y0; }
                     if (x + sw > x1) sw = x1 - x;
@@ -13369,6 +13391,27 @@ static void sh_rt_init_cb(void) {
     sh_wake_a(SH_WAKE_INIT);
 }
 
+// EGUI_PRESENT_LOG=<path> (measurement builds): one line per present
+// tick — "t_tick took_fresh stamp". The stamp is the A-side marker
+// riding the packet (egui_cr_pkt_stamp_set; the scroll offset under
+// measurement), so the file IS the visible staircase as the screen
+// shows it: freezes (a stamp repeated over ticks), double-steps and
+// stale replays all visible. Line-flushed; instrumentation only.
+static void sh_present_log_tick(sh_packet_t* before) {
+    static FILE* f = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        const char* path = getenv("EGUI_PRESENT_LOG");
+        if (path && path[0]) f = fopen(path, "w");
+    }
+    if (!f) return;
+    fprintf(f, "%.6f %d %.4f\n", sh_now(),
+            (before != g_pkt_last) ? 1 : 0,
+            g_pkt_last ? g_pkt_last->stamp : 0.0);
+    fflush(f);
+}
+
 static void sh_rt_frame_cb(void) {
 #if defined(SH_IOS)
     // Before anything paints/replays: re-sync the live dims from the VIEW
@@ -13433,7 +13476,9 @@ static void sh_rt_frame_cb(void) {
     egui_cr_wd_on_frame_begin();
     sh_scroll_fling_tick(); // advance live flings BEFORE the replay —
                             // this tick presents the moved content
+    sh_packet_t* pl_before = g_pkt_last;
     sh_rt_frame();
+    sh_present_log_tick(pl_before);
     egui_cr_wd_on_frame_end();
 #if defined(_SAPP_LINUX)
     // EWMH resize sync, detached flavor: the replay is STRETCHED over

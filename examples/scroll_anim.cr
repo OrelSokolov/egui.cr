@@ -11,7 +11,9 @@
 #                                         baseline, time-true at any fps)
 #   sine     — offset = f(t)               (position-parametric shuttle)
 #   spring   — Egui::Spring tracks a stepping target (velocity continuity)
-#   kinetic  — velocity with half-life decay + re-kick (fling glide)
+#   kinetic  — one fling per cycle: ramped kick, half-life decay to
+#                                         STOP, rest, repeat (velocity
+#                                         continuous — no re-kick jumps)
 #   framebug — offset += speed/60 per frame (NO dt — deliberately
 #                                         frame-locked: slows down the
 #                                         moment fps sags; the control)
@@ -92,6 +94,16 @@ class ScrollAnimApp < Egui::App
     :framebug  => "FRAMEBUG",
   }
 
+  # KINETIC: один выбег профилем KineticScroller#glide — рампа разгона,
+  # экспоненциальное торможение до STOP (константа движка), пауза,
+  # повтор. Скорость НЕПРЕРЫВНА всегда: мгновенный re-kick (старый код)
+  # делал её пилой speed→20%→speed с периодом log2(5)·half-life = 0.28с
+  # — частота НЕ зависит от скорости (экспонента!), глаз читал это как
+  # «рывки 2-3 раза в секунду» при любой скорости.
+  KICK_RAMP_S    = 0.25  # разгон до speed, с — как реальный флик пальца
+  KINETIC_STOP_V = 15.0  # KineticScroller::STOP_VELOCITY
+  REST_S         = 0.6   # пауза между выбегами, с
+
   # HUD tuning
   DT_RING   =   140   # sparkline samples
   JANK_MULT =   1.5   # dt above JANK_MULT×avg counts as a jank frame
@@ -108,6 +120,8 @@ class ScrollAnimApp < Egui::App
   @spring_target : Float64 = 0.0
   @spring_step_t : Float64 = 0.0
   @vel : Float64 = 0.0        # kinetic mode
+  @kin_phase : Symbol = :accel # kinetic mode: :accel / :glide / :rest
+  @kin_rest : Float64 = 0.0   # kinetic mode: rest countdown, s
 
   # HUD state
   @dts = [] of Float64
@@ -167,10 +181,32 @@ class ScrollAnimApp < Egui::App
         end
         @offset = @spring.track(dt, @spring_target, 0.35, 0.95)
       when :kinetic
-        # fling glide: velocity decays (half-life .12s), re-kick when slow
-        @vel = @speed if @vel < @speed * 0.2
-        @offset += @vel * dt
-        @vel *= 0.5 ** (dt / 0.12)
+        # Один выбег как у KineticScroller#glide: плавный разгон по
+        # рампе, экспоненциальное торможение (half-life .12s — как в
+        # движке) до STOP, пауза — и новый выбег. Разрывов скорости нет
+        # нигде (старый мгновенный re-kick — см. KICK_RAMP_S).
+        case @kin_phase
+        when :accel
+          @vel += (@speed / KICK_RAMP_S) * dt
+          if @vel >= @speed
+            @vel = @speed
+            @kin_phase = :glide
+          end
+          @offset += @vel * dt
+        when :glide
+          @offset += @vel * dt
+          @vel *= 0.5 ** (dt / 0.12)
+          if @vel < KINETIC_STOP_V
+            @vel = 0.0
+            @kin_phase = :rest
+            @kin_rest = REST_S
+          end
+        when :rest
+          @kin_rest -= dt
+          if @kin_rest <= 0.0
+            @kin_phase = :accel
+          end
+        end
         @offset -= max_off if @offset > max_off
       when :framebug
         # NO dt: a fixed step per produced frame. At 60 Hz it matches
@@ -238,7 +274,9 @@ class ScrollAnimApp < Egui::App
     @spring.set(0.0)
     @spring_target = 0.0
     @spring_step_t = 0.0
-    @vel = mode == :kinetic ? @speed : 0.0
+    @vel = 0.0
+    @kin_phase = :accel
+    @kin_rest = 0.0
     @dts.clear
     @janks = 0
     @last_jank_ms = 0.0
@@ -304,8 +342,8 @@ class ScrollAnimApp < Egui::App
       "spring   target %.0f  val %.2f  vel %.2f/s (resp .35 ζ .95)" % {
         @spring_target, @spring.value, @spring.velocity}
     when :kinetic
-      "kinetic  vel %.0f px/s (half-life .12s, re-kick at %.0f)" % {
-        @vel, @speed * 0.2}
+      "kinetic  vel %.0f px/s  phase %s (half-life .12s, stop %.0f)" % {
+        @vel, @kin_phase, KINETIC_STOP_V}
     when :framebug
       "framebug speed/60 per frame — no dt (the bug)"
     else

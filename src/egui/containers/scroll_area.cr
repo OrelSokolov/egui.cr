@@ -67,15 +67,16 @@ module Egui
     # clear at the cap).
     VIRTUAL_MARGIN  = 128.0
     VIRTUAL_ROWS_MAX = 8192
-    # Precise trackpad deltas arrive sokol-scaled to 1/10 of a native
-    # point. The native sensitivity measured by the scroll oracle
-    # (tmp/native_scroll.m + scripts/compare_scroll.py) across two
-    # sessions is ~0.4–0.7 px per raw scrollingDelta unit — NSScrollView
-    # applies system trackpad scaling with speed-dependent
-    # acceleration, so a fixed multiplier is a compromise; ×7 (0.7 raw)
-    # matches the harder, more representative gesture session.
+    # Precise trackpad deltas are native POINTS already: sokol's macOS
+    # path hands scrollingDeltaY over AS-IS (the ÷10 "lines" convention
+    # is emscripten/win32 — the old 4.3–7 values compensated a ×0.1
+    # REPLAY injection that entered the pipeline below the touchpad).
+    # The oracle is unambiguous per phase: the finger gesture applies
+    # 1:1 (y = Σdeltas exactly, both reference gestures), and the OS
+    # momentum tail never lands as position — #momentum_release decays
+    # it (see KineticScroller#momentum_release). Identity it is.
     # scroll_speed (px per notch) stays a mouse-wheel-only knob.
-    PRECISE_SCALE = 7.0
+    PRECISE_SCALE = 1.0
 
     # Subpixel draw-offset switch (see the draw_offset comment in
     # #render): false = whole-pixel snap (default, text-friendly);
@@ -107,6 +108,15 @@ module Egui
 
     def self.overscroll? : Bool
       @@overscroll
+    end
+
+    # EGUI_SCROLL_GRID (default on, =0 kills): the precise trackpad
+    # stream rides the Fix-Your-Timestep grid path —
+    # KineticScroller#direct_grid on the driver's fixed-dt clock.
+    @@grid : Bool = ENV["EGUI_SCROLL_GRID"]? != "0"
+
+    def self.grid_scroll? : Bool
+      @@grid
     end
 
     # Fractional GLYPH placement, latched per frame by any ScrollArea
@@ -181,6 +191,17 @@ module Egui
     HKIN_SALT    = 6_u64
     TARGET_SALT  = 11_u64
     VIEWPORT_SALT = 12_u64
+    # EGUI_SCROLL_GRID (Fix Your Timestep for the trackpad): the raw
+    # grid-path anchor (NaN = none — see KineticScroller#direct_grid),
+    # the filter's position (NaN = none), its last real delta (the
+    # anti-reversal reference) and the grid stream's last event time
+    # (a quiet frame within GRID_STREAM_MS of it still belongs to the
+    # stream: coast on the smoothed velocity, no glide fling — the OS
+    # momentum lives in the deltas themselves).
+    SMOOTH_SALT    = 13_u64
+    SMOOTH_T_SALT  = 14_u64
+    SMOOTH_S2_SALT = 15_u64
+    GRID_STREAM_MS = 80.0
     # Programmatic settle duration (Swiper speed default: 300ms).
     SCROLL_SETTLE = 0.3
 
@@ -315,6 +336,11 @@ module Egui
       memory.use_id(kin_id)
       memory.use_id(h_kin_id) if @hbar
       memory.use_id(target_id) if @hbar
+      if ScrollArea.grid_scroll?
+        memory.use_id(id.child(SMOOTH_SALT))
+        memory.use_id(id.child(SMOOTH_T_SALT))
+        memory.use_id(id.child(SMOOTH_S2_SALT))
+      end
       # Any user-driven horizontal input this frame (wheel/precise/
       # canvas drag): cancels a running programmatic target below.
       user_h_input = false
@@ -331,11 +357,20 @@ module Egui
       v_kin = KineticScroller.new(offset.y,
         memory.data.get_f64(kin_id, 0.0), memory.scroll_history(id),
         overscroll: ScrollArea.overscroll?,
-        rubber_depth: {viewport.height * 0.5, 50.0}.max)
+        rubber_depth: {viewport.height * 0.5, 50.0}.max,
+        x_raw: begin
+          xr = memory.data.get_f64(id.child(SMOOTH_SALT), Float64::NAN)
+          xr.nan? ? nil : xr
+        end,
+        grid_s: begin
+          gs = memory.data.get_f64(id.child(SMOOTH_S2_SALT), Float64::NAN)
+          gs.nan? ? nil : gs
+        end)
       h_kin = @hbar ? KineticScroller.new(offset.x,
         memory.data.get_f64(h_kin_id, 0.0), memory.scroll_history(h_kin_id),
         overscroll: ScrollArea.overscroll?,
         rubber_depth: {viewport.width * 0.5, 50.0}.max) : nil
+
 
       # Wheel scroll — only if this viewport owns the delta. The raw
       # delta is in wheel notches (±1.0 per click from the backend);
@@ -375,20 +410,31 @@ module Egui
           # the delta never lands as position. See #momentum_release?
           # for the routing and KineticScroller#momentum_release for
           # the semantics.
-          v_kin.momentum_release(input.scroll.y * PRECISE_SCALE, input.dt,
-            max_v_prev, ui.ctx)
+          v_kin.momentum_release(input.momentum_scroll.y * PRECISE_SCALE,
+            input.dt, max_v_prev, ui.ctx,
+            ges_delta: (input.scroll.y - input.momentum_scroll.y) *
+                       PRECISE_SCALE)
         elsif input.scroll_precise?
-          # Trackpad precise stream: deltas carry the full motion
-          # (OS momentum included) — apply directly, no extrapolation
-          # between events (see KineticScroller#direct). Sokol hands
-          # them over divided by 10 (its "lines" convention) — undo
-          # that to native POINTS: a trackpad gesture must move the
-          # content 1:1 like NSScrollView does. scroll_speed is the
-          # per-NOTCH mouse-wheel knob and must not touch this path.
-          # While the fingers are on the glass this also STRETCHES the
-          # rubber band past an edge — the hold the release below
-          # respects.
-          v_kin.direct(input.scroll.y * PRECISE_SCALE, max_v_prev)
+          # Trackpad FINGER stream (the momentum tail routed above):
+          # native points, applied 1:1 like NSScrollView does (see
+          # PRECISE_SCALE). scroll_speed is the per-NOTCH mouse-wheel
+          # knob and must not touch this path. While the fingers are
+          # on the glass this also STRETCHES the rubber band past an
+          # edge — the hold the release below respects.
+          if ScrollArea.grid_scroll?
+            # The EMA rate needs the time the delta COVERS: macOS
+            # coalesces a skipped tick's motion into the next delta, so
+            # delta/dt would double-kick the velocity at every hole end.
+            t_prev = memory.data.get_f64(id.child(SMOOTH_T_SALT),
+              Float64::NAN)
+            span = t_prev.nan? ? input.dt :
+                   (input.time - t_prev).clamp(input.dt, 0.25)
+            v_kin.direct_grid(input.scroll.y * PRECISE_SCALE, max_v_prev,
+              input.dt, span)
+            memory.data.set_f64(id.child(SMOOTH_T_SALT), input.time)
+          else
+            v_kin.direct(input.scroll.y * PRECISE_SCALE, max_v_prev)
+          end
         else
           # The notched MOUSE wheel: mouse input never engages the
           # rubber band (see KineticScroller#input `touch:` — the
@@ -408,7 +454,27 @@ module Egui
         # coming while the gesture lives (the backend repaints on its
         # events).
       else
-        v_kin.glide(input.dt, max_v_prev, ui.ctx)
+        # nil is TRUTHY in Crystal — anchor checks must go through
+        # .nil?, never the raw Optional (a momentum-release glide
+        # nils the anchor; a raw check would kill it on the first gap
+        # frame through grid_stop).
+        if ScrollArea.grid_scroll? && !v_kin.x_raw.nil? &&
+           (input.time - memory.data.get_f64(id.child(SMOOTH_T_SALT),
+             -1e9)) < GRID_STREAM_MS / 1000.0
+          # A gap frame INSIDE a live grid stream (anchor alive): coast
+          # on the EMA velocity (see KineticScroller#direct_grid) —
+          # never #glide here, it would fling on top of the OS momentum
+          # the deltas themselves carry.
+          v_kin.direct_grid(0.0, max_v_prev, input.dt, 0.0)
+        else
+          # The grid stream expired: stop ONCE (a live anchor marks an
+          # active stream) — a dead precise stream means stop, the OS
+          # momentum tail rides inside the deltas. A wheel-latched
+          # fling has no anchor and glides on untouched; so does a
+          # momentum-release glide (anchor nil'ed, velocity px/s).
+          v_kin.grid_stop if ScrollArea.grid_scroll? && !v_kin.x_raw.nil?
+          v_kin.glide(input.dt, max_v_prev, ui.ctx)
+        end
       end
       if (hk = h_kin)
         # Sokol's scroll_x sign: a positive notch is view-LEFT (X11
@@ -426,8 +492,12 @@ module Egui
         elsif active && !dx.zero?
           if momentum_release?(hk, input, dx * PRECISE_SCALE, max_h_prev)
             # Same release routing as the vertical axis (see there).
-            hk.momentum_release(dx * PRECISE_SCALE, input.dt,
-              max_h_prev, ui.ctx)
+            # The tail's momentum part mirrors dx's construction (the
+            # momentum stream is x-only; shift+wheel rides scroll.y).
+            mom_dx = -input.momentum_scroll.x
+            mom_dx = 0.0 if input.scroll.x.zero? && to_h
+            hk.momentum_release(mom_dx * PRECISE_SCALE, input.dt,
+              max_h_prev, ui.ctx, ges_delta: (dx - mom_dx) * PRECISE_SCALE)
           elsif input.scroll_precise?
             hk.direct(dx * PRECISE_SCALE, max_h_prev)
           else
@@ -754,6 +824,15 @@ module Egui
       end
 
       memory.data.set_f64(kin_id, v_direct ? 0.0 : v_kin.velocity)
+      if ScrollArea.grid_scroll?
+        # Grid-path state (see KineticScroller#direct_grid): the raw
+        # anchor and the filter position persist for the next frame;
+        # nil anchors (drag/thumb/programmatic took over) store NaN.
+        memory.data.set_f64(id.child(SMOOTH_SALT),
+          v_kin.x_raw || Float64::NAN)
+        memory.data.set_f64(id.child(SMOOTH_S2_SALT),
+          v_kin.grid_s || Float64::NAN)
+      end
       memory.data.set_f64(h_kin_id, h_direct ? 0.0 : hk.try(&.velocity) || 0.0) if @hbar
       ui.min_rect = ui.min_rect.union(covering)
       ui.cursor = ui.cursor + Vec2.new(0.0, height + style.spacing.item_spacing.y)
@@ -787,10 +866,17 @@ module Egui
                                   input : InputState, delta : Float64,
                                   max_off : Float64) : Bool
       return false unless input.scroll_precise? &&
-                          input.scroll_momentum? && !input.scroll_gesture?
-      return true if kin.in_band?(max_off)
-      (kin.offset <= KineticScroller::SETTLE_PX && delta < 0.0) ||
-        (kin.offset >= max_off - KineticScroller::SETTLE_PX && delta > 0.0)
+                          input.scroll_momentum? &&
+                          (input.scroll_end? || !input.scroll_gesture?)
+      # The OS momentum tail NEVER lands as position — mid-content
+      # NSScrollView decays it into its own animation (oracle: the
+      # applied dy rides ~0.5→0.2 of the deltas, a glide's shape), and
+      # in the band / at an edge the release owns the offset outright
+      # (kin.in_band? / at-edge below keep the absorb + anti-sawtooth
+      # semantics for those cases). The lift-off cluster — gesture
+      # marker + first momentum delta in one frame — routes here too:
+      # scroll_end? marks it.
+      true
     end
 
     # Range discipline of the STORED offset (see #render's tail): plain

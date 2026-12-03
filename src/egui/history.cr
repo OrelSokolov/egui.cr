@@ -142,11 +142,25 @@ module Egui
 
     def initialize(@offset : Float64, @velocity : Float64,
                    @history : History, @overscroll : Bool = false,
-                   @rubber_depth : Float64 = 100.0)
+                   @rubber_depth : Float64 = 100.0,
+                   @x_raw : Float64? = nil, @grid_s : Float64? = nil)
     end
 
     def offset : Float64
       @offset
+    end
+
+    # The grid path's raw anchor (see #direct_grid): the exact sum the
+    # rendered position corrects toward; nil when a non-grid mutation
+    # invalidated it (the ScrollArea persists it as NaN in Memory).
+    def x_raw : Float64?
+      @x_raw
+    end
+
+    # The grid path's filter position (see #direct_grid; persisted by
+    # the ScrollArea in Memory).
+    def grid_s : Float64?
+      @grid_s
     end
 
     private def fling_max : Float64
@@ -209,29 +223,93 @@ module Egui
     end
 
     # MOMENTUM-phase input (the fingers are already off the glass — the
-    # OS tail after lift-off), routed here by ScrollArea while the band
-    # is stretched or rests at an edge the tail pushes against: the
-    # bounce owns the offset and the tail is ABSORBED — never applied
-    # as position. The old #direct path ate it for a second, deepening
-    # and holding the stretch, then stranded it once the stream died.
-    # While the offset is out of range the return spring steps every
-    # frame; the first such frame after #direct (velocity zero) kicks
-    # the stream's speed into the spring ONCE — a fling crossing the
-    # edge bounces off it, the excursion capped like a glide fling's so
-    # it stays within the band tolerance. A resting-at-edge offset (in
-    # range, velocity zero) has nothing to add — the settle already
-    # happened; the absorb just keeps late tail deltas from re-crossing
-    # the edge, re-arming the entry kick and sawtoothing the content.
+    # OS tail after lift-off), routed here by ScrollArea: the tail NEVER
+    # lands as position. In the band (or resting at an edge it pushes
+    # against) the bounce owns the offset and the tail is ABSORBED —
+    # the old #direct path ate it for a second, deepening and holding
+    # the stretch, then stranded it once the stream died. While the
+    # offset is out of range the return spring steps every frame; the
+    # first such frame after #direct (velocity zero) kicks the stream's
+    # speed into the spring ONCE — a fling crossing the edge bounces
+    # off it, the excursion capped like a glide fling's so it stays
+    # within the band tolerance. A resting-at-edge offset (in range,
+    # velocity zero) has nothing to add — the settle already happened;
+    # the absorb just keeps late tail deltas from re-crossing the edge,
+    # re-arming the entry kick and sawtoothing the content.
+    #
+    # MID-CONTENT the oracle says the same: NSScrollView does not apply
+    # the tail's deltas as position either — it runs its own decaying
+    # animation over them (measured on the reference recording, both
+    # gestures: the applied dy rides ~0.5 of each delta at the tail's
+    # start, decaying through ~0.2, the whole contribution ≈ v0·τ of an
+    # exponential glide — #glide's HALF_LIFE shape). So the tail's
+    # FIRST frame latches the glide velocity as MOMENTUM_K × the delta
+    # stream's rate (a live grid anchor marks the just-ended gesture;
+    # a resting scroller has zero velocity), every later delta is
+    # absorbed, and #glide runs the decay to the landing point.
+    # Fit on the reference recording, both gestures: native's applied
+    # v0 ≈ 0.57 × the tail's delta rate (~1500 px/s at rates
+    # ~2600/~2500). The decay: native's momentum tail is exponential
+    # with τ ≈ 190-230 ms — HALF_LIFE 0.14 sits between (the wheel
+    # glide's 0.12 is close enough that the post-stream #glide frames
+    # don't jar).
+    MOMENTUM_K = 0.57
+    MOMENTUM_HALF_LIFE = 0.14
+
     def momentum_release(delta : Float64, dt : Float64, max_offset : Float64,
-                         ctx : Context) : Nil
+                         ctx : Context, ges_delta : Float64 = 0.0) : Nil
+      anchored = !@x_raw.nil? # capture before the release invalidates it
+      @x_raw = nil # the release owns the offset — the anchor is stale
+      @grid_s = nil
       in_band = @offset < 0.0 || @offset > max_offset
-      if in_band && @velocity.zero?
-        v = delta / {dt, 1.0 / 60.0}.max
-        v_cap = (6.2831853 / SPRING_RESPONSE) * @rubber_depth * 1.5
-        @velocity = v.clamp(-v_cap, v_cap)
+      if in_band
+        if @velocity.zero?
+          v = delta / {dt, 1.0 / 60.0}.max
+          v_cap = (6.2831853 / SPRING_RESPONSE) * @rubber_depth * 1.5
+          @velocity = v.clamp(-v_cap, v_cap)
+        end
+        @history.clear
+        spring_back(dt, max_offset, ctx) if dt > 0.0
+      else
+        # The FINGER part of a merged lift-off frame (last delta +
+        # marker + first tail delta in one produce tick) still lands
+        # as position — native applies it exactly. Pure tail frames
+        # carry ges_delta = 0.
+        unless ges_delta.zero?
+          @offset = rubberize(unrubbered(@offset, max_offset) + ges_delta,
+            max_offset)
+        end
+        # Latch the glide ONCE — at the tail's start (a live grid
+        # anchor) or from rest; a scroller already resting AT an edge
+        # never re-latches (the at-edge absorb: late tail deltas must
+        # not re-plunge the content, spec-locked). The rate comes from
+        # the MOMENTUM part alone — the merged frame sum would count
+        # the finger delta too and double the fling.
+        at_edge = @offset <= 0.0 || @offset >= max_offset
+        if (anchored || @velocity.zero?) && !at_edge
+          v = delta / {dt, 1.0 / 60.0}.max
+          @velocity = v * MOMENTUM_K
+        end
+        @history.clear
+        return if dt <= 0.0 || @velocity.zero?
+        raw = @offset + @velocity * dt
+        if @overscroll && (raw < 0.0 || raw > max_offset)
+          # A fling tail crossing an edge enters the band carrying the
+          # leftover velocity (capped like a glide fling's); the spring
+          # takes over on the next frame. NOT #glide's desktop profile:
+          # that stops dead at the edge, but the trackpad tail is touch
+          # input — NSScrollView bounces it (spec-locked behavior).
+          @offset = rubberize(raw, max_offset)
+          v_cap = (6.2831853 / SPRING_RESPONSE) * @rubber_depth * 1.5
+          @velocity = @velocity.clamp(-v_cap, v_cap)
+          ctx.request_repaint
+        else
+          @offset = raw.clamp(0.0, max_offset)
+          ctx.request_repaint
+        end
+        @velocity *= 0.5 ** (dt / MOMENTUM_HALF_LIFE)
+        @velocity = 0.0 if @velocity.abs < STOP_VELOCITY
       end
-      @history.clear
-      spring_back(dt, max_offset, ctx) if in_band && dt > 0.0
     end
 
     # Direct input this frame: a touch drag (finger / trackpad stream,
@@ -254,6 +332,8 @@ module Egui
     # dead until the pre-edge gap "works off").
     def input(delta : Float64, time : Float64, max_offset : Float64,
               touch : Bool = true) : Nil
+      @x_raw = nil # a drag/scroll_to/thumb move invalidates the anchor
+      @grid_s = nil
       @history.clear if !delta.zero? && !@velocity.zero? &&
                         delta.sign != @velocity.sign
       if touch && @overscroll
@@ -290,6 +370,8 @@ module Egui
     # velocity — a fast fling bounces off the edge like a finger drag
     # does.
     def glide(dt : Float64, max_offset : Float64, ctx : Context) : Nil
+      @x_raw = nil # no live grid stream — the next one re-anchors
+      @grid_s = nil
       return if dt <= 0.0
       if @overscroll && (@offset < 0.0 || @offset > max_offset)
         spring_back(dt, max_offset, ctx)
@@ -386,6 +468,8 @@ module Egui
     # band routes it through #momentum_bounce (the release fires the
     # spring) instead.
     def direct(delta : Float64, max_offset : Float64) : Nil
+      @x_raw = nil # the grid anchor is stale the moment direct moves
+      @grid_s = nil
       if @overscroll && (@offset < 0.0 || @offset > max_offset)
         # Already in the band: accumulate on the RAW position (invert,
         # move, re-map) so returning toward the edge decompresses 1:1.
@@ -400,6 +484,90 @@ module Egui
 
     # The scrollbar thumb takes over: direct control, no inertia.
     def takeover : Nil
+      @x_raw = nil
+      @grid_s = nil
+      @velocity = 0.0
+      @history.clear
+    end
+
+    # EGUI_SCROLL_GRID (see ScrollArea): the Fix-Your-Timestep trackpad
+    # path. The precise stream's raw sum is the truth but BURsty (macOS
+    # delivers the lift-off cluster — last finger delta + zero-phase
+    # marker + first momentum delta — within 0.2 ms; NSScrollView
+    # spreads such a burst over ~3 ticks instead of jumping). So the
+    # raw sum feeds a complementary filter — EMA velocity (GRID_TAU_V,
+    # the native amplitude profile) integrated over the frame's grid
+    # quanta, the position pulled toward the exact anchor (GRID_TAU_C)
+    # — and the offset IS the filter output: no prediction term. The
+    # native reference itself rides ~70 ms behind the raw event sum
+    # (measured on the oracle), so lag compensation only overshoots;
+    # this filter's ~80 ms matches, and the exact anchor keeps the end
+    # converged (sim on the native recording: final 889.67 of 889.7,
+    # zero backward steps, burst spread 12.5→23.5→23.6→23.6 px/tick).
+    #
+    # Two refinements make the event cadence irrelevant:
+    #  - the EMA rate is delta/SPAN, where span is the time since the
+    #    previous event — macOS coalesces a skipped tick's motion into
+    #    the next delta, so delta/dt would double-kick the velocity at
+    #    every hole end;
+    #  - gap frames (no event) HOLD the velocity — a hole carries no
+    #    information; decaying on it digs amplitude dips into the
+    #    deceleration tail.
+    # The coast may pass the raw anchor by at most half a tick of
+    # motion: just enough to fill a one-tick event hole (33 ms holes
+    # are normal in the native stream) instead of freezing on it, but
+    # the end still converges to the exact sum (+0.8 px on the
+    # recording) — more slack reads as the content coasting past the
+    # gesture's end.
+    #
+    # The raw anchor (@x_raw, persisted by the ScrollArea in Memory)
+    # carries the exact sum so the end converges; a sub-quantum frame
+    # (dt = 0) anchors the sum but does not move (no time, no motion).
+    # Past an edge the rubber band owns the feel — the method falls
+    # back to #direct's edge semantics there (and on desktop hard-clamp
+    # the raw anchor clamps too, or wheeling past the edge would eat
+    # the return motion).
+    GRID_TAU_V = 0.040 # s — velocity EMA (native's amplitude profile)
+    GRID_TAU_C = 0.080 # s — filter position's pull toward the raw sum
+
+    def direct_grid(delta : Float64, max_offset : Float64, dt : Float64,
+                    span : Float64) : Nil
+      raw = ((xr = @x_raw) ? xr : unrubbered(@offset, max_offset)) + delta
+      if @overscroll && (raw < 0.0 || raw > max_offset)
+        @x_raw = raw
+        @grid_s = nil
+        @offset = rubberize(raw, max_offset)
+        @velocity = 0.0
+        @history.clear
+        return
+      end
+      raw = raw.clamp(0.0, max_offset) unless @overscroll
+      @x_raw = raw
+      # A sub-grid frame (dt = 0 — the produce woke inside one
+      # quantum): anchor the sum now, move on the next quantum — no
+      # time, no motion, no decay double-dip.
+      return if dt <= 0.0
+      unless delta.zero?
+        span = dt if span <= 0.0
+        @velocity += (delta / span - @velocity) * {span / GRID_TAU_V, 1.0}.min
+      end
+      s = ((s0 = @grid_s) ? s0 : unrubbered(@offset, max_offset)) +
+          @velocity * dt
+      cap = raw + @velocity * dt * 0.5
+      s = @velocity >= 0.0 ? {s, cap}.min : {s, cap}.max
+      s += (raw - s) * {dt / GRID_TAU_C, 1.0}.min
+      @grid_s = s
+      @offset = rubberize(s, max_offset)
+      @history.clear
+    end
+
+    # The precise stream died (a gap past ScrollArea's GRID_STREAM_MS):
+    # the OS momentum tail lives INSIDE the delta stream, so a dead
+    # stream means stop — no glide fling on top. The band's return
+    # spring still runs via #glide.
+    def grid_stop : Nil
+      @x_raw = nil
+      @grid_s = nil
       @velocity = 0.0
       @history.clear
     end

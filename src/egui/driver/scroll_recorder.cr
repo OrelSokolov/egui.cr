@@ -30,11 +30,15 @@ module Egui
 
     # One scheduled event of a loaded foreign recording (native oracle
     # JSON): t is relative to the recording's first event, so the pump
-    # re-bases it onto the replay clock.
+    # re-bases it onto the replay clock. momentum/gesture carry the
+    # NSEvent phase bits — the replay must enter the pipeline exactly
+    # where the touchpad enters it, phases included (the momentum tail
+    # routes through ScrollArea's release path, not the gesture one).
     struct ScheduledEvent
-      getter t, sy, sx, precise
+      getter t, sy, sx, precise, momentum, gesture, ended
       def initialize(@t : Float64, @sy : Float64, @sx : Float64,
-                     @precise : Bool)
+                     @precise : Bool, @momentum : Bool, @gesture : Bool,
+                     @ended : Bool)
       end
     end
 
@@ -46,6 +50,7 @@ module Egui
     @@replay_i = 0
     @@replay_t0 = 0.0
     @@replaying = false
+    @@replay_stop_pending = false
     @@native_start_offset = 0.0
 
     # Monotonic seconds since the recorder's epoch — the single clock
@@ -96,6 +101,14 @@ module Egui
     def self.record_offset(y : Float64, sy : Float64 = 0.0,
                            active : Bool = true, diag : String = "") : Nil
       @@offsets << OffsetSample.new(now, y, sy, active, diag) if @@recording
+    end
+
+    # EGUI_PRESENT_LOG packet stamp (sokol detached loop): the marker
+    # rides the frame's packet to the render thread, which logs
+    # (tick time, stamp) per present — the VISIBLE staircase from the
+    # screen side (see egui_cr_pkt_stamp_set in backend/sokol_shim.c).
+    def self.stamp(y : Float64) : Nil
+      LibEguiCr.pkt_stamp_set(y)
     end
 
     private def self.strip : Nil
@@ -164,8 +177,10 @@ module Egui
       raw = data["events"].as_a
       base = raw.empty? ? 0.0 : raw[0]["t"].as_f
       @@replay = raw.map do |e|
+        phase = e["phase"].as_i? || 0
         ScheduledEvent.new(e["t"].as_f - base, e["sy"].as_f, e["sx"].as_f,
-          e["precise"].as_i != 0)
+          e["precise"].as_i != 0, e["momentum"].as_i? != 0,
+          phase != 0, (phase & 0x8) != 0) # NSEventPhaseEnded bit
       end
       # The native capture's starting offset — the replay must begin
       # from the SAME scroll position, or edge-clamped phases of the
@@ -221,12 +236,14 @@ module Egui
 
     # Called once per A-loop iteration. Returns the events due at this
     # instant as egui Events (the same scroll deltas real input uses —
-    # precise flag rides along), and self-terminates at the end of the
-    # schedule. Native-oracle deltas are RAW points; sokol's live path
-    # hands Crystal ÷10 of those (its "lines" convention), so injection
-    # scales by the same factor — replay must enter the pipeline
-    # exactly where the touchpad enters it, or the response won't
-    # compare.
+    # precise flag and NSEvent phase bits ride along), and
+    # self-terminates at the end of the schedule. Deltas are RAW native
+    # points: sokol's macOS live path hands scrollingDeltaY over AS-IS
+    # (the ÷10 "lines" convention is emscripten/win32, not macOS — the
+    # old ×0.1 injection entered the pipeline 10× below the touchpad
+    # and PRECISE_SCALE was tuned 4.3–7 to compensate). Replay must
+    # enter exactly where the touchpad enters it, phases included, or
+    # the response won't compare.
     def self.replay_due : Array(Egui::Event)
       due = [] of Egui::Event
       return due unless @@replaying
@@ -234,17 +251,32 @@ module Egui
       while @@replay_i < @@replay.size && @@replay[@@replay_i].t <= rel
         e = @@replay[@@replay_i]
         due << Egui::Event.scroll(
-          Egui::Vec2.new(e.sx * 0.1, -e.sy * 0.1), e.precise)
+          Egui::Vec2.new(e.sx, -e.sy), e.precise,
+          gesture: e.gesture, momentum: e.momentum, ended: e.ended)
         @@replay_i += 1
       end
       if @@replay_i >= @@replay.size
         @@replaying = false
-        # Schedule exhausted — stop the capture here, not at Save: any
-        # live touch after the replay would otherwise pollute the
-        # offset recording (277 real events in one session).
-        @@recording = false
+        # Schedule exhausted — the capture must stop (a live touch
+        # after the replay would pollute the offset recording, 277
+        # real events in one session), but NOT HERE: this batch is
+        # returned to the A-loop, which records it right after this
+        # call returns; flipping @@recording now silently dropped the
+        # final 1-2 schedule events from the saved capture. The
+        # driver calls #replay_capture_stop on its next pump, after
+        # the batch is recorded.
+        @@replay_stop_pending = true
       end
       due
+    end
+
+    # A-loop side: stop the capture one pump after the schedule ran
+    # out — the final batch is recorded by then, and live input after
+    # the replay still never lands in the buffer.
+    def self.replay_capture_stop : Nil
+      return unless @@replay_stop_pending
+      @@replay_stop_pending = false
+      @@recording = false
     end
   end
 end

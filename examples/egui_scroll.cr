@@ -31,8 +31,11 @@ class EguiScrollApp < Egui::App
       @auto_started = true
       n = rec.load(NATIVE_PATH)
       if n.zero?
-        puts "[auto] load FAILED"
-        exit(1)
+        # _exit, не exit: exit() из потока update виснет в C-atexit
+        # (sokol.cr, комментарий к LibC._exit) — watchdog рвёт SIGABRT.
+        STDERR.puts "[auto] load FAILED"
+        STDERR.flush
+        LibC._exit(1)
       end
       puts "[auto] loaded #{n} events, replay starts"
       rec.start_replay
@@ -49,7 +52,10 @@ class EguiScrollApp < Egui::App
         puts "[auto] saved #{rec.events.size} events, " \
              "#{offs.size} offset samples, " \
              "net y=#{offs.empty? ? "?" : (offs.last.y - offs.first.y).round(1)}"
-        exit(0)
+        STDOUT.flush
+        # Не exit(0): из потока update он виснет в C-atexit и watchdog
+        # рвёт SIGABRT. Чистый выход — request_quit через системный порт.
+        Egui::SystemPorts::Quit.quit!
       end
     end
     ctx.top_panel("oracle_bar", height: 44.0) do |ui|
