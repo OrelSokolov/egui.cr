@@ -32,8 +32,13 @@ module Egui
     # `line_height` must match what the cell WIDGETS will lay out with
     # (markdown passes its body factor): heights and wrap points are
     # reserved from these layouts, and a mismatch makes taller cells
-    # overflow their box onto the next row.
+    # overflow their box onto the next row. `header_bold` likewise
+    # must match whether the factory renders the header row bold —
+    # bold glyphs are wider, and measuring the header in the regular
+    # face under-reserves the column (the header then hard-breaks
+    # mid-word in tables whose widest cell IS the header).
     def render(ui : Ui, style : Style, line_height : Float64? = nil,
+               header_bold : Bool = false,
                &cell : String, Bool -> Widget) : Rect
       return Rect.new(ui.cursor, ui.cursor) if @rows.empty?
       ctx = ui.ctx
@@ -46,15 +51,16 @@ module Egui
       # Styled runs per cell, once (measurement and wrap reuse them) —
       # through the SAME chip marking RichLabel applies, so wrap points
       # (and their reserved side margins) match what renders.
-      runs_by_cell = @rows.map do |row|
+      runs_by_cell = @rows.each_with_index.map do |row, ri|
+        header = header_bold && ri.zero?
         row.map do |text|
           rich = RichText.new(text)
           runs = rich.styled_runs(style.font_size, visuals.text_color,
-            visuals.hyperlink_color)
+            visuals.hyperlink_color, nil, header)
           runs = RichText.fade_code_runs(runs, visuals) if ctx.mono_fonts.nil?
           RichLabel.apply_code_chips(runs, visuals.dark)
         end
-      end
+      end.to_a
 
       # --- column widths (min = longest word, max = single line) ----
       mins = Array.new(cols, 0.0)

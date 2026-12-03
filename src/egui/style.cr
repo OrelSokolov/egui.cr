@@ -283,8 +283,10 @@ module Egui
     # Wheel scroll speed in pixels per wheel notch. The sokol backend
     # reports ±1.0 per notch, so this multiplies the raw delta
     # (touchpads send small fractional deltas, scaled the same way).
-    # Default 60 ≈ three text lines per notch. Tune per app:
-    # `ctx.theme.style.scroll_speed = 100.0`.
+    # Default 60 ≈ three text lines per notch; the touch-first targets
+    # (Android/iOS) seed 100 — a page must move further per notch on a
+    # phone, where the wheel is the rare mouse-attached path.
+    # Tune per app: `ctx.theme.style.scroll_speed = 100.0`.
     property scroll_speed : Float64
 
     def initialize
@@ -296,7 +298,7 @@ module Egui
       @title_font_size = nil
       @title_padding = 14.0
       @title_centered = true
-      @scroll_speed = 60.0
+      @scroll_speed = KineticScroller.touch_profile? ? 100.0 : 60.0
     end
 
     # Deep copy: clones Spacing and Visuals, copies font_size. Used by

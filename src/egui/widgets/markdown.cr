@@ -1028,8 +1028,10 @@ module Egui
     # `<pre lang=…>`: a selectable monospace Label on a subtle rounded
     # rect. Syntax-highlighted when the fence named a language (or
     # autodetect scored one): one colored TextRun per highlight token,
-    # baked as the Label's preset runs. No wrap: long lines stay on
-    # one row, clipped like code editors.
+    # baked as the Label's preset runs. No soft wrap: long lines stay
+    # on one row — and when they overflow the panel the block becomes
+    # a content-height horizontal scroll region (`hbar: :bottom`, the
+    # HTML `<pre>` parity) instead of being clipped at the panel edge.
     private def render_code_node(node : Exml::Node, ui : Ui,
                                  style : Style) : Nil
       render_code(ui, Markdown.plain_text(node.children),
@@ -1060,9 +1062,27 @@ module Egui
 
       pad = 8.0
       size = Vec2.new(galley.size.x + pad * 2.0, galley.size.y + pad * 2.0)
+      bg = style.visuals.dark ? CODE_BG_DARK : CODE_BG
+      # The scroller's viewport is a reserved bar-width narrower than
+      # the panel, so switch on the threshold that fits THAT viewport.
+      if size.x > ui.available_width - ScrollArea::BAR_W
+        # +BAR_W: the reserved hbar strip is carved out of max_height,
+        # the added row keeps the viewport exactly the galley's height.
+        ui.scroll_area(max_height: size.y + ScrollArea::BAR_W,
+                       hbar: :bottom) do |area|
+          paint_code(area, rich, preset, galley, size, pad, bg)
+        end
+      else
+        paint_code(ui, rich, preset, galley, size, pad, bg)
+      end
+    end
+
+    private def paint_code(ui : Ui, rich : RichText,
+                           preset : Array(TextRun)?, galley : Galley,
+                           size : Vec2, pad : Float64,
+                           bg : Color32) : Nil
       rect = ui.allocate_at_least(size)
-      ui.painter.rect(rect, 4.0,
-        style.visuals.dark ? CODE_BG_DARK : CODE_BG)
+      ui.painter.rect(rect, 4.0, bg)
       inner = ui.child_ui(Rect.from_min_size(
         Pos2.new(rect.left + pad, rect.top + pad), galley.size))
       inner.add(Label.new(rich, wrap: false, preset_runs: preset))
@@ -1085,7 +1105,10 @@ module Egui
         end
         rows << row
       end
-      TableTextRenderer.new(rows).render(ui, style, BODY_LINE_H) do |text, header|
+      # header_bold: the factory below renders header cells bold, so
+      # the renderer must measure them in the bold face too.
+      TableTextRenderer.new(rows)
+        .render(ui, style, BODY_LINE_H, header_bold: true) do |text, header|
         rich = RichText.new(text)
         rich.bold if header
         text_label(rich)
