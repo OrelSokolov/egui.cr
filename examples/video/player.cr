@@ -36,6 +36,11 @@ lib LibVideoPool
   # Container rotation (display matrix): quarter-turns CW, 0..3 — the
   # "shot vertically" flag phone cameras write into the file
   fun stream_rotation = egui_video_stream_rotation(stream : Void*) : Int32
+  # MediaCodec hw decode availability (Android; 0 on goldfish/ranchu
+  # emulators whose c2 codecs deadlock ffmpeg's wrapper)
+  {% if flag?(:android) %}
+    fun mc_available = egui_video_mc_available : Int32
+  {% end %}
 end
 
 class VideoPlayer
@@ -308,20 +313,22 @@ class VideoPlayer
       return false
     end
     # Android's hw decode lives in ffmpeg's *_mediacodec WRAPPER decoders
-    # (avcodec_find_decoder returns the software one). OFF by default:
-    # the NDK wrapper can wedge the A loop FOREVER when a vendor codec
-    # stalls its reply (repro: the emulator's goldfish c2 decoder hangs
-    # in MediaCodec::dequeueInputBuffer on the first packet), and the
-    # Java path attaches the calling thread to ART — the A loop runs on
-    # a Crystal fiber whose malloc'd stack breaks ART's stack-protect
-    # (SIGSEGV in art::Thread::ProtectStack). Software decode (NEON)
-    # handles ≤1080p fine. Flip -Degui_video_mc in the android build to
-    # experiment; the plumbing is complete.
+    # (avcodec_find_decoder returns the software one). ON for real
+    # hardware (bench: Xiaomi Pad 6S Pro decodes 5952x3968 HEVC at 34 fps
+    # where software crawls at 2.45); the emulator's goldfish codecs
+    # deadlock the wrapper, so egui_video_mc_available gates them out.
+    # EGUI_VIDEO_HW=0 forces software. The wrapper needs no hw_device or
+    # get_format — with no output surface it runs MediaCodec in
+    # byte-buffer copy-back mode and hands the decoder NV12 frames to
+    # the regular sws path.
     sw_codec = Pointer(Void).null
-    {% if flag?(:android) && flag?(:egui_video_mc) %}
-      sw_codec = codec
-      if (mc = mediacodec_decoder_for(par.codec_id)) && !mc.null?
-        codec = mc
+    {% if flag?(:android) %}
+      if ENV["EGUI_VIDEO_HW"]? != "0" && LibVideoPool.mc_available != 0
+        sw_codec = codec
+        if (mc = mediacodec_decoder_for(par.codec_id)) && !mc.null?
+          codec = mc
+          @mc = true
+        end
       end
     {% end %}
     cctx = LibFF.avcodec_alloc_context3(codec)
@@ -711,6 +718,7 @@ class VideoPlayer
     @adapt_on = @adapt_locked = false
     @pipe_ms = 0.0
     @probe_n = 0
+    @mc = false
   end
 
   private def close_audio : Nil
@@ -967,6 +975,9 @@ class VideoPlayer
 
   # AVBufferRef* of the VAAPI device (nil = software decode)
   @hw_device : UInt8*? = nil
+  # Android MediaCodec wrapper decoder engaged (byte-buffer copy-back:
+  # frames arrive as software NV12 — the sws ladder guards the convert)
+  @mc : Bool = false
   # transfer target for copy-back frames (freed in #close)
   @sw_frame : LibFF::AVFrame*? = nil
   # GPU scale pipeline (scale_vaapi → hwdownload): decoding stays at
@@ -1037,9 +1048,10 @@ class VideoPlayer
   # macOS: VideoToolbox (no device path — the session is implicit; the
   # hw pix fmt comes from the decoder's hw config — ffmpeg's pix-fmt
   # name table has no "videotoolbox" entry on this build).
-  # Android: MediaCodec through the *_mediacodec wrapper decoders (the
-  # codec itself is swapped in #open — plain decoders are software-only
-  # there; the copy-back model matches macOS).
+  # Android needs NONE of this: the *_mediacodec wrapper decoder (picked
+  # in #open) runs MediaCodec in byte-buffer copy-back mode without an
+  # output surface — frames arrive as ordinary software NV12 and flow
+  # through the regular sws conversion.
   # Linux: VAAPI through the DRM render node.
   # Windows: D3D11VA on the shim's shared D3D11 device (egui_cr_dx_device
   # — the ONE device GL samples through WGL_NV_DX_interop2; no
@@ -1065,38 +1077,6 @@ class VideoPlayer
 
   private def setup_hw(cctx : LibFF::AVCodecContext*, codec : Void*) : Bool
     return false if ENV["EGUI_VIDEO_HW"]? == "0"
-    if {{ flag?(:android) }}
-      # MediaCodec through the *_mediacodec wrapper decoder: the hw
-      # config advertises the MEDIACODEC device type (the device itself
-      # needs no path), frames come back via av_hwframe_transfer_data as
-      # NV12 — the VideoToolbox copy-back model, the GPU does the decode
-      # (sw HEVC at phone resolutions is seconds per frame, not
-      # playback). The JavaVM JNI_OnLoad in backend/video_pool.c
-      # registers the VM ffmpeg's ff_jni layer needs.
-      hwfmt = -1
-      i = 0
-      while !(conf = LibFF.avcodec_get_hw_config(codec, i)).null?
-        if conf.value.device_type == LibFF::AV_HWDEVICE_TYPE_MEDIACODEC
-          hwfmt = conf.value.pix_fmt
-          break
-        end
-        i += 1
-      end
-      return false if hwfmt < 0
-      dev = Pointer(UInt8).null
-      code = LibFF.av_hwdevice_ctx_create(pointerof(dev),
-        LibFF::AV_HWDEVICE_TYPE_MEDIACODEC, Pointer(UInt8).null, nil, 0)
-      return false if code < 0 || dev.null?
-      @@hw_pix_fmt = hwfmt
-      # sw formats av_hwframe_transfer_data lands for MediaCodec frames
-      @@nv12_fmt = LibFF.av_get_pix_fmt("nv12".to_unsafe)
-      @@p010_fmt = LibFF.av_get_pix_fmt("p010le".to_unsafe)
-      @hw_device = dev
-      @hw_transfer = true
-      cctx.value.hw_device_ctx = dev
-      cctx.value.get_format = HW_GET_FORMAT
-      return true
-    end
     if {{ flag?(:darwin) }}
       hwfmt = -1
       i = 0
@@ -1251,20 +1231,7 @@ class VideoPlayer
         @adapt_on = false
         @adapt_locked = true
       else
-        @lad = [native, 3840, 2560, 1920, 1600, 1280, 1024, 854, 640]
-          .select { |s| s < native }.uniq.sort.reverse.unshift(native)
-      end
-      @budget_ms = 1000.0 * @frame_dur / 1.5
-      @search_lo = 0
-      @search_hi = @lad.size - 1
-      @li = 0
-      @adapt_on = true
-      if (pin = ENV["EGUI_VIDEO_HW_SCALE"]?)
-        pin_i = pin.to_i? || 1920
-        best = @lad.index { |s| s <= pin_i } || @lad.size - 1
-        @li = best
-        @adapt_on = false
-        @adapt_locked = true
+        seed_ladder(native)
       end
     end
     scale = @lad[@li]? || native
@@ -1341,6 +1308,46 @@ class VideoPlayer
 
   private def nil_wire : UInt8*
     Pointer(UInt8).null
+  end
+
+  # Seed the copy-back adaptation ladder (native first, then the fixed
+  # long-side steps down; budget = frame time / 1.5 — decode+convert of
+  # one frame must fit it). Shared by the VAAPI graph path (#hw_graph_
+  # ensure) and the sws copy-back path (#convert_frame — platforms
+  # without a GPU scale filter: Android MediaCodec byte-buffer
+  # copy-back). EGUI_VIDEO_HW_SCALE pins one size and disables
+  # adaptation.
+  private def seed_ladder(native : Int32) : Nil
+    @lad = [native, 3840, 2560, 1920, 1600, 1280, 1024, 854, 640]
+      .select { |s| s < native }.uniq.sort.reverse.unshift(native)
+    @budget_ms = 1000.0 * @frame_dur / 1.5
+    @search_lo = 0
+    @search_hi = @lad.size - 1
+    @li = 0
+    @adapt_on = true
+    if (pin = ENV["EGUI_VIDEO_HW_SCALE"]?)
+      pin_i = pin.to_i? || 1920
+      best = @lad.index { |s| s <= pin_i } || @lad.size - 1
+      @li = best
+      @adapt_on = false
+      @adapt_locked = true
+    end
+  end
+
+  # Long-side ladder size → target (w, h) for a source frame: 0 scale or
+  # scale ≥ native means passthrough. Even dims (chroma subsampling).
+  private def ladder_target(fw : Int32, fh : Int32) : {Int32, Int32}
+    native = {fw, fh}.max
+    scale = @lad[@li]? || native
+    return {fw, fh} if scale >= native
+    if fw >= fh
+      tw = scale
+      th = {fh * scale // fw, 2}.max & ~1
+    else
+      th = scale
+      tw = {fw * scale // fh, 2}.max & ~1
+    end
+    {tw, th}
   end
 
   # One decoded hw frame's pipeline cost feeds the adaptation. Windows
@@ -2005,7 +2012,7 @@ class VideoPlayer
           convert_frame(cpu, clock)
           ok = true
         end
-        if @hw_transfer
+        if @hw_transfer || @mc
           adapt_tick((Time.instant - t0).total_milliseconds)
         end
         return ok
@@ -2284,32 +2291,41 @@ class VideoPlayer
     if clock.nil? || @shown_pts <= clock + @frame_dur * 0.6
       fw = frame.value.width
       fh = frame.value.height
-      if fw != @width || fh != @height || @sws.nil? ||
+      # Copy-back downscale ladder for platforms without a GPU scale
+      # filter (Android MediaCodec byte-buffer copy-back): sws_scale
+      # itself converts to the ladder size — the RGBA buffer, texture
+      # upload and blit all shrink quadratically, the GPU upscales on
+      # draw. The vaapi graph path seeds the same ladder in
+      # hw_graph_ensure; pure software decode stays native (the DECODE
+      # dominates there — downscaling the convert buys nothing).
+      seed_ladder({fw, fh}.max) if (@hw_transfer || @mc) && @lad.empty?
+      tw, th = ladder_target(fw, fh)
+      if tw != @width || th != @height || @sws.nil? ||
          (@texture_id.zero? && !@zc)
-        @width = fw
-        @height = fh
+        @width = tw
+        @height = th
         update_display_dims(frame)
         if (sws = @sws)
           LibFF.sws_free_context(sws)
         end
-        @rgba = Bytes.new(fw * fh * 4)
+        @rgba = Bytes.new(tw * th * 4)
         unless @texture_id.zero?
           @ctx.textures.destroy(@texture_id)
         end
-        @texture_id = @ctx.textures.create_stream(fw, fh)
+        @texture_id = @ctx.textures.create_stream(tw, th)
         @sws = nil
         @pending_blit = false
       end
       unless (sws = @sws)
         dst_fmt = LibFF.av_get_pix_fmt("rgba".to_unsafe)
         sws = LibFF.sws_get_context(fw, fh, frame.value.format,
-          fw, fh, dst_fmt, LibFF::SWS_BILINEAR, nil, nil, nil)
+          tw, th, dst_fmt, LibFF::SWS_BILINEAR, nil, nil, nil)
         @sws = sws
       end
       src = frame.value.data
       src_stride = frame.value.linesize
       dst_ptr = @rgba.to_unsafe
-      dst_stride = fw * 4
+      dst_stride = tw * 4
       LibFF.sws_scale(sws, src.to_unsafe, src_stride.to_unsafe, 0, fh,
         pointerof(dst_ptr), pointerof(dst_stride))
       if ENV["EGUI_VIDEO_DEBUG"]? && @frame_count.zero?

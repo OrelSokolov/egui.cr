@@ -647,6 +647,18 @@ void egui_video_dx_pipeline_free(void) {}
 #endif // _WIN32
 
 #if defined(__ANDROID__)
+// MediaCodec hw decode availability: real devices only — the emulator's
+// goldfish/ranchu c2 codecs deadlock ffmpeg's wrapper (repro:
+// MediaCodec::dequeueInputBuffer never returns). ro.hardware carries the
+// board name from the kernel; app-readable without permissions.
+#include <sys/system_properties.h>
+int egui_video_mc_available(void) {
+    char hw[PROP_VALUE_MAX] = { 0 };
+    __system_property_get("ro.hardware", hw);
+    if (strstr(hw, "goldfish") || strstr(hw, "ranchu")) return 0;
+    return 1;
+}
+
 // NOTE: no av_jni_set_java_vm registration — deliberately. With a VM
 // registered, ffmpeg's MediaCodec path switches to the JAVA wrapper
 // (mediacodecdec.c: use_ndk_codec = !av_jni_get_java_vm), which attaches
@@ -656,6 +668,7 @@ void egui_video_dx_pipeline_free(void) {}
 // / "stack corruption detected"). Without a VM the path stays NDK
 // (AMediaCodec via libmediandk binder — pure native): the codec list
 // probe fails benignly and ff_AMediaCodec_createDecoderByType picks the
-// decoder. --enable-jni stays in the build script only because
-// configure requires it for --enable-mediacodec.
+// decoder (measured on a Xiaomi Pad 6S Pro: 5952x3968 HEVC at 34 fps).
+// --enable-jni stays in the build script only because configure
+// requires it for --enable-mediacodec.
 #endif // __ANDROID__

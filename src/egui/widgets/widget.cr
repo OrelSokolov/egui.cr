@@ -169,14 +169,22 @@ module Egui
       paths = [] of String
       paths << base if base
       if scope && !scope.empty? && part
-        # The NEAREST scope segment pairs with the part ("a.b" +
-        # "label" → "b.label"): CSS descendant semantics — a nested
-        # element's class pairing is with its immediate container's
-        # class, at any depth. The full chain ("a.b.label") is
-        # deliberately NOT built: the dotted-path resolve merges every
-        # PREFIX's own class vars, so a label two boxes deep would
-        # inherit the outer box's padding/keys it never declared.
-        scoped = "#{scope.split('.').last}.#{part}"
+        # Two scoped spellings, least specific first (later chain
+        # entries win per key — resolve_chain):
+        #   "{nearest}.{part}" — CSS descendant semantics ("a.b" +
+        #   "label" → "b.label"): a nested element's class pairs with
+        #   its immediate container's class, at any depth.
+        #   "{scope}.{part}" — the FULL chain ("video" + "slider"
+        #   scope + part "seek" → "video.slider.seek"): what apps
+        #   register for nested widget scopes (the video app's
+        #   seek/volume rules) — the most specific spelling wins.
+        #   A dotted path through #resolve_scoped lets every PREFIX
+        #   pass only the INHERITED keys, so deep chains cannot leak
+        #   box keys from outer scopes.
+        # Both stay in the chain so either rule spelling matches.
+        nearest = "#{scope.split('.').last}.#{part}"
+        paths << nearest unless paths.includes?(nearest)
+        scoped = "#{scope}.#{part}"
         paths << scoped unless paths.includes?(scoped)
       end
       if (ec = element_class) && !ec.empty? && !paths.includes?(ec)
