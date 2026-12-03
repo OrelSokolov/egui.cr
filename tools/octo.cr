@@ -11,7 +11,7 @@
 #   octo run <device> [--release]                 …on a named device
 #   octo deploy <android|iphone|vagrant>          release build onto LIVE hardware
 #   octo deploy <device>                          …addressed by name
-#   octo deploy example <name> [<device>]         a framework example as an app
+#   octo deploy example <name> <device>         a framework example as an app
 #   octo deploy now <platform|device>             install + launch the LAST build (no rebuild)
 #   octo installer <android|ios|macos|…>          shippable signed artifacts
 #   octo devices list / search                    ~/.octo/devices.yml + live scan
@@ -58,7 +58,7 @@ module Egui
         octo run <device> [--release]                 …on a named device
         octo deploy <android|iphone|vagrant>          release onto live hardware
         octo deploy <device>                          …addressed by name
-        octo deploy example <name> [<device>]         a framework example as an
+        octo deploy example <name> <device>         a framework example as an
                                                        app (title from the name,
                                                        default icon) on a phone
         octo deploy now <platform|device>             install+launch the last build
@@ -223,7 +223,7 @@ module Egui
     # optional, unlike build/run which default to desktop). `deploy
     # now <target>` is the flag-first spelling of `<target> --now`.
     private def self.deploy_cmd(argv : Array(String)) : Nil
-      target = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant|device-name> [--now] / octo deploy example <name> [<device>]"
+      target = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant|device-name> [--now] / octo deploy example <name> <device>"
       if target == "example"
         Deploy.example(argv) # no octo.yml — the example itself is the app
         return

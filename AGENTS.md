@@ -30,7 +30,7 @@ simctl, бут эмулятора/симулятора при отсутстви
 mipmap/AppIcon из PNG (`src/egui/cmd/appicon.cr`), без ключа —
 иконка-буква с градиентом (раздел «appicon-градиенты» ниже; «E»
 фреймворка остаётся только если на хосте нет SVG-растеризатора).
-`octo deploy example <name> [<device>]` —
+`octo deploy example <name> <device>` —
 пример из `examples/` как готовое приложение на телефоне (без
 octo.yml: конфиг синтезируется на лету — заголовок из имени
 markdown → «Markdown», пакет `dev.egui.example_<name>`, иконка-буква

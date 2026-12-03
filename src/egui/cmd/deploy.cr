@@ -18,8 +18,10 @@
 # builds/ is installed and launched as-is — the fast re-deploy loop
 # when only on-device testing is needed, not recompilation.
 #
-# `octo deploy example <name> [<device>]` — no project at all: an
-# example from the framework's examples/ dir IS the app. The identity
+# `octo deploy example <name> <device>` — no project at all: an
+# example from the framework's examples/ dir IS the app. The device is
+# a mandatory named target (~/.octo/devices.yml — no "first connected
+# phone wins" guesswork). The identity
 # is derived on the fly (markdown → launcher label "Markdown", the
 # letter+gradient icon from the label's first letter, package
 # dev.egui.example_<name> so
@@ -77,14 +79,15 @@ module Egui
         path
       end
 
-      # `octo deploy example <name> [<device>] [--release|--debug|--now]`
+      # `octo deploy example <name> <device> [--release|--debug|--now]`
       # — push a framework example to a phone as a full app. argv is
       # everything after the word "example" (flags may sit anywhere —
       # `deploy now example …` arrives with --now prepended): the
       # first bare word is the example (examples/<name>.cr), the
-      # second an optional named device (~/.octo/devices.yml; without
-      # one, the first connected physical phone wins — no emulator
-      # fallback, same as every deploy).
+      # second the named device (~/.octo/devices.yml) — MANDATORY: no
+      # device arg → "device not set" right away, before any build
+      # work (no "first connected phone" guess, no emulator fallback,
+      # same as every deploy).
       #
       # No octo.yml is consulted: the Config is synthesized here —
       # launcher label from the example name on the fly (markdown →
@@ -115,7 +118,11 @@ module Egui
             end
           end
         end
-        name ||= raise "usage: octo deploy example <name> [<device>] [--release|--debug|--now]"
+        name ||= raise "usage: octo deploy example <name> <device> [--release|--debug|--now]"
+        # an explicit named target is part of the command's contract —
+        # no device arg is an error BEFORE any build work, not a
+        # "first connected phone" guess discovered after the build
+        device ||= raise "device not set — pass a named device: octo deploy example #{name} <device> (see `octo devices list`)"
 
         example_cr = File.join(FRAMEWORK_ROOT, "examples", "#{name}.cr")
         unless File.file?(example_cr)
@@ -135,18 +142,16 @@ module Egui
           video: name == "video"
         )
 
-        if d = device
-          unless Devices.known?(d)
-            raise "unknown device: #{d} — see `octo devices list` (octo devices search → octo device add <addr> <name>)"
-          end
-          resolved = Devices.resolve(d) # fails BEFORE the build when the phone is gone
-          unless resolved.kind.android?
-            raise "deploy example targets Android phones — #{d} is not one"
-          end
+        unless Devices.known?(device)
+          raise "unknown device: #{device} — see `octo devices list` (octo devices search → octo device add <addr> <name>)"
         end
-        # A named device pins OCTO_ANDROID_SERIAL (Devices.resolve),
-        # which AndroidRunner honors; no device arg → first physical
-        # phone (require_device refuses the emulator fallback).
+        resolved = Devices.resolve(device) # fails BEFORE the build when the phone is gone
+        unless resolved.kind.android?
+          raise "deploy example targets Android phones — #{device} is not one"
+        end
+        # Devices.resolve pinned OCTO_ANDROID_SERIAL, which
+        # AndroidRunner honors (require_device refuses the emulator
+        # fallback).
 
         artifact = now ? existing_artifact(File.join(FRAMEWORK_ROOT, "builds", "#{config.name}.apk")) :
                          AndroidBuilder.new(config, release, FRAMEWORK_ROOT).build
