@@ -3,17 +3,18 @@
 # tree around the executable, and the sandbox of a release Android
 # build is not even reachable for an asset push (`run-as` needs a
 # debuggable package). The app registers its exml/ecss (any text
-# asset) at compile time, writing the read_file AT THE CALL SITE —
-# its relative path then resolves against the file containing the
-# literal, deterministic regardless of where this framework lives:
+# asset) at compile time; `read_file` in a macro resolves relative to
+# the COMPILER'S CWD (not this file), so build the path from `__DIR__`
+# — deterministic no matter which directory the build runs from:
 #
 #   # in the app's source, e.g. src/ui/app.cr → ../../assets/…
-#   Egui::Assets.embed "quick_sync.exml", {{ read_file("../../assets/quick_sync.exml") }}
-#   Egui::Assets.embed "quick_sync.ecss", {{ read_file("../../assets/quick_sync.ecss") }}
+#   Egui::Assets.embed "quick_sync.exml", {{ read_file("#{__DIR__}/../../assets/quick_sync.exml") }}
+#   Egui::Assets.embed "quick_sync.ecss", {{ read_file("#{__DIR__}/../../assets/quick_sync.ecss") }}
 #
-# `embed` inlines the content into the binary only in RELEASE builds;
-# in debug it is a no-op, so the edit-restart dev loop keeps reading
-# the live file with no rebuild on every exml touch.
+# `embed` inlines the content into the binary in RELEASE builds and in
+# every Android build (debug or not — the device has no file tree);
+# in desktop debug it is a no-op, so the edit-restart dev loop keeps
+# reading the live file with no rebuild on every exml touch.
 #
 # Lookup (Assets.read?) prefers the file on disk (live edits and
 # env-style asset-root overrides still win) and falls back to the
@@ -29,11 +30,14 @@ module Egui
   module Assets
     EMBED = {} of String => String
 
-    # Register a compile-time-inlined asset; no-op outside release
-    # builds (debug must not carry the copy — the disk file is the
-    # live source of truth there).
+    # Register a compile-time-inlined asset; no-op in a debug build on
+    # the dev desktop (the disk file is the live source of truth
+    # there). Android carries the copy in EVERY build mode — a device
+    # never sees the project's file tree, debug included (the
+    # edit-restart loop there goes through a rebuild + reinstall
+    # anyway, so the copy cannot go stale behind the developer's back).
     macro embed(key, content)
-      {% if flag?(:release) %}
+      {% if flag?(:release) || flag?(:android) %}
         Egui::Assets::EMBED[{{ key }}] = {{ content }}
       {% end %}
     end

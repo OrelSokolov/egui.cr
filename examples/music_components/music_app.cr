@@ -12,6 +12,17 @@
 require "../../src/egui"
 require "./music_tags"
 require "./music_player"
+
+# Разметка и тема вшиты в бинарь как ФОЛЛБЭК (Egui::Assets.embed):
+# на устройстве (Android) файлового дерева проекта нет — Assets.read?
+# подставит вшитые копии; в дев-сборке на десктопе макрос — no-op,
+# живой файл остаётся источником правды (hot-reload работает как был).
+# Путь через __DIR__: read_file в макросе разрешается от CWD
+# компилятора, не от файла — абсолютный путь не зависит от того,
+# откуда запущена сборка.
+Egui::Assets.embed "music.exml", {{ read_file("#{__DIR__}/../../assets/music.exml") }}
+Egui::Assets.embed "music.ecss", {{ read_file("#{__DIR__}/../../assets/music.ecss") }}
+
 class MusicExmlApp < Egui::App
   getter rt : Egui::Exml::Runtime
   getter player : MusicPlayer
@@ -58,17 +69,16 @@ class MusicExmlApp < Egui::App
   end
 
   def self.exml_path : String
-    env = ENV["MUSIC_EXML"]?
-    return env if env && File.exists?(env)
-    candidates = [
-      # из корня проекта (music_app.cr живёт в examples/music_components)
-      # и из bin/ (дев-запуск и бинарь)
-      File.join(File.dirname(File.dirname(__DIR__)), "assets", "music.exml"),
-    ]
-    candidates.each do |c|
-      return c if File.exists?(c)
-    end
-    raise "assets/music.exml not found (set MUSIC_EXML)"
+    return ENV["MUSIC_EXML"]? || canonical_exml_path
+  end
+
+  # Канонический путь: из корня проекта (music_app.cr живёт в
+  # examples/music_components) и из bin/ (дев-запуск и бинарь).
+  # Существование файла НЕ проверяем: в установленной сборке (Android)
+  # файла нет — Document.load/Ecss::Session возьмут вшитую копию
+  # (Egui::Assets.read? по basename), вместо падения на старте.
+  def self.canonical_exml_path : String
+    File.join(File.dirname(File.dirname(__DIR__)), "assets", "music.exml")
   end
 
   # Источник разметки: живой .exml через парсер (dev, hot-reload).
