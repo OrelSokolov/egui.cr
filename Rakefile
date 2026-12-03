@@ -1,6 +1,7 @@
 require "fileutils"
 require "etc"
 require "monitor"
+require "open3"
 
 WINDOWS    = Gem.win_platform?
 DARWIN     = RUBY_PLATFORM.include?("darwin")
@@ -484,6 +485,12 @@ ensure
   FileUtils.rm_f("tmp/cache_warm")
 end
 
+# Результаты сборки (build_examples): зелёный — успех, красный — провал;
+# без ANSI, когда stdout не терминал (CI-логи, пайпы).
+GREEN = $stdout.tty? ? "\e[32m" : ""
+RED   = $stdout.tty? ? "\e[31m" : ""
+RESET = $stdout.tty? ? "\e[0m" : ""
+
 # Shared worker-pool build: concurrent `crystal build` processes scale
 # ~N wall-clock (a --release build is effectively one CPU — frontend +
 # LLVM opt run in one process), each with its own persistent
@@ -604,8 +611,18 @@ def build_examples(names, opt_flags, label)
         dflags = %w[search1m logs_viewer].include?(name) || DARWIN ?
                  " -Dexecution_context " : ""
         cmd = "crystal build examples/#{name}.cr -o #{out} #{opt_flags}#{dflags}--link-flags \"#{flags}\""
-        unless system(env, cmd)
-          lock.synchronize { failures << name }
+        # Вывод компилятора буферизуется: параллельные сборки не
+        # перемешивают строки, а результат красится целиком (зелёный
+        # чекмарк / красный крест с ошибками).
+        output, status = Open3.capture2e(env, cmd)
+        lock.synchronize do
+          if status.success?
+            puts "#{GREEN}✓ #{name} → #{out}#{label.empty? ? "" : " (#{label})"}#{RESET}"
+          else
+            puts "#{RED}✗ #{name}#{RESET}"
+            puts "#{RED}#{output}#{RESET}" unless output.empty?
+            failures << name
+          end
         end
       end
     end
