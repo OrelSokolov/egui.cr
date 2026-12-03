@@ -211,6 +211,12 @@ module Egui
         end
         return if cmd.fill.nil? && cmd.stroke_color.nil? && cmd.gradient.nil?
         r = cmd.rect
+        # Browser pixel snapping (Blink): layout stays float, a
+        # background/border box's edges snap to the device-pixel grid
+        # at paint time — a fractionally positioned box paints crisp,
+        # not antialiased half-covered edge rows.
+        r = Rect.new(Pos2.new(r.min.x.round, r.min.y.round),
+          Pos2.new(r.max.x.round, r.max.y.round))
         x0 = {(r.left - 2).floor.to_i, 0}.max
         y0 = {(r.top - 2).floor.to_i, 0}.max
         x1 = {(r.right + 2).ceil.to_i, @width}.min

@@ -1,0 +1,406 @@
+# wpt_runner — run web-platform-tests reftests against the native
+# HTML renderer (src/egui/html_doc.cr). One line per test, green or
+# red; `rake wpt:verify` wraps this.
+#
+# A reftest passes in a browser when its page renders IDENTICALLY to
+# its match page. The same contract here: both files go through the
+# engine's own HTML parse → DOM walk → layout → paint → CPU raster
+# (Capybara::Raster, bundled Noto glyphs — no window, no GL), and the
+# two RGBA buffers are compared pixel by pixel.
+#
+#   crystal build --release tools/wpt_runner.cr -o bin/wpt_runner
+#   ./bin/wpt_runner                      # wpt/css/CSS2, all match tests
+#   ./bin/wpt_runner --filter bidi        # substring on test path
+#   ./bin/wpt_runner --limit 50           # first 50 discovered
+#   ./bin/wpt_runner --shots tmp/wpt      # also dump test/ref PNGs
+#   ./bin/wpt_runner --fuzzy 0.5          # fail at >0.5% differing px
+#   ./bin/wpt_runner --save-fails tmp/wpt_fails.txt   # red list out
+#   ./bin/wpt_runner --from-file tmp/wpt_fails.txt --offset 100
+#                                        # re-run saved reds, shard slice
+#
+# wpt-ignore.yaml (repo root): tests never run. JavaScript is out of
+# scope for the renderer, so every discoverable test containing
+# <script> is listed there. Entries are paths relative to the test
+# root — a directory ignores the whole group, a file path a single
+# test. Override with --ignore FILE, disable with --no-ignore.
+#
+# Parallel work: one full run saves the red list (rake wpt:verify
+# does this into tmp/wpt_fails.txt); workers then slice it with
+# offset+limit — the file keeps the original order, so slices never
+# overlap:
+#   --from-file f --offset 0   --limit 100   # worker 1
+#   --from-file f --offset 100 --limit 100   # worker 2, …
+#
+# Ctrl+C: the current test finishes, then the partial summary prints
+# (percent pass/fail/crash, how much of the suite was not reached)
+# and the process exits 130; a second Ctrl+C stops immediately. A
+# Ctrl+C'd run saves no red list — a partial list would silently
+# shrink the master list it overwrites.
+#
+# Exit code: 0 = every test green, 130 = interrupted, 1 = any red
+# (fail or crash).
+#
+# Inline styles and simple-selector `<style>` rules (tag/.class/#id,
+# compounds, comma groups) are applied by the document renderer as if
+# inline (see html_doc.cr); complex selectors (descendant/pseudo),
+# @media and inheritance into block containers are still ahead —
+# tests hinging on those may pass without proving CSS conformance.
+# The full cascade phase tightens that.
+
+require "../src/egui"
+require "../src/egui/html_doc"
+require "../src/egui/capybara/fonts"
+require "../src/egui/capybara/raster"
+require "../src/egui/capybara/images"
+require "signal"
+require "yaml"
+
+WIDTH  = 800
+HEIGHT = 600
+
+# Per-test status line colors — only when writing to a terminal, so
+# redirected logs stay plain.
+module Stat
+  GREEN  = STDOUT.tty? ? "\e[32m" : ""
+  RED    = STDOUT.tty? ? "\e[31m" : ""
+  YELLOW = STDOUT.tty? ? "\e[33m" : ""
+  DIM    = STDOUT.tty? ? "\e[2m" : ""
+  RESET  = STDOUT.tty? ? "\e[0m" : ""
+end
+
+class WptRunner
+  record MatchLink, test : String, ref : String
+
+  getter passes = [] of String
+  # passes with visible content on the page (see #inked?)
+  getter inked_passes = [] of String
+  getter fails = [] of {String, String}
+  getter crashes = [] of {String, String}
+  # Ctrl+C seen — the run loop stops after the current test and the
+  # summary reports the partial state (see #run's SIGINT trap).
+  getter interrupted = false
+
+  @fuzzy_pct : Float64 = 0.0
+  @shots : String? = nil
+  # `--save-fails PATH`: the red list (fails + crashes) written after
+  # a finished (non-interrupted) run — the input of `--from-file`.
+  @save_fails : String? = nil
+  # `--from-file PATH`: the test list comes from a saved red list
+  # (one test path per line, relative to root) instead of discovery;
+  # `--offset N` skips the first N of the selected list — parallel
+  # workers slice the red list with offset+limit.
+  @from_file : String? = nil
+  @offset : Int32 = 0
+  # Ignore list (default: wpt-ignore.yaml when it exists). Entries —
+  # paths relative to the test root, see the header comment.
+  @ignore_file : String? = "wpt-ignore.yaml"
+  @ignore_entries = [] of String
+
+  def initialize(@root : String)
+  end
+
+  def fuzzy=(pct : Float64)
+    @fuzzy_pct = pct
+  end
+
+  def shots=(dir : String)
+    @shots = dir
+    Dir.mkdir_p(dir)
+  end
+
+  def save_fails=(path : String)
+    @save_fails = path
+  end
+
+  def from_file=(path : String)
+    @from_file = path
+  end
+
+  def offset=(n : Int32)
+    @offset = n
+  end
+
+  def ignore_file=(path : String)
+    abort "wpt: ignore file not found: #{path}" unless File.file?(path)
+    @ignore_file = path
+  end
+
+  def no_ignore : Nil
+    @ignore_file = nil
+  end
+
+  # The font stack is built ONCE and its objects shared into every
+  # page's Context (the glyph atlas lives in the AtlasFonts objects,
+  # not the ctx): rebuilding per page parsed the TTFs thousands of
+  # times. The first install also hooks Raster's text renderer with
+  # that ctx — the hook only consults the font stacks, which every
+  # page shares, so the closure stays valid for all pages.
+  @@font_proto : Egui::Context? = nil
+
+  private def setup_fonts(ctx : Egui::Context) : Nil
+    if (proto = @@font_proto)
+      ctx.fonts = proto.fonts
+      ctx.mono_fonts = proto.mono_fonts
+      ctx.bold_fonts = proto.bold_fonts
+      ctx.italic_fonts = proto.italic_fonts
+      ctx.bold_italic_fonts = proto.bold_italic_fonts
+    else
+      Egui::Capybara::Fonts.install!(ctx)
+      @@font_proto = ctx
+    end
+  end
+
+  # One page → RGBA raster. A fresh Context per page: state (memory
+  # ids, list scopes, image cache) must never leak across pages.
+  def render(path : String) : Egui::Capybara::Raster
+    ctx = Egui::Context.new
+    ctx.theme = Egui::Theme.light
+    # the browser's default page color: white, not the theme's panel
+    ctx.style.visuals.panel_fill = Egui::Color32.rgb(255, 255, 255)
+    setup_fonts(ctx)
+    # the texture compositor: ImageCmds composite real pixels (the
+    # checker placeholder otherwise)
+    Egui::Capybara::Images.install!(ctx)
+    screen = Egui::Rect.from_min_size(Egui::Pos2.zero,
+      Egui::Vec2.new(WIDTH.to_f64, HEIGHT.to_f64))
+    ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, 0.016))
+    begin
+      ctx.central_panel do |ui|
+        doc = Egui::Html::Document.new(File.read(path).scrub,
+          base_dir: File.dirname(File.expand_path(path)))
+        doc.show(ui)
+      end
+      commands = ctx.end_frame
+      raster = Egui::Capybara::Raster.new(WIDTH, HEIGHT,
+        Egui::Color32.rgb(255, 255, 255))
+      raster.render(commands)
+      raster
+    ensure
+      # async decoders/HTTP the img path may have started: don't let
+      # them linger into the next page
+      Egui::Http.pump_pass
+      Egui::SystemPorts::AsyncDialogs.pump_pass
+    end
+  end
+
+  # test vs ref pixel comparison. Returns nil when identical (within
+  # the fuzzy budget), else a short diff description.
+  def compare(test : Egui::Capybara::Raster, ref : Egui::Capybara::Raster) : String?
+    return "size mismatch" unless test.width == ref.width &&
+                                  test.height == ref.height
+    a, b = test.pixels, ref.pixels
+    diffs = 0
+    max_channel = 0
+    i = 0
+    while i < a.size
+      if a[i] != b[i] || a[i + 1] != b[i + 1] ||
+         a[i + 2] != b[i + 2] || a[i + 3] != b[i + 3]
+        diffs += 1
+        max_channel = {max_channel,
+          (a[i].to_i16 - b[i].to_i16).abs,
+          (a[i + 1].to_i16 - b[i + 1].to_i16).abs,
+          (a[i + 2].to_i16 - b[i + 2].to_i16).abs}.max
+      end
+      i += 4
+    end
+    return nil if diffs == 0
+    pct = diffs * 100.0 / (test.width * test.height)
+    return nil if pct <= @fuzzy_pct
+    "#{diffs}px (#{pct.round(3)}%) differ, max channel Δ#{max_channel}"
+  end
+
+  # Visible-content check: pages whose entire payload was positioned/
+  # hidden by (ignored) CSS render as blank white — a pass on them
+  # proves nothing about the HTML leg. `true` = something is painted.
+  def inked?(raster : Egui::Capybara::Raster) : Bool
+    i = 0
+    p = raster.pixels
+    while i < p.size
+      return true if p[i] < 250 # not white-ish on any channel
+      i += 4
+    end
+    false
+  end
+
+  # All files under root with a <link rel="match">, paired with their
+  # reference page (refs themselves excluded — they match nothing).
+  def discover : Array(MatchLink)
+    links = [] of MatchLink
+    files = Dir[File.join(@root, "**", "*.xht")] +
+            Dir[File.join(@root, "**", "*.html")]
+    files.sort.each do |f|
+      next if f.includes?("/ref.") || f.includes?("-ref.") ||
+              f.includes?("/support/")
+      src = File.read(f).scrub
+      m = src.match(/<link[^>]*rel=["']match["'][^>]*href=["']([^"']+)["']/) ||
+          src.match(/<link[^>]*href=["']([^"']+)["'][^>]*rel=["']match["']/)
+      next unless m
+      ref = File.expand_path(m[1], File.dirname(f))
+      links << MatchLink.new(f, ref) if File.file?(ref)
+    end
+    links
+  end
+
+  # A saved red list (see #discover, then --save-fails) back into
+  # test/ref pairs: the file keeps the ORIGINAL run's order, so
+  # offset/limit slicing stays stable across parallel workers.
+  # Entries no longer discoverable (renamed upstream) are skipped.
+  def from_file(path : String) : Array(MatchLink)
+    wanted = File.read(path).split("\n").map(&.strip)
+      .reject { |l| l.empty? || l.starts_with?('#') }
+    index = discover.index_by(&.test)
+    links = wanted.map { |w| index[File.join(@root, w)]? }.compact
+    skipped = wanted.size - links.size
+    STDERR.puts "wpt: #{skipped} red-list entr#{skipped == 1 ? "y" : "ies"} " \
+                "no longer discoverable (skipped)" if skipped > 0
+    links
+  end
+
+  # Entry = path relative to the test root: a directory ignores the
+  # whole group, a file path ignores a single test.
+  private def ignored?(rel : String) : Bool
+    @ignore_entries.any? { |e| rel == e || rel.starts_with?(e + "/") }
+  end
+
+  def run(filter : String?, limit : Int32?) : Nil
+    if (ig = @ignore_file) && File.file?(ig)
+      entries = Array(String).from_yaml(File.read(ig))
+        .map(&.strip.rstrip('/')).reject(&.empty?)
+      @ignore_entries = entries
+    end
+    links = @from_file ? from_file(@from_file.not_nil!) : discover
+    links = links.select { |l| l.test.includes?(filter) } if filter
+    skipped = 0
+    unless @ignore_entries.empty?
+      ignored, links = links.partition { |l| ignored?(l.test.sub("#{@root}/", "")) }
+      skipped = ignored.size
+    end
+    if @offset > 0
+      links = @offset < links.size ? links[@offset..] : [] of MatchLink
+    end
+    links = links.first(limit) if limit
+    total = links.size
+    origin = @from_file ? " (from #{@from_file}" \
+      "#{@offset > 0 ? ", offset #{@offset}" : ""})" : ""
+    skipnote = skipped > 0 ? ", #{skipped} skipped (wpt-ignore)" : ""
+    puts "wpt reftests: #{total} test(s) under #{@root}#{origin}#{skipnote}"
+
+    # Ctrl+C: finish the current test, then stop and report the
+    # partial summary (percent pass/fail, how much of the suite was
+    # not reached). A second Ctrl+C stops immediately.
+    Signal::INT.trap do
+      if @interrupted
+        exit 130
+      end
+      @interrupted = true
+      STDERR.puts "\nCtrl+C — finishing the current test, " \
+                  "partial summary follows"
+    end
+
+    links.each_with_index do |l, idx|
+      # CPU-bound body never releases the main fiber — the event
+      # loop would never dispatch a pending SIGINT to the trap
+      # handler. One yield per test keeps Ctrl+C latency at "the
+      # current test finishes".
+      Fiber.yield
+      break if @interrupted
+      name = l.test.sub("#{@root}/", "")
+      at = "#{idx + 1} of #{total}"
+      begin
+        test_r = render(l.test)
+        ref_r = render(l.ref)
+        if (diff = compare(test_r, ref_r))
+          @fails << {name, diff}
+          puts "#{Stat::RED}FAIL#{Stat::RESET}  #{at}  #{name} — #{diff}"
+        else
+          @passes << name
+          if inked?(test_r)
+            @inked_passes << name
+            puts "#{Stat::GREEN}PASS#{Stat::RESET}  #{at}  #{name}"
+          else
+            # blank page on both legs — the payload lived in (ignored)
+            # CSS; matching whites prove nothing about the HTML leg
+            puts "#{Stat::DIM}pass#{Stat::RESET}  #{at}  #{name} " \
+                 "(blank — CSS-only payload)"
+          end
+        end
+        if (dir = @shots)
+          File.write(File.join(dir, "test_#{File.basename(name)}.png"),
+            test_r.to_png)
+          File.write(File.join(dir, "ref_#{File.basename(name)}.png"),
+            ref_r.to_png)
+        end
+      rescue ex : Exception
+        @crashes << {name, "#{ex.class}: #{ex.message}"}
+        puts "#{Stat::RED}CRASH#{Stat::RESET} #{at}  #{name} — " \
+             "#{ex.class}: #{ex.message}"
+        ex.backtrace.try &.first(6).each { |bt| puts "      #{bt}" }
+      end
+    end
+
+    puts
+    verdict = @fails.empty? && @crashes.empty? ? Stat::GREEN : Stat::RED
+    ran = @passes.size + @fails.size + @crashes.size
+    puts "summary: #{verdict}#{@passes.size} pass " \
+         "(#{pct(@passes.size, total)}%), " \
+         "#{@fails.size} fail (#{pct(@fails.size, total)}%), " \
+         "#{@crashes.size} crash (#{pct(@crashes.size, total)}%) — " \
+         "#{ran}/#{total} (#{pct(ran, total)}%) run, " \
+         "#{total - ran} not run, " \
+         "#{@inked_passes.size} passes with visible content" \
+         "#{@interrupted ? " — interrupted (Ctrl+C)" : ""}" \
+         "#{Stat::RESET}"
+
+    # The red list of THIS run, for the next `--from-file` round. An
+    # interrupted run saves nothing — a partial list would silently
+    # shrink the master red list it overwrites.
+    if (path = @save_fails) && !@interrupted
+      reds = @fails.map(&.first) + @crashes.map(&.first)
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, reds.join("\n") + "\n")
+      puts "red list: #{reds.size} test(s) → #{path}"
+    end
+  end
+
+  # The percent of `n` over `total`, one decimal, never NaN.
+  private def pct(n : Int32, total : Int32) : String
+    total.zero? ? "0.0" : (n * 100.0 / total).round(1).to_s
+  end
+end
+
+root = "wpt/css/CSS2"
+filter = nil
+limit = nil
+runner = WptRunner.new(root)
+argv = ARGV.dup
+while (arg = argv.shift?)
+  case arg
+  when "--root"        then runner = WptRunner.new(argv.shift.not_nil!)
+  when "--filter"      then filter = argv.shift
+  when "--limit"       then limit = argv.shift.not_nil!.to_i
+  when "--shots"       then runner.shots = argv.shift.not_nil!
+  when "--fuzzy"       then runner.fuzzy = argv.shift.not_nil!.to_f64
+  when "--save-fails"  then runner.save_fails = argv.shift.not_nil!
+  when "--from-file"   then runner.from_file = argv.shift.not_nil!
+  when "--offset"      then runner.offset = argv.shift.not_nil!.to_i
+  when "--ignore"      then runner.ignore_file = argv.shift.not_nil!
+  when "--no-ignore"   then runner.no_ignore
+  when "--help", "-h"
+    puts "usage: wpt_runner [--root DIR] [--filter SUBSTR] " \
+         "[--limit N] [--offset N] [--shots DIR] [--fuzzy PCT] " \
+         "[--save-fails FILE] [--from-file FILE]"
+    puts "  --save-fails FILE  write the red list (fails+crashes) after the run"
+    puts "  --from-file FILE   run a saved red list (paths relative to root)"
+    puts "  --offset N         skip the first N tests of the selected list " \
+         "(shard slicing)"
+    puts "  --ignore FILE      ignore list (default: wpt-ignore.yaml if present)"
+    puts "  --no-ignore        run every discovered test"
+    exit 0
+  else
+    STDERR.puts "unknown arg #{arg} (see --help)"
+    exit 2
+  end
+end
+runner.run(filter, limit)
+exit 130 if runner.interrupted
+exit (runner.fails.empty? && runner.crashes.empty?) ? 0 : 1

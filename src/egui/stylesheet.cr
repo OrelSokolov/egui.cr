@@ -79,6 +79,8 @@ module Egui
     # forms carry an implicit 1.0 multiplier.
     UNITS = {"%" => :percent, "vmin" => :vmin, "vmax" => :vmax,
              "rem" => :rem, "vw" => :vw, "vh" => :vh, "px" => :px,
+             "in" => :in, "cm" => :cm, "mm" => :mm, "pt" => :pt,
+             "pc" => :pc,
              "env(safe-area-inset-top)" => :safe_top,
              "env(safe-area-inset-right)" => :safe_right,
              "env(safe-area-inset-bottom)" => :safe_bottom,
@@ -135,6 +137,12 @@ module Egui
       when :safe_right  then @value * ctx.safe_area.right
       when :safe_bottom then @value * ctx.safe_area.bottom
       when :safe_left   then @value * ctx.safe_area.left
+      # CSS absolute units (96 px/inch reference pixel)
+      when :in          then @value * 96.0
+      when :cm          then @value * 96.0 / 2.54
+      when :mm          then @value * 96.0 / 25.4
+      when :pt          then @value * 96.0 / 72.0
+      when :pc          then @value * 96.0 / 6.0
       else nil
       end
     end

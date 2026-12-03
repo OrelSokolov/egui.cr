@@ -41,9 +41,34 @@ require "../egui"
 
 module Egui
   module Html
-    # "#rgb", "#rrggbb" or "#rrggbbaa" → Color32; nil on anything
-    # else (the declaration is skipped, not guessed).
+    # The CSS basic color keywords (CSS2's sixteen plus the common
+    # `orange`/`grey` spellings). Checked before the hex grammar.
+    NAMED_COLORS = {
+      "aqua"     => Color32.rgb(0, 255, 255),
+      "black"    => Color32.rgb(0, 0, 0),
+      "blue"     => Color32.rgb(0, 0, 255),
+      "fuchsia"  => Color32.rgb(255, 0, 255),
+      "gray"     => Color32.rgb(128, 128, 128),
+      "green"    => Color32.rgb(0, 128, 0),
+      "lime"     => Color32.rgb(0, 255, 0),
+      "maroon"   => Color32.rgb(128, 0, 0),
+      "navy"     => Color32.rgb(0, 0, 128),
+      "olive"    => Color32.rgb(128, 128, 0),
+      "purple"   => Color32.rgb(128, 0, 128),
+      "red"      => Color32.rgb(255, 0, 0),
+      "silver"   => Color32.rgb(192, 192, 192),
+      "teal"     => Color32.rgb(0, 128, 128),
+      "white"    => Color32.rgb(255, 255, 255),
+      "yellow"   => Color32.rgb(255, 255, 0),
+      "grey"     => Color32.rgb(128, 128, 128),
+      "orange"   => Color32.rgb(255, 165, 0),
+    }
+
+    # "#rgb", "#rrggbb" or "#rrggbbaa" → Color32; CSS basic keywords
+    # ("green", "red", …) → the table. nil on anything else (the
+    # declaration is skipped, not guessed).
     def self.color(s : String) : Color32?
+      return NAMED_COLORS[s.strip.downcase] if NAMED_COLORS.has_key?(s.strip.downcase)
       return nil unless s.starts_with?('#')
       hex = s[1..]
       hex = hex.chars.map { |c| "#{c}#{c}" }.join if hex.size == 3
@@ -123,6 +148,97 @@ module Egui
       return nil unless color && nums.size >= 2 && nums.size <= 4
       BoxShadowSpec.new(color.not_nil!, nums[2]? || 0.0, nums[3]? || 0.0,
         Vec2.new(nums[0], nums[1]), inset)
+    end
+
+    # The `url(...)` token of a background declaration (quotes
+    # optional); nil when none.
+    def self.background_url(val : String) : String?
+      m = val.match(/url\(\s*['"]?([^'")]+?)['"]?\s*\)/i)
+      m.try(&.[1])
+    end
+
+    # The `repeat` keyword group of a background declaration → the
+    # engine's repeat symbols; nil when no keyword present.
+    def self.background_repeat(val : String) : Symbol?
+      tokens = val.split.map(&.downcase)
+      return :no_repeat if tokens.includes?("no-repeat")
+      return :repeat_x if tokens.includes?("repeat-x")
+      return :repeat_y if tokens.includes?("repeat-y")
+      :repeat if tokens.includes?("repeat")
+    end
+
+    # The `background-position` of a declaration → the CSS fractions
+    # of (area - tile) per axis. One or two keywords (`bottom`,
+    # `left top`), percentages (`0% 50%`); a lone keyword sets its
+    # axis, the other stays centered (CSS one-value form). Length
+    # offsets parse as area fractions — an approximation, noted in the
+    # BoxParams docs. nil when nothing position-like is present.
+    def self.background_position(val : String) : Vec2?
+      frac = ->(tok : String) do
+        if (p = tok.rchop("%").to_f64?)
+          p / 100.0
+        else
+          KEYWORD_POS[tok]?
+        end
+      end
+      tokens = val.split.map(&.downcase).select do |t|
+        {"left", "right", "top", "bottom", "center"}.includes?(t) ||
+          t.ends_with?("%")
+      end
+      return nil if tokens.empty?
+      return nil if tokens.size > 2
+      if tokens.size == 1
+        t = tokens[0]
+        if (f = frac.call(t))
+          if {"left", "right", "center"}.includes?(t)
+            return Vec2.new(f, 0.5)
+          end
+          return Vec2.new(0.5, f)
+        end
+        return nil
+      end
+      x = frac.call(tokens[0])
+      y = frac.call(tokens[1])
+      return nil unless x && y
+      Vec2.new(x, y)
+    end
+
+    # The position keywords → their axis fractions.
+    KEYWORD_POS = {
+      "left" => 0.0, "top" => 0.0, "center" => 0.5,
+      "right" => 1.0, "bottom" => 1.0,
+    }
+
+    # The CSS `background` shorthand → the paintable color: a token
+    # list (paren re-joined, like #shadow) where the color may sit
+    # anywhere among the image/repeat/attachment/position keywords.
+    # Keywords and `url()` images are skipped (the image pipeline is
+    # a later phase — the color underneath still paints, as CSS
+    # layering implies); nil when no color is named.
+    def self.background_fill(val : String) : Color32?
+      tokens = [] of String
+      val.split.each do |tok|
+        # Re-join a token with an unbalanced "(" — "url(bg.png)",
+        # "rgba(0, 0, 0, .4)" split apart by the whitespace pass.
+        if tokens.any? { |t| t.count('(') > t.count(')') }
+          tokens[-1] = "#{tokens.last} #{tok}"
+        else
+          tokens << tok
+        end
+      end
+      keywords = Set{"none", "transparent", "scroll", "fixed", "local",
+                      "repeat", "repeat-x", "repeat-y", "no-repeat",
+                      "space", "round", "top", "bottom", "left",
+                      "right", "center", "border-box", "padding-box",
+                      "content-box"}
+      fill : Color32? = nil
+      tokens.each do |tok|
+        next if tok.starts_with?("url(") || keywords.includes?(tok.downcase)
+        if (c = rgba_color?(tok) || color(tok))
+          fill = c
+        end
+      end
+      fill
     end
 
     # CSS border side name → the engine's side symbol (StrokeSides
@@ -211,6 +327,14 @@ module Egui
       # past the rounded shape (browser default), "hidden" forces the
       # clip (the engine default whenever a border radius is set).
       property overflow : String?
+      # CSS `background-image`: the image url (resolved against the
+      # document base before it reaches here) + the `repeat` mode and
+      # the position as fractions of (area - tile) per axis (the CSS
+      # keyword/percentage model; length offsets read as fractions of
+      # the area — a close-enough approximation for now).
+      property bg_image : String?
+      property bg_repeat : Symbol = :repeat
+      property bg_position : Vec2 = Vec2.zero
 
       def initialize(@fill = nil, @stroke = nil, @rounding = nil,
                      @corners = nil, @margin = nil,
@@ -263,8 +387,27 @@ module Egui
     # parameters (CSS spellings accepted alongside the engine keys).
     def self.box_style(style : String, base : BoxParams) : BoxParams      declarations(style).each do |key, val|
         case key
-        when "background", "background-color"
-          base.fill = color(val)
+        when "background"
+          if (c = background_fill(val))
+            base.fill = c
+          end
+          background_url(val).try { |u| base.bg_image = u }
+          background_repeat(val).try { |r| base.bg_repeat = r }
+          if (pos = background_position(val))
+            base.bg_position = pos
+          end
+        when "background-color"
+          if (c = color(val))
+            base.fill = c
+          end
+        when "background-image"
+          base.bg_image = val.strip.downcase == "none" ? nil : background_url(val)
+        when "background-repeat"
+          base.bg_repeat = background_repeat(val) || :repeat
+        when "background-position"
+          if (pos = background_position(val))
+            base.bg_position = pos
+          end
         when "stroke", "border-color"
           base.stroke = color(val)
         when "border-style"
@@ -584,8 +727,12 @@ module Egui
     # === block structure (§5.2 direct aliases) =======================
 
     # `<div>` — the plain block container: `ui.box` in column flow.
-    # `classes:` styles the box under the class path; inline `style:`
-    # touches the box paint (background/border/padding/rounding) and
+    # CSS box, not the engine's chrome box: zero padding unless the
+    # style declares `padding:` (a painted arg-box's window-padding
+    # default is exml-box behavior) and square corners unless
+    # `border-radius` says otherwise. `classes:` styles the box under
+    # the class path; inline `style:` touches the box paint
+    # (background/border/padding/rounding) and
     # positioning — `position: fixed; top: 10; left: 10` (CSS §position,
     # `absolute`/`fixed` take the box out of the flow, `relative`
     # shifts it; offsets take units: `10`, `"10%"`, `"2vw"`).
@@ -597,6 +744,19 @@ module Egui
       end
       rect = nil
       html_block(attrs, scoped: false) do |ui|
+        # CSS `background-image`: the texture loads here (the engine's
+        # image seam), the tile size is the image's natural size, the
+        # pattern paints under the box's contents (`Ui#box` reserved
+        # slot).
+        bg = nil
+        if (src = params.bg_image) && !src.empty?
+          tex = ui.ctx.load_image(src)
+          if tex != 0
+            natural = ui.ctx.image_size(src) || Vec2.new(100.0, 100.0)
+            bg = Ui::BackgroundLayer.new(tex, natural, params.bg_repeat,
+              params.bg_position)
+          end
+        end
         # CSS per-side borders (`border-left: 3px solid #f00`): a sides
         # build switches #box/#flex onto the StrokeSides path. Untouched
         # sides fall back to the uniform stroke — or to nothing (width
@@ -618,8 +778,8 @@ module Egui
             align: Flex.parse_cross_align(params.flex_align),
             gap: params.gap.try { |g| Vec2.new(g, g) },
             fill: params.fill, stroke: params.stroke,
-            rounding: params.rounding || params.corners.try(&.max) || 6.0,
-            margin: params.margin, corners: params.corners,
+            rounding: params.rounding || params.corners.try(&.max) || 0.0,
+            margin: params.margin || Vec2.zero, corners: params.corners,
             stroke_sides: sides,
             style_class: html_class_path(attrs),
             position: Html.position_sym(params.position),
@@ -630,8 +790,8 @@ module Egui
           ui.box(
             style_class: html_class_path(attrs),
             fill: params.fill, stroke: params.stroke,
-            rounding: params.rounding || params.corners.try(&.max) || 6.0,
-            margin: params.margin,
+            rounding: params.rounding || params.corners.try(&.max) || 0.0,
+            margin: params.margin || Vec2.zero,
             stroke_width: params.stroke_width || 1.0,
             stroke_style: params.stroke_style,
             corners: params.corners,
@@ -644,6 +804,9 @@ module Egui
             top: params.top, right: params.right,
             bottom: params.bottom, left: params.left,
             width: params.width, height: params.height,
+            bg_image: bg,
+            # CSS block flow: divs stack contiguously (margins only)
+            flow_gap: 0.0,
             &block
           )
         end

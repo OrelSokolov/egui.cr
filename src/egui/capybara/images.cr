@@ -46,6 +46,11 @@ class Egui::Capybara::Raster
 
     r = cmd.rect
     return if r.width <= 0.0 || r.height <= 0.0
+    # Browser pixel snapping, the same as the rect path: an image's
+    # paint rect lands on the device-pixel grid (crisp edges, exact
+    # tile rows), layout stays float.
+    r = Rect.new(Pos2.new(r.min.x.round, r.min.y.round),
+      Pos2.new(r.max.x.round, r.max.y.round))
     tint = cmd.tint
     tinted = tint.r != 255 || tint.g != 255 || tint.b != 255 ||
              tint.a != 255
@@ -83,6 +88,58 @@ class Egui::Capybara::Raster
             Egui::Color32.rgba((ar / wsum).round.to_u8,
               (ag / wsum).round.to_u8, (ab / wsum).round.to_u8, 255u8),
             1.0, cmd.clip, corners: cmd.clip_corners)
+        end
+      end
+      return
+    end
+
+    # CSS `background-image` tiling (`ImageCmd#tile`): each tile draws
+    # the cmd's uv window; pixels past the pattern (a `repeat-x` row's
+    # empty rest, `no-repeat`'s single tile) stay unpainted. The
+    # per-pixel mod maps the screen point back into the tile.
+    if (tile = cmd.tile) && tile.x > 0.0 && tile.y > 0.0
+      off = cmd.tile_pos
+      (r.top.to_i...r.bottom.to_i).each do |y|
+        (r.left.to_i...r.right.to_i).each do |x|
+          dx = x + 0.5 - r.min.x
+          dy = y + 0.5 - r.min.y
+          case cmd.repeat
+          when :repeat_x
+            # one tile row, anchored at the position offset
+            next if dy < off.y || dy >= off.y + tile.y
+            fx = (dx - off.x) % tile.x
+            fy = dy - off.y
+          when :repeat_y
+            next if dx < off.x || dx >= off.x + tile.x
+            fx = dx - off.x
+            fy = (dy - off.y) % tile.y
+          when :no_repeat
+            next if dx < off.x || dy < off.y ||
+                    dx >= off.x + tile.x || dy >= off.y + tile.y
+            fx = dx - off.x
+            fy = dy - off.y
+          else
+            # the pattern fills the whole area, aligned so a tile
+            # origin lands on the offset (CSS repeat semantics — tiles
+            # also cover the region above/left of the anchor)
+            fx = (dx - off.x) % tile.x
+            fy = (dy - off.y) % tile.y
+            fx += tile.x if fx < 0
+            fy += tile.y if fy < 0
+          end
+          u = fx / tile.x
+          v = fy / tile.y
+          cr, cg, cb, ca = sample(rgba, tw, th, cmd, u, v)
+          next if ca <= 0
+          if tinted
+            cr = cr * tint.r // 255
+            cg = cg * tint.g // 255
+            cb = cb * tint.b // 255
+            ca = ca * tint.a // 255
+            next if ca <= 0
+          end
+          blend_px(x, y, Egui::Color32.rgba(cr, cg, cb, ca),
+            ca.to_f64 / 255.0, cmd.clip, corners: cmd.clip_corners)
         end
       end
       return

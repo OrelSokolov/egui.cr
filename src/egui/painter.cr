@@ -705,18 +705,33 @@ module Egui
     getter blur : Float64
     getter clip_corners : CornerRadii?
     getter xform : Affine2?
+    # CSS `background-image` tiling (the box background layer): `tile`
+    # is the per-tile size in points — the cmd's `uv` window draws into
+    # each tile rect, repeated per `repeat` (:repeat, :repeat_x,
+    # :repeat_y, :no_repeat) across `rect`, clipped as always. nil =
+    # the plain stretched quad (every other ImageCmd use); the GPU
+    # backends ignore it until they learn the pattern — the CPU raster
+    # (the WPT reference) expands it.
+    getter tile : Vec2?
+    getter repeat : Symbol
+    # The pattern anchor in points from `rect`'s top-left (CSS
+    # `background-position`: keywords/percentages resolve to
+    # fraction*(area-tile) at the box, lengths pass through).
+    getter tile_pos : Vec2
 
     def initialize(@clip : Rect, @rect : Rect, @uv : Rect,
                    @texture_id : UInt64, @tint : Color32,
                    @nearest : Bool = false,
                    @clip_corners : CornerRadii? = nil,
                    @xform : Affine2? = nil,
-                   @blur : Float64 = 0.0)
+                   @blur : Float64 = 0.0,
+                   @tile : Vec2? = nil, @repeat : Symbol = :repeat,
+                   @tile_pos : Vec2 = Vec2.zero)
     end
 
     def with_clip(clip : Rect, clip_corners : CornerRadii?) : self
       ImageCmd.new(clip, @rect, @uv, @texture_id, @tint, nearest?,
-        clip_corners, @xform, @blur)
+        clip_corners, @xform, @blur, @tile, @repeat, @tile_pos)
     end
   end
 
@@ -1065,7 +1080,8 @@ module Egui
             merged)
         when ImageCmd
           ImageCmd.new(cmd.clip, cmd.rect, cmd.uv, cmd.texture_id,
-            fade(cmd.tint), cmd.nearest?, cmd.clip_corners, merged)
+            fade(cmd.tint), cmd.nearest?, cmd.clip_corners, merged,
+            cmd.blur, cmd.tile, cmd.repeat, cmd.tile_pos)
         when VideoCmd
           VideoCmd.new(cmd.clip, cmd.rect, cmd.texture_id, cmd.rot)
         when ShadowCmd
@@ -1123,7 +1139,8 @@ module Egui
           # `uv` maps into the texture and stays — only the screen rect
           # moves (the same quad, resized).
           ImageCmd.new(cmd.clip, scale_rect(cmd.rect), cmd.uv,
-            cmd.texture_id, fade(cmd.tint), cmd.nearest?, cmd.clip_corners)
+            cmd.texture_id, fade(cmd.tint), cmd.nearest?, cmd.clip_corners,
+            nil, cmd.blur, cmd.tile, cmd.repeat, cmd.tile_pos)
         when VideoCmd
           VideoCmd.new(cmd.clip, scale_rect(cmd.rect), cmd.texture_id, cmd.rot)
         when ShadowCmd

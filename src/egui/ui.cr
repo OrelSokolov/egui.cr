@@ -1817,6 +1817,32 @@ module Egui
     # `:dotted` round dots, `:double`/`:groove`/`:ridge`/`:inset`/
     # `:outset` the layered CSS bands — see
     # `.styled_stroke_commands`; per-side borders ignore it). `shadow` is the CSS `box-shadow` (an explicit
+    # CSS `background-image` layer of a box: the uploaded texture, its
+    # natural tile size, the `repeat` mode and the `background-position`
+    # as fractions of (area - tile) per axis (keywords/percentages; the
+    # CSS `%` model). Painted into a slot reserved BEFORE the contents
+    # run (under the children, over the color fill — the CSS paint
+    # order), expanded into tiles by the backends at draw time
+    # (`ImageCmd#tile`).
+    record BackgroundLayer, texture : UInt64, tile : Vec2, repeat : Symbol,
+      position : Vec2 = Vec2.zero
+
+    # The background positioning area of a box: CSS `background-origin:
+    # padding-box` — the border insets it (uniform width, or the
+    # per-side widths when a sides build is in play).
+    private def bg_area(outer : Rect, sides : StrokeSides?,
+                        border : Float64) : Rect
+      if sides
+        Rect.new(
+          Pos2.new(outer.min.x + sides.left.width,
+            outer.min.y + sides.top.width),
+          Pos2.new(outer.max.x - sides.right.width,
+            outer.max.y - sides.bottom.width))
+      else
+        outer.shrink(border)
+      end
+    end
+
     # argument over the box's class chain — the same `shadow.*` keys
     # widgets read); outset paints under the fill, inset over it, in
     # both cases under the contents. `appear`/`appear_delay` override the
@@ -1845,6 +1871,8 @@ module Egui
             z : Int32? = nil,
             width : Float64 | Int32 | String? = nil,
             height : Float64 | Int32 | String? = nil,
+            bg_image : BackgroundLayer? = nil,
+            flow_gap : Float64? = nil,
             &block : Ui ->) : Rect
       # Flex interception (see #flex_capture): the box becomes ONE
       # flex item — laid out in its own cell, chrome and all. The
@@ -1916,7 +1944,15 @@ module Egui
       eff_width = stroke_width.as?(Float64) ||
                   size_vars.f64?("stroke_width") || 1.0
       if (sc = stroke) && sides.nil?
-        sides = size_vars.stroke_sides?(sc, eff_width)
+        # CSS border semantics for the per-side keys: an untouched
+        # side falls back to the uniform width — the scalar argument
+        # or the class `stroke_width` — and to 0 (CSS `border-style:
+        # none`), NOT to the 1.0 uniform default, when neither spells
+        # it: an ecss `stroke_width.bottom` underline must not frame
+        # the whole box (the html layer's params.stroke_sides? applies
+        # the same rule). Widget callers pass their own base.
+        uniform = stroke_width.as?(Float64) || size_vars.f64?("stroke_width")
+        sides = size_vars.stroke_sides?(sc, uniform || 0.0)
       end
       painted = flat_fill || grad || stroke || sides
       # A class `rounding` (CSS `border-radius`) beats the argument
@@ -2012,7 +2048,7 @@ module Egui
           Vec2.new({ml, mr}.max, {mt, mb}.max),
           eff_width, shadow, stroke_style: stroke_style,
           definite_w: definite_w, definite_h: definite_h,
-          capsule_rounding: capsule_rounding, &block)
+          capsule_rounding: capsule_rounding, bg_image: bg_image, &block)
       end
       # CSS `margin` flow participation (see #reserve_flow_margin): the
       # leading side reserves the gap (collapsed with the previous
@@ -2068,6 +2104,10 @@ module Egui
       # one, back-patched once `outer` exists (the #frame trick).
       sh_under = sh.try { |s| painter.add_noop unless s.inset? }
       bg_index = painter.add_noop
+      # The CSS `background-image` layer slot: over the color fill,
+      # under the contents — same reserve-now/patch-after-`outer`
+      # trick as the chrome slots.
+      bgi_index = bg_image && bg_image.texture != 0 ? painter.add_noop : nil
       sh_over = sh.try { |s| painter.add_noop if s.inset? }
       # CSS `::before` / `::after` pseudo-elements (see
       # #paint_pseudo_element): synthetic chrome boxes from the class
@@ -2443,8 +2483,13 @@ module Egui
               Pos2.new(@max_rect.min.x,
                 outer.max.y + style.spacing.item_spacing.y)
           else
-            @cursor = @layout.advance(@cursor, flow_rect.size,
-              style.spacing.item_spacing)
+            # `flow_gap` (the CSS document flow): block siblings stack
+            # CONTIGUOUSLY — vertical space comes from margins only,
+            # never the UI item spacing (nil = the historical gap).
+            gap = flow_gap.nil? ?
+              style.spacing.item_spacing :
+              Vec2.new(style.spacing.item_spacing.x, flow_gap.not_nil!)
+            @cursor = @layout.advance(@cursor, flow_rect.size, gap)
             # CSS `margin.bottom`: space below the box, outside the
             # painted rect — but not ADDED here (the historical sum
             # with the default gap): the trailing margin is recorded
@@ -2478,6 +2523,19 @@ module Egui
               eff_width,
               nil, sides, corners,
               gradient: grad, stroke_style: stroke_style))
+        end
+        # The CSS `background-image` layer — over the fill, under the
+        # contents (the slot was reserved before the children ran).
+        # The pattern area is the padding box: the border insets it.
+        if (bl = bg_image) && bl.texture != 0 && (idx = bgi_index)
+          area = bg_area(outer, sides, stroke ? eff_width : 0.0)
+          painter.set(idx, ImageCmd.new(painter.clip, area,
+            Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
+            bl.texture, Color32.new(255, 255, 255, 255),
+            tile: bl.tile, repeat: bl.repeat,
+            tile_pos: Vec2.new(
+              bl.position.x.clamp(0.0, 1.0) * (area.width - bl.tile.x),
+              bl.position.y.clamp(0.0, 1.0) * (area.height - bl.tile.y))))
         end
         # The pseudo-element rects — `::before` (under contents) and
         # `::after` (over) — resolved against `outer` as the containing
@@ -2985,6 +3043,7 @@ module Egui
                            definite_w : Float64? = nil,
                            definite_h : Float64? = nil,
                            capsule_rounding : Bool = false,
+                           bg_image : BackgroundLayer? = nil,
                            &block : Ui ->) : Rect
       ctx = @ctx
       ctx.memory.use_id(placement.id)
@@ -3076,6 +3135,10 @@ module Egui
       painter.push_affine(nil, Affine2.identity) if tf
       sh_under = sh.try { |s| painter.add_noop unless s.inset? }
       bg_index = painter.add_noop
+      # The CSS `background-image` layer slot: over the color fill,
+      # under the contents — same reserve-now/patch-after-`outer`
+      # trick as the chrome slots.
+      bgi_index = bg_image && bg_image.texture != 0 ? painter.add_noop : nil
       sh_over = sh.try { |s| painter.add_noop if s.inset? }
       clip_from = painter.clip_mark
       begin
@@ -3120,6 +3183,19 @@ module Egui
           RectCmd.new(painter.clip, outer, rounding, flat_fill, stroke,
             stroke_width.as?(Float64) || 1.0, nil, sides, corners,
             gradient: grad, stroke_style: stroke_style))
+      end
+      # The CSS `background-image` layer — over the fill, under the
+      # contents (the slot was reserved before the children ran).
+      # The pattern area is the padding box: the border insets it.
+      if (bl = bg_image) && bl.texture != 0 && (idx = bgi_index)
+        area = bg_area(outer, sides, stroke ? stroke_width.as?(Float64) || 1.0 : 0.0)
+        painter.set(idx, ImageCmd.new(painter.clip, area,
+          Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
+          bl.texture, Color32.new(255, 255, 255, 255),
+          tile: bl.tile, repeat: bl.repeat,
+          tile_pos: Vec2.new(
+            bl.position.x.clamp(0.0, 1.0) * (area.width - bl.tile.x),
+            bl.position.y.clamp(0.0, 1.0) * (area.height - bl.tile.y))))
       end
       if (s = sh)
         slot = s.inset? ? sh_over : sh_under
