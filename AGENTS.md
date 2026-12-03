@@ -1,5 +1,19 @@
 # AGENTS.md
 
+## UI: только exml + ecss
+
+Весь интерфейс примеров и приложений — декларативно: разметка
+`assets/*.exml` + стили `assets/*.ecss` (либо инлайн — блок `<style>`
+внутри exml-документа, та же грамматика ecss, применяется
+документ-широко; отдельный `.ecss`-файл остаётся для diff'ов
+инспектора). Код приложения — только стор
+(Runtime: strings/floats/bools/rows) и действия (actions). Прямые
+вызовы painter'а в коде приложений и примеров НЕ делать: painter —
+внутренность движка, путь к багам и код на выброс. Если словаря
+разметки не хватает — кастомный тег (`widget`-регистрация или
+Component в `<app>_components/`), и он тоже рисует через виджеты
+(Ui#box/label/button), не через painter.
+
 ## Verification of GUI changes
 
 If a change to egui.cr (widgets, overlays, animations, anything visual)

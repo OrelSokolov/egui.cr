@@ -1,0 +1,94 @@
+<!-- style_tag_demo.exml — демо inline-стилей: <style> прямо внутри
+     exml-документа (грамматика ecss, применение документ-широко).
+     Два блока: верхний — «как в HTML <head>», второй — вложен в саму
+     страницу (любая глубина работает одинаково).
+
+     class= у элемента — ОДНО имя класса (словарь движка), поэтому
+     варианты оформлены отдельными классами: .card, .card-accent, .pulse.
+
+     Hot-reload: правь этот файл в текстовом редакторе — и стили, и
+     разметка подхватятся на лету (Document#reload_if_changed);
+     удалённое правило откатывается к значению темы. -->
+<exml>
+  <style>
+    /* Классы — те же правила, что жили бы в assets/*.ecss */
+    .card {
+      background: #1e2430ff;
+      rounding: 10;
+      padding: 12;
+      stroke: #4f8cffff;
+      stroke_width: 1;
+    }
+    .card:hover { background: #2a3242ff; }
+
+    button { rounding: 8; }
+    .cta {
+      background: linear-gradient(#4f8cff, #2352d9);
+      text_color: white;
+    }
+    .cta:hover { background: linear-gradient(#6ea0ff, #2f63e8); }
+
+    .muted { text_color: gray; }
+    .hint { text_color: tomato; }
+
+    /* Элементный override — по явному id= */
+    #counter { text_color: tomato; font_size: 28; }
+
+    /* Media-правило: сожми окно уже 900px — карточки уплотняются,
+       а строку-хинт ниже правило прячет */
+    @media (max-width: 900px) {
+      .card { padding: 6; }
+      .hide-narrow { visible: false; }
+    }
+
+    /* Keyframes: карточка «дышит» цветом фона */
+    @keyframes pulse {
+      from { background: #23304a; }
+      50%  { background: #3d5a8f; }
+      to   { background: #23304a; }
+    }
+    .pulse {
+      background: #23304a;
+      rounding: 10;
+      padding: 12;
+      animation: "pulse 900ms";
+      animation.easing: ease-in-out;
+    }
+  </style>
+
+  <page id="root/root">
+    <central>
+      <column>
+        <!-- Второй блок — внутри самой страницы: любая глубина -->
+        <style>
+          .title { text_color: white; }
+        </style>
+        <heading text="&lt;style&gt; внутри exml" class="title"/>
+        <label text="Стили живут в разметке. Ховер по карточкам, живой счётчик, анимация, media-условие — всё из блоков выше." class="muted"/>
+
+        <box class="card" width="380">
+          <column>
+            <label text="Clicked {count} times" id="counter"/>
+            <row>
+              <button text="Click me" class="cta" on_click="inc"/>
+              <button text="Reset" on_click="reset"/>
+            </row>
+          </column>
+        </box>
+
+        <box class="pulse" width="380">
+          <label text="Анимированная карточка — @keyframes pulse"/>
+        </box>
+
+        <box class="card" width="380">
+          <column>
+            <label text="Hover me — .card:hover" class="hint"/>
+            <label text="FPS: {fps}" class="muted"/>
+          </column>
+        </box>
+
+        <label text="Сожми окно до &lt;900px: эта строка исчезает (@media)" class="hide-narrow"/>
+      </column>
+    </central>
+  </page>
+</exml>

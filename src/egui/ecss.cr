@@ -545,9 +545,11 @@ explicit id to persist element overrides"
             end
             next
           end
-          if (value = parse_value(vs))
-            yield key, value
-          end
+          # nil-check, not truthiness: `false` is a VALID StyleValue
+          # (`visible: false`) — the truthy `if value` silently dropped
+          # every false declaration from .ecss text.
+          value = parse_value(vs)
+          yield key, value unless value.nil?
         end
       end
 

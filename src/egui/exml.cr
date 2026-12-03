@@ -155,6 +155,24 @@
 #   formula  tex, size?, display?, color?        LaTeX via mathjax.cr —
 #            OPT-IN: require "egui/exml_formula" (a dev dependency,
 #            registered as a global `widget`, not a builtin kind)
+#   style                                   inline CSS, the HTML
+#                                           convention: raw text
+#                                           (never tag-parsed) in the
+#                                           document's own grammar —
+#                                           class/state rules, @media,
+#                                           @keyframes, #id overrides
+#                                           (the .ecss grammar, see
+#                                           Egui::Ecss). Applies
+#                                           document-wide wherever it
+#                                           sits; the renderer applies
+#                                           it to the stylesheet on
+#                                           the first frame and
+#                                           re-applies on hot reload
+#                                           (Renderer#apply_doc_styles).
+#                                           Not a widget: the node is
+#                                           lifted into
+#                                           Document#style_text at
+#                                           parse, never rendered.
 #
 # Widgets carrying `id="name"` register their Response in the
 # renderer's ref registry for the frame — the app reads them after
@@ -236,6 +254,7 @@ module Egui
       OpenFile; SaveFile; Custom
       Partial; Use; Repeat; Markdown; FlexItem; Template
       WindowFrame; WindowFrameCustom; WindowButton; Form
+      Style
       State
     end
 
@@ -308,6 +327,11 @@ module Egui
       "state-error"      => Kind::State,
       "state-delete"     => Kind::State,
       "state-transfering" => Kind::State,
+      # `<style>` — the HTML convention: inline CSS inside the exml
+      # document (raw text, never tag-parsed). Parse-time only like
+      # partial/use: Exml.parse lifts the content into
+      # Document#style_text and the node never reaches the renderer.
+      "style" => Kind::Style,
     } of String => Kind
 
     # One parsed element: kind + attributes + children + the stable
@@ -655,7 +679,14 @@ module Egui
           end
           io << "    } of String => Egui::Exml::Node\n"
         end
-        io << "    Egui::Exml::Document.new(pages, partials)\n"
+        if doc.style_text.empty?
+          io << "    Egui::Exml::Document.new(pages, partials)\n"
+        else
+          # the inline <style> CSS rides along as a string literal —
+          # Document parses it exactly like the runtime parser does
+          io << "    Egui::Exml::Document.new(pages, partials,\n"
+          io << "      style_text: " << doc.style_text.inspect << ")\n"
+        end
         io << "  end\n\n"
         io << "  def self.document : Egui::Exml::Document\n"
         io << "    DOCUMENT\n"
@@ -722,6 +753,10 @@ module Egui
       # be a page/modal.
       partials = {} of String => Node
       pages = [] of Node
+      # The document's inline <style> blocks, concatenated in document
+      # order (top-level and nested alike — HTML lets <style> sit in
+      # head or body; exml has neither, so any depth works).
+      style_io = String::Builder.new
       root_children.each do |top|
         if top.kind.partial?
           if (pid = top.attrs["id"]?)
@@ -729,13 +764,21 @@ module Egui
           else
             STDERR.puts "exml: <partial> without id — ignored"
           end
+        elsif top.kind.style?
+          style_io << (top.attrs["text"]? || "") << "\n\n"
         elsif top.kind.page? || top.kind.modal?
           pages << top
         else
           STDERR.puts "exml: top-level <#{top.name}> ignored" \
-                      " (only page/modal/partial allowed)"
+                      " (only page/modal/partial/style allowed)"
         end
       end
+
+      # Lift <style> nodes out of the trees BEFORE the partial splice:
+      # a style inside a partial applies once document-wide, not per
+      # use site (CSS semantics — styles are not scoped to markup).
+      pages.each { |p| strip_styles(p.children, style_io) }
+      partials.each_value { |pt| strip_styles(pt.children, style_io) }
 
       # <use partial="…"> → splice the partial's children here, re-pathed
       # under the use site (two uses of one partial → independent widget
@@ -743,7 +786,26 @@ module Egui
       # expansion stack holds the partials currently being expanded.
       pages.each { |p| expand(p, partials, [] of String) }
 
-      Document.new(pages, partials)
+      # .strip: an empty <style/> block contributes nothing (the
+      # "\n\n" separators never reach an empty document)
+      Document.new(pages, partials, style_text: style_io.to_s.strip)
+    end
+
+    # Collect <style> node text in document order, removing the nodes
+    # from the tree — parse-time only like <partial>/<use>, the renderer
+    # never sees one (a leftover in a fragment renders nothing).
+    private def self.strip_styles(nodes : Array(Node), io : IO) : Nil
+      i = 0
+      while i < nodes.size
+        child = nodes[i]
+        if child.kind.style?
+          io << (child.attrs["text"]? || "") << "\n\n"
+          nodes.delete_at(i)
+          next
+        end
+        strip_styles(child.children, io)
+        i += 1
+      end
     end
 
     # Recursively replace <use> nodes in `node.children` with the
@@ -1219,6 +1281,30 @@ module Egui
                      %(quote in an attribute value?))
           end
           desugar_vue_attrs(attrs.not_nil!, path) if vue_attrs?(attrs.not_nil!)
+          # <style> is a RAW-TEXT element (the HTML convention): its
+          # content is CSS scanned to the matching </style> — never
+          # tag-parsed, never entity-unescaped (a selector's `>`, a
+          # comment's `//` are just text). The content rides the node
+          # as the "text" attr; Exml.parse lifts it into
+          # Document#style_text and the node leaves the tree.
+          if name == "style"
+            if self_close
+              attach(stack, {name, attrs.not_nil!, [] of Node, path})
+              next
+            end
+            if (close_lt = index_style_close(bytes, bytesize, pos))
+              close_gt = index_byte(bytes, bytesize, 0x3E_u8, close_lt)
+              attrs.not_nil!["text"] = text.byte_slice(pos, close_lt - pos)
+              pos = close_gt ? {close_gt + 1, bytesize}.min : bytesize
+            else
+              STDERR.puts "exml: unterminated <style> at #{path} — " \
+                          "content runs to EOF"
+              attrs.not_nil!["text"] = text.byte_slice(pos, bytesize - pos)
+              pos = bytesize
+            end
+            attach(stack, {name, attrs.not_nil!, [] of Node, path})
+            next
+          end
           if self_close
             attach(stack, {name, attrs.not_nil!, [] of Node, path})
           else
@@ -1286,11 +1372,56 @@ module Egui
       nil
     end
 
+    # The '</style' closing a raw-text <style> element — the HTML
+    # raw-text scan, case-insensitive on the name; nil when the element
+    # runs to EOF. Byte-based like the rest of the scan.
+    STYLE_NAME_BYTES = {0x73_u8, 0x74_u8, 0x79_u8, 0x6C_u8, 0x65_u8} # "style"
+
+    private def self.index_style_close(bytes : UInt8*, bytesize : Int32,
+                                       from : Int32) : Int32?
+      i = from
+      while i + 7 <= bytesize
+        if bytes[i] == 0x3C_u8 && bytes[i + 1] == 0x2F_u8 # "</"
+          match = true
+          STYLE_NAME_BYTES.each_with_index do |b, k|
+            match = false if (bytes[i + 2 + k] | 0x20_u8) != b
+          end
+          return i if match
+        end
+        i += 1
+      end
+      nil
+    end
+
     # A fragment: top-level WIDGETS, no page/modal wrapper — what a
     # Component's `template` is. No partial expansion (partials belong
     # to a Document; a component template is self-contained).
     def self.parse_fragment(text : String) : Array(Node)
-      parse_tags(text)
+      nodes = parse_tags(text)
+      # <style> is document-level (Document#style_text): a style inside
+      # a component template has no document to ride on — warn and
+      # drop instead of silently rendering nothing.
+      if nodes.any? { |n| fragment_has_style?(n) }
+        STDERR.puts "exml: <style> in a fragment is ignored — document " \
+                    "styles belong in the Document"
+        nodes.map { |n| strip_fragment_style(n) }
+      else
+        nodes
+      end
+    end
+
+    private def self.fragment_has_style?(node : Node) : Bool
+      return true if node.kind.style?
+      node.children.any? { |c| fragment_has_style?(c) }
+    end
+
+    private def self.strip_fragment_style(node : Node) : Node
+      # the caller re-maps top-level nodes; a nested <style> is
+      # replaced by an empty column so nothing renders
+      return Node.new(Kind::Column, "column", {} of String => String,
+        [] of Node, node.path) if node.kind.style?
+      Node.new(node.kind, node.name, node.attrs,
+        node.children.map { |c| strip_fragment_style(c) }, node.path)
     end
 
     # Turn a popped open-tag tuple into a Node attached to the parent.
@@ -1346,10 +1477,22 @@ module Egui
       # memoization folds it, so re-parsed markup can never be served
       # from a stale memo (paths repeat across reloads).
       getter version : UInt64 = 0u64
+      # The document's inline CSS — every <style> block concatenated in
+      # document order, raw text. The renderer applies it to the
+      # stylesheet on the first frame and re-applies on hot reload
+      # (Renderer#apply_doc_styles).
+      getter style_text : String
+      # style_text parsed ONCE at load — the same lenient grammar the
+      # .ecss files speak (Egui::Ecss::Doc: class/state rules, @media,
+      # @keyframes, #id element overrides). nil when the document has
+      # no styles.
+      getter style_doc : Ecss::Doc?
       @mtime : Time? = nil
 
       def initialize(@pages, @partials = {} of String => Node,
-                     @path : String? = nil)
+                     @path : String? = nil, style_text : String = "")
+        @style_text = style_text
+        @style_doc = style_text.empty? ? nil : Ecss::Doc.parse(style_text)
         @mtime = stat_mtime
       end
 
@@ -1400,6 +1543,8 @@ module Egui
         return false if fresh.pages.empty?
         @pages = fresh.pages
         @partials = fresh.partials
+        @style_text = fresh.style_text
+        @style_doc = fresh.style_doc
         @mtime = mtime
         @version &+= 1u64
         true
@@ -1916,6 +2061,7 @@ module Egui
       Kind::WindowFrame => %w(style title),
       Kind::WindowFrameCustom => %w(style title height),
       Kind::WindowButton => %w(type on_click),
+      Kind::Style => %w(), # parse-time only — lifted into Document#style_text
     } of Kind => Array(String)
 
     REQUIRED_BY_KIND = {
@@ -3051,6 +3197,15 @@ module Egui
           @markup_version = doc.version
           scan_markup_edges(doc)
         end
+        # The document's inline <style> rules: applied once per
+        # document version (nil = never), re-applied after a hot
+        # reload or a theme swap (a fresh StyleSheet). The previous
+        # rules un-apply first, so a rule DELETED from the file falls
+        # back to the theme/app value beneath it.
+        if doc.version != @doc_style_version ||
+           ctx.stylesheet.object_id != @doc_style_sheet
+          apply_doc_styles(ctx, doc)
+        end
         # Last frame's markup hotkeys lapse; visible nodes re-bind
         # theirs during the walk (bind_hotkey below)
         @markup_hotkeys.each { |hk| ctx.hotkeys.unbind(hk) }
@@ -3104,6 +3259,100 @@ module Egui
       # pages, never invent them).
       private def scan_markup_edges(doc : Document) : Nil
         doc.pages.each { |page| scan_markup_edges_of(page) }
+      end
+
+      # The document <style> half of the cascade: class rules into the
+      # stylesheet, #id element overrides into the Context, @keyframes
+      # tracks — the same application Ecss::Session performs for a
+      # .ecss file, with the same un-apply journal, so a hot reload
+      # that DROPS a rule restores the theme (or app) value beneath
+      # it. Called once per document version from #render_routes_body.
+      private def apply_doc_styles(ctx : Context, doc : Document) : Nil
+        if ctx.stylesheet.object_id != @doc_style_sheet
+          # A theme swap replaced the sheet — the journal's targets are
+          # gone (nothing to restore on the old sheet); start over.
+          @doc_style_applied.clear
+          @doc_style_elements.clear
+          @doc_style_keyframes.clear
+        else
+          unapply_doc_styles(ctx)
+        end
+        @doc_style_sheet = ctx.stylesheet.object_id
+        @doc_style_version = doc.version
+        return unless style_doc = doc.style_doc
+
+        style_doc.classes.each do |path, cls|
+          apply_doc_style_class(ctx, path, nil, cls.vars)
+          cls.states.each do |state, vars|
+            apply_doc_style_class(ctx, path, state, vars)
+          end
+        end
+        style_doc.media.each do |cond, classes|
+          classes.each do |path, cls|
+            apply_doc_style_class(ctx, path, nil, cls.vars, cond.to_s)
+            cls.states.each do |state, vars|
+              apply_doc_style_class(ctx, path, state, vars, cond.to_s)
+            end
+          end
+        end
+        style_doc.elements.each_value do |entry|
+          entry.vars.each do |key, value|
+            ctx.set_id_style(entry.id, key, value, nil)
+            @doc_style_elements << {entry.id, nil, key}
+          end
+          entry.states.each do |state, vars|
+            vars.each do |key, value|
+              ctx.set_id_style(entry.id, key, value, state)
+              @doc_style_elements << {entry.id, state, key}
+            end
+          end
+        end
+        style_doc.keyframes.each do |name, track|
+          unless @doc_style_keyframes.any? { |n, _| n == name }
+            @doc_style_keyframes << {name, ctx.stylesheet.keyframe_track?(name)}
+          end
+          ctx.stylesheet.keyframes(name, track)
+        end
+      end
+
+      private def apply_doc_style_class(ctx : Context, path : String,
+                                        state : String?, vars : StyleVars,
+                                        media : String? = nil) : Nil
+        return if vars.empty?
+        selector = state ? "#{path}:#{state}" : path
+        vars.each do |key, value|
+          # Media rules never capture a prev: the media layer did not
+          # exist before the document (same as Ecss::Session).
+          prev = media ? nil : ctx.stylesheet.resolve(path, state)[key]?
+          @doc_style_applied << {path, state, key, media, prev}
+          ctx.stylesheet.rule(selector, StyleVars{key => value}, media)
+        end
+      end
+
+      # Put the journaled keys back: the pre-document value when there
+      # was one (a theme/app rule), a plain unset otherwise.
+      private def unapply_doc_styles(ctx : Context) : Nil
+        @doc_style_applied.each do |path, state, key, media, prev|
+          selector = state ? "#{path}:#{state}" : path
+          if prev
+            ctx.stylesheet.rule(selector, StyleVars{key => prev})
+          else
+            ctx.stylesheet.unset(selector, key, media)
+          end
+        end
+        @doc_style_elements.each do |id, state, key|
+          ctx.clear_id_style(id, key, state)
+        end
+        @doc_style_keyframes.each do |name, prev|
+          if prev
+            ctx.stylesheet.keyframes(name, prev)
+          else
+            ctx.stylesheet.remove_keyframes(name)
+          end
+        end
+        @doc_style_applied.clear
+        @doc_style_elements.clear
+        @doc_style_keyframes.clear
       end
 
       private def scan_markup_edges_of(node : Node) : Nil
@@ -3411,9 +3660,10 @@ module Egui
         in .menu?
           # a bare menu outside a menubar renders as a plain column
           render_children_of(node, ui, ctx, rt)
-        in .partial?, .use?, .template?
-          # parse-time only: spliced away above; a leftover (a partial
-          # defined mid-tree) renders nothing — the linter flags it
+        in .partial?, .use?, .template?, .style?
+          # parse-time only: spliced/lifted away above; a leftover (a
+          # partial defined mid-tree) renders nothing — the linter
+          # flags it
         in .repeat?
           render_repeat(node, ui, ctx, rt)
         in .row?
@@ -3539,7 +3789,16 @@ module Egui
           # render into the plain flow (the linter flags the usage).
           node.children.each { |c| render(c, ui, ctx, rt) }
         in .heading?
-          ref_set(node, ui.heading(text_of(node, rt)))
+          # The tag's semantic name is a style PART: rules spell the
+          # ecss twin of the HTML h1 selector ("body.heading" in
+          # appicon_gallery.ecss) while the base "label" chain stays.
+          # class= lands on element_class, same as <label> (a heading
+          # with class used to drop it silently).
+          lbl = Egui::Label.new(
+            Egui::RichText.new(text_of(node, rt)).heading(ui.style.font_size))
+          lbl.part("heading")
+          lbl.element_class = node.box_class
+          ref_set(node, ui.add(lbl))
         in .label?
           ctx.request_repaint if node.live
           # HTML `<s>`/`<del>`/`<u>`: the `strike`/`underline` attrs
@@ -3839,6 +4098,19 @@ module Egui
       # The document version whose href= edges were last scanned
       # (nil = never — see #render_routes_body).
       @markup_version : UInt64? = nil
+      # The document version whose <style> rules were last applied, and
+      # the StyleSheet they were applied to (a theme swap brings a
+      # fresh sheet — the journal below is void, styles re-apply from
+      # scratch). See #apply_doc_styles.
+      @doc_style_version : UInt64? = nil
+      @doc_style_sheet : UInt64 = 0u64
+      # The un-apply journal of the document styles (the Ecss::Session
+      # pattern): every class key with its pre-document value, every
+      # element override, every keyframes track — restored when a hot
+      # reload drops the rule.
+      @doc_style_applied = [] of {String, String?, String, String?, StyleValue?}
+      @doc_style_elements = [] of {Id, String?, String}
+      @doc_style_keyframes = [] of {String, KeyframeTrack?}
 
       private def custom_subtree_key(node : Node, ui : Ui, ctx : Context,
                                      rt : Runtime) : UInt64?

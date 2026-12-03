@@ -1787,3 +1787,166 @@ describe "exml img blur (filter: blur(Rpx))" do
     File.delete(path) if File.exists?(path)
   end
 end
+
+private def style_markup : String
+  <<-XML
+    <style>
+      .card {
+        background: #ff8800ff; /* raw > and // inside the block */
+      }
+      .card:hover { background: #ffdd00ff; }
+      #save { text_color: tomato; }
+      @media (min-width: 600px) { .card { padding.top: 8; } }
+      @keyframes pulse { from { stroke: #ff0000ff; } to { stroke: #00ff00ff; } }
+    </style>
+    <page id="p">
+      <column>
+        <style>label { stroke: #00ff00ff; }</style>
+        <box class="card"><label text="hi"/></box>
+        <button text="Save" id="save"/>
+      </column>
+    </page>
+  XML
+end
+
+describe "exml <style> (inline document CSS)" do
+  it "collects <style> blocks from any depth into Document#style_text" do
+    doc = Egui::Exml.parse(style_markup)
+    doc.style_text.should contain("background: #ff8800ff")
+    doc.style_text.should contain("label { stroke: #00ff00ff; }")
+    # the nodes leave the tree — nothing renders them
+    column = doc.pages.first.children.first
+    column.kind.should eq(Egui::Exml::Kind::Column)
+    column.children.none?(&.kind.style?).should be_true
+    column.children.size.should eq(2) # box + button, style lifted out
+  end
+
+  it "parses style_text with the .ecss grammar (classes, states, ids, media, keyframes)" do
+    doc = Egui::Exml.parse(style_markup)
+    sd = doc.style_doc.not_nil!
+    sd.classes.has_key?("card").should be_true
+    sd.class_vars("card", "hover").not_nil!
+      .color?("background").should eq(Egui::Color32.rgb(0xff, 0xdd, 0x00))
+    sd.element(Egui::Id.from("save")).not_nil!
+      .vars.color?("text_color").should eq(Egui::Color32.rgb(255, 99, 71))
+    sd.media.size.should eq(1)
+    sd.keyframes.has_key?("pulse").should be_true
+  end
+
+  it "raw text: no entity unescaping, > and // are plain CSS" do
+    doc = Egui::Exml.parse(%(
+      <page id="p">
+        <style>label { font_family: "&amp;"; stroke: #00ff00ff; }</style>
+        <label text="x"/>
+      </page>
+    ))
+    doc.style_text.should contain(%q{"&amp;"})
+    doc.style_text.should_not contain(%q{"&"})
+  end
+
+  it "self-closed <style/> parses to no styles; an unterminated block is a warning, not a crash" do
+    doc = Egui::Exml.parse(%(
+      <page id="p"><style/><label text="x"/></page>
+    ))
+    doc.style_text.empty?.should be_true
+    doc.pages.size.should eq(1)
+
+    # unterminated: the content runs to EOF (HTML semantics), the
+    # enclosing element never closes and drops with a warning — the
+    # same rule as any unclosed element, no crash
+    doc = Egui::Exml.parse(%(
+      <page id="p"><label text="x"/><style>label { stroke: #00ff00ff; }
+    ))
+    doc.pages.empty?.should be_true
+  end
+
+  it "applies document styles through render_routes (class, state, #id, media)" do
+    doc = Egui::Exml.parse(style_markup)
+    renderer = Egui::Exml::Renderer.new
+    ctx = Egui::Context.new
+    rt = Egui::Exml::Runtime.new
+    ctx.begin_frame(Egui::RawInput.new(EXML_SCREEN, [] of Egui::Event, 0.016))
+    renderer.render_routes(ctx, doc, rt)
+    ctx.end_frame
+
+    ctx.stylesheet.resolve("card")
+      .color?("background").should eq(Egui::Color32.rgb(255, 136, 0))
+    ctx.stylesheet.resolve("card", "hover")
+      .color?("background").should eq(Egui::Color32.rgb(0xff, 0xdd, 0x00))
+    ctx.id_style_state_vars(Egui::Id.from("save"), nil).not_nil!
+      .color?("text_color").should eq(Egui::Color32.rgb(255, 99, 71))
+    # viewport is 800 wide — the min-width: 600px media rule matches
+    ctx.stylesheet.resolve("card")
+      .f64?("padding.top").should eq(8.0)
+    ctx.stylesheet.resolve("label")
+      .color?("stroke").should eq(Egui::Color32.rgb(0, 255, 0))
+    ctx.stylesheet.keyframe_track?("pulse").should_not be_nil
+
+    # steady-state frames do not re-apply (journal keyed on doc.version)
+    ctx.begin_frame(Egui::RawInput.new(EXML_SCREEN, [] of Egui::Event, 0.032))
+    renderer.render_routes(ctx, doc, rt)
+    ctx.end_frame
+    ctx.stylesheet.resolve("card")
+      .color?("background").should eq(Egui::Color32.rgb(255, 136, 0))
+  end
+
+  it "hot reload: a dropped rule un-applies, a new rule lands" do
+    path = File.join(Dir.tempdir,
+      "exml_style_spec_#{Random.rand(1_000_000_000)}.exml")
+    File.write(path,
+      %(<page id="p"><style>.card { background: #112233ff; }</style><label text="x"/></page>))
+    doc = Egui::Exml::Document.load(path)
+    renderer = Egui::Exml::Renderer.new
+    ctx = Egui::Context.new
+    rt = Egui::Exml::Runtime.new
+    draw = ->(t : Float64) do
+      ctx.begin_frame(Egui::RawInput.new(EXML_SCREEN, [] of Egui::Event, t))
+      renderer.render_routes(ctx, doc, rt)
+      ctx.end_frame
+    end
+    draw.call(0.016)
+    ctx.stylesheet.resolve("card")
+      .color?("background").should eq(Egui::Color32.rgb(0x11, 0x22, 0x33))
+
+    File.write(path,
+      %(<page id="p"><style>.card { stroke: #ff0000ff; }</style><label text="x"/></page>))
+    sleep 0.05
+    File.touch(path)
+    doc.reload_if_changed.should be_true
+    draw.call(0.032)
+    # the new rule applies…
+    ctx.stylesheet.resolve("card")
+      .color?("stroke").should eq(Egui::Color32.rgb(255, 0, 0))
+    # …and the removed one un-applies (nothing beneath — key gone)
+    ctx.stylesheet.resolve("card").color?("background").should be_nil
+    File.delete(path)
+  end
+
+  it "a theme swap re-applies the document styles on the fresh sheet" do
+    doc = Egui::Exml.parse(
+      %(<page id="p"><style>label { stroke: #00ff00ff; }</style><label text="x"/></page>))
+    renderer = Egui::Exml::Renderer.new
+    ctx = Egui::Context.new
+    rt = Egui::Exml::Runtime.new
+    ctx.begin_frame(Egui::RawInput.new(EXML_SCREEN, [] of Egui::Event, 0.016))
+    renderer.render_routes(ctx, doc, rt)
+    ctx.end_frame
+    ctx.stylesheet.resolve("label")
+      .color?("stroke").should eq(Egui::Color32.rgb(0, 255, 0))
+
+    ctx.theme = Egui::Theme.light
+    ctx.begin_frame(Egui::RawInput.new(EXML_SCREEN, [] of Egui::Event, 0.032))
+    renderer.render_routes(ctx, doc, rt)
+    ctx.end_frame
+    ctx.stylesheet.resolve("label")
+      .color?("stroke").should eq(Egui::Color32.rgb(0, 255, 0))
+  end
+
+  it "codegen carries style_text into the generated module" do
+    doc = Egui::Exml.parse(
+      %(<page id="p"><style>label { stroke: #00ff00ff; }</style><label text="x"/></page>))
+    src = Egui::Exml.emit_crystal(doc, source: "app.exml")
+    src.should contain("style_text: ")
+    src.should contain(%q{label { stroke: #00ff00ff; }})
+  end
+end
