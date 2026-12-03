@@ -1,0 +1,97 @@
+From 71982a946c2a942154457080c4bca96e11741a62 Mon Sep 17 00:00:00 2001
+From: Orel Sokolov <orelsokolov@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:45:16 +0300
+Subject: [PATCH] fix(png): palette lookup for indexes past the byte-wrapped
+ triplet
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+row_pal8 and the Adam7 indexed path computed the PLTE offset as
+idx * 3 in UInt8 — the multiply wraps past idx 85 and every
+real-world palette with indexes up to 255 decoded to wrong pixels
+(23 of 1180 WPT CSS2 support PNGs diverged from PIL's decode).
+
+Widen the index to Int32 before the triplet multiply; the sub-byte
+indexed path already read through Int32 and was unaffected.
+
+Regression spec: one row of indexes around the wrap (85/86/100/128/
+184/255) against an identity palette.
+---
+ spec/png_spec.cr  | 40 ++++++++++++++++++++++++++++++++++++++++
+ src/png/expand.cr |  4 ++--
+ 2 files changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/spec/png_spec.cr b/spec/png_spec.cr
+index a0970ac..ca6c7f1 100644
+--- a/spec/png_spec.cr
++++ b/spec/png_spec.cr
+@@ -122,3 +122,43 @@ describe "Images.decode_at_least PNG" do
+     f.height.should eq(8)
+   end
+ end
++
++# tRNS/palette edge needs zlib + crc32 for the in-spec fixture writer.
++require "compress/zlib"
++require "digest/crc32"
++
++describe "Images.decode PNG palette indexes" do
++  it "maps indexes whose triplet multiply passes 255 to the right entry" do
++    # regression: idx * 3 must be Int32 math — a UInt8 multiply wraps
++    # past idx 85 and reads the wrong palette entry (real-world palettes
++    # routinely use indexes up to 255).
++    idxs = Bytes[0_u8, 85_u8, 86_u8, 100_u8, 128_u8, 184_u8, 255_u8]
++    pal = Bytes.new(256 * 3) { |i| (i / 3).to_u8! }
++
++    io = IO::Memory.new
++    io.write(Bytes[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
++    chunk = Proc(String, Bytes, Nil).new do |t, d|
++      io.write_bytes(d.size.to_u32, IO::ByteFormat::BigEndian)
++      io.write(t.to_slice)
++      io.write(d)
++      io.write(Digest::CRC32.digest(t.to_slice + d))
++    end
++    ihdr = IO::Memory.new
++    ihdr.write_bytes(idxs.size.to_u32, IO::ByteFormat::BigEndian)
++    ihdr.write_bytes(1_u32, IO::ByteFormat::BigEndian)
++    ihdr.write(Bytes[8, 3, 0, 0, 0])
++    chunk.call("IHDR", ihdr.to_slice)
++    chunk.call("PLTE", pal)
++    raw = Bytes[0] + idxs.to_slice # filter 0 + one row of indexes
++    z = IO::Memory.new
++    Compress::Zlib::Writer.open(z) { |w| w.write(raw) }
++    chunk.call("IDAT", z.to_slice)
++    chunk.call("IEND", Bytes.empty)
++
++    frame = Images.decode(io.to_slice).not_nil!
++    idxs.each_with_index do |idx, i|
++      frame.rgba[i * 4].should eq(idx)
++      frame.rgba[i * 4 + 3].should eq(255_u8)
++    end
++  end
++end
+diff --git a/src/png/expand.cr b/src/png/expand.cr
+index e65138e..23146b1 100644
+--- a/src/png/expand.cr
++++ b/src/png/expand.cr
+@@ -165,7 +165,7 @@ module Images
+         pal_size = pal.size // 3
+         i = 0
+         while i < n
+-          idx = row[i]
++          idx = row[i].to_i # Int32: idx * 3 overflows a byte past idx 85
+           if idx >= pal_size
+             raise DecodeError.new("png: palette index out of range")
+           end
+@@ -316,7 +316,7 @@ module Images
+           end
+         in .indexed?
+           if @bit_depth == 8
+-            v = row[i]
++            v = row[i].to_i # Int32: v * 3 overflows a byte past idx 85
+           else
+             depth = @bit_depth
+             mask = (1 << depth) - 1
+-- 
+2.54.0 (Apple Git-157)
+
