@@ -352,7 +352,10 @@ module Egui
       # Memory#canvas_drag_delta) feeds the pointer delta through the
       # kinetic scroller: the content follows the finger, flat samples
       # while holding still bleed the velocity off, and the release
-      # carries the estimate into the glide (fling). Drag-SENSING
+      # carries the estimate into the glide (fling). Only a FINGER
+      # (InputState#touch_pointer?, latched at press) engages the
+      # rubber band past the edges — a mouse drag is mouse input and
+      # keeps the hard clamp. Drag-SENSING
       # widgets under the press (sliders, text selection, paint
       # canvases) claim the gesture in Memory and never get here.
       active = memory.active_scroll_area? == id
@@ -362,7 +365,8 @@ module Egui
         v_kin.takeover
         h_kin.try(&.takeover)
       elsif canvas_drag
-        v_kin.input(-memory.canvas_drag_delta(id).y, input.time, max_v_prev)
+        v_kin.input(-memory.canvas_drag_delta(id).y, input.time, max_v_prev,
+          touch: input.touch_pointer?)
       elsif active && !input.scroll.y.zero? && !to_h
         if momentum_release?(v_kin, input, input.scroll.y * PRECISE_SCALE,
                              max_v_prev)
@@ -386,8 +390,12 @@ module Egui
           # respects.
           v_kin.direct(input.scroll.y * PRECISE_SCALE, max_v_prev)
         else
+          # The notched MOUSE wheel: mouse input never engages the
+          # rubber band (see KineticScroller#input `touch:` — the
+          # NSScrollView contract: the wheel stops dead at the edge,
+          # the trackpad bounces).
           v_kin.input(input.scroll.y * style.scroll_speed,
-            input.time, max_v_prev)
+            input.time, max_v_prev, touch: false)
         end
       elsif input.scroll_gesture? && !input.scroll_end? && active
         # Fingers resting on the glass (gesture phase, zero deltas): a
@@ -412,7 +420,8 @@ module Egui
         dx = -input.scroll.x
         dx = input.scroll.y if input.scroll.x.zero? && to_h
         if canvas_drag && @hbar
-          hk.input(-memory.canvas_drag_delta(id).x, input.time, max_h_prev)
+          hk.input(-memory.canvas_drag_delta(id).x, input.time, max_h_prev,
+            touch: input.touch_pointer?)
           user_h_input = true
         elsif active && !dx.zero?
           if momentum_release?(hk, input, dx * PRECISE_SCALE, max_h_prev)
@@ -422,7 +431,10 @@ module Egui
           elsif input.scroll_precise?
             hk.direct(dx * PRECISE_SCALE, max_h_prev)
           else
-            hk.input(dx * style.scroll_speed, input.time, max_h_prev)
+            # The notched mouse wheel — same touch: false as the
+            # vertical axis (see there).
+            hk.input(dx * style.scroll_speed, input.time, max_h_prev,
+              touch: false)
           end
           user_h_input = true
         elsif input.scroll_gesture? && !input.scroll_end? && active

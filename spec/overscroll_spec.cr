@@ -3,8 +3,10 @@
 # be dragged past its edge with damped resistance and springs back to
 # it; a fast fling arriving at the edge carries its momentum into the
 # same spring; the fling itself is hotter and coasts longer than the
-# desktop wheel glide. Desktops keep the hard clamp — the ScrollArea
-# specs force the mobile profile on and restore it after.
+# desktop wheel glide. The band engages for TOUCH input only — mouse
+# input (the notched wheel, a mouse canvas drag) keeps the hard clamp
+# even with overscroll on. Desktops keep the hard clamp — the
+# ScrollArea specs force the mobile profile on and restore it after.
 
 require "spec"
 require "../src/egui"
@@ -63,20 +65,28 @@ describe Egui::KineticScroller do
 
   it "carries a fling into the edge and settles back at it" do
     ctx = Egui::Context.new
-    kin = Egui::KineticScroller.new(400.0, 2000.0,
-      Egui::History.new(2..128, 0.1),
-      overscroll: true, rubber_depth: 100.0)
+    # A touch-profile flick: the band entry in #glide is touch-only
+    # (a desktop-profile coast — a wheel release — stops dead at the
+    # edge instead, see the wheel spec below).
+    Egui::KineticScroller.touch_profile = true
+    begin
+      kin = Egui::KineticScroller.new(400.0, 2000.0,
+        Egui::History.new(2..128, 0.1),
+        overscroll: true, rubber_depth: 100.0)
 
-    # Glide toward the bottom edge (max 500): once the step crosses
-    # it, the offset enters the band instead of stopping dead…
-    10.times { kin.glide(0.016, 500.0, ctx) }
-    kin.offset.should be > 500.0
+      # Glide toward the bottom edge (max 500): once the step crosses
+      # it, the offset enters the band instead of stopping dead…
+      10.times { kin.glide(0.016, 500.0, ctx) }
+      kin.offset.should be > 500.0
 
-    # …and the spring hands the momentum back, settling exactly at the
-    # edge.
-    300.times { kin.glide(0.016, 500.0, ctx) }
-    kin.offset.should be_close(500.0, 0.01)
-    kin.velocity.should eq(0.0)
+      # …and the spring hands the momentum back, settling exactly at the
+      # edge.
+      300.times { kin.glide(0.016, 500.0, ctx) }
+      kin.offset.should be_close(500.0, 0.01)
+      kin.velocity.should eq(0.0)
+    ensure
+      Egui::KineticScroller.touch_profile = false
+    end
   end
 
   it "rubber-bands the precise trackpad stream and springs back" do
@@ -152,6 +162,30 @@ describe Egui::KineticScroller do
     kin.velocity.should eq(0.0)
   end
 
+  it "keeps the mouse wheel off the band — hard clamp even with overscroll" do
+    ctx = Egui::Context.new
+    kin = Egui::KineticScroller.new(0.0, 0.0,
+      Egui::History.new(2..128, 0.1),
+      overscroll: true, rubber_depth: 100.0)
+
+    # Notched-wheel notches (touch: false — mouse input never engages
+    # the rubber band) past the top edge: the plain hard clamp, no
+    # stretch, no fling.
+    3.times { |i| kin.input(-200.0, 0.016 * (i + 1), 500.0, touch: false) }
+    kin.offset.should eq(0.0)
+    kin.velocity.should eq(0.0)
+
+    # A latched wheel coast crossing the edge stops dead at it too (the
+    # #glide band entry is touch-profile only) — the pre-fix behavior
+    # rubberized the notch stretch and bounced the coast.
+    coast = Egui::KineticScroller.new(400.0, 2000.0,
+      Egui::History.new(2..128, 0.1),
+      overscroll: true, rubber_depth: 100.0)
+    10.times { coast.glide(0.016, 500.0, ctx) }
+    coast.offset.should eq(500.0)
+    coast.velocity.should eq(0.0)
+  end
+
   it "bounds a hard fling's bounce within the band tolerance" do
     ctx = Egui::Context.new
     Egui::KineticScroller.touch_profile = true
@@ -220,16 +254,18 @@ describe "ScrollArea rubber band" do
 
       # Press on the empty canvas and pull DOWN 80px: the offset goes
       # negative (the content follows the finger past the top edge),
-      # resisted — visibly less than 80px.
-      os_frame(ctx, [Egui::Event.pointer_moved(grab),
-        Egui::Event.pointer_pressed(grab)], 0.048)
+      # resisted — visibly less than 80px. The events are from_touch
+      # (a finger): the band engages for touch drags only — a mouse
+      # drag keeps the hard clamp.
+      os_frame(ctx, [Egui::Event.pointer_moved(grab, from_touch: true),
+        Egui::Event.pointer_pressed(grab, from_touch: true)], 0.048)
       pulled = Egui::Pos2.new(grab.x, grab.y + 80.0)
-      os_frame(ctx, [Egui::Event.pointer_moved(pulled)], 0.064)
+      os_frame(ctx, [Egui::Event.pointer_moved(pulled, from_touch: true)], 0.064)
       os_offset(ctx).should be < 0.0
       os_offset(ctx).should be > -80.0
 
       # Release: the spring returns the content to the top edge.
-      os_frame(ctx, [Egui::Event.pointer_released(pulled)], 0.080)
+      os_frame(ctx, [Egui::Event.pointer_released(pulled, from_touch: true)], 0.080)
       100.times { |i| os_frame(ctx, time: 0.080 + 0.016 * (i + 1)) }
       os_offset(ctx).should be_close(0.0, 0.01)
     ensure
@@ -247,10 +283,10 @@ describe "ScrollArea rubber band" do
 
       btn_rect = os_button_rect(ctx)
       grab = Egui::Pos2.new(btn_rect.right + 10.0, btn_rect.top + 4.0)
-      os_frame(ctx, [Egui::Event.pointer_moved(grab),
-        Egui::Event.pointer_pressed(grab)], 0.048)
+      os_frame(ctx, [Egui::Event.pointer_moved(grab, from_touch: true),
+        Egui::Event.pointer_pressed(grab, from_touch: true)], 0.048)
       pulled = Egui::Pos2.new(grab.x, grab.y + 60.0)
-      os_frame(ctx, [Egui::Event.pointer_moved(pulled)], 0.064)
+      os_frame(ctx, [Egui::Event.pointer_moved(pulled, from_touch: true)], 0.064)
 
       Egui::ScrollArea.overscroll_y(ctx, area_id).should be < 0.0
     ensure
@@ -349,6 +385,69 @@ describe "ScrollArea rubber band" do
           momentum: true)], t)
       end
       os_offset(ctx).should be_close(0.0, 0.5)
+    ensure
+      Egui::ScrollArea.overscroll = false
+    end
+  end
+
+  it "the notched mouse wheel never engages the band" do
+    Egui::ScrollArea.overscroll = true
+    begin
+      ctx = Egui::Context.new
+      2.times { |i| os_frame(ctx, time: 0.016 * (i + 1)) }
+      btn_rect = os_button_rect(ctx)
+      hover = Egui::Pos2.new(btn_rect.right + 10.0, btn_rect.top + 4.0)
+      t = 0.048
+      os_frame(ctx, [Egui::Event.pointer_moved(hover)], t)
+
+      # Notched-wheel frames (no precise/gesture bits — the mouse):
+      # 60px per notch × 50 notches runs far past the bottom edge. The
+      # offset rests exactly at the edge — never rubberized past it
+      # (the pre-fix code stretched the band on the notch deltas).
+      5.times do
+        t += 0.016
+        os_frame(ctx, [Egui::Event.scroll(Egui::Vec2.new(0.0, 10.0))], t)
+      end
+      area_id = ctx.memory.scroll_rects.each_key.first
+      content = ctx.memory.data.get_vec2(area_id.child(0), Egui::Vec2.zero)
+      max_off = {content.y - 150.0, 0.0}.max
+      os_offset(ctx).should eq(max_off)
+
+      # Wheel back up past the top edge: the hard clamp at 0.
+      5.times do
+        t += 0.016
+        os_frame(ctx, [Egui::Event.scroll(Egui::Vec2.new(0.0, -10.0))], t)
+      end
+      os_offset(ctx).should eq(0.0)
+
+      # Idle frames: nothing springs back — nothing ever stretched.
+      20.times { |i| os_frame(ctx, time: t + 0.016 * (i + 1)) }
+      os_offset(ctx).should eq(0.0)
+    ensure
+      Egui::ScrollArea.overscroll = false
+    end
+  end
+
+  it "a mouse drag on the canvas keeps the hard clamp — touch only" do
+    Egui::ScrollArea.overscroll = true
+    begin
+      ctx = Egui::Context.new
+      2.times { |i| os_frame(ctx, time: 0.016 * (i + 1)) }
+      btn_rect = os_button_rect(ctx)
+      grab = Egui::Pos2.new(btn_rect.right + 10.0, btn_rect.top + 4.0)
+
+      # The same pull-down as the finger spec, but WITHOUT from_touch
+      # (a mouse dragging the empty canvas): the offset never leaves
+      # the range — the band engages for fingers only.
+      os_frame(ctx, [Egui::Event.pointer_moved(grab),
+        Egui::Event.pointer_pressed(grab)], 0.048)
+      pulled = Egui::Pos2.new(grab.x, grab.y + 80.0)
+      os_frame(ctx, [Egui::Event.pointer_moved(pulled)], 0.064)
+      os_offset(ctx).should eq(0.0)
+
+      os_frame(ctx, [Egui::Event.pointer_released(pulled)], 0.080)
+      20.times { |i| os_frame(ctx, time: 0.080 + 0.016 * (i + 1)) }
+      os_offset(ctx).should eq(0.0)
     ensure
       Egui::ScrollArea.overscroll = false
     end

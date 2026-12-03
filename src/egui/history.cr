@@ -91,7 +91,14 @@ module Egui
   # past its edge with damped resistance (asymptotically capped at the
   # rubber depth) and springs back to the edge; a fling arriving at
   # the edge carries its leftover momentum into the same spring.
-  # Desktops keep the hard clamp (upstream egui).
+  #
+  # The band is a TOUCH affordance — only touch input engages it: a
+  # finger drag (#input with `touch:`), a trackpad gesture/momentum
+  # stream (#direct / #momentum_release), a touch-profile fling
+  # (#glide). Mouse input — the notched wheel, a mouse drag — passes
+  # `touch: false` and keeps the plain hard clamp even when overscroll
+  # is on (NSScrollView: the wheel never bounces, the trackpad does).
+  # Desktops keep the hard clamp outright (upstream egui).
   #
   # Stateless across frames: the owner persists `offset`/`velocity`
   # (IdTypeMap cells) and the History (Memory#scroll_history) and
@@ -227,9 +234,17 @@ module Egui
       spring_back(dt, max_offset, ctx) if in_band && dt > 0.0
     end
 
-    # Direct input this frame (wheel notch, scrollbar drag): apply now,
-    # latch a sample for the release-velocity estimate. A lone sample
-    # (one isolated notch) estimates nothing — no fling.
+    # Direct input this frame: a touch drag (finger / trackpad stream,
+    # `touch: true` — the default) or a MOUSE one (notched wheel, mouse
+    # drag — `touch: false`): apply now, latch a sample for the
+    # release-velocity estimate. A lone sample (one isolated notch)
+    # estimates nothing — no fling.
+    #
+    # Touch input runs the rubber band past the edges (see the class
+    # comment); mouse input keeps the hard clamp — the wheel never
+    # stretches the band. Mouse input while the band is stretched (a
+    # finger let go mid-stretch, the wheel picked up) snaps the offset
+    # back to the edge: the mouse takes the offset over.
     #
     # Reversal (input against the latched velocity) starts a FRESH
     # estimate: at a clamped edge the overscroll keeps adding flat
@@ -237,16 +252,23 @@ module Egui
     # sign would survive for max_age seconds — glide frames between the
     # notches would then fight the new direction (the scroll appears
     # dead until the pre-edge gap "works off").
-    def input(delta : Float64, time : Float64, max_offset : Float64) : Nil
+    def input(delta : Float64, time : Float64, max_offset : Float64,
+              touch : Bool = true) : Nil
       @history.clear if !delta.zero? && !@velocity.zero? &&
                         delta.sign != @velocity.sign
-      if @overscroll && (@offset < 0.0 || @offset > max_offset)
-        # Already in the band: accumulate on the RAW position (invert,
-        # move, re-map) so returning toward the edge decompresses 1:1.
-        @offset = rubberize(unrubbered(@offset, max_offset) + delta,
-          max_offset)
+      if touch && @overscroll
+        if @offset < 0.0 || @offset > max_offset
+          # Already in the band: accumulate on the RAW position (invert,
+          # move, re-map) so returning toward the edge decompresses 1:1.
+          @offset = rubberize(unrubbered(@offset, max_offset) + delta,
+            max_offset)
+        else
+          @offset = rubberize(@offset + delta, max_offset)
+        end
       else
-        @offset = rubberize(@offset + delta, max_offset)
+        # Mouse: the plain hard clamp (a wheel notch never stretches
+        # the band — see the class comment).
+        @offset = (@offset + delta).clamp(0.0, max_offset)
       end
       @history.add(time, @offset)
       @velocity = if @history.size >= 2
@@ -257,7 +279,7 @@ module Egui
                   end
       # An overscrolled drag never flings on release — the rubber ate
       # the gesture; the spring takes over instead.
-      @velocity = 0.0 if @overscroll &&
+      @velocity = 0.0 if touch && @overscroll &&
                          (@offset < 0.0 || @offset > max_offset)
     end
 
@@ -276,7 +298,15 @@ module Egui
       return if @velocity.zero?
       @history.clear
       raw = @offset + @velocity * dt
-      if @overscroll && (raw < 0.0 || raw > max_offset)
+      # A fling crossing an edge bounces only in the TOUCH profile:
+      # there #glide IS the fling carrier (a touchscreen has no OS
+      # momentum — the release estimate is all the motion there is).
+      # On the desktop profile a latched fling is a wheel/mouse coast
+      # — the trackpad's momentum is the OS tail routed through
+      # #momentum_release, never #glide — and a coast stops dead at
+      # the edge (NSScrollView wheel behavior).
+      if @overscroll && KineticScroller.touch_profile? &&
+         (raw < 0.0 || raw > max_offset)
         # A fling reaching the edge: enter the band carrying the
         # leftover velocity; the next frame's spring absorbs it. The
         # carried momentum is capped so the spring's excursion stays
