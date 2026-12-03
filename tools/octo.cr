@@ -11,11 +11,14 @@
 #   octo run <device> [--release]                 …on a named device
 #   octo deploy <android|iphone|vagrant>          release build onto LIVE hardware
 #   octo deploy <device>                          …addressed by name
+#   octo deploy example <name> [<device>]         a framework example as an app
 #   octo deploy now <platform|device>             install + launch the LAST build (no rebuild)
 #   octo installer <android|ios|macos|…>          shippable signed artifacts
 #   octo devices list / search                    ~/.octo/devices.yml + live scan
 #   octo device add <ip|serial|udid> <name>       register a named device
 #   octo device add android <name> [ip:port] <code> pair over wifi (adb pair)
+#   octo device connect <name>                    reconnect a wifi android
+#                                                 (mDNS rediscovery + ro.serialno)
 #
 # build/run default to desktop. android: APK on the connected device
 # (or a booted emulator — one is started when none is attached).
@@ -51,12 +54,16 @@ module Egui
         octo run <device> [--release]                 …on a named device
         octo deploy <android|iphone|vagrant>          release onto live hardware
         octo deploy <device>                          …addressed by name
+        octo deploy example <name> [<device>]         a framework example as an
+                                                       app (title from the name,
+                                                       default icon) on a phone
         octo deploy now <platform|device>             install+launch the last build
         octo installer <android|ios|macos|debian|…>   signed installable artifact
         octo devices list                             named devices + status + built-ins
         octo devices search                           scan adb/simctl/devicectl for hardware
         octo device add <ip|serial|udid> <name>       register in ~/.octo/devices.yml
         octo device add android <name> [ip:port] <code> pair over wifi (pairing dialog)
+        octo device connect <name>                    reconnect a wifi android (mDNS + id)
         octo device rm <name> / serial <name>         forget one / print its id
         octo screens init                             scaffold screens/ mockup sources
         octo screens gen                              partials → screens/html (+ fragments)
@@ -212,7 +219,11 @@ module Egui
     # optional, unlike build/run which default to desktop). `deploy
     # now <target>` is the flag-first spelling of `<target> --now`.
     private def self.deploy_cmd(argv : Array(String)) : Nil
-      target = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant|device-name> [--now]"
+      target = argv.shift? || raise "usage: octo deploy <android|iphone|vagrant|device-name> [--now] / octo deploy example <name> [<device>]"
+      if target == "example"
+        Deploy.example(argv) # no octo.yml — the example itself is the app
+        return
+      end
       if target == "now"
         target = argv.shift? || raise "usage: octo deploy now <android|iphone|device-name>"
         argv.unshift("--now")
@@ -312,11 +323,15 @@ module Egui
         name = argv.shift? || raise "usage: octo device rm <name>"
         raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
         Devices.remove(name)
+      when "connect"
+        name = argv.shift? || raise "usage: octo device connect <name>"
+        raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+        Devices.connect(name)
       when "serial", "id"
         name = argv.shift? || raise "usage: octo device #{sub} <name>"
         raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
         Devices.print_id(name)
-      else raise "unknown device subcommand: #{sub} (add|rm|serial)"
+      else raise "unknown device subcommand: #{sub} (add|rm|connect|serial)"
       end
     end
 

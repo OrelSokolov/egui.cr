@@ -91,6 +91,7 @@ octo mock gen              # fragments → assets/mock2 exml skeleton (universal
 octo devices list          # named deploy targets + live status + the built-ins
 octo devices search        # scan adb / simctl / devicectl for hardware
 octo device add <ip|serial|udid> <name>   # register in ~/.octo/devices.yml
+octo device connect <name>   # reconnect a wifi android (mDNS + ro.serialno id)
 octo run POCO              # build + install + launch on the named device
 octo deploy POCO           # release build onto that live hardware
 ```

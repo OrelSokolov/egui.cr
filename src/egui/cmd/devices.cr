@@ -11,6 +11,8 @@
 #                                  wifi pairing: `adb pair` with the one-time
 #                                  code from the phone's pairing dialog, then
 #                                  register — same wifi network only
+#   octo device connect <name>     force the wifi reconnect flow for one
+#                                  device (mDNS rediscovery + identity)
 #   octo device rm <name>          forget a device
 #   octo device serial <name>      print the resolved connection id (scripts)
 #
@@ -23,10 +25,15 @@
 # sim, booted when none runs).
 #
 # Wireless Android debugging rotates its port every session, so a wifi
-# entry stores the HOST (plus the `model:` tag from `adb devices -l`):
-# resolve picks whatever transport that host (or model) currently
-# carries — modern adb auto-connects paired phones via mDNS, and the
-# last-known port is only an `adb connect` fallback.
+# entry stores the HOST (plus the `model:` tag from `adb devices -l`)
+# and — the one STABLE identity — the phone's `ro.serialno` under `id:`
+# (captured at add/pair time via `adb -s <addr> shell getprop
+# ro.serialno`, backfilled on the first successful resolve of an older
+# entry): transports are ip:port or mDNS names and both die with the
+# session, the serial never changes. resolve picks whatever transport
+# that host (or identity, or model) currently carries — modern adb
+# auto-connects paired phones via mDNS, and the last-known port is
+# only an `adb connect` fallback.
 
 require "yaml"
 require "./shell"
@@ -52,13 +59,15 @@ module Egui
         getter ip : String?      # android: wifi host — resolved fresh each run (port rotates)
         getter port : String?    # android: last-known port, an `adb connect` fallback only
         getter model : String?   # android: `model:` from `adb devices -l` — ip-less fallback
+        getter id : String?      # android wifi: the phone's ro.serialno — stable identity
         getter udid : String?    # ios: physical phone UDID (devicectl)
         getter sim : String?     # ios: simulator name (simctl boots by name)
 
         def initialize(@name : String, @platform : String,
                        @serial : String? = nil, @ip : String? = nil,
                        @port : String? = nil, @model : String? = nil,
-                       @udid : String? = nil, @sim : String? = nil)
+                       @id : String? = nil, @udid : String? = nil,
+                       @sim : String? = nil)
         end
 
         def addr : String
@@ -95,6 +104,7 @@ module Egui
             ip: f["ip"]?.try(&.to_s),
             port: f["port"]?.try(&.to_s),
             model: f["model"]?.try(&.to_s),
+            id: f["id"]?.try(&.to_s),
             udid: f["udid"]?.try(&.to_s),
             sim: f["sim"]?.try(&.to_s),
           )
@@ -121,6 +131,7 @@ module Egui
               s << "    ip: #{e.ip}\n" if e.ip
               s << "    port: #{e.port}\n" if e.port
               s << "    model: #{e.model}\n" if e.model
+              s << "    id: #{e.id}\n" if e.id
               s << "    udid: #{e.udid}\n" if e.udid
               s << "    sim: #{e.sim}\n" if e.sim
             end
@@ -175,8 +186,8 @@ module Egui
       end
 
       # The transport an android entry talks to today: exact serial →
-      # the host's current transport (the port rotates) → the model tag
-      # (DHCP moved the phone) → `adb connect` on the last-known port.
+      # the wifi reconnect flow below. A missing device must fail
+      # before the multi-minute build, not after it.
       private def self.android_serial!(entry : Entry) : String
         if s = entry.serial
           connect_if_wifi(s)
@@ -186,25 +197,119 @@ module Egui
           raise "#{entry.name} (#{s}) is not connected — see `octo devices list`"
         end
 
+        if (t = wifi_transport!(entry))
+          return t[:serial]
+        end
+        raise "#{entry.name} (#{entry.addr}) is not connected — try `octo device connect #{entry.name}` (wireless debugging on the phone must be ON; a sleeping phone does not advertise itself)"
+      end
+
+      # The full reconnect flow for a wifi android entry — what that
+      # phone can be talked to on TODAY:
+      #
+      #   1. an attached transport: the stored host (the port rotated,
+      #      the host usually did not) → the stored `id` (ro.serialno —
+      #      catches a moved/mDNS-renamed transport even when DHCP gave
+      #      the phone a new ip) → the model tag (last, it is not unique)
+      #   2. `adb mdns services`: a paired phone advertises its CURRENT
+      #      connect port there; `adb connect` it, verify the identity
+      #      when the host is not the stored one
+      #   3. `adb connect` on the last-known port, then the classic
+      #      fixed :5555 (tcpip mode)
+      #
+      # A hit self-heals the registry: the fresh ip/port (and the id,
+      # for pre-`id:` entries) are rewritten into ~/.octo/devices.yml,
+      # so the next resolve is an instant host match.
+      private def self.wifi_transport!(entry : Entry) : Transport?
         ts = transports
         if ip = entry.ip
           if (t = ts.find { |x| x[:serial] == ip || x[:serial].starts_with?("#{ip}:") }) && t[:state] == "device"
-            return t[:serial]
+            remember!(entry, t)
+            return t
+          end
+        end
+        if id = entry.id
+          # wifi-ish transports only (ip:port / mDNS names) — the getprop
+          # probe is a shell round-trip and USB serials need no identity
+          if (t = ts.find { |x| x[:state] == "device" && x[:serial] =~ /[:.]/ && wifi_id(x[:serial]) == id })
+            remember!(entry, t)
+            return t
           end
         end
         if m = entry.model
           if (t = ts.find { |x| x[:state] == "device" && x[:model] == m })
-            return t[:serial]
+            remember!(entry, t)
+            return t
+          end
+        end
+        mdns_services.each do |s|
+          next unless s[:type] == "_adb-tls-connect._tcp"
+          addr = s[:addr]
+          next if ts.any? { |x| x[:serial] == addr } # already attached, but no match above
+          host = addr.split(':', 2)[0]
+          # known host, or any host the identity (id, else model) can verify
+          next unless host == entry.ip || entry.id || entry.model
+          connect_if_wifi(addr)
+          if (t = transports.find { |x| x[:serial] == addr }) && t[:state] == "device"
+            if host != entry.ip # not the stored host — prove it is OUR phone
+              next if entry.id && wifi_id(addr) != entry.id
+              next if !entry.id && entry.model && t[:model] != entry.model
+            end
+            remember!(entry, t, addr)
+            return t
           end
         end
         if ip = entry.ip
-          port = entry.port || "5555"
-          connect_if_wifi("#{ip}:#{port}")
-          if (t = transports.find { |x| x[:serial] == "#{ip}:#{port}" }) && t[:state] == "device"
-            return "#{ip}:#{port}"
+          ports = entry.port ? [entry.port.not_nil!, "5555"] : ["5555"]
+          ports.uniq.each do |p|
+            addr = "#{ip}:#{p}"
+            connect_if_wifi(addr)
+            if (t = transports.find { |x| x[:serial] == addr }) && t[:state] == "device"
+              remember!(entry, t, addr)
+              return t
+            end
           end
         end
-        raise "#{entry.name} (#{entry.addr}) is not connected — see `octo devices list`"
+        nil
+      end
+
+      # `ro.serialno` of a transport — the one identity of a phone that
+      # survives port rotation, mDNS renames, DHCP and adb restarts.
+      # Memoized: a resolve probes each candidate transport at most
+      # once per process. nil when the transport is gone/unauthorized.
+      @@wifi_ids = {} of String => String?
+
+      private def self.wifi_id(serial : String) : String?
+        unless @@wifi_ids.has_key?(serial)
+          id = begin
+            Cmd.capture(adb, "-s", serial, "shell", "getprop", "ro.serialno")
+          rescue
+            ""
+          end.strip
+          @@wifi_ids[serial] = (id.empty? || id.includes?("error")) ? nil : id
+        end
+        @@wifi_ids[serial]?
+      end
+
+      # Self-heal the registry after a wifi entry resolved: keep the
+      # coordinates the connection actually went through (they rotate)
+      # and capture the identity once. No-op unless something changed.
+      private def self.remember!(entry : Entry, t : Transport, addr : String? = nil) : Nil
+        host = port = nil
+        if (a = addr) && (m = a.match(/^((\d{1,3}\.){3}\d{1,3}):(\d+)$/))
+          host = m[1]
+          port = m[3]
+        end
+        id = entry.id || wifi_id(t[:serial])
+        model = t[:model] || entry.model
+        return if id == entry.id && host == entry.ip && port == entry.port && model == entry.model
+        entries = load
+        if (e = entries[entry.name]?)
+          entries[entry.name] = Entry.new(
+            name: e.name, platform: e.platform, serial: e.serial,
+            ip: host || e.ip, port: port || e.port,
+            model: model, id: id, udid: e.udid, sim: e.sim)
+          save(entries)
+        end
       end
 
       # `adb connect` for a wifi serial that is not attached yet; USB
@@ -369,7 +474,8 @@ module Egui
 
         transport = wait_for_wifi_transport!(host)
         entries[name] = Entry.new(name, "android", ip: host,
-          port: transport[:serial].split(':', 2)[1]?, model: transport[:model])
+          port: transport[:serial].split(':', 2)[1]?, model: transport[:model],
+          id: wifi_id(transport[:serial]))
         save(entries)
         puts "added #{name}: android #{entries[name].addr}#{transport[:model] ? " (#{transport[:model]})" : ""}"
         puts "  octo run #{name}    # build + install + launch"
@@ -425,12 +531,14 @@ module Egui
           t = ts.find { |x| x[:serial] == addr } ||
               ts.find { |x| x[:serial].starts_with?("#{host}:") }
           if t && t[:state] == "device"
-            return Entry.new(name, "android", ip: host, port: port, model: t[:model])
+            return Entry.new(name, "android", ip: host, port: port, model: t[:model],
+              id: wifi_id(t[:serial]))
           end
           # not attached: classic fixed-port wireless debugging
           connect_if_wifi(addr)
           if (t = transports.find { |x| x[:serial] == addr }) && t[:state] == "device"
-            return Entry.new(name, "android", ip: host, port: port, model: t[:model])
+            return Entry.new(name, "android", ip: host, port: port, model: t[:model],
+              id: wifi_id(t[:serial]))
           end
           raise "no android device at #{addr} — enable wireless debugging / pair it, or see `octo devices search`"
         end
@@ -461,6 +569,34 @@ module Egui
         entry = entries.delete(name) || raise "unknown device: #{name} — see `octo devices list`"
         save(entries)
         puts "removed #{name} (#{entry.desc})"
+      end
+
+      # `octo device connect <name>` — force the reconnect flow for one
+      # device (`devices list` stays a pure query): a wifi android goes
+      # through the mDNS/identity/port dance and self-heals the
+      # registry on success; everything else just reports its state.
+      def self.connect(name : String) : Nil
+        entry = load[name]? || unknown(name)
+        case
+        when entry.platform == "android" && (entry.ip || entry.model)
+          if (t = wifi_transport!(entry))
+            puts "connected #{name}: #{Cmd.green(t[:serial])}#{t[:model] ? " (#{t[:model]})" : ""}"
+          else
+            raise "#{name} (#{entry.addr}) is not reachable — on the phone: Settings → Developer options → Wireless debugging ON, screen unlocked (a phone in deep sleep does not advertise itself); same wifi network?"
+          end
+        when s = entry.serial
+          if (t = transports.find { |x| x[:serial] == s })
+            puts "#{name}: #{t[:state]} (#{s})"
+          else
+            raise "#{name} (#{s}) is not attached — USB plugged in? see `octo devices list`"
+          end
+        when sim = entry.sim
+          raise "simulators need no connect — `octo run #{name}` boots #{sim}"
+        when u = entry.udid
+          raise "ios phones connect over cable + trust — not an adb/wifi flow (#{u})"
+        else
+          raise "device #{name} has no serial/ip/model/udid/sim — fix #{PATH}"
+        end
       end
 
       # Machine-readable connection id for scripts (Rakefile): the
@@ -525,7 +661,8 @@ module Egui
             return "connected (#{t[:serial]}#{t[:model] ? " #{t[:model]}" : ""})" if t[:state] == "device"
             return "#{t[:state]} (#{t[:serial]})"
           end
-          return "not connected (#{e.addr})"
+          hint = e.ip && !e.serial ? " — octo device connect #{e.name}" : ""
+          return "not connected (#{e.addr})#{hint}"
         end
         # sim entries carry a udid too (their simctl UDID) — the
         # simulator status wins over the physical-phone one
