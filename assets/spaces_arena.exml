@@ -1,0 +1,461 @@
+<!-- spaces_arena.exml — карусель АФИШИ со страницы
+     https://mooon.by/spaces/arena (Silver Screen, ТРЦ Arena City):
+     Swiper фильмов (slidesPerView "auto", spaceBetween 30, loop
+     false, grabCursor; пагинации на десктопе нет) с карточками
+     FilmCard — порт 1:1. Данные афиши (первые 10 событий) захардкожены
+     из POST rest.mooon.by/apigateway/events с фильтром theaterId 2
+     (Arena City), cityId 1 (Минск); постеры — assets/spaces_arena/
+     films/ (временные, потом заменим). Приложение — examples/
+     spaces_arena.cr: стор + anim-контроллер прокрутки + слоты
+     hov0..hov9 — ховер карточек (сенсоры-кнопки s0..s9, приложение
+     хит-тэстит указатель по их ref-прямоугольникам). Стили —
+     assets/spaces_arena.ecss. Hot-reload: правка файла видна в живом
+     приложении.
+
+     Карусель — целиком на движковых механизмах: <hscroll> (src/egui/
+     exml_scroll.cr — ScrollArea со scroll-snap-сеткой и скрытыми
+     барами), <img> (src/egui/exml_img.cr — object-fit cover +
+     filter: blur(15px) на hover-постере, гауссов блюр-пайплайн),
+     остальное — встроенные box/flex/button/label/svg. Иконки
+     жанра/хронометража — inline-SVG с сайта. -->
+<exml>
+  <!-- иконки мета-строк карточки (SVG с mooon.by) -->
+  <partial id="ic-genre">
+    <svg width="14" height="14" source="&lt;svg width=&quot;14&quot; height=&quot;14&quot; viewBox=&quot;0 0 14 14&quot; fill=&quot;none&quot; xmlns=&quot;http://www.w3.org/2000/svg&quot;&gt;&lt;path opacity=&quot;0.3&quot; fill-rule=&quot;evenodd&quot; clip-rule=&quot;evenodd&quot; fill=&quot;white&quot; d=&quot;M0 2C0 0.89543 0.895431 0 2 0H12C13.1046 0 14 0.895431 14 2V12C14 13.1046 13.1046 14 12 14H2C0.89543 14 0 13.1046 0 12V2ZM2.15625 1.07617H3.23317V2.1531H2.15625V1.07617ZM7.53786 1.07617H6.46094V2.1531H7.53786V1.07617ZM4.3125 1.07617H5.38942V2.1531H4.3125V1.07617ZM9.69411 1.07617H8.61719V2.1531H9.69411V1.07617ZM10.7734 1.07617H11.8504V2.1531H10.7734V1.07617ZM3.23317 11.8457H2.15625V12.9226H3.23317V11.8457ZM6.46094 11.8457H7.53786V12.9226H6.46094V11.8457ZM5.38942 11.8457H4.3125V12.9226H5.38942V11.8457ZM8.61719 11.8457H9.69411V12.9226H8.61719V11.8457ZM11.8504 11.8457H10.7734V12.9226H11.8504V11.8457Z&quot;/&gt;&lt;/svg&gt;"/>
+  </partial>
+  <partial id="ic-clock">
+    <svg width="16" height="16" color="#ffffff4d" source="&lt;svg width=&quot;16&quot; height=&quot;16&quot; viewBox=&quot;0 0 16 16&quot; fill=&quot;none&quot; xmlns=&quot;http://www.w3.org/2000/svg&quot;&gt;&lt;path fill-rule=&quot;evenodd&quot; clip-rule=&quot;evenodd&quot; fill=&quot;currentColor&quot; d=&quot;M7.39735 0.0150561C6.21163 0.128613 5.32973 0.379394 4.33129 0.886927C3.14855 1.4881 2.08722 2.43876 1.31336 3.59011C0.985697 4.07761 0.585295 4.90058 0.393041 5.48168C0.237862 5.95073 0.114594 6.48452 0.0392564 7.01369C-0.0130855 7.38141 -0.0130855 8.61571 0.0392564 8.98342C0.170346 9.90435 0.413909 10.7111 0.794444 11.4847C1.22497 12.3599 1.64668 12.9479 2.34289 13.6437C3.03151 14.3318 3.62907 14.7615 4.47208 15.1748C5.06029 15.4632 5.44008 15.6035 6.03639 15.753C7.60114 16.1452 9.17049 16.07 10.6993 15.5296C11.1627 15.3658 11.9716 14.9606 12.3875 14.684C13.3225 14.0623 14.1808 13.183 14.7933 12.2194C15.0186 11.8649 15.3808 11.1169 15.5285 10.7009C16.2635 8.63122 16.1356 6.40983 15.1697 4.4689C14.7798 3.6856 14.3459 3.0717 13.7365 2.44161C13.0608 1.74282 12.3981 1.26071 11.5115 0.822927C10.5848 0.365355 9.72129 0.121109 8.69572 0.0264055C8.37698 -0.00301535 7.65236 -0.00936225 7.39735 0.0150561ZM8.30289 3.4104C8.3762 3.44914 8.48047 3.54197 8.53466 3.61669L8.63315 3.75257L8.6416 5.89898L8.65008 8.04539L10.2868 9.68686C11.6898 11.094 11.9287 11.3467 11.96 11.457C12.0159 11.6543 12.0041 11.7853 11.9144 11.9652C11.7741 12.2465 11.4797 12.3831 11.1688 12.3111C11.0157 12.2757 10.957 12.2209 9.2331 10.504C8.23722 9.51206 7.42854 8.68177 7.39447 8.61618C7.33552 8.50271 7.3339 8.42436 7.34203 6.12541L7.35042 3.75179L7.44427 3.61863C7.63381 3.34975 8.01378 3.25761 8.30289 3.4104Z&quot;/&gt;&lt;/svg&gt;"/>
+  </partial>
+
+  <page id="root/root">
+    <box class="films">
+      <!-- лента: горизонтальный скролл (драг/инерция/трекпад) со
+           scroll-snap-сеткой 360 (шаг карточки) и без баров — всё
+           ведёт движок; 475 — высота карточек -->
+      <box class="strip-wrap">
+        <hscroll id="strip" height="475" snap="360" bars="none">
+          <box class="slides" flex="true" direction="row" wrap="nowrap" gap="30">
+    <!-- Голодные игры: Рассвет Жатвы -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4684.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="16+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="EN"/>
+          </box>
+        </box>
+        <box class="fc-label" flex="true" direction="row" justify="center" align="center">
+          <label text="Премьера"/>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Голодные игры: Рассвет Жатвы"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="боевик, фантастика, приключения, триллер"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="2 ч 40 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s0" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov0" appear="fade"><img src="spaces_arena/films/4684.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov0" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Голодные игры: Рассвет Жатвы"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Эбенезер -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4685.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="16+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Эбенезер"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="комедия, триллер, драма, фэнтези"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="2 ч"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s1" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov1" appear="fade"><img src="spaces_arena/films/4685.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov1" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Эбенезер"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Мазерати -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4721.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="16+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="EN"/>
+          </box>
+        </box>
+        <box class="fc-label" flex="true" direction="row" justify="center" align="center">
+          <label text="Премьера"/>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Мазерати"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="драма, биография, спорт"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="1 ч 40 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s2" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov2" appear="fade"><img src="spaces_arena/films/4721.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov2" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Мазерати"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Человек-паук: Новый день -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4480.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="12+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Человек-паук: Новый день"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="приключения, фантастика, боевик, фэнтези"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="2 ч 30 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s3" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov3" appear="fade"><img src="spaces_arena/films/4480.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov3" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Человек-паук: Новый день"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Дворняшка -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4683.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="6+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+        </box>
+        <box class="fc-label" flex="true" direction="row" justify="center" align="center">
+          <label text="Премьера"/>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Дворняшка"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="мультфильм, приключения, семейный, комедия"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="1 ч 30 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s4" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov4" appear="fade"><img src="spaces_arena/films/4683.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov4" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Дворняшка"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Одиссея -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4446.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="16+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Одиссея"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="приключения, фэнтези, боевик"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="2 ч 55 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s5" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov5" appear="fade"><img src="spaces_arena/films/4446.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov5" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Одиссея"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Обитель зла -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4544.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="18+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Обитель зла"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="ужасы"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="1 ч 40 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s6" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov6" appear="fade"><img src="spaces_arena/films/4544.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov6" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Обитель зла"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Сердце зверя -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4592.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="16+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Сердце зверя"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="боевик, приключения, драма, триллер"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="1 ч 45 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s7" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov7" appear="fade"><img src="spaces_arena/films/4592.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov7" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Сердце зверя"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Синистер. Дом мёртвых -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4656.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="18+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Синистер. Дом мёртвых"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="ужасы"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="1 ч 55 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s8" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov8" appear="fade"><img src="spaces_arena/films/4656.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov8" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Синистер. Дом мёртвых"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+    <!-- Рокки - это я -->
+    <box class="filmcard" appear="fade">
+      <box class="fc-inner">
+        <box class="fc-poster"><img src="spaces_arena/films/4677.jpeg" width="328" height="473"/></box>
+        <box class="fc-features" flex="true" direction="row" wrap="true" gap="10">
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="16+"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="RU"/>
+          </box>
+          <box class="chip" flex="true" direction="row" justify="center" align="center">
+            <label text="EN"/>
+          </box>
+        </box>
+        <box class="fc-info" flex="true" direction="column" justify="flex-end">
+          <box class="fc-title"><label text="Рокки - это я"/></box>
+          <box class="fc-meta" flex="true" direction="column" gap="6">
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-genre"/>
+              <label text="драма, биография"/>
+            </box>
+            <box class="fc-meta-row" flex="true" direction="row" align="center" gap="8">
+              <use partial="ic-clock"/>
+              <label text="2 ч 15 мин"/>
+            </box>
+          </box>
+        </box>
+        <!-- невидимый сенсор ховера: ref-прямоугольник карточки -->
+        <button id="s9" class="fc-sense" text=""/>
+        <!-- hover: размытый постер + плашка blur(15px) + кнопки -->
+        <box class="fc-poster" if="hov9" appear="fade"><img src="spaces_arena/films/4677.jpeg" width="328" height="473" blur="15"/></box>
+        <box class="fc-hover" if="hov9" appear="fade" flex="true" direction="column" align="center">
+          <box class="fc-htitle"><label text="Рокки - это я"/></box>
+          <box class="fc-btns" flex="true" direction="column" gap="10">
+            <button class="fc-buy" text="Купить билет"/>
+            <button class="fc-detail" text="Подробнее"/>
+          </box>
+        </box>
+      </box>
+    </box>
+          </box>
+        </hscroll>
+        <box class="bar-cover"/>
+      </box>
+
+      <!-- стрелки: 114px, right 0 bottom 8px (FilmsSlider), на краях
+           ленты стрелка сменяется погашенной (opacity .3, без кликов) -->
+      <box class="navzone" flex="true" direction="row" justify="flex-end" align="flex-end">
+        <box class="navbtns" flex="true" direction="row" justify="space-between">
+          <button if="can_prev" on_click="prev" id="btn_prev" class="navarrow">
+            <svg width="17" height="17" color="#ffffff" source="&lt;svg viewBox='0 0 24 24'&gt;&lt;path d='M15 5L8 12L15 19' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/&gt;&lt;/svg&gt;"/>
+          </button>
+          <box class="arrow-off" unless="can_prev" flex="true" direction="row" justify="center" align="center">
+            <svg width="17" height="17" color="#ffffff" source="&lt;svg viewBox='0 0 24 24'&gt;&lt;path d='M15 5L8 12L15 19' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/&gt;&lt;/svg&gt;"/>
+          </box>
+          <button if="can_next" on_click="next" id="btn_next" class="navarrow">
+            <svg width="17" height="17" color="#ffffff" source="&lt;svg viewBox='0 0 24 24'&gt;&lt;path d='M9 5L16 12L9 19' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/&gt;&lt;/svg&gt;"/>
+          </button>
+          <box class="arrow-off" unless="can_next" flex="true" direction="row" justify="center" align="center">
+            <svg width="17" height="17" color="#ffffff" source="&lt;svg viewBox='0 0 24 24'&gt;&lt;path d='M9 5L16 12L9 19' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/&gt;&lt;/svg&gt;"/>
+          </box>
+        </box>
+      </box>
+    </box>
+  </page>
+</exml>

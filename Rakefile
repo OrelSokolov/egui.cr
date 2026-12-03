@@ -63,7 +63,7 @@ BIN_HTML   = %w[
   box_shadow_wrapper partial_border css_showcase form_validation
   flex_demo transform_showcase
 ]
-BIN_CLONES = %w[theme_gallery music_exml music_gen music_widgets_manual]
+BIN_CLONES = %w[theme_gallery music_exml music_gen music_widgets_manual spaces_arena]
 BIN_DBG    = %w[resize_dbg glyph_dbg]
 # WebKit driver examples — macOS-only (the driver raises on other
 # platforms; the archive below is not built there either).

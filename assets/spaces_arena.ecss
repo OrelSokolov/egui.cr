@@ -1,0 +1,254 @@
+/* spaces_arena.ecss — стили карусели афиши (порт 1:1 с CSS сайта
+   mooon.by/spaces/arena; значения — из styled-components страницы:
+   FilmsSlider 3b90e976 / FilmCard 78d13303 / Feature 1cd79e31 /
+   ButtonStyled 5e4810dc / RoundButton fa0e0bee). Лента — <hscroll
+   bars=none snap=360> (exml_scroll.cr): баров нет, снап ведёт движок. Фон страницы #0f0f0f
+   (LayoutWrapper) задаёт приложение. Скоупы: "fc-title.label" —
+   заголовок карточки, "fc-meta-row.label" — мета, "fc-inner.button" —
+   невидимый сенсор ховера, "fc-buy.button"/"fc-detail.button" — кнопки
+   hover-панели, "navbtns.button" — стрелки. */
+
+/* секция: SectionBox padding-top 60; левый отступ — container
+   страницы, лента справа идёт до края окна (bleed, как Swiper) */
+films {
+  padding.top: 60;
+  padding.left: 40;
+}
+
+/* ══ карточка фильма (FilmCard.styled, size Standard) ═══════════ */
+
+/* CardWrapper: 330×475, padding 1, r10; «рамка» — вертикальный
+   градиент белого 10%→0→10% (CardWrapper d()) */
+filmcard {
+  width: 330;
+  height: 475;
+  rounding: 10;
+  padding: 1;
+  background-gradient: linear-gradient(180deg, #ffffff1a 0%, #ffffff00 46.88%, #ffffff1a 100%);
+}
+
+/* Card: 328×473 (внутри 1px-рамки), r10, overflow hidden; фон —
+   плейсхолдер, пока декодируется постер; клип постера/чипов по
+   скруглению даёт painted-box с rounding (Ui#box) */
+fc-inner {
+  position: relative;
+  width: 328;
+  height: 473;
+  rounding: 10;
+  background: #262626;
+}
+
+/* BackgroundImage: absolute fill, object-fit cover (glue <img>
+   кропает uv по cover) */
+fc-poster {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 328;
+  height: 473;
+}
+
+/* FeaturesBox: absolute 19/19 (x()), чипы возраста/языков */
+fc-features {
+  position: absolute;
+  top: 19;
+  left: 19;
+}
+
+/* Feature (чип): h40, r10, border rgba(255,255,255,.2), фон
+   rgba(14,15,15,.5) + на сайте backdrop-filter: blur(4px) — блюра
+   фонa у egui.cr нет, компенсируем плотностью фона */
+chip {
+  height: 40;
+  rounding: 10;
+  padding.left: 10;
+  padding.right: 10;
+  background: #0e0f0f99;
+  stroke: #ffffff33;
+  stroke_width: 1;
+}
+chip.label {
+  font_size: 16;
+  font_weight: 600;
+  text_color: #ffffff;
+}
+
+/* CardLabels + CardLabel «Премьера»: absolute top 19 right 19,
+   bg #85f4d1, text #000, border white 10%, border-radius 0 10 0 10,
+   16/30, padding 0 10 */
+fc-label {
+  position: absolute;
+  top: 19;
+  right: 19;
+  height: 30;
+  rounding: 0 10 0 10;
+  padding.left: 10;
+  padding.right: 10;
+  background: #85f4d1;
+  stroke: #ffffff1a;
+  stroke_width: 1;
+}
+fc-label.label {
+  font_size: 16;
+  font_weight: 600;
+  text_color: #000000;
+}
+
+/* InfoBox: absolute fill, градиент в цвет страницы
+   (rgba(15,15,15,0) → #0f0f0f 83.85%), padding 0 20 20 20,
+   контент прижат вниз (flex justify-end в разметке) */
+fc-info {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 328;
+  height: 473;
+  padding.left: 20;
+  padding.right: 20;
+  padding.bottom: 20;
+  background-gradient: linear-gradient(180deg, #0f0f0f00 0%, #0f0f0f 83.85%);
+}
+
+/* CardTitle: 600, размер = 45 - длина самого длинного слова (для
+   слов < 15 — 30px), line-height 30, margin 0 0 12; у всех фильмов
+   афиши — 30px */
+fc-title {
+  margin.bottom: 12;
+}
+fc-title.label {
+  font_size: 30;
+  font_weight: 600;
+  text_color: #ffffff;
+}
+
+/* ShortFilmInfo (column) + InfoItem: 16/24, white 60% */
+fc-meta-row.label {
+  font_size: 16;
+  font_weight: 500;
+  text_color: #ffffff99;
+}
+
+/* невидимый сенсор ховера: <button class="fc-sense"> под карточкой,
+   ref-rect = вся карточка (328×473); никаких литералов "?" — text="" */
+fc-sense {
+  width: 328;
+  height: 473;
+  background: #00000000;
+  stroke: #00000000;
+  stroke_width: 0;
+  padding: 0;
+}
+
+/* ══ hover-панель (CardHover) ═══════════════════════════════════ */
+
+/* CardHover: 328×473, r10, bg rgba(89,102,240,.1); на сайте —
+   backdrop-filter: blur(15px) поверх постера, здесь под плашкой
+   лежит <img blur=15> (кольцо смещённых полупрозрачных копий);
+   padding-bottom 45, контент прижат вниз, заголовок — по центру */
+fc-hover {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 328;
+  height: 473;
+  rounding: 10;
+  background: #5966f41a;
+  padding.bottom: 45;
+}
+
+/* HoverTitle: margin auto 0 — центр по вертикали (main-axis auto) */
+fc-htitle {
+  margin.top: auto;
+  margin.bottom: auto;
+}
+fc-htitle.label {
+  font_size: 30;
+  font_weight: 600;
+  text_color: #ffffff;
+}
+
+/* ButtonBox: 220, gap 10 (в разметке) */
+fc-btns {
+  width: 220;
+}
+
+/* «Купить билет» (variant buy): bg #F5891F, r60px→capsule, 600
+   16/24, белый; hover у сайта инвертирует (bg #FFF, текст оранж),
+   text_color по state в ecss не едет — чуть светлеем */
+fc-buy {
+  width: 220;
+  height: 50;
+  rounding: 25;
+  background: #f5891f;
+  stroke: #00000000;
+  stroke_width: 0;
+  font_size: 16;
+  font_weight: 600;
+  text_color: #ffffff;
+  padding: 0;
+}
+fc-buy:hover {
+  background: #ff9e4f;
+}
+
+/* «Подробнее» (variant outlined): прозрачный, без рамки, белый;
+   hover — заливка white 10% */
+fc-detail {
+  width: 220;
+  height: 50;
+  rounding: 25;
+  background: #00000000;
+  stroke: #00000000;
+  stroke_width: 0;
+  font_size: 16;
+  font_weight: 600;
+  text_color: #ffffff;
+  padding: 0;
+}
+fc-detail:hover {
+  background: #ffffff1a;
+}
+
+/* ══ лента/стрелки (FilmsSlider) ═════════════════════════════════ */
+
+/* зона под лентой: padding-bottom 80px у .swiper */
+navzone {
+  height: 80;
+}
+
+/* блок стрелок: 114px, space-between (.bggCiT-аналог j()) */
+navbtns {
+  width: 114;
+  margin.bottom: 8;
+}
+
+/* стрелка: круглая 50px, border 1px rgba(255,255,255,.4), фон
+   прозрачный; hover — заливка rgba(255,255,255,.3) (.klWEbu).
+   Покой — честный transparent (alpha-0 fill больше не включает
+   оверлей-рамку). Hover предвычислен: оверлейная модель рамки
+   красит полупрозрачный фон ПОВЕРХ плашки рамки (вложенные
+   заливки), честный rgba(255,255,255,.3) вышел бы ~#9a9a9a вместо
+   #575757 — бленд 30% white поверх #0f0f0f */
+navarrow {
+  width: 50;
+  height: 50;
+  rounding: 25;
+  background: #00000000;
+  stroke: #ffffff66;
+  stroke_width: 1;
+  padding: 0;
+}
+navarrow:hover {
+  background: #575757;
+}
+
+/* выключенная стрелка: вся opacity .3 (.swiper-button-disabled),
+   кликов нет — вместо кнопки статичный бокс */
+arrow-off {
+  width: 50;
+  height: 50;
+  rounding: 25;
+  stroke: #ffffff66;
+  stroke_width: 1;
+  opacity: 0.3;
+}
