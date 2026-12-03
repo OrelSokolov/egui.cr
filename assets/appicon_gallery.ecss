@@ -1,37 +1,43 @@
-/* appicon_gallery.ecss — 1:1 порт стилей gradient_icons.html
-   (тёмная ревью-страница). Ключи — движковые: box — background/
-   stroke/stroke_width/rounding/padding.*/margin.*/shadow.*/width/
-   height; label — font_size/font_weight/text_color/text_align/
-   text_transform/letter_spacing/font_family; button — то же +
-   фон/рамка. Селекторы — скоупы «box-class.widget», как в
-   spaces_arena.ecss. */
+/* appicon_gallery.ecss — ВЫРЕЗКА стилей оракула appicon_gallery.html
+   (значения 1:1 из его CSS; селекторы — скоупы «box-class.widget»).
+   Ключи — движковые: box — background, stroke, stroke_width,
+   rounding, padding (per-side), margin (per-side), shadow (per-side),
+   width; label — font_size, font_weight, text_color, text_align,
+   text_transform, letter_spacing, font_family. */
 
-/* ── страница ─────────────────────────────────────────────────── */
-page {
+/* body: padding 40 32 80, max-width 1180 (окно и есть 1180) */
+body {
   padding.top: 40;
   padding.bottom: 80;
   padding.left: 32;
   padding.right: 32;
 }
 
-page.heading {
+/* h1: 26px/700, letter-spacing -0.02em */
+body.heading {
   font_size: 26;
   font_weight: 700;
+  letter_spacing: -0.5;
   text_color: #e8eaf0;
 }
 
-subhead.label {
+/* .sub: 14px muted, margin-top 8, line-height 1.6 */
+sub {
+  margin.top: 8;
+}
+sub.label {
   font_size: 14;
   text_color: #8a8f9c;
 }
 
-foot.label {
-  font_size: 12;
-  text_color: #8a8f9c;
+/* .legend: margin 28 0, flex gap 16 (item_spacing 8 + margin 8) */
+legend {
+  margin.top: 28;
+  margin.bottom: 28;
 }
 
-/* ── легенда: пилюли-переключатели групп ──────────────────────── */
-legend.button {
+/* .pill: bg card, border line, r999, padding 7 16, 13px */
+pill {
   background: #1d2027;
   stroke: #2a2e38;
   stroke_width: 1;
@@ -40,19 +46,20 @@ legend.button {
   padding.bottom: 7;
   padding.left: 16;
   padding.right: 16;
+  margin.right: 8;
+}
+pill.label {
   font_size: 13;
   text_color: #e8eaf0;
 }
-legend.button:hover {
-  stroke: #6fb1fc;
-  text_color: #6fb1fc;
+
+/* section: margin-bottom 36 */
+section {
+  margin.bottom: 36;
 }
 
-/* ── секция группы ────────────────────────────────────────────── */
-group {
-  margin.top: 36;
-}
-
+/* .group-title: 12px/700 uppercase, ls 0.12em, muted, mb 14, pb 8,
+   border-bottom 1px line */
 group-title {
   stroke: #2a2e38;
   stroke_width.bottom: 1;
@@ -67,10 +74,12 @@ group-title.label {
   text_color: #8a8f9c;
 }
 
-/* ── плитка-карточка ──────────────────────────────────────────── */
+/* .tile: bg card, border line, r16, padding 18 14 12;
+   grid gap 20 = item_spacing 8 + margin 12.
+   width — CONTENT-box в движке (ui.cr: definite_w + ml + mr):
+   заявляем 138, чтобы визуальная карточка была 168 как в оракуле
+   (138 + 28 паддинг + 2 рамка; оракул — border-box) */
 tile {
-  margin.right: 12;
-  margin.bottom: 12;
   background: #1d2027;
   stroke: #2a2e38;
   stroke_width: 1;
@@ -79,19 +88,19 @@ tile {
   padding.bottom: 12;
   padding.left: 14;
   padding.right: 14;
-  width: 172;
-}
-tile:hover {
-  stroke: #3a3f4c;
+  margin.right: 12;
+  margin.bottom: 12;
+  width: 138;
 }
 
-/* иконка: 92×92, r22, тень 0 6px 16px rgba(0,0,0,.35) */
-appicon {
+/* .icon: 92×92, r22, box-shadow 0 6px 16px rgba(0,0,0,.35) */
+icon {
   shadow.color: #00000059;
   shadow.y: 6;
   shadow.blur: 16;
 }
 
+/* буква: 44px/700; цвет — из палитры (тёмная/светлая пара меток) */
 letter-dark.label {
   font_size: 44;
   font_weight: 700;
@@ -103,10 +112,11 @@ letter-light.label {
   text_color: #ffffff;
 }
 
-tile-name {
+/* .name: margin-top 12 (8+4), 13px/600 */
+name {
   margin.top: 4;
 }
-tile-name.label {
+name.label {
   font_size: 13;
   font_weight: 600;
   text_color: #e8eaf0;
@@ -114,25 +124,18 @@ tile-name.label {
   width: 100%;
 }
 
-tile-hex.label {
+/* .hex: margin-top 3 (≈item_spacing 8), 11px muted, mono */
+hex.label {
   font_size: 11;
   text_color: #8a8f9c;
   text_align: center;
   width: 100%;
+  font_family: "Liberation Mono";
 }
 
-/* невидимый сенсор «клик = скопировать CSS» (вся плитка) */
-hit.button {
-  background: #00000000;
-  stroke_width: 0;
-  bevel_light: #00000000;
-  bevel_dark: #00000000;
-  width: 100%;
-  height: 100%;
-}
-
-/* порядковый номер набора (как в gradient_icons.html) */
-tile-idx {
+/* .idx: absolute top 4 right 8, bg #14161b, border line, r999,
+   10px, padding 1 7 */
+idx {
   background: #14161b;
   stroke: #2a2e38;
   stroke_width: 1;
@@ -142,43 +145,16 @@ tile-idx {
   padding.left: 7;
   padding.right: 7;
 }
-tile-idx.label {
+idx.label {
   font_size: 10;
   text_color: #8a8f9c;
 }
 
-/* ✕ / ↺ — вычеркнуть/вернуть вариант */
-tile-dead.button {
-  background: #14161b;
-  stroke: #2a2e38;
-  stroke_width: 1;
-  rounding: 999;
-  padding.top: 1;
-  padding.bottom: 1;
-  padding.left: 7;
-  padding.right: 7;
-  font_size: 10;
+/* footer: margin-top 24, 12px muted, line-height 1.7 */
+foot {
+  margin.top: 24;
+}
+foot.label {
+  font_size: 12;
   text_color: #8a8f9c;
-}
-tile-dead.button:hover {
-  stroke: #e2504c;
-  text_color: #e2504c;
-}
-
-/* ── тост «Скопировано» ───────────────────────────────────────── */
-toast {
-  background: #2a2e38;
-  stroke: #3a3f4c;
-  stroke_width: 1;
-  rounding: 12;
-  padding.top: 10;
-  padding.bottom: 10;
-  padding.left: 20;
-  padding.right: 20;
-  margin.left: auto;
-  margin.right: auto;
-}
-toast.label {
-  font_size: 13;
-  text_color: #e8eaf0;
 }

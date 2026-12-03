@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<!-- appicon_gallery.html.ecr — ОРАКУЛ галереи иконок-букв: статичный
+     HTML-близнец examples/appicon_gallery (exml+ecss), без единой
+     строки JS. Генерится скриптом scripts/make_appicon_oracle.cr из
+     ТЕХ ЖЕ данных, что читает приложение — Octo::Gradients
+     (src/octo/gradients.cr): один источник истины, сверяем вживую
+     (окно) против браузера. Руками не править:
+       crystal run scripts/make_appicon_oracle.cr -->
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Градиенты для иконок-букв — оракул</title>
+<style>
+  :root {
+    --bg: #14161b;
+    --card: #1d2027;
+    --text: #e8eaf0;
+    --muted: #8a8f9c;
+    --line: #2a2e38;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
+    padding: 40px 32px 80px;
+    max-width: 1180px;
+    margin: 0 auto;
+  }
+  h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+  h1 span { color: var(--muted); font-weight: 500; }
+  .sub { color: var(--muted); font-size: 14px; margin-top: 8px; line-height: 1.6; }
+  .sub a { color: #6fb1fc; text-decoration: none; }
+
+  .legend { margin: 28px 0; display: flex; gap: 16px; flex-wrap: wrap; }
+  .legend .pill {
+    background: var(--card); color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 999px; padding: 7px 16px; font-size: 13px;
+  }
+
+  section { margin-bottom: 36px; }
+  .group-title {
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em;
+    color: var(--muted); margin-bottom: 14px; padding-bottom: 8px; border-bottom: 1px solid var(--line);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: 20px;
+  }
+  .tile {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px 14px 12px;
+    display: flex; flex-direction: column; align-items: center;
+    position: relative;
+  }
+  .icon {
+    width: 92px; height: 92px;
+    border-radius: 22px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 44px; font-weight: 700;
+    box-shadow: 0 6px 16px rgba(0,0,0,.35);
+  }
+  .tile .name { margin-top: 12px; font-size: 13px; font-weight: 600; text-align: center; }
+  .tile .hex { margin-top: 3px; font-size: 11px; color: var(--muted); font-family: ui-monospace, "SF Mono", Menlo, monospace; text-align: center; }
+  .tile .idx {
+    position: absolute; top: 4px; right: 8px;
+    background: var(--bg); border: 1px solid var(--line); color: var(--muted);
+    border-radius: 999px; font-size: 10px; padding: 1px 7px;
+  }
+  footer { margin-top: 24px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Иконки-буквы на градиентах <span>· <%= total %></span></h1>
+  <p class="sub">
+    Оракул examples/appicon_gallery: статичный близнец без JS, из тех же
+    данных (<a href="https://github.com/ghosh/uiGradients" target="_blank">uiGradients</a>).
+    Цвет буквы — авто по яркости, направление — 135°.
+  </p>
+</header>
+
+<div class="legend">
+  <%- groups.each do |group, palettes| -%>
+  <span class="pill"><%= group %> (<%= palettes.size %>)</span>
+  <%- end -%>
+</div>
+
+<%- groups.each do |group, palettes| -%>
+<section>
+  <div class="group-title"><%= group.upcase %> — <%= palettes.size %></div>
+  <div class="grid">
+    <%- palettes.each do |pal| -%>
+    <div class="tile">
+      <span class="idx"><%= Octo::Gradients::PALETTES.index(pal).not_nil! + 1 %></span>
+      <div class="icon" style="background:<%= Octo::Gradients.css(pal) %>;color:<%= pal.fg %>"><%= pal.letter %></div>
+      <div class="name"><%= pal.name %></div>
+      <div class="hex"><%= pal.stops.join(" ") %></div>
+    </div>
+    <%- end -%>
+  </div>
+</section>
+<%- end -%>
+
+<footer>
+  <%= total %> палитр, 8 групп. Пересчёт: crystal run scripts/make_appicon_oracle.cr
+  (данные — src/octo/gradients.cr, один источник с приложением).
+</footer>
+
+</body>
+</html>

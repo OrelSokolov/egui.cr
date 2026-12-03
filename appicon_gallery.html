@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<!-- appicon_gallery.html.ecr — ОРАКУЛ галереи иконок-букв: статичный
+     HTML-близнец examples/appicon_gallery (exml+ecss), без единой
+     строки JS. Генерится скриптом scripts/make_appicon_oracle.cr из
+     ТЕХ ЖЕ данных, что читает приложение — Octo::Gradients
+     (src/octo/gradients.cr): один источник истины, сверяем вживую
+     (окно) против браузера. Руками не править:
+       crystal run scripts/make_appicon_oracle.cr -->
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Градиенты для иконок-букв — оракул</title>
+<style>
+  :root {
+    --bg: #14161b;
+    --card: #1d2027;
+    --text: #e8eaf0;
+    --muted: #8a8f9c;
+    --line: #2a2e38;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
+    padding: 40px 32px 80px;
+    max-width: 1180px;
+    margin: 0 auto;
+  }
+  h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+  h1 span { color: var(--muted); font-weight: 500; }
+  .sub { color: var(--muted); font-size: 14px; margin-top: 8px; line-height: 1.6; }
+  .sub a { color: #6fb1fc; text-decoration: none; }
+
+  .legend { margin: 28px 0; display: flex; gap: 16px; flex-wrap: wrap; }
+  .legend .pill {
+    background: var(--card); color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 999px; padding: 7px 16px; font-size: 13px;
+  }
+
+  section { margin-bottom: 36px; }
+  .group-title {
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em;
+    color: var(--muted); margin-bottom: 14px; padding-bottom: 8px; border-bottom: 1px solid var(--line);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: 20px;
+  }
+  .tile {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px 14px 12px;
+    display: flex; flex-direction: column; align-items: center;
+    position: relative;
+  }
+  .icon {
+    width: 92px; height: 92px;
+    border-radius: 22px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 44px; font-weight: 700;
+    box-shadow: 0 6px 16px rgba(0,0,0,.35);
+  }
+  .tile .name { margin-top: 12px; font-size: 13px; font-weight: 600; text-align: center; }
+  .tile .hex { margin-top: 3px; font-size: 11px; color: var(--muted); font-family: ui-monospace, "SF Mono", Menlo, monospace; text-align: center; }
+  .tile .idx {
+    position: absolute; top: 4px; right: 8px;
+    background: var(--bg); border: 1px solid var(--line); color: var(--muted);
+    border-radius: 999px; font-size: 10px; padding: 1px 7px;
+  }
+  footer { margin-top: 24px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Иконки-буквы на градиентах <span>· 69</span></h1>
+  <p class="sub">
+    Оракул examples/appicon_gallery: статичный близнец без JS, из тех же
+    данных (<a href="https://github.com/ghosh/uiGradients" target="_blank">uiGradients</a>).
+    Цвет буквы — авто по яркости, направление — 135°.
+  </p>
+</header>
+
+<div class="legend">
+  <span class="pill">Фиолетовые (12)</span>
+  <span class="pill">Синие (9)</span>
+  <span class="pill">Тёмные (5)</span>
+  <span class="pill">Бирюзовые (7)</span>
+  <span class="pill">Зелёные (8)</span>
+  <span class="pill">Жёлтые и оранжевые (8)</span>
+  <span class="pill">Красные и розовые (12)</span>
+  <span class="pill">Многоцветные (8)</span>
+</div>
+
+<section>
+  <div class="group-title">ФИОЛЕТОВЫЕ — 12</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">1</span>
+      <div class="icon" style="background:linear-gradient(135deg, #8E2DE2, #4A00E0);color:#ffffff">A</div>
+      <div class="name">Amin</div>
+      <div class="hex">#8E2DE2 #4A00E0</div>
+    </div>
+    <div class="tile">
+      <span class="idx">2</span>
+      <div class="icon" style="background:linear-gradient(135deg, #4776E6, #8E54E9);color:#ffffff">B</div>
+      <div class="name">Electric Violet</div>
+      <div class="hex">#4776E6 #8E54E9</div>
+    </div>
+    <div class="tile">
+      <span class="idx">3</span>
+      <div class="icon" style="background:linear-gradient(135deg, #f953c6, #b91d73);color:#ffffff">C</div>
+      <div class="name">Neuromancer</div>
+      <div class="hex">#f953c6 #b91d73</div>
+    </div>
+    <div class="tile">
+      <span class="idx">4</span>
+      <div class="icon" style="background:linear-gradient(135deg, #654ea3, #eaafc8);color:#ffffff">D</div>
+      <div class="name">Ultra Voilet</div>
+      <div class="hex">#654ea3 #eaafc8</div>
+    </div>
+    <div class="tile">
+      <span class="idx">5</span>
+      <div class="icon" style="background:linear-gradient(135deg, #9400D3, #4B0082);color:#ffffff">E</div>
+      <div class="name">Farhan</div>
+      <div class="hex">#9400D3 #4B0082</div>
+    </div>
+    <div class="tile">
+      <span class="idx">6</span>
+      <div class="icon" style="background:linear-gradient(135deg, #bf5ae0, #a811da);color:#ffffff">F</div>
+      <div class="name">Purple Dream</div>
+      <div class="hex">#bf5ae0 #a811da</div>
+    </div>
+    <div class="tile">
+      <span class="idx">7</span>
+      <div class="icon" style="background:linear-gradient(135deg, #7F00FF, #E100FF);color:#ffffff">G</div>
+      <div class="name">Purpink</div>
+      <div class="hex">#7F00FF #E100FF</div>
+    </div>
+    <div class="tile">
+      <span class="idx">8</span>
+      <div class="icon" style="background:linear-gradient(135deg, #4e54c8, #8f94fb);color:#ffffff">H</div>
+      <div class="name">Moon Purple</div>
+      <div class="hex">#4e54c8 #8f94fb</div>
+    </div>
+    <div class="tile">
+      <span class="idx">9</span>
+      <div class="icon" style="background:linear-gradient(135deg, #9D50BB, #6E48AA);color:#ffffff">I</div>
+      <div class="name">Amethyst</div>
+      <div class="hex">#9D50BB #6E48AA</div>
+    </div>
+    <div class="tile">
+      <span class="idx">10</span>
+      <div class="icon" style="background:linear-gradient(135deg, #a8c0ff, #3f2b96);color:#20242e">J</div>
+      <div class="name">Slight Ocean View</div>
+      <div class="hex">#a8c0ff #3f2b96</div>
+    </div>
+    <div class="tile">
+      <span class="idx">11</span>
+      <div class="icon" style="background:linear-gradient(135deg, #614385, #516395);color:#ffffff">K</div>
+      <div class="name">Kashmir</div>
+      <div class="hex">#614385 #516395</div>
+    </div>
+    <div class="tile">
+      <span class="idx">12</span>
+      <div class="icon" style="background:linear-gradient(135deg, #42275a, #734b6d);color:#ffffff">L</div>
+      <div class="name">Mauve</div>
+      <div class="hex">#42275a #734b6d</div>
+    </div>
+  </div>
+</section>
+<section>
+  <div class="group-title">СИНИЕ — 9</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">13</span>
+      <div class="icon" style="background:linear-gradient(135deg, #0052D4, #4364F7, #6FB1FC);color:#ffffff">M</div>
+      <div class="name">Bluelagoo</div>
+      <div class="hex">#0052D4 #4364F7 #6FB1FC</div>
+    </div>
+    <div class="tile">
+      <span class="idx">14</span>
+      <div class="icon" style="background:linear-gradient(135deg, #1488CC, #2B32B2);color:#ffffff">N</div>
+      <div class="name">Skyline</div>
+      <div class="hex">#1488CC #2B32B2</div>
+    </div>
+    <div class="tile">
+      <span class="idx">15</span>
+      <div class="icon" style="background:linear-gradient(135deg, #0575E6, #021B79);color:#ffffff">O</div>
+      <div class="name">Very Blue</div>
+      <div class="hex">#0575E6 #021B79</div>
+    </div>
+    <div class="tile">
+      <span class="idx">16</span>
+      <div class="icon" style="background:linear-gradient(135deg, #000428, #004e92);color:#ffffff">P</div>
+      <div class="name">Frost</div>
+      <div class="hex">#000428 #004e92</div>
+    </div>
+    <div class="tile">
+      <span class="idx">17</span>
+      <div class="icon" style="background:linear-gradient(135deg, #141E30, #243B55);color:#ffffff">Q</div>
+      <div class="name">Royal</div>
+      <div class="hex">#141E30 #243B55</div>
+    </div>
+    <div class="tile">
+      <span class="idx">18</span>
+      <div class="icon" style="background:linear-gradient(135deg, #2193b0, #6dd5ed);color:#ffffff">R</div>
+      <div class="name">Cool Blues</div>
+      <div class="hex">#2193b0 #6dd5ed</div>
+    </div>
+    <div class="tile">
+      <span class="idx">19</span>
+      <div class="icon" style="background:linear-gradient(135deg, #36D1DC, #5B86E5);color:#20242e">S</div>
+      <div class="name">Scooter</div>
+      <div class="hex">#36D1DC #5B86E5</div>
+    </div>
+    <div class="tile">
+      <span class="idx">20</span>
+      <div class="icon" style="background:linear-gradient(135deg, #00B4DB, #0083B0);color:#ffffff">T</div>
+      <div class="name">Blue Raspberry</div>
+      <div class="hex">#00B4DB #0083B0</div>
+    </div>
+    <div class="tile">
+      <span class="idx">21</span>
+      <div class="icon" style="background:linear-gradient(135deg, #ffd89b, #19547b);color:#20242e">U</div>
+      <div class="name">Jupiter</div>
+      <div class="hex">#ffd89b #19547b</div>
+    </div>
+  </div>
+</section>
+<section>
+  <div class="group-title">ТЁМНЫЕ — 5</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">22</span>
+      <div class="icon" style="background:linear-gradient(135deg, #0F2027, #203A43, #2C5364);color:#ffffff">V</div>
+      <div class="name">Moonlit Asteroid</div>
+      <div class="hex">#0F2027 #203A43 #2C5364</div>
+    </div>
+    <div class="tile">
+      <span class="idx">23</span>
+      <div class="icon" style="background:linear-gradient(135deg, #0f0c29, #302b63, #24243e);color:#ffffff">W</div>
+      <div class="name">Lawrencium</div>
+      <div class="hex">#0f0c29 #302b63 #24243e</div>
+    </div>
+    <div class="tile">
+      <span class="idx">24</span>
+      <div class="icon" style="background:linear-gradient(135deg, #1F1C2C, #928DAB);color:#ffffff">X</div>
+      <div class="name">Steel Gray</div>
+      <div class="hex">#1F1C2C #928DAB</div>
+    </div>
+    <div class="tile">
+      <span class="idx">25</span>
+      <div class="icon" style="background:linear-gradient(135deg, #2C3E50, #4CA1AF);color:#ffffff">Y</div>
+      <div class="name">Deep Sea Space</div>
+      <div class="hex">#2C3E50 #4CA1AF</div>
+    </div>
+    <div class="tile">
+      <span class="idx">26</span>
+      <div class="icon" style="background:linear-gradient(135deg, #16222A, #3A6073);color:#ffffff">Z</div>
+      <div class="name">Mirage</div>
+      <div class="hex">#16222A #3A6073</div>
+    </div>
+  </div>
+</section>
+<section>
+  <div class="group-title">БИРЮЗОВЫЕ — 7</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">27</span>
+      <div class="icon" style="background:linear-gradient(135deg, #00d2ff, #3a7bd5);color:#ffffff">А</div>
+      <div class="name">Reef</div>
+      <div class="hex">#00d2ff #3a7bd5</div>
+    </div>
+    <div class="tile">
+      <span class="idx">28</span>
+      <div class="icon" style="background:linear-gradient(135deg, #1A2980, #26D0CE);color:#ffffff">Б</div>
+      <div class="name">Aqua Marine</div>
+      <div class="hex">#1A2980 #26D0CE</div>
+    </div>
+    <div class="tile">
+      <span class="idx">29</span>
+      <div class="icon" style="background:linear-gradient(135deg, #000046, #1CB5E0);color:#ffffff">В</div>
+      <div class="name">Visions of Grandeur</div>
+      <div class="hex">#000046 #1CB5E0</div>
+    </div>
+    <div class="tile">
+      <span class="idx">30</span>
+      <div class="icon" style="background:linear-gradient(135deg, #B2FEFA, #0ED2F7);color:#20242e">Г</div>
+      <div class="name">Maldives</div>
+      <div class="hex">#B2FEFA #0ED2F7</div>
+    </div>
+    <div class="tile">
+      <span class="idx">31</span>
+      <div class="icon" style="background:linear-gradient(135deg, #2BC0E4, #EAECC6);color:#20242e">Д</div>
+      <div class="name">Bora Bora</div>
+      <div class="hex">#2BC0E4 #EAECC6</div>
+    </div>
+    <div class="tile">
+      <span class="idx">32</span>
+      <div class="icon" style="background:linear-gradient(135deg, #007991, #78ffd6);color:#ffffff">Е</div>
+      <div class="name">Chitty Chitty Bang Bang</div>
+      <div class="hex">#007991 #78ffd6</div>
+    </div>
+    <div class="tile">
+      <span class="idx">33</span>
+      <div class="icon" style="background:linear-gradient(135deg, #4AC29A, #BDFFF3);color:#ffffff">Ё</div>
+      <div class="name">Cinnamint</div>
+      <div class="hex">#4AC29A #BDFFF3</div>
+    </div>
+  </div>
+</section>
+<section>
+  <div class="group-title">ЗЕЛЁНЫЕ — 8</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">34</span>
+      <div class="icon" style="background:linear-gradient(135deg, #348F50, #56B4D3);color:#ffffff">Ж</div>
+      <div class="name">Emerald Water</div>
+      <div class="hex">#348F50 #56B4D3</div>
+    </div>
+    <div class="tile">
+      <span class="idx">35</span>
+      <div class="icon" style="background:linear-gradient(135deg, #1D976C, #93F9B9);color:#ffffff">З</div>
+      <div class="name">Mojito</div>
+      <div class="hex">#1D976C #93F9B9</div>
+    </div>
+    <div class="tile">
+      <span class="idx">36</span>
+      <div class="icon" style="background:linear-gradient(135deg, #11998e, #38ef7d);color:#ffffff">И</div>
+      <div class="name">Quepal</div>
+      <div class="hex">#11998e #38ef7d</div>
+    </div>
+    <div class="tile">
+      <span class="idx">37</span>
+      <div class="icon" style="background:linear-gradient(135deg, #02AAB0, #00CDAC);color:#ffffff">Й</div>
+      <div class="name">Green Beach</div>
+      <div class="hex">#02AAB0 #00CDAC</div>
+    </div>
+    <div class="tile">
+      <span class="idx">38</span>
+      <div class="icon" style="background:linear-gradient(135deg, #4CB8C4, #3CD3AD);color:#ffffff">К</div>
+      <div class="name">Sea Weed</div>
+      <div class="hex">#4CB8C4 #3CD3AD</div>
+    </div>
+    <div class="tile">
+      <span class="idx">39</span>
+      <div class="icon" style="background:linear-gradient(135deg, #56ab2f, #a8e063);color:#ffffff">Л</div>
+      <div class="name">Lush</div>
+      <div class="hex">#56ab2f #a8e063</div>
+    </div>
+    <div class="tile">
+      <span class="idx">40</span>
+      <div class="icon" style="background:linear-gradient(135deg, #a8ff78, #78ffd6);color:#20242e">М</div>
+      <div class="name">Summer Dog</div>
+      <div class="hex">#a8ff78 #78ffd6</div>
+    </div>
+    <div class="tile">
+      <span class="idx">41</span>
+      <div class="icon" style="background:linear-gradient(135deg, #00F5A0, #00D9F5);color:#20242e">Н</div>
+      <div class="name">Ibtesam</div>
+      <div class="hex">#00F5A0 #00D9F5</div>
+    </div>
+  </div>
+</section>
+<section>
+  <div class="group-title">ЖЁЛТЫЕ И ОРАНЖЕВЫЕ — 8</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">42</span>
+      <div class="icon" style="background:linear-gradient(135deg, #fceabb, #f8b500);color:#20242e">О</div>
+      <div class="name">Sun on the Horizon</div>
+      <div class="hex">#fceabb #f8b500</div>
+    </div>
+    <div class="tile">
+      <span class="idx">43</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FF8008, #FFC837);color:#20242e">П</div>
+      <div class="name">Juicy Orange</div>
+      <div class="hex">#FF8008 #FFC837</div>
+    </div>
+    <div class="tile">
+      <span class="idx">44</span>
+      <div class="icon" style="background:linear-gradient(135deg, #ffe259, #ffa751);color:#20242e">Р</div>
+      <div class="name">Mango</div>
+      <div class="hex">#ffe259 #ffa751</div>
+    </div>
+    <div class="tile">
+      <span class="idx">45</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FDC830, #F37335);color:#20242e">С</div>
+      <div class="name">Citrus Peel</div>
+      <div class="hex">#FDC830 #F37335</div>
+    </div>
+    <div class="tile">
+      <span class="idx">46</span>
+      <div class="icon" style="background:linear-gradient(135deg, #f12711, #f5af19);color:#ffffff">Т</div>
+      <div class="name">Flare</div>
+      <div class="hex">#f12711 #f5af19</div>
+    </div>
+    <div class="tile">
+      <span class="idx">47</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FF416C, #FF4B2B);color:#ffffff">У</div>
+      <div class="name">Burning Orange</div>
+      <div class="hex">#FF416C #FF4B2B</div>
+    </div>
+    <div class="tile">
+      <span class="idx">48</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FF512F, #F09819);color:#ffffff">Ф</div>
+      <div class="name">Sunrise</div>
+      <div class="hex">#FF512F #F09819</div>
+    </div>
+    <div class="tile">
+      <span class="idx">49</span>
+      <div class="icon" style="background:linear-gradient(135deg, #D1913C, #FFD194);color:#20242e">Х</div>
+      <div class="name">Koko Caramel</div>
+      <div class="hex">#D1913C #FFD194</div>
+    </div>
+  </div>
+</section>
+<section>
+  <div class="group-title">КРАСНЫЕ И РОЗОВЫЕ — 12</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">50</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FF512F, #DD2476);color:#ffffff">Ц</div>
+      <div class="name">Bloody Mary</div>
+      <div class="hex">#FF512F #DD2476</div>
+    </div>
+    <div class="tile">
+      <span class="idx">51</span>
+      <div class="icon" style="background:linear-gradient(135deg, #EB3349, #F45C43);color:#ffffff">Ч</div>
+      <div class="name">Cherry</div>
+      <div class="hex">#EB3349 #F45C43</div>
+    </div>
+    <div class="tile">
+      <span class="idx">52</span>
+      <div class="icon" style="background:linear-gradient(135deg, #f857a6, #ff5858);color:#ffffff">Ш</div>
+      <div class="name">Day Tripper</div>
+      <div class="hex">#f857a6 #ff5858</div>
+    </div>
+    <div class="tile">
+      <span class="idx">53</span>
+      <div class="icon" style="background:linear-gradient(135deg, #DA4453, #89216B);color:#ffffff">Щ</div>
+      <div class="name">Vanusa</div>
+      <div class="hex">#DA4453 #89216B</div>
+    </div>
+    <div class="tile">
+      <span class="idx">54</span>
+      <div class="icon" style="background:linear-gradient(135deg, #bc4e9c, #f80759);color:#ffffff">Ъ</div>
+      <div class="name">Shifter</div>
+      <div class="hex">#bc4e9c #f80759</div>
+    </div>
+    <div class="tile">
+      <span class="idx">55</span>
+      <div class="icon" style="background:linear-gradient(135deg, #B24592, #F15F79);color:#ffffff">Ы</div>
+      <div class="name">Blush</div>
+      <div class="hex">#B24592 #F15F79</div>
+    </div>
+    <div class="tile">
+      <span class="idx">56</span>
+      <div class="icon" style="background:linear-gradient(135deg, #DD5E89, #F7BB97);color:#ffffff">Ь</div>
+      <div class="name">Pinky</div>
+      <div class="hex">#DD5E89 #F7BB97</div>
+    </div>
+    <div class="tile">
+      <span class="idx">57</span>
+      <div class="icon" style="background:linear-gradient(135deg, #EECDA3, #EF629F);color:#20242e">Э</div>
+      <div class="name">Tranquil</div>
+      <div class="hex">#EECDA3 #EF629F</div>
+    </div>
+    <div class="tile">
+      <span class="idx">58</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FF5F6D, #FFC371);color:#ffffff">Ю</div>
+      <div class="name">Sweet Morning</div>
+      <div class="hex">#FF5F6D #FFC371</div>
+    </div>
+    <div class="tile">
+      <span class="idx">59</span>
+      <div class="icon" style="background:linear-gradient(135deg, #AA076B, #61045F);color:#ffffff">Я</div>
+      <div class="name">Aubergine</div>
+      <div class="hex">#AA076B #61045F</div>
+    </div>
+    <div class="tile">
+      <span class="idx">60</span>
+      <div class="icon" style="background:linear-gradient(135deg, #cc2b5e, #753a88);color:#ffffff">0</div>
+      <div class="name">Purple Love</div>
+      <div class="hex">#cc2b5e #753a88</div>
+    </div>
+    <div class="tile">
+      <span class="idx">61</span>
+      <div class="icon" style="background:linear-gradient(135deg, #e96443, #904e95);color:#ffffff">1</div>
+      <div class="name">Grapefruit Sunset</div>
+      <div class="hex">#e96443 #904e95</div>
+    </div>
+  </div>
+</section>
+<section>
+  <div class="group-title">МНОГОЦВЕТНЫЕ — 8</div>
+  <div class="grid">
+    <div class="tile">
+      <span class="idx">62</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FEAC5E, #C779D0, #4BC0C8);color:#ffffff">2</div>
+      <div class="name">Atlas</div>
+      <div class="hex">#FEAC5E #C779D0 #4BC0C8</div>
+    </div>
+    <div class="tile">
+      <span class="idx">63</span>
+      <div class="icon" style="background:linear-gradient(135deg, #de6161, #2657eb);color:#ffffff">3</div>
+      <div class="name">Nepal</div>
+      <div class="hex">#de6161 #2657eb</div>
+    </div>
+    <div class="tile">
+      <span class="idx">64</span>
+      <div class="icon" style="background:linear-gradient(135deg, #FC466B, #3F5EFB);color:#ffffff">4</div>
+      <div class="name">Sublime Vivid</div>
+      <div class="hex">#FC466B #3F5EFB</div>
+    </div>
+    <div class="tile">
+      <span class="idx">65</span>
+      <div class="icon" style="background:linear-gradient(135deg, #12c2e9, #c471ed, #f64f59);color:#ffffff">5</div>
+      <div class="name">JShine</div>
+      <div class="hex">#12c2e9 #c471ed #f64f59</div>
+    </div>
+    <div class="tile">
+      <span class="idx">66</span>
+      <div class="icon" style="background:linear-gradient(135deg, #8A2387, #E94057, #F27121);color:#ffffff">6</div>
+      <div class="name">Wiretap</div>
+      <div class="hex">#8A2387 #E94057 #F27121</div>
+    </div>
+    <div class="tile">
+      <span class="idx">67</span>
+      <div class="icon" style="background:linear-gradient(135deg, #03001e, #7303c0, #ec38bc);color:#ffffff">7</div>
+      <div class="name">Argon</div>
+      <div class="hex">#03001e #7303c0 #ec38bc</div>
+    </div>
+    <div class="tile">
+      <span class="idx">68</span>
+      <div class="icon" style="background:linear-gradient(135deg, #5433FF, #20BDFF, #A5FECB);color:#ffffff">8</div>
+      <div class="name">Lunada</div>
+      <div class="hex">#5433FF #20BDFF #A5FECB</div>
+    </div>
+    <div class="tile">
+      <span class="idx">69</span>
+      <div class="icon" style="background:linear-gradient(135deg, #7F7FD5, #86A8E7, #91EAE4);color:#20242e">9</div>
+      <div class="name">Azur Lane</div>
+      <div class="hex">#7F7FD5 #86A8E7 #91EAE4</div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  69 палитр, 8 групп. Пересчёт: crystal run scripts/make_appicon_oracle.cr
+  (данные — src/octo/gradients.cr, один источник с приложением).
+</footer>
+
+</body>
+</html>
