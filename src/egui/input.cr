@@ -276,6 +276,13 @@ module Egui
     # present, `Context#begin_frame` applies it (overriding a manual
     # `Context#keyboard_height=`).
     property keyboard_height : Float64?
+    # System gesture navigation (Android: WindowInsets system-gestures
+    # side insets > 0 — the OS back/forward gesture owns the screen
+    # edges; nil on desktops/iOS — the no-op probe). When present,
+    # `Context#begin_frame` applies it (overriding a manual
+    # `Context#system_gesture_nav=`) and the Router keeps its touch
+    # edge-pan off.
+    property system_gesture_nav : Bool?
 
     def initialize(@screen_rect : Rect = Rect.zero,
                    @events : Array(Event) = [] of Event,
@@ -283,7 +290,8 @@ module Egui
                    @safe_area : SafeArea? = nil,
                    @font_scale : Float64? = nil,
                    @reduced_motion : Bool? = nil,
-                   @keyboard_height : Float64? = nil)
+                   @keyboard_height : Float64? = nil,
+                   @system_gesture_nav : Bool? = nil)
     end
   end
 

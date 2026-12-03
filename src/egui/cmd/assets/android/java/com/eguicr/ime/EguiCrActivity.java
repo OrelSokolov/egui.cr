@@ -285,6 +285,7 @@ public class EguiCrActivity extends NativeActivity {
     static volatile int pKbdPx;                          // px
     static volatile float pFontScale = 1.0f;
     static volatile int pReducedMotion;
+    static volatile int pSysGesture; // 1 = OS gesture nav owns the side edges
 
     // Deliver the cache to the native side as plain memory. The sokol
     // render thread (and the MVC fibers the scheduler runs on it) must
@@ -294,7 +295,8 @@ public class EguiCrActivity extends NativeActivity {
     // the thread's registered native stack, the walk corrupted and the
     // process died. Everything below is computed on THIS (UI) thread.
     private static native void shPushProbes(int l, int t, int r, int b,
-            int kbdPx, int fontPct, int net, int reducedMotion);
+            int kbdPx, int fontPct, int net, int reducedMotion,
+            int sysGesture);
 
     // index 0..3 → top/right/bottom/left inset, px.
     public static int probeInset(int i) {
@@ -324,6 +326,13 @@ public class EguiCrActivity extends NativeActivity {
                             Insets ins = wi.getInsets(m);
                             pSafeT = ins.top; pSafeR = ins.right;
                             pSafeB = ins.bottom; pSafeL = ins.left;
+                            // Gesture navigation: side system-gesture
+                            // insets > 0 mean the OS owns the edges — its
+                            // back/forward gesture intercepts edge pans
+                            // there (3-button nav reports 0 on the sides).
+                            Insets sg = wi.getInsets(
+                                    android.view.WindowInsets.Type.systemGestures());
+                            pSysGesture = (sg.left > 0 || sg.right > 0) ? 1 : 0;
                             if (android.os.Build.VERSION.SDK_INT >= 30) {
                                 pKbdPx = wi.getInsets(android.view.WindowInsets.Type.ime()).bottom;
                             } else {
@@ -352,7 +361,8 @@ public class EguiCrActivity extends NativeActivity {
             }
             try {
                 shPushProbes(pSafeL, pSafeT, pSafeR, pSafeB, pKbdPx,
-                        Math.round(pFontScale * 100f), netState(), pReducedMotion);
+                        Math.round(pFontScale * 100f), netState(),
+                        pReducedMotion, pSysGesture);
             } catch (Throwable t) {
                 // UnsatifiedLinkError only — native side predates the
                 // export; the getters below still work as before.

@@ -596,22 +596,26 @@ static jclass sh_act_class(JNIEnv* env) {
 // shPushProbes native method; the render-side probes only READ them.
 // `net` mirrors EguiCrActivity.netState() bit flags (1 Wi-Fi / 2 radio
 // / 4 online); -1 until the first push — the port maps that to Unknown.
+// `gesture` mirrors EguiCrActivity.pSysGesture — 1 while the OS gesture
+// navigation owns the side edges (systemGesture insets, probeRefresh).
 static volatile int sh_pv_l, sh_pv_t, sh_pv_r, sh_pv_b; // insets, px
 static volatile int sh_pv_kbd;                          // kbd overlap, px
 static volatile float sh_pv_font = 1.0f;                // font scale
 static volatile int sh_pv_rm;                           // reduced motion
 static volatile int sh_pv_net = -1;                     // netState flags
+static volatile int sh_pv_gesture;                      // OS owns the edges
 
 JNIEXPORT void JNICALL
 Java_com_eguicr_ime_EguiCrActivity_shPushProbes(JNIEnv* env, jclass cls,
         jint l, jint t, jint r, jint b, jint kbd, jint font_pct,
-        jint net, jint rm) {
+        jint net, jint rm, jint gesture) {
     (void)env; (void)cls;
     sh_pv_l = (int)l; sh_pv_t = (int)t; sh_pv_r = (int)r; sh_pv_b = (int)b;
     sh_pv_kbd = (int)kbd;
     sh_pv_font = font_pct > 0 ? (float)font_pct / 100.0f : 1.0f;
     sh_pv_rm = (int)rm;
     sh_pv_net = (int)net;
+    sh_pv_gesture = gesture ? 1 : 0;
 }
 
 // ---- JNI worker thread --------------------------------------------------
@@ -1102,6 +1106,17 @@ int egui_cr_android_net_state(void) {
     // EguiCrActivity.probeRefresh and lands in sh_pv_net; reading it
     // here is plain memory — no JNI from the render thread / fibers.
     return sh_pv_net;
+}
+
+// Router's touch edge-pan gate: 1 while the OS gesture navigation owns
+// the side edges (WindowInsets.Type.systemGestures() insets non-zero
+// left/right, read in EguiCrActivity.probeRefresh and pushed like the
+// other probes). While set, the system's back/forward gesture
+// intercepts edge pans — the in-app twin must stay off (it only drew
+// its preview UI over the stolen touches; BACK still arrives through
+// the Escape arbitration in sokol_app.h).
+int egui_cr_android_system_gesture_nav(void) {
+    return sh_pv_gesture;
 }
 
 // --- SystemPorts::Storage: SAF tree VFS (EguiCrActivity tree* docs) ------

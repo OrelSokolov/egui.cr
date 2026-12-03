@@ -182,8 +182,9 @@ module Egui
     @nav_gesture : NavGesture = NavGesture.new
     # The edge indicator this frame (see #draw_nav_hint): which edge,
     # how far into the gesture (0..1, clamped) and at what height.
-    # Nil when no navigation gesture is in progress.
-    @nav_hint : NamedTuple(side: Symbol, progress: Float64, y: Float64)? = nil
+    # Nil when no navigation gesture is in progress OR the gesture's
+    # direction has nowhere to go (see #process_nav_input).
+    getter nav_hint : NamedTuple(side: Symbol, progress: Float64, y: Float64)? = nil
     # Apps with horizontally-scrollable routed content can turn the
     # trackpad swipe off — until the scroll-consumption plumbing lets
     # the router know a widget already took the deltas.
@@ -529,16 +530,18 @@ module Egui
 
     # Touch edge-pan tuning — DERIVED from the window width, not fixed
     # pixels: a 48pt commit distance tuned on a phone is a hair's
-    # travel on a 27" window. Basis is a ~390pt phone screen (where
-    # 24/48 points were tuned): the edge zone is 1/16 of the width,
-    # the commit distance 1/8. Both clamp so degenerate windows (tiny
-    # overlays, 5K panels) stay usable.
+    # travel on a 27" window. The edge zone is 1/16 of the width
+    # (clamped 20..64 so degenerate windows stay usable). The commit
+    # distance is 30% of the width on EVERY screen (the user's spec):
+    # the finger drags the indicator up to a third of the screen, and
+    # RELEASING past that navigates — the indicator stops growing at
+    # the threshold and a release short of it just snaps back.
     private def edge_w(width : Float64) : Float64
       (width / 16.0).clamp(20.0, 64.0)
     end
 
     private def pan_commit(width : Float64) : Float64
-      (width / 8.0).clamp(40.0, 160.0)
+      width * 0.3
     end
 
     # Trackpad swipe tuning: the backend delivers precise deltas as
@@ -604,6 +607,8 @@ module Egui
       # travel/velocity/toss thresholds. The user's convention — "swipe
       # left = back": with natural scrolling, fingers LEFT gives
       # positive scroll.x → back; fingers RIGHT → forward.
+      # The indicator only arms when the swiped direction can actually
+      # navigate — a dead end draws nothing.
       # router.trackpad_swipe = false opts out (for routed pages that
       # scroll horizontally). Notched wheels never qualify (imprecise).
       if trackpad_swipe?
@@ -632,7 +637,7 @@ module Egui
           STDERR.puts "[nav] %s x=%+.1f p=%.2f" %
             {g.phase, g.displacement, g.hint_progress}
         end
-        if g.hint?
+        if g.hint? && (g.hint_side == :left ? can_back? : can_forward?)
           vs = @ctx.visible_screen
           @nav_hint = {
             side: g.hint_side,
@@ -646,10 +651,18 @@ module Egui
       # Touch: a pan STARTED in a screen edge zone (a finger, not the
       # mouse — a mouse drag from the edge is a selection, not a
       # gesture). Left edge dragging right → back; right edge dragging
-      # left → forward. Fires once the commit distance is crossed; a
-      # vertical-ish pan (scrolling) never qualifies.
-      if input.pointer_pressed? && input.touch_pointer? &&
-         (pos = input.pointer_pos)
+      # left → forward. The RELEASE is the verdict, browser-style:
+      # a horizontal-dominant drag past 30% of the screen width
+      # navigates, anything shorter snaps back (the indicator just
+      # vanishes). A vertical-ish pan (scrolling) never qualifies.
+      # Android gesture navigation: while the OS owns the edges
+      # (@ctx.system_gesture_nav? — the system-gestures probe), its
+      # back/forward gesture intercepts edge pans anyway; ours stays
+      # off (it only drew the preview UI on top of the stolen
+      # touches) — BACK itself arrives via the driver's Escape
+      # arbitration and pops the stack there.
+      if !@ctx.system_gesture_nav? && input.pointer_pressed? &&
+         input.touch_pointer? && (pos = input.pointer_pos)
         # Edge zones live at the VISIBLE screen's edges (system bars
         # overlay the raw screen on Android) — pointer coordinates
         # share the space, only the zone bounds shrink.
@@ -663,75 +676,117 @@ module Egui
       end
       if (pan = @nav_pan)
         commit = pan_commit(@ctx.visible_screen.width)
-        if input.pointer_down? && (pos = input.pointer_pos)
+        if input.pointer_released? && (pos = input.pointer_pos)
+          # The finger left the glass — evaluate the whole drag at
+          # once: distance AND direction dominance.
           dx = pos.x - pan[0].x
           dy = pos.y - pan[0].y
-          if dx.abs > commit && dx.abs > dy.abs * 2.0
+          if dx.abs >= commit && dx.abs > dy.abs * 2.0
             if pan[1]
               back if dx > 0.0
             else
               forward if dx < 0.0
             end
-            @nav_pan = nil # fire once per gesture
-          elsif pan[1] && dx > 0.0
-            # Left-edge drag to the right — the back preview.
+          end
+          @nav_pan = nil # the gesture is over either way
+        elsif input.pointer_down? && (pos = input.pointer_pos)
+          dx = pos.x - pan[0].x
+          # The preview only shows where the gesture can actually go:
+          # a drag toward a dead end (no journal entry that way) draws
+          # nothing instead of teasing a transition that will not fire.
+          if pan[1] && dx > 0.0 && can_back?
+            # Left-edge drag to the right — the back preview. The
+            # progress clamps at 1.0: past the commit distance the
+            # indicator holds its size, it does not keep growing.
             @nav_hint = {side: :left,
                          progress: (dx / commit).clamp(0.0, 1.0),
                          y: pos.y}
-          elsif !pan[1] && dx < 0.0
+          elsif !pan[1] && dx < 0.0 && can_forward?
             @nav_hint = {side: :right,
                          progress: (dx.abs / commit).clamp(0.0, 1.0),
                          y: pos.y}
           end
         else
-          @nav_pan = nil # released / canceled — no navigation
+          @nav_pan = nil # canceled / the pointer vanished — no navigation
         end
       end
     end
 
-    # The navigation-gesture preview: a semicircle protruding from
-    # the screen edge the navigation would come FROM — left edge +
-    # ‹ chevron for back, right edge + › for forward — growing and
-    # fading in with the gesture's progress (the browser/Android
-    # predictive-back affordance). An accent (hyperlink) disc with a
-    # contrast-picked arrow so it reads on any page. Drawn in the
-    # Foreground layer so it rides above whatever page is showing;
-    # nothing when no gesture is in progress.
+    # The navigation-gesture preview: a HILL growing from the screen
+    # edge the navigation would come FROM — left edge + ‹ chevron for
+    # back, right edge + › for forward — INTO the screen, the direction
+    # of the drag (the browser/Android predictive-back affordance). The
+    # Gaussian bell ("normal distribution") is the protrusion profile
+    # ALONG the edge: deepest at the finger's height, decaying smoothly
+    # to nothing above and below — ONE hill leaning into the drag, not
+    # a shape mirrored around the gesture line. A BLACK hill (the
+    # user's spec — was the hyperlink accent) with a white arrow so it
+    # reads on any page, capped at 15% of the screen (depth vs width,
+    # height vs height). Drawn in the Foreground layer so it rides
+    # above whatever page is showing; nothing when no gesture is in
+    # progress or the gesture's direction has nowhere to go.
     private def draw_nav_hint : Nil
       hint = @nav_hint
       return unless hint && hint[:progress] > 0.05
 
       painter = @ctx.painter
-      visuals = @ctx.style.visuals
       screen = @ctx.visible_screen.rect
 
       left = hint[:side] == :left
-      radius = 44.0 + 30.0 * hint[:progress]
-      cy = hint[:y].clamp(screen.top + radius + 2.0,
-                          screen.bottom - radius - 2.0)
-      center = Pos2.new(left ? screen.left : screen.right, cy)
+      dir = left ? 1.0 : -1.0
+      edge_x = left ? screen.left : screen.right
+      # The hill's DEPTH — how far it protrudes from the edge into the
+      # drag direction: the same 44→74pt growth with the gesture's
+      # progress (the old disc radius), then capped at 15% of the
+      # screen together with the bell's height.
+      depth = 44.0 + 30.0 * hint[:progress]
+      half_h = 0.8 * depth # 2.5 sigma — where the bell dies out
+      scale = {1.0, screen.width * 0.15 / depth,
+               screen.height * 0.15 / (2.0 * half_h)}.min
+      depth *= scale
+      half_h *= scale
+      cy = hint[:y].clamp(screen.top + half_h + 2.0,
+                          screen.bottom - half_h - 2.0)
+
+      # The bell: the protrusion depth at dy above/below the gesture
+      # height — max at the finger, a normal-distribution falloff to
+      # ~4% of the depth at the bell's ends.
+      sigma = 0.32 * depth
+      bell = ->(dy : Float64) do
+        depth * Math.exp(-(dy * dy) / (2.0 * sigma * sigma))
+      end
 
       # Fade in over the first half of the gesture, then solid.
       ramp = ((hint[:progress] - 0.05) / 0.5).clamp(0.0, 1.0)
-      accent = visuals.hyperlink_color
-      disc = Color32.new(accent.r, accent.g, accent.b,
-        (accent.a.to_f64 * (0.55 + 0.45 * ramp)).round.to_u8)
-      # Contrast-pick the arrow: light disc → dark arrow, dark disc
-      # → light arrow (sRGB luma, good enough for a two-color pick).
-      luma = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b
-      arrow = luma > 150.0 ? Color32.rgb(30, 30, 30) : Color32.rgb(245, 245, 245)
-      arrow = Color32.new(arrow.r, arrow.g, arrow.b,
-        (arrow.a.to_f64 * (0.7 + 0.3 * ramp)).round.to_u8)
+      fill = Color32.new(0, 0, 0,
+        ((0.55 + 0.45 * ramp) * 255.0).round.to_u8)
+      arrow = Color32.new(245, 245, 245,
+        ((0.7 + 0.3 * ramp) * 255.0).round.to_u8)
 
       painter.layer = Order::Foreground
       painter.clip = screen
-      painter.circle_filled(center, radius, disc)
 
-      # The chevron sits in the middle of the visible half-disc.
-      icon_d = radius * 0.7
+      # One triangle fan from the edge point at the gesture height: the
+      # hill region is star-shaped from there (the profile is unimodal
+      # in dy), so the fan fills it EXACTLY — one translucent shape, no
+      # seams between slices. Both backends antialias it (the SDF
+      # software raster / 4x MSAA).
+      center = Pos2.new(edge_x, cy)
+      segments = 24
+      ring = [] of Pos2
+      (segments + 1).times do |i|
+        dy = -half_h + 2.0 * half_h * i / segments
+        ring << Pos2.new(edge_x + dir * bell.call(dy), cy + dy)
+      end
+      ring.size.times do |i|
+        j = (i + 1) % ring.size
+        painter.triangle(center, ring[i], ring[j], fill)
+      end
+
+      # The chevron sits inside the hill's belly, past its tip.
+      icon_d = depth * 0.55
       icon = Rect.from_min_size(
-        Pos2.new(center.x + (left ? radius * 0.5 - icon_d / 2.0 :
-                                   -radius * 0.5 - icon_d / 2.0),
+        Pos2.new(edge_x + dir * depth * 0.38 - icon_d / 2.0,
                  cy - icon_d / 2.0),
         Vec2.new(icon_d, icon_d))
       Icons.draw(painter, left ? :left : :right, icon, arrow, 2.5)

@@ -514,31 +514,35 @@ describe "router back/forward history" do
     routed_app(ctx, ran)
     ctx.router.route_to("main/settings")
 
-    disc = ->do
-      ctx.painter.commands.select(Egui::CircleCmd)
-        .find { |c| c.center.x < 10.0 && c.radius > 18.0 }
+    # The hill is a triangle fan — a black triangle with a vertex at
+    # the very edge (x < 1) is its foot.
+    hill = ->do
+      ctx.painter.commands.select(Egui::TriCmd)
+        .find { |t| t.fill.r == 0 && t.fill.g == 0 &&
+                     {t.a, t.b, t.c}.any? { |p| p.x < 1.0 &&
+                                                  (p.y - 300.0).abs < 150.0 } }
     end
 
     # A small back-intent drag: +0.4 sapp units = 4 points (below the
     # flick velocity, far from the 80-point commit) — no navigation
-    # yet, but the left-edge preview disc is on screen.
+    # yet, but the left-edge preview hill is on screen.
     routed_app(ctx, ran,
       [Egui::Event.scroll(Egui::Vec2.new(0.4, 0.0), true, gesture: true)])
     ctx.router.current.page_id.should eq("main/settings")
-    disc.call.should_not be_nil
+    hill.call.should_not be_nil
 
     # THE point of the stateful gesture: the fingers rest on the glass
-    # (eventless frames — a pause emits NO scroll events) and the disc
+    # (eventless frames — a pause emits NO scroll events) and the hill
     # HOLDS instead of vanishing.
     5.times { routed_app(ctx, ran) }
-    disc.call.should_not be_nil
+    hill.call.should_not be_nil
 
-    # The fingers lift far short of the toss distance: the disc is
+    # The fingers lift far short of the toss distance: the hill is
     # gone on the very next frame — no snap-back animation.
     routed_app(ctx, ran,
       [Egui::Event.scroll(Egui::Vec2.zero, true, ended: true)])
     routed_app(ctx, ran)
-    disc.call.should be_nil
+    hill.call.should be_nil
   end
 
   it "a light toss released past half the threshold still commits" do
@@ -598,7 +602,7 @@ describe "router back/forward history" do
     ctx.router.current.should eq(Egui::Route.root) # 81pt — committed
   end
 
-  it "a touch edge pan navigates back; a vertical pan does not" do
+  it "a touch edge pan navigates on RELEASE past 30% of the width; a vertical pan does not" do
     ctx = Egui::Context.new
     ran = {} of String => Bool
     routed_app(ctx, ran)
@@ -606,23 +610,114 @@ describe "router back/forward history" do
 
     start = Egui::Pos2.new(5.0, 300.0) # inside the left edge zone
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
-    ctx.router.current.page_id.should eq("main/settings") # below commit
 
-    # Mostly-vertical drag (a scroll): never navigates.
+    # Mostly-vertical drag (a scroll), released — never navigates.
     routed_app(ctx, ran,
-      [Egui::Event.pointer_moved(Egui::Pos2.new(30.0, 500.0), from_touch: true)])
+      [Egui::Event.pointer_moved(Egui::Pos2.new(30.0, 500.0), from_touch: true),
+       Egui::Event.pointer_released(Egui::Pos2.new(30.0, 500.0), from_touch: true)])
     ctx.router.current.page_id.should eq("main/settings")
 
-    # Cross the commit distance horizontally → back. The threshold is
-    # width-derived (800/8 = 100 points), so dx=115 commits.
+    # Cross the commit distance (30% of 800 = 240 points): the drag
+    # ALONE holds the page — only the release commits.
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
     routed_app(ctx, ran,
-      [Egui::Event.pointer_moved(Egui::Pos2.new(120.0, 310.0), from_touch: true)])
+      [Egui::Event.pointer_moved(Egui::Pos2.new(260.0, 310.0), from_touch: true)])
+    ctx.router.current.page_id.should eq("main/settings") # still holding
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_released(Egui::Pos2.new(260.0, 310.0), from_touch: true)])
     ctx.router.current.should eq(Egui::Route.root)
+
+    # Released short of the threshold — snaps back, no navigation.
+    ctx.router.route_to("main/settings")
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_moved(Egui::Pos2.new(150.0, 310.0), from_touch: true),
+       Egui::Event.pointer_released(Egui::Pos2.new(150.0, 310.0), from_touch: true)])
+    ctx.router.current.page_id.should eq("main/settings")
 
     # A mouse drag from the edge is NOT a gesture — nothing latched.
     ctx.router.route_to("main/settings")
     routed_app(ctx, ran, [Egui::Event.pointer_pressed(start)])
-    routed_app(ctx, ran, [Egui::Event.pointer_moved(Egui::Pos2.new(200.0, 310.0))])
+    routed_app(ctx, ran, [Egui::Event.pointer_moved(Egui::Pos2.new(200.0, 310.0)),
+                          Egui::Event.pointer_released(Egui::Pos2.new(200.0, 310.0))])
+    ctx.router.current.page_id.should eq("main/settings")
+  end
+
+  it "system gesture navigation owns the edges: the touch pan stays off" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    ctx.system_gesture_nav = true # the Android probe reported gesture nav
+    routed_app(ctx, ran)
+    ctx.router.route_to("main/settings")
+
+    # The same press + past-threshold release that pops the page in the
+    # spec above — here nothing latches, nothing navigates.
+    start = Egui::Pos2.new(5.0, 300.0)
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_moved(Egui::Pos2.new(260.0, 310.0), from_touch: true),
+       Egui::Event.pointer_released(Egui::Pos2.new(260.0, 310.0), from_touch: true)])
+    ctx.router.current.should eq(Egui::Route.parse("main/settings"))
+
+    # Without the flag the in-app gesture is back on (desktops never
+    # set it — the spec above proves the normal path).
+    ctx.system_gesture_nav = false
+    ctx.router.route_to("main/help")
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_moved(Egui::Pos2.new(260.0, 310.0), from_touch: true),
+       Egui::Event.pointer_released(Egui::Pos2.new(260.0, 310.0), from_touch: true)])
+    ctx.router.current.should eq(Egui::Route.parse("main/settings"))
+  end
+
+  it "the gesture preview only shows where the gesture can navigate" do
+    ctx = Egui::Context.new
+    ran = {} of String => Bool
+    routed_app(ctx, ran) # fresh journal: [root] — no back, no forward
+
+    # Dead ends on BOTH edges: the pans run past the commit distance
+    # (240 pt) but no preview ever appears, and nothing navigates on
+    # release — the gesture does not tease a dead transition.
+    left = Egui::Pos2.new(5.0, 300.0)
+    right = Egui::Pos2.new(795.0, 300.0)
+    [{left, 260.0}, {right, 540.0}].each do |start, x|
+      routed_app(ctx, ran, [Egui::Event.pointer_pressed(start, from_touch: true)])
+      routed_app(ctx, ran,
+        [Egui::Event.pointer_moved(Egui::Pos2.new(x, 310.0), from_touch: true)])
+      ctx.router.nav_hint.should be_nil
+      routed_app(ctx, ran,
+        [Egui::Event.pointer_released(Egui::Pos2.new(x, 310.0), from_touch: true)])
+    end
+    ctx.router.current.should eq(Egui::Route.root)
+
+    # A trackpad back swipe at the journal's bottom previews nothing
+    # either (9 pt of drag — far below the commit threshold).
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.new(0.9, 0.0), true, gesture: true, began: true)])
+    ctx.router.nav_hint.should be_nil
+    routed_app(ctx, ran,
+      [Egui::Event.scroll(Egui::Vec2.zero, true, ended: true)]) # gesture over
+
+    # With somewhere to go the SAME gestures preview again.
+    ctx.router.route_to("main/settings")
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(left, from_touch: true)])
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_moved(Egui::Pos2.new(260.0, 310.0), from_touch: true)])
+    hint = ctx.router.nav_hint.not_nil!
+    hint[:side].should eq(:left)
+    hint[:progress].should be > 0.05
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_released(Egui::Pos2.new(260.0, 310.0), from_touch: true)])
+    ctx.router.current.should eq(Egui::Route.root)
+    ctx.router.can_forward?.should be_true
+
+    # Forward side — available now: the right-edge pan previews.
+    routed_app(ctx, ran, [Egui::Event.pointer_pressed(right, from_touch: true)])
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_moved(Egui::Pos2.new(540.0, 310.0), from_touch: true)])
+    ctx.router.nav_hint.not_nil![:side].should eq(:right)
+    routed_app(ctx, ran,
+      [Egui::Event.pointer_released(Egui::Pos2.new(540.0, 310.0), from_touch: true)])
     ctx.router.current.page_id.should eq("main/settings")
   end
 end

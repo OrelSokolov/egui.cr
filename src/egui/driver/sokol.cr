@@ -237,6 +237,12 @@ lib LibEguiCr
     # flow on as Escape events); the frame loop below decides
     # handled-vs-quit after the frame.
     fun android_back_count = egui_cr_android_back_count : Int32
+    # System gesture navigation flag (EguiCrActivity.probeRefresh →
+    # shPushProbes → sh_pv_gesture): 1 while Android's gesture
+    # navigation owns the side edges — the Router's touch edge-pan
+    # stays off (the OS back/forward gesture intercepts them; BACK
+    # flows through the Escape arbitration above).
+    fun android_system_gesture_nav = egui_cr_android_system_gesture_nav : Int32
     # The BACK-exit hint toast (the driver's double-press-to-exit
     # arbitration): 0 short / 1 long duration.
     fun android_toast = egui_cr_android_toast(text : UInt8*, duration : Int32) : Void
@@ -2715,6 +2721,7 @@ module Egui
             @@events, time)
           raw.safe_area = poll_safe_area
           raw.keyboard_height = poll_keyboard_height
+          raw.system_gesture_nav = poll_system_gesture_nav
           if (prefs = poll_system_prefs)
             raw.font_scale = prefs[0]
             raw.reduced_motion = prefs[1]
@@ -3404,6 +3411,18 @@ module Egui
           s = uninitialized Float32; rm = uninitialized Int32
           LibEguiCr.system_prefs(pointerof(s), pointerof(rm))
           {s.to_f64, rm != 0}
+        {% else %}
+          nil
+        {% end %}
+      end
+
+      # Android gesture navigation for this frame: true while the OS
+      # owns the side edges (the system-gestures probe push). nil on
+      # everything else: RawInput.system_gesture_nav stays unset and a
+      # manual Context#system_gesture_nav= stays authoritative.
+      private def self.poll_system_gesture_nav : Bool?
+        {% if flag?(:android) %}
+          LibEguiCr.android_system_gesture_nav != 0
         {% else %}
           nil
         {% end %}
@@ -4119,6 +4138,7 @@ module Egui
           @@events, time)
         raw.safe_area = poll_safe_area
         raw.keyboard_height = poll_keyboard_height
+        raw.system_gesture_nav = poll_system_gesture_nav
         if (prefs = poll_system_prefs)
           raw.font_scale = prefs[0]
           raw.reduced_motion = prefs[1]

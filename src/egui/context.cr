@@ -610,6 +610,10 @@ module Egui
       # section below and StyleLength#resolve).
       @reduced_motion = false
       @font_scale = 1.0
+      # Android gesture navigation owns the screen edges (the
+      # system-gestures probe; nil on desktops/iOS) — see the accessor
+      # docs below #reduced_motion?.
+      @system_gesture_nav = false
       # Two-pass layout (Flex): >0 while a measure pass runs — see
       # #measuring? / #measure. Guards every interaction seam.
       @measure_depth = 0
@@ -693,6 +697,12 @@ module Egui
       end
       if (os_reduced = raw.reduced_motion)
         self.reduced_motion = os_reduced
+      end
+      # Android gesture navigation: same backend-wins authority — the
+      # system-gestures probe overrides a manual setter; on desktops
+      # RawInput carries nil and the manual value survives.
+      if (os_gesture = raw.system_gesture_nav)
+        @system_gesture_nav = os_gesture
       end
       # On-screen keyboard height (points, 0 = hidden): same backend-wins
       # authority — a negative probe is garbage-guarded to 0. A CHANGE
@@ -1166,6 +1176,21 @@ module Egui
 
     def reduced_motion? : Bool
       @reduced_motion
+    end
+
+    # Android gesture navigation: true while the OS's back/forward
+    # gesture owns the screen edges (WindowInsets system-gestures side
+    # insets — the probe lives in backend/sokol_shim.c, pushed by
+    # EguiCrActivity.probeRefresh). The Router's touch edge-pan stays
+    # off then: the system intercepts edge pans anyway, and its BACK
+    # already pops the stack through the driver's Escape arbitration.
+    # Desktops/iOS never set it — the in-app edge gestures stay on.
+    def system_gesture_nav=(flag : Bool) : Nil
+      @system_gesture_nav = flag
+    end
+
+    def system_gesture_nav? : Bool
+      @system_gesture_nav
     end
 
     # The OS font-size accessibility scale (Android `fontScale`, iOS
