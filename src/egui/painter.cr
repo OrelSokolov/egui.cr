@@ -698,6 +698,11 @@ module Egui
     getter texture_id : UInt64
     getter tint : Color32
     getter? nearest : Bool
+    # CSS `filter: blur(Rpt)`: Gaussian blur of the drawn picture (the
+    # 9×9-tap kernel in the backends' blur pipelines; NOT
+    # backdrop-filter — the framebuffer is never read back, the SOURCE
+    # texture is what blurs). 0 = the plain image quad.
+    getter blur : Float64
     getter clip_corners : CornerRadii?
     getter xform : Affine2?
 
@@ -705,12 +710,13 @@ module Egui
                    @texture_id : UInt64, @tint : Color32,
                    @nearest : Bool = false,
                    @clip_corners : CornerRadii? = nil,
-                   @xform : Affine2? = nil)
+                   @xform : Affine2? = nil,
+                   @blur : Float64 = 0.0)
     end
 
     def with_clip(clip : Rect, clip_corners : CornerRadii?) : self
       ImageCmd.new(clip, @rect, @uv, @texture_id, @tint, nearest?,
-        clip_corners, @xform)
+        clip_corners, @xform, @blur)
     end
   end
 
@@ -1944,6 +1950,16 @@ module Egui
               nearest : Bool = false) : Nil
       uv ||= Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0))
       add(ImageCmd.new(@clip, rect, uv, texture_id, tint, nearest))
+    end
+
+    # CSS `filter: blur(Rpt)`: the picture drawn Gaussian-blurred —
+    # the backends' blur pipelines (see ImageCmd#blur: the SOURCE
+    # texture blurs, not the framebuffer behind).
+    def image_blur(texture_id : UInt64, rect : Rect, uv : Rect? = nil,
+                   radius : Float64 = 8.0) : Nil
+      uv ||= Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0))
+      add(ImageCmd.new(@clip, rect, uv, texture_id,
+        Color32.new(255, 255, 255, 255), blur: radius))
     end
 
     # Zero-copy video quad (Vulkan video texture id from the driver —

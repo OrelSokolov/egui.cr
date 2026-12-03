@@ -1595,6 +1595,19 @@ static void sh_sdf_stash(int apply_clip, float cx, float cy, float cw,
                          float ch, const float* inst, int count, int copy,
                          int stencil, uint32_t view);
 static void sh_sdf_frame(float w_pts, float h_pts);
+// The kawase blur chain phase (kind-4 segments): runs every stashed
+// chain with NO pass open — before the frame's swapchain pass begins
+// (detached: sh_replay; legacy: egui_cr_end_pass suspends the frame
+// pass around it). See the blur section for why the swapchain pass
+// must never be suspended on Metal. Vulkan has no blur pipeline —
+// the stubs keep the call sites compiling (segments stay sharp).
+#if !defined(SOKOL_VULKAN)
+static void sh_blur_chains_run(float w_pts, float h_pts);
+static int sh_blur_pending(void);
+#else
+static void sh_blur_chains_run(float w_pts, float h_pts) { (void)w_pts; (void)h_pts; }
+static int sh_blur_pending(void) { return 0; }
+#endif
 // one-shot --screenshot readback (defined with the SDF section below)
 static void sh_screenshot_try(int w, int h);
 // pixels-per-point scale. Detached platforms: set from Crystal via
@@ -3511,6 +3524,26 @@ void egui_cr_end_pass(void) {
     // SDF batches stashed mid-frame draw interleaved with the sgl
     // layers (sh_sdf_frame); plain sgl_draw() when none were.
     float d = g_pkt_ppp > 0.0f ? g_pkt_ppp : 1.0f;
+    // Blur chains need NO pass open: suspend the frame pass for the
+    // offscreen phase, then resume with LOAD. The legacy path's
+    // GL/D3D11/GLES swapchains survive a suspend+resume (the default
+    // framebuffer / swap views re-fetch identically); the Metal apps
+    // all run DETACHED and never reach this code — on Metal a resumed
+    // swapchain pass draws into a fresh nextDrawable (see
+    // sh_blur_chain), which is why the detached path runs the chains
+    // BEFORE the pass instead.
+    if (sh_blur_pending()) {
+        sg_end_pass();
+        sh_blur_chains_run((float)g_fb_w / d, (float)g_fb_h / d);
+        sg_begin_pass(&(sg_pass){
+            .swapchain = sglue_swapchain(),
+            .action = {
+                .colors[0] = {.load_action = SG_LOADACTION_LOAD},
+                .depth = {.load_action = SG_LOADACTION_LOAD},
+                .stencil = {.load_action = SG_LOADACTION_LOAD},
+            },
+        });
+    }
     sh_sdf_frame((float)g_fb_w / d, (float)g_fb_h / d);
     sg_end_pass();
     sg_commit();
@@ -5099,6 +5132,287 @@ static void sh_video_pipeline_ensure(void) {
     SH_LAZY_UNLOCK();
 }
 
+// ---- texture blur pipeline (ImageCmd blur, CSS filter: blur) ---------
+//
+// Dual Kawase blur (Kawase, GDC'03 — the "dual filter"): the source
+// texture blurs through a down/up RESOLUTION pyramid, 8 taps per
+// level, cost O(1) per pixel whatever the radius. It replaces the
+// old single-pass 9×9 grid, whose radius/4 tap spacing aliased
+// poster detail into mottle (comb replicas) and whose radius was
+// counted in TEXELS though handed in framebuffer px — the chain here
+// is anchored in FRAMEBUFFER px throughout: σ = radius (CSS filter:
+// blur(R) — R IS the standard deviation; the σ = R/2 halving belongs
+// to box-shadow; radius = blur·ppp), n = ceil(log2 σ) levels (each
+// level doubles the effective blur), the fractional remainder rides a
+// kernel offset scale f = σ/2ⁿ. The texture's own resolution plays
+// no role — the uv window bakes the object-fit crop into RT_0.
+//
+// Chain: RT_i at quad/2^(i+1). Down passes source→RT_0→…→RT_{n-1}
+// (the 5-tap kernel), up passes back with the 8-tap tent, then the
+// composite quad draws RT_0 over the framebuffer (alpha blend + the
+// rounded-clip stencil twin, a 1-LSB interleaved-gradient dither
+// against 8-bit gradient banding). The chains run in a PRE-PASS phase
+// (sh_blur_chains_run, before the frame's swapchain pass opens — the
+// replay only RECORDS sgl commands, so nothing has drawn yet); the
+// composite rides the frame's pass with the layer walk. The swapchain
+// pass is never suspended: on Metal a resume cannot restore it
+// (nextDrawable() hands out a NEW drawable per fetch and the MSAA
+// store action discards the resolve source — see sh_blur_chain).
+// NOT backdrop-filter: the framebuffer
+// is never read back; callers blur the source they own (the
+// spaces_arena hover poster). kind-4 sgl-layer segment (the video
+// draw's pattern). Vulkan: no blur pipeline (no runtime shader
+// compile) — the op records and the draw no-ops.
+//
+// FS uniforms (std140, 32 B): vec4 u_uv (uv window: xy=min, zw=max),
+// vec4 u_taps (xy: kernel offsets in sampled-texture uv, z: mode —
+// 0 plain sample, 1 downsample, 2 upsample —, w: dither flag).
+#if !defined(SOKOL_VULKAN)
+#define SH_BLUR_MAX_LEVELS 6
+#define SH_BLUR_MAX_CHAINS 8
+static sg_pipeline g_kawase_pip, g_kawase_final_pip, g_kawase_final_pip_st;
+static sg_shader g_blur_shd;
+static int g_blur_state; // 0 not tried, 1 ready, -1 failed
+static sg_buffer g_blur_vbuf;
+// CLAMP_TO_EDGE twin of g_linear_sampler: the blur kernels sample
+// past the quad's/RT's edges, and sokol's default wrap is REPEAT —
+// taps at the borders pulled pixels from the OPPOSITE side (the
+// light/dark spots near the frames). Clamp smears the edge texels
+// outward instead, the standard blurred-photo edge look.
+static sg_sampler g_blur_sampler;
+static void sh_blur_sampler_ensure(void) {
+    if (g_blur_sampler.id) return;
+    SH_LAZY_LOCK();
+    if (!g_blur_sampler.id && sh_gl_ok()) {
+        g_blur_sampler = sg_make_sampler(&(sg_sampler_desc){
+            .min_filter = SG_FILTER_LINEAR, .mag_filter = SG_FILTER_LINEAR,
+            .wrap_u = SG_WRAP_CLAMP_TO_EDGE,
+            .wrap_v = SG_WRAP_CLAMP_TO_EDGE});
+    }
+    SH_LAZY_UNLOCK();
+}
+
+#if defined(SOKOL_METAL)
+static const char SH_BLUR_VS_MTL[] =
+    "#include <metal_stdlib>\n"
+    "#include <simd/simd.h>\n"
+    "using namespace metal;\n"
+    "struct blur_vs_t { float4x4 mvp; };\n"
+    "struct vs_in { float2 pos [[attribute(0)]];\n"
+    "              float2 uv [[attribute(1)]]; };\n"
+    "struct vs_out { float4 pos [[position]]; float2 uv; };\n"
+    "vertex vs_out _main(vs_in in [[stage_in]],\n"
+    "                    constant blur_vs_t& vu [[buffer(0)]]) {\n"
+    "    vs_out o;\n"
+    "    o.uv = in.uv;\n"
+    "    o.pos = vu.mvp * float4(in.pos, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+static const char SH_BLUR_FS_MTL[] =
+    "#include <metal_stdlib>\n"
+    "#include <simd/simd.h>\n"
+    "using namespace metal;\n"
+    "struct blur_fs_t { float4 uv; float4 taps; };\n"
+    "struct fs_in { float4 pos [[position]]; float2 uv; };\n"
+    "fragment float4 _main(fs_in in [[stage_in]],\n"
+    "    texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]],\n"
+    "    constant blur_fs_t& fu [[buffer(1)]]) {\n"
+    "    float2 base = fu.uv.xy + in.uv * (fu.uv.zw - fu.uv.xy);\n"
+    "    float2 h = fu.taps.xy;\n"
+    "    int mode = (int)(fu.taps.z + 0.5);\n"
+    "    float4 c = float4(0.0);\n"
+    "    if (mode == 1) {\n"
+    "        c = tex.sample(smp, base) * 4.0;\n"
+    "        c += tex.sample(smp, base + h);\n"
+    "        c += tex.sample(smp, base - h);\n"
+    "        c += tex.sample(smp, base + float2(h.x, -h.y));\n"
+    "        c += tex.sample(smp, base - float2(h.x, -h.y));\n"
+    "        c /= 8.0;\n"
+    "    } else if (mode == 2) {\n"
+    "        c =  tex.sample(smp, base + float2(-2.0 * h.x, 0.0));\n"
+    "        c += tex.sample(smp, base + float2(-h.x,  h.y));\n"
+    "        c += tex.sample(smp, base + float2( 0.0,  2.0 * h.y));\n"
+    "        c += tex.sample(smp, base + float2( h.x,  h.y));\n"
+    "        c += tex.sample(smp, base + float2( 2.0 * h.x, 0.0));\n"
+    "        c += tex.sample(smp, base + float2( h.x, -h.y));\n"
+    "        c += tex.sample(smp, base + float2( 0.0, -2.0 * h.y));\n"
+    "        c += tex.sample(smp, base + float2(-h.x, -h.y));\n"
+    "        c /= 8.0;\n"
+    "    } else {\n"
+    "        c = tex.sample(smp, base);\n"
+    "    }\n"
+    "    if (fu.taps.w > 0.5) {\n"
+    "        float n = fract(52.9829189 * fract(dot(in.pos.xy,\n"
+    "                           float2(0.06711056, 0.00583715))));\n"
+    "        c.rgb += float3((n - 0.5) / 255.0);\n"
+    "    }\n"
+    "    return c;\n"
+    "}\n";
+#else
+static const char SH_BLUR_VS[] =
+#if defined(SOKOL_GLCORE)
+    "#version 410\n"
+#else
+    "#version 300 es\n"
+    "precision highp float;\n"
+#endif
+    "uniform mat4 mvp;\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "layout(location = 1) in vec2 uv0;\n"
+    "layout(location = 0) out vec2 v_uv;\n"
+    "void main() { v_uv = uv0; gl_Position = mvp * vec4(pos, 0.0, 1.0); }\n";
+static const char SH_BLUR_FS[] =
+#if defined(SOKOL_GLCORE)
+    "#version 410\n"
+#else
+    "#version 300 es\n"
+    "precision highp float;\n"
+#endif
+    // plain uniforms (sokol's GL backend binds per-member by name —
+    // the same convention SH_VIDEO_VS/FS use)
+    "uniform vec4 u_uv;\n"   // window: xy=min, zw=max
+    "uniform vec4 u_taps;\n" // xy: kernel offsets (uv), z: mode, w: dither
+    "uniform sampler2D tex_smp;\n"
+    "layout(location = 0) in vec2 v_uv;\n"
+    "layout(location = 0) out vec4 frag_color;\n"
+    "void main() {\n"
+    "    vec2 base = u_uv.xy + v_uv * (u_uv.zw - u_uv.xy);\n"
+    "    vec2 h = u_taps.xy;\n"
+    "    int mode = int(u_taps.z + 0.5);\n"
+    "    vec4 c = vec4(0.0);\n"
+    "    if (mode == 1) {\n"
+    "        c = texture(tex_smp, base) * 4.0;\n"
+    "        c += texture(tex_smp, base + h);\n"
+    "        c += texture(tex_smp, base - h);\n"
+    "        c += texture(tex_smp, base + vec2(h.x, -h.y));\n"
+    "        c += texture(tex_smp, base - vec2(h.x, -h.y));\n"
+    "        c /= 8.0;\n"
+    "    } else if (mode == 2) {\n"
+    "        c =  texture(tex_smp, base + vec2(-2.0 * h.x, 0.0));\n"
+    "        c += texture(tex_smp, base + vec2(-h.x,  h.y));\n"
+    "        c += texture(tex_smp, base + vec2( 0.0,  2.0 * h.y));\n"
+    "        c += texture(tex_smp, base + vec2( h.x,  h.y));\n"
+    "        c += texture(tex_smp, base + vec2( 2.0 * h.x, 0.0));\n"
+    "        c += texture(tex_smp, base + vec2( h.x, -h.y));\n"
+    "        c += texture(tex_smp, base + vec2( 0.0, -2.0 * h.y));\n"
+    "        c += texture(tex_smp, base + vec2(-h.x, -h.y));\n"
+    "        c /= 8.0;\n"
+    "    } else {\n"
+    "        c = texture(tex_smp, base);\n"
+    "    }\n"
+    "    if (u_taps.w > 0.5) {\n"
+    "        float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy,\n"
+    "                           vec2(0.06711056, 0.00583715))));\n"
+    "        c.rgb += vec3((n - 0.5) / 255.0);\n"
+    "    }\n"
+    "    frag_color = c;\n"
+    "}\n";
+#endif // SOKOL_METAL
+
+static void sh_blur_pipeline_ensure(void) {
+    if (g_blur_state) return;
+    SH_LAZY_LOCK();
+    if (g_blur_state) { SH_LAZY_UNLOCK(); return; }
+    if (!sh_gl_ok()) { SH_LAZY_UNLOCK(); return; }
+    sg_shader_desc sd;
+    memset(&sd, 0, sizeof sd);
+    sd.uniform_blocks[0].stage = SG_SHADERSTAGE_VERTEX;
+    sd.uniform_blocks[0].size = 64;
+    sd.uniform_blocks[0].glsl_uniforms[0].glsl_name = "mvp";
+    sd.uniform_blocks[0].glsl_uniforms[0].type = SG_UNIFORMTYPE_MAT4;
+    sd.uniform_blocks[1].stage = SG_SHADERSTAGE_FRAGMENT;
+    sd.uniform_blocks[1].size = 32; // two vec4, std140-padded
+    sd.uniform_blocks[1].glsl_uniforms[0].glsl_name = "u_uv";
+    sd.uniform_blocks[1].glsl_uniforms[0].type = SG_UNIFORMTYPE_FLOAT4;
+    sd.uniform_blocks[1].glsl_uniforms[1].glsl_name = "u_taps";
+    sd.uniform_blocks[1].glsl_uniforms[1].type = SG_UNIFORMTYPE_FLOAT4;
+    sd.views[0].texture.stage = SG_SHADERSTAGE_FRAGMENT;
+    sd.views[0].texture.image_type = SG_IMAGETYPE_2D;
+    sd.views[0].texture.sample_type = SG_IMAGESAMPLETYPE_FLOAT;
+    sd.samplers[0].stage = SG_SHADERSTAGE_FRAGMENT;
+    sd.samplers[0].sampler_type = SG_SAMPLERTYPE_FILTERING;
+    sd.texture_sampler_pairs[0].stage = SG_SHADERSTAGE_FRAGMENT;
+    sd.texture_sampler_pairs[0].view_slot = 0;
+    sd.texture_sampler_pairs[0].sampler_slot = 0;
+    sd.texture_sampler_pairs[0].glsl_name = "tex_smp";
+#if defined(SOKOL_METAL)
+    sd.uniform_blocks[0].msl_buffer_n = 0;
+    sd.uniform_blocks[1].msl_buffer_n = 1;
+    sd.views[0].texture.msl_texture_n = 0;
+    sd.samplers[0].msl_sampler_n = 0;
+    sd.vertex_func.source = SH_BLUR_VS_MTL;
+    sd.fragment_func.source = SH_BLUR_FS_MTL;
+#else
+    sd.vertex_func.source = SH_BLUR_VS;
+    sd.fragment_func.source = SH_BLUR_FS;
+#endif
+    sd.label = "egui-cr-blur-shader";
+    g_blur_shd = sg_make_shader(&sd);
+    if (g_blur_shd.id == 0) {
+        g_blur_state = -1;
+        SH_LAZY_UNLOCK();
+        return;
+    }
+    sg_environment env = sglue_environment();
+    sg_pipeline_desc pd;
+    memset(&pd, 0, sizeof pd);
+    pd.shader = g_blur_shd;
+    pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2; // pos
+    pd.layout.attrs[1].format = SG_VERTEXFORMAT_FLOAT2; // uv0
+    pd.colors[0].write_mask = SG_COLORMASK_RGBA;
+    // the offscreen kernel passes: RGBA8, 1×, no blend, NO depth —
+    // every field EXPLICIT: sokol's pipeline-desc defaults fill unset
+    // sample_count/depth.pixel_format from the ENVIRONMENT (the 4×
+    // MSAA swapchain and ITS depth format), and sg_apply_pipeline
+    // then aborts against the 1× no-depth blur RTs (VALIDATE_APIP_...)
+    pd.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+    pd.sample_count = 1;
+    pd.depth.pixel_format = SG_PIXELFORMAT_NONE;
+    pd.label = "egui-cr-kawase-pip";
+    g_kawase_pip = sg_make_pipeline(&pd);
+    // the composite quad: the swapchain's format/samples, alpha blend
+    // over the sharp picture below
+    pd.colors[0].pixel_format = env.defaults.color_format;
+    pd.sample_count = env.defaults.sample_count;
+    pd.depth.pixel_format = env.defaults.depth_format;
+    pd.colors[0].blend.enabled = true;
+    pd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+    pd.colors[0].blend.dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    pd.colors[0].blend.src_factor_alpha = SG_BLENDFACTOR_SRC_ALPHA;
+    pd.colors[0].blend.dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    pd.label = "egui-cr-blur-pip";
+    g_kawase_final_pip = sg_make_pipeline(&pd);
+    // stencil twin: the rounded-clip bracket (a card's r10) must cut
+    // the blur quad's corners too — same state the alpha twins carry
+    pd.stencil = sh_clip_stencil();
+    pd.label = "egui-cr-blur-pip-st";
+    g_kawase_final_pip_st = sg_make_pipeline(&pd);
+    g_blur_state = (g_kawase_pip.id && g_kawase_final_pip.id &&
+                    g_kawase_final_pip_st.id) ? 1 : -1;
+    SH_LAZY_UNLOCK();
+}
+
+// The unit quad (pos 0..1, uv mirrored) every kawase pass and the
+// composite draw — immutable, bound at offset 0 in every pass.
+static void sh_blur_vbuf_ensure(void) {
+    if (g_blur_vbuf.id) return;
+    static const struct { float pos[2], uv[2]; } verts[6] = {
+        {{0.0f, 0.0f}, {0.0f, 0.0f}},
+        {{1.0f, 0.0f}, {1.0f, 0.0f}},
+        {{0.0f, 1.0f}, {0.0f, 1.0f}},
+        {{0.0f, 1.0f}, {0.0f, 1.0f}},
+        {{1.0f, 1.0f}, {1.0f, 1.0f}},
+        {{1.0f, 0.0f}, {1.0f, 0.0f}},
+    };
+    g_blur_vbuf = sg_make_buffer(&(sg_buffer_desc){
+        .size = sizeof verts,
+        .usage = {.vertex_buffer = true, .immutable = true},
+        .data = {.ptr = verts, .size = sizeof verts},
+        .label = "egui-cr-blur-quad"});
+}
+
+#endif // !SOKOL_VULKAN
+
 // ---- fast video textures ---------------------------------------------------
 //
 // Vulkan (Linux): zero-copy — the A thread decodes (VAAPI) and maps the
@@ -6345,6 +6659,9 @@ typedef struct {
     float ppp;       // px/point the mask geometry converts with
     uint32_t view;   // texture id for kind-0 batches (0 = white 1×1)
     int rot;         // kind 3 (video): quarter-turns of the content, 0..3
+    float buv[4];    // kind 4 (blur): uv window u0,v0,u1,v1
+    float blur_radius; // kind 4 (blur): radius, framebuffer px
+    sg_view blur_out; // kind 4 (blur): the chain's RT_0 (pre-pass phase)
 } sh_sdf_seg_t;
 static sh_sdf_seg_t g_sdf_segs[SH_SDF_MAX_SEGS];
 static int g_sdf_segs_n;
@@ -6439,6 +6756,309 @@ static void sh_clip_stash(int kind, int apply_clip, float x, float y,
     sgl_layer(++g_sdf_layer);
 }
 
+#if !defined(SOKOL_VULKAN)
+// --- the kawase RT chain -----------------------------------------------
+//
+// One chain of offscreen targets per level-0 footprint (quad/2 in fb
+// px). Chains persist across frames — the hover posters recur at the
+// same size every frame; beyond SH_BLUR_MAX_CHAINS the least recently
+// used chain recycles. All creation/destruction happens OUTSIDE any
+// pass (sokol rule), at chain-get time in the frame's pre-pass chain
+// phase (sh_blur_chains_run — no pass is open there).
+typedef struct {
+    sg_image img;
+    sg_view att;  // color-attachment view (the pass target)
+    sg_view tex;  // texture view (the next pass samples it)
+} sh_blur_lvl_t;
+typedef struct {
+    int w, h;      // level-0 footprint, fb px
+    int nlvls;     // levels created (grown on demand)
+    uint64_t tick; // LRU stamp
+    sh_blur_lvl_t lv[SH_BLUR_MAX_LEVELS];
+} sh_blur_chain_t;
+static sh_blur_chain_t g_blur_chains[SH_BLUR_MAX_CHAINS];
+static uint64_t g_blur_tick;
+
+static int sh_blur_lvl(int v, int i) { return (v + (1 << i) - 1) >> i; }
+
+static void sh_blur_chain_free(sh_blur_chain_t* c) {
+    for (int i = 0; i < c->nlvls; i++) {
+        if (c->lv[i].att.id) sg_destroy_view(c->lv[i].att);
+        if (c->lv[i].tex.id) sg_destroy_view(c->lv[i].tex);
+        if (c->lv[i].img.id) sg_destroy_image(c->lv[i].img);
+    }
+    c->nlvls = 0;
+    c->w = c->h = 0;
+}
+
+// The chain for a (w,h) level-0 footprint, grown to `nlvls` levels.
+// NULL when the driver refused an allocation (the caller degrades to
+// the sharp source). Free slots carry tick 0, so the plain min-tick
+// LRU pick naturally prefers them.
+static sh_blur_chain_t* sh_blur_chain_get(int w, int h, int nlvls) {
+    sh_blur_chain_t* c = NULL;
+    for (int i = 0; i < SH_BLUR_MAX_CHAINS; i++) {
+        if (g_blur_chains[i].w == w && g_blur_chains[i].h == h &&
+            g_blur_chains[i].nlvls) {
+            c = &g_blur_chains[i];
+            break;
+        }
+    }
+    if (!c) {
+        int slot = 0;
+        for (int i = 1; i < SH_BLUR_MAX_CHAINS; i++)
+            if (g_blur_chains[i].tick < g_blur_chains[slot].tick) slot = i;
+        c = &g_blur_chains[slot];
+        sh_blur_chain_free(c);
+        c->w = w;
+        c->h = h;
+    }
+    c->tick = ++g_blur_tick;
+    for (int i = c->nlvls; i < nlvls; i++) {
+        sg_image img = sg_make_image(&(sg_image_desc){
+            .usage = {.color_attachment = true},
+            .width = sh_blur_lvl(w, i),
+            .height = sh_blur_lvl(h, i),
+            .pixel_format = SG_PIXELFORMAT_RGBA8,
+            .sample_count = 1,
+            .label = "egui-cr-blur-rt"});
+        if (img.id == 0) return NULL;
+        c->lv[i].img = img;
+        c->lv[i].att = sg_make_view(&(sg_view_desc){
+            .color_attachment = {.image = img},
+            .label = "egui-cr-blur-att"});
+        c->lv[i].tex = sg_make_view(&(sg_view_desc){
+            .texture = {.image = img},
+            .label = "egui-cr-blur-tex"});
+        if (!c->lv[i].att.id || !c->lv[i].tex.id) return NULL;
+        c->nlvls = i + 1;
+    }
+    return c;
+}
+
+// One kawase pass: the unit quad → `att`, sampling `src` through the
+// kernel `taps` (offsets/mode/dither packed) over the uv `window`
+// (the source pass's object-fit crop; 0..1 for the RT-to-RT passes).
+// mvp maps [0,1]→NDC fullscreen. Runs with NO pass open (the pre-pass
+// chain phase) — it opens and closes its own offscreen pass.
+static void sh_kawase_pass(sg_view att, sg_view src, const float uv[4],
+                           const float taps[4]) {
+    if (!att.id || !src.id) return;
+    sh_blur_vbuf_ensure();
+    if (!g_blur_vbuf.id) return;
+    sg_begin_pass(&(sg_pass){
+        .attachments = {.colors[0] = att},
+        .action = {.colors[0] = {.load_action = SG_LOADACTION_CLEAR,
+                                 .clear_value = {0.0f, 0.0f, 0.0f, 0.0f}}},
+    });
+    float mvp[16];
+    memset(mvp, 0, sizeof mvp);
+    mvp[0] = 2.0f;
+    mvp[5] = -2.0f;
+    mvp[10] = -1.0f;
+    mvp[12] = -1.0f;
+    mvp[13] = 1.0f;
+    mvp[15] = 1.0f;
+    struct { float uv[4]; float taps[4]; } fsu;
+    memcpy(fsu.uv, uv, sizeof fsu.uv);
+    memcpy(fsu.taps, taps, sizeof fsu.taps);
+    sg_range u0 = {.ptr = mvp, .size = sizeof mvp};
+    sg_range u1 = {.ptr = &fsu, .size = sizeof fsu};
+    sg_bindings b;
+    memset(&b, 0, sizeof b);
+    b.vertex_buffers[0] = g_blur_vbuf;
+    b.views[0] = src;
+    sh_blur_sampler_ensure();
+    b.samplers[0] = g_blur_sampler;
+    sg_apply_pipeline(g_kawase_pip);
+    sg_apply_uniforms(0, &u0);
+    sg_apply_uniforms(1, &u1);
+    sg_apply_bindings(&b);
+    sg_draw(0, 6, 1);
+    sg_end_pass();
+}
+
+// Draw one stashed blur segment (sgl-layer walk, kind 4). Geometry in
+// POINTS — the same ortho the replay pass loads; rect in s->rtl..rbl
+// (x, y, w, h), uv window + radius in s->buv/s->blur_radius, texture
+// view in s->view, clip in s->cx..ch. TWO phases, both pass-safe:
+// sh_blur_chains_run runs the kawase pyramid BEFORE the frame's
+// swapchain pass opens (offscreen passes need no pass open — a
+// swapchain pass may NOT be suspended on Metal: nextDrawable() hands
+// out a NEW drawable per fetch and the MSAA store action discards the
+// resolve source, so a resume drew into garbage — the constant
+// flicker), and sh_draw_blur (below) composites RT_0 inside the pass.
+static void sh_blur_chain(sh_sdf_seg_t* s, float w_pts, float h_pts) {
+    sh_blur_pipeline_ensure();
+    if (g_blur_state != 1) return;
+    if (w_pts <= 0.0f || h_pts <= 0.0f) return;
+    if (!s->view) return;
+    sg_view src = sh_view_of(s->view);
+    if (!src.id) return;
+    float ppp = (float)g_fb_w / w_pts;
+    if (ppp <= 0.0f) ppp = 1.0f;
+
+    // The σ level count: CSS filter: blur(R) — R IS the gaussian's σ
+    // (the σ = R/2 halving is box-shadow's convention; the radius
+    // already arrives in fb px). One doubling per level, f carries the
+    // remainder.
+    int qw = (int)(s->rbr * ppp + 0.5f); // quad size, fb px
+    int qh = (int)(s->rbl * ppp + 0.5f);
+    if (qw < 2 || qh < 2) return;
+    float sigma = s->blur_radius;
+    if (sigma < 0.5f) sigma = 0.5f;
+    int l0w = (qw + 1) / 2, l0h = (qh + 1) / 2;
+    int n = (int)ceilf(log2f(sigma));
+    if (n < 1) n = 1;
+    // keep the deepest level drawable (≥ 4 px a side)
+    while (n > 1 &&
+           (sh_blur_lvl(l0w, n) < 4 || sh_blur_lvl(l0h, n) < 4)) n--;
+    if (n > SH_BLUR_MAX_LEVELS) n = SH_BLUR_MAX_LEVELS;
+    float f = sigma / (float)(1 << n); // fine-scale, (0.5, 1]
+    if (f > 1.0f) f = 1.0f;
+
+    sh_blur_chain_t* c = sh_blur_chain_get(l0w, l0h, n);
+    if (c && c->nlvls >= n) {
+        float uw = s->buv[2] - s->buv[0], vh = s->buv[3] - s->buv[1];
+        if (uw <= 0.0f || vh <= 0.0f) { uw = 1.0f; vh = 1.0f; }
+        float full[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        // down 0: source → RT_0 — the uv window bakes the object-fit
+        // crop, so the whole chain is screen-anchored from here on
+        float uv0[4] = {s->buv[0], s->buv[1], s->buv[2], s->buv[3]};
+        float tp0[4] = {0.5f * f * uw / (float)c->w,
+                        0.5f * f * vh / (float)c->h, 1.0f, 0.0f};
+        sh_kawase_pass(c->lv[0].att, src, uv0, tp0);
+        // down 1..n-1: half-texel offsets of the DEST footprint
+        for (int i = 1; i < n; i++) {
+            int dw = sh_blur_lvl(c->w, i), dh = sh_blur_lvl(c->h, i);
+            float tp[4] = {0.5f * f / (float)dw, 0.5f * f / (float)dh,
+                           1.0f, 0.0f};
+            sh_kawase_pass(c->lv[i].att, c->lv[i - 1].tex, full, tp);
+        }
+        // up n-1..1: the 8-tap tent, offsets in SOURCE texels
+        for (int i = n - 1; i > 0; i--) {
+            int sw = sh_blur_lvl(c->w, i), sh_ = sh_blur_lvl(c->h, i);
+            float tp[4] = {0.5f * f / (float)sw, 0.5f * f / (float)sh_,
+                           2.0f, 0.0f};
+            sh_kawase_pass(c->lv[i - 1].att, c->lv[i].tex, full, tp);
+        }
+        s->blur_out = c->lv[0].tex;
+    }
+}
+
+// The frame's pre-pass blur phase: run every stashed chain while NO
+// pass is open (called from sh_replay / egui_cr_end_pass before the
+// swapchain pass begins — see the comment on sh_blur_chain).
+static void sh_blur_chains_run(float w_pts, float h_pts) {
+    for (int i = 0; i < g_sdf_segs_n; i++) {
+        sh_sdf_seg_t* s = &g_sdf_segs[i];
+        if (s->kind == 4) sh_blur_chain(s, w_pts, h_pts);
+    }
+}
+
+// Any stashed blur segment this frame? (egui_cr_end_pass gates its
+// suspend/chains/resume window on it — frames without blur keep the
+// legacy flow untouched.)
+static int sh_blur_pending(void) {
+    for (int i = 0; i < g_sdf_segs_n; i++) {
+        if (g_sdf_segs[i].kind == 4) return 1;
+    }
+    return 0;
+}
+
+// The composite: RT_0 (or the sharp source when the chain failed)
+// over the framebuffer quad, alpha-blended inside the frame's pass.
+static void sh_draw_blur(const sh_sdf_seg_t* s, float w_pts, float h_pts) {
+    sh_blur_pipeline_ensure();
+    if (g_blur_state != 1) return;
+    if (w_pts <= 0.0f || h_pts <= 0.0f) return;
+    if (!s->view) return;
+    sg_view src = sh_view_of(s->view);
+    if (!src.id) return;
+    float ppp = (float)g_fb_w / w_pts;
+    if (ppp <= 0.0f) ppp = 1.0f;
+
+    // Chain failed (or this seg never ran one) → the sharp source
+    // through the same pipeline (graceful degradation).
+    float uv[4], taps[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // plain + dither
+    sg_view texv = s->blur_out;
+    if (texv.id) {
+        uv[0] = 0.0f; uv[1] = 0.0f; uv[2] = 1.0f; uv[3] = 1.0f;
+    } else {
+        texv = src;
+        uv[0] = s->buv[0]; uv[1] = s->buv[1];
+        uv[2] = s->buv[2]; uv[3] = s->buv[3];
+    }
+    if (s->apply_clip) {
+        float cx = s->cx * ppp, cy = s->cy * ppp;
+        float cw = s->cw * ppp, ch = s->ch * ppp;
+        if (!(cw >= 0.0f && ch >= 0.0f &&
+              cw <= (float)g_fb_w && ch <= (float)g_fb_h)) {
+            cx = 0.0f; cy = 0.0f;
+            cw = (float)g_fb_w; ch = (float)g_fb_h;
+        }
+        sg_apply_scissor_rectf(cx, cy, cw, ch, true);
+    }
+    float x = s->rtl, y = s->rtr, rw = s->rbr, rh = s->rbl;
+    float mvp[16];
+    memset(mvp, 0, sizeof mvp);
+    mvp[0] = 2.0f * rw / w_pts;
+    mvp[5] = -2.0f * rh / h_pts;
+    mvp[10] = -1.0f;
+    mvp[12] = 2.0f * x / w_pts - 1.0f;
+    mvp[13] = 1.0f - 2.0f * y / h_pts;
+    mvp[15] = 1.0f;
+    struct { float uv[4]; float taps[4]; } fsu;
+    memcpy(fsu.uv, uv, sizeof fsu.uv);
+    memcpy(fsu.taps, taps, sizeof fsu.taps);
+    sh_blur_vbuf_ensure();
+    if (!g_blur_vbuf.id || !texv.id) return;
+    sg_range u0 = {.ptr = mvp, .size = sizeof mvp};
+    sg_range u1 = {.ptr = &fsu, .size = sizeof fsu};
+    sg_bindings b;
+    memset(&b, 0, sizeof b);
+    b.vertex_buffers[0] = g_blur_vbuf;
+    b.views[0] = texv;
+    sh_blur_sampler_ensure();
+    b.samplers[0] = g_blur_sampler;
+    sg_apply_pipeline(s->stencil && sh_stencil_ok()
+                          ? g_kawase_final_pip_st
+                          : g_kawase_final_pip);
+    sg_apply_uniforms(0, &u0);
+    sg_apply_uniforms(1, &u1);
+    sg_apply_bindings(&b);
+    sg_draw(0, 6, 1);
+}
+#endif // !SOKOL_VULKAN
+
+// Stash a blur segment at the current sgl layer (the video pattern):
+// rect/clip in POINTS, uv window + radius carried on the segment.
+// `stencil` is the CALLER's rounded-clip bracket state — the emission
+// thread's g_clip_on on the direct path, the replay's local clip_on on
+// the detached path (reading the global there races with the next
+// packet's emission and, worse, reads its END state — every bracket
+// closed — so the composite always dropped the stencil twin; the
+// text/SDF ops carry the same flag in their op streams for exactly
+// this reason). sh_stencil_ok is still ANDed here: the pipelines must
+// exist on the drawing thread.
+static void sh_blur_stash(int apply_clip, float x, float y, float w,
+                          float h, float cx, float cy, float cw, float ch,
+                          uint32_t view, float u0, float v0, float u1,
+                          float v1, float radius, int stencil) {
+    if (g_sdf_segs_n >= SH_SDF_MAX_SEGS) return; // drop, keep drawing
+    sh_sdf_seg_t* s = &g_sdf_segs[g_sdf_segs_n++];
+    memset(s, 0, sizeof *s);
+    s->layer = g_sdf_layer;
+    s->apply_clip = apply_clip;
+    s->kind = 4;
+    s->cx = cx; s->cy = cy; s->cw = cw; s->ch = ch;
+    s->rtl = x; s->rtr = y; s->rbr = w; s->rbl = h;
+    s->view = view;
+    s->buv[0] = u0; s->buv[1] = v0; s->buv[2] = u1; s->buv[3] = v1;
+    s->blur_radius = radius;
+    s->stencil = stencil && sh_stencil_ok();
+    sgl_layer(++g_sdf_layer);
+}
 #if defined(SH_VIDEO)
 // Draw one stashed video segment (sgl-layer walk, kind 3). Geometry in
 // POINTS — the same ortho the replay pass loads (sgl_ortho(0,w,h,0));
@@ -6988,6 +7608,12 @@ static void sh_sdf_frame(float w_pts, float h_pts) {
 #if defined(SH_VIDEO)
             if (s->kind == 3) {
                 sh_draw_video(s, w_pts, h_pts);
+                continue;
+            }
+#endif
+#if !defined(SOKOL_VULKAN)
+            if (s->kind == 4) {
+                sh_draw_blur(s, w_pts, h_pts);
                 continue;
             }
 #endif
@@ -10188,7 +10814,7 @@ enum {
     SH_OP_TEX_OFF, SH_OP_BEGIN, SH_OP_END, SH_OP_V, SH_OP_VT,
     SH_OP_MESH3D, SH_OP_SDF, SH_OP_CLIP_MASK, SH_OP_CLIP_UNMASK,
     SH_OP_XFORM, SH_OP_XFORM_POP, SH_OP_TEXT,
-    SH_OP_SCROLL_BEGIN, SH_OP_SCROLL_END, SH_OP_VIDEO,
+    SH_OP_SCROLL_BEGIN, SH_OP_SCROLL_END, SH_OP_VIDEO, SH_OP_BLUR,
 };
 
 // One composited scroll layer: rides the packet, indexed by
@@ -10455,6 +11081,32 @@ void egui_cr_pkt_video(float x, float y, float w, float h,
     (void)cx; (void)cy; (void)cw; (void)ch; (void)vid; (void)rot;
 #endif
 }
+// Blur quad op (ImageCmd blur>0): rect + ambient clip in POINTS, the
+// texture view id, the uv window and the blur radius (framebuffer px —
+// callers convert with the frame's ppp). Direct path: the paint call
+// IS the render thread, stash right here; detached: ride the opstream
+// and sh_replay stashes on R (the video op's protocol). On Vulkan the
+// blur pipeline does not exist — the op records and the replay no-ops.
+void egui_cr_pkt_blur(float x, float y, float w, float h,
+                      float cx, float cy, float cw, float ch,
+                      uint32_t view, float u0, float v0, float u1,
+                      float v1, float radius) {
+#if !defined(SOKOL_VULKAN)
+    if (sh_run_direct()) {
+        sh_blur_stash(cw > 0.0f && ch > 0.0f, x, y, w, h,
+                      cx, cy, cw, ch, view, u0, v0, u1, v1, radius,
+                      g_clip_on);
+    } else
+#endif
+    {
+        uint32_t o[15] = { SH_OP_BLUR, sh_f2u(x), sh_f2u(y), sh_f2u(w),
+                           sh_f2u(h), sh_f2u(cx), sh_f2u(cy), sh_f2u(cw),
+                           sh_f2u(ch), view, sh_f2u(u0), sh_f2u(v0),
+                           sh_f2u(u1), sh_f2u(v1), sh_f2u(radius) };
+        sh_push_words(o, 15);
+    }
+}
+
 #if defined(_SAPP_LINUX) || defined(_SAPP_WIN32) || defined(_SAPP_MACOS) || \
     defined(_SAPP_IOS) || defined(_SAPP_ANDROID) // pkt builder continues
 
@@ -11906,6 +12558,35 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
 #endif
             break;
         }
+        case SH_OP_BLUR: {
+            float bx = sh_u2f(op[0]), by = sh_u2f(op[1]);
+            float bw = sh_u2f(op[2]), bh = sh_u2f(op[3]);
+            float cx = sh_u2f(op[4]), cy = sh_u2f(op[5]);
+            float cw = sh_u2f(op[6]), ch = sh_u2f(op[7]);
+            uint32_t view = op[8];
+            float u0 = sh_u2f(op[9]), v0 = sh_u2f(op[10]);
+            float u1 = sh_u2f(op[11]), v1 = sh_u2f(op[12]);
+            float radius = sh_u2f(op[13]);
+            op += 14;
+            if (scr_n > 0) { // composited scroll: translate like geometry
+                bx -= scr_dx; by -= scr_dy;
+                cx -= scr_dx; cy -= scr_dy;
+            }
+            int apply_clip = cw > 0.0f && ch > 0.0f;
+#if !defined(SOKOL_VULKAN)
+            // clip_on is THIS walk's bracket state (the mask op before
+            // this one opened it, the unmask after will close it) — the
+            // emission thread's g_clip_on is already end-of-frame there.
+            sh_blur_stash(apply_clip, bx, by, bw, bh,
+                          cx, cy, cw, ch, view, u0, v0, u1, v1, radius,
+                          clip_on);
+#else
+            (void)view; (void)u0; (void)v0; (void)u1; (void)v1;
+            (void)radius; (void)apply_clip; (void)bx; (void)by;
+            (void)bw; (void)bh;
+#endif
+            break;
+        }
         case SH_OP_SCROLL_BEGIN: {
             uint32_t idx = op[0];
             op += 1;
@@ -11978,6 +12659,32 @@ static void sh_replay(sh_packet_t* p) {
     // The legend's baked font atlas only exists for the overlay.
     if (sh_bench_sampling()) sh_gpu_begin();
     if (sh_b_on > 0) sh_bench_font_ensure();
+    // RECORD phase first: the replay only records sgl commands and
+    // stashes segments — no pass needs to be open for any of it.
+    // Base pass: the packet 1:1 at its own size (GL clips it to the
+    // window when the window shrank).
+    sh_replay_pass(p, p->fb_w, p->fb_h, 0);
+    // Resize bridge (window grew past the packet — A's real-size frame is
+    // still a doorbell roundtrip away; sh_rt_frame's draw-sync wait
+    // usually closes that gap, this covers the misses): re-render the
+    // packet magnified over the full window, SCISSORED to the exposed
+    // strips. The content itself stays 1:1 — only its outermost slice
+    // smears into the new region, so there is no whole-frame dolly zoom
+    // (the v2 full-stretch read as one) and no unbacked strip for the
+    // compositor to paint black. Shrink needs no fill: the 1:1 pass
+    // already covers the window.
+    int cw = sapp_width(), ch = sapp_height();
+    if (cw > 0 && ch > 0 && (cw > p->fb_w || ch > p->fb_h)) {
+        if (cw > p->fb_w) sh_replay_pass(p, cw, ch, 1);
+        if (ch > p->fb_h) sh_replay_pass(p, cw, ch, 2);
+    }
+    sh_resize_dbg_check(p);
+    sh_bench_overlay(p); // EGUI_BENCH_GRAPH: bar history, top layer (see above)
+    // Blur chains: the offscreen kawase passes — MUST run with no pass
+    // open, i.e. before the frame's swapchain pass begins (a swapchain
+    // pass cannot be suspended and resumed on Metal — see
+    // sh_blur_chain).
+    sh_blur_chains_run((float)p->fb_w / p->ppp, (float)p->fb_h / p->ppp);
     sg_pass pass = {
         .swapchain = sglue_swapchain(),
         .action = {
@@ -11998,28 +12705,10 @@ static void sh_replay(sh_packet_t* p) {
             [(id<CAMetalDrawable>)pass.swapchain.metal.current_drawable retain];
     }
 #endif
-    sg_begin_pass(&pass);
-    // Base pass: the packet 1:1 at its own size (GL clips it to the
-    // window when the window shrank).
-    sh_replay_pass(p, p->fb_w, p->fb_h, 0);
-    // Resize bridge (window grew past the packet — A's real-size frame is
-    // still a doorbell roundtrip away; sh_rt_frame's draw-sync wait
-    // usually closes that gap, this covers the misses): re-render the
-    // packet magnified over the full window, SCISSORED to the exposed
-    // strips. The content itself stays 1:1 — only its outermost slice
-    // smears into the new region, so there is no whole-frame dolly zoom
-    // (the v2 full-stretch read as one) and no unbacked strip for the
-    // compositor to paint black. Shrink needs no fill: the 1:1 pass
-    // already covers the window.
-    int cw = sapp_width(), ch = sapp_height();
-    if (cw > 0 && ch > 0 && (cw > p->fb_w || ch > p->fb_h)) {
-        if (cw > p->fb_w) sh_replay_pass(p, cw, ch, 1);
-        if (ch > p->fb_h) sh_replay_pass(p, cw, ch, 2);
-    }
-    sh_resize_dbg_check(p);
-    sh_bench_overlay(p); // EGUI_BENCH_GRAPH: bar history, top layer (see above)
-    // Draw phase: sgl layers interleaved with the stashed SDF batches
+    // DRAW phase: the frame's ONE swapchain pass, opened after the blur
+    // chains. sgl layers interleaved with the stashed SDF batches
     // (plain sgl_draw() when the frame has none — sh_sdf_frame).
+    sg_begin_pass(&pass);
     sh_sdf_frame((float)p->fb_w / p->ppp, (float)p->fb_h / p->ppp);
     sg_end_pass();
     sg_commit();

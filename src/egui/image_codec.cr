@@ -10,20 +10,42 @@
 #     layout-side sizing (the provider parses the header only)
 #
 # `sniff` is pure Crystal (magic bytes) and provider-independent: it
-# answers "which format is this" without decoding. The future
-# pure-Crystal codec set and the animation-frames extension
-# (`frames?(bytes)`) hang off the same seam — a provider is installed
-# with `ImageCodec.use`, exactly like SystemPorts.
+# answers "which format is this" without decoding. Bitmap decoding
+# runs through TWO layers: the pure-Crystal images.cr shard (JPEG —
+# a zune-jpeg port; no C shim, so it works headless, on every
+# cross-compile target and from the off-frame ImageLoader thread)
+# and the installable provider (stb_image on the sokol backend —
+# JPEG/PNG/GIF/BMP), installed with `ImageCodec.use`, exactly like
+# SystemPorts. SVG is the third, shared fallback (NanoSvgCr).
 #
-# The core stays headless: the default implementation decodes nothing
-# (nil); the sokol backend wires the stb_image provider (mem-based
-# shim entry points, see backend/sokol_shim.c) in `Sokol.run`.
+# Layer ORDER is a compile-time switch (`-Degui_img_c`, set by the
+# dev build in the Rakefile): with it the C provider answers FIRST —
+# an unoptimized pure-Crystal JPEG decode is 10-100x slower and the
+# gallery crawls in dev binaries, while stb is fast at any opt level.
+# Release and headless builds keep the images.cr layer first (JPEG
+# without a backend shim, identical answers on every target).
+#
+# The core stays headless: with no provider installed, JPEG and SVG
+# still decode (the images.cr and NanoSvgCr layers need no backend).
+
+require "images"
 
 module Egui
   module ImageCodec
     # One decoded frame: `width`×`height` straight-alpha RGBA8 pixels
     # (`rgba.size == width * height * 4`).
     record Frame, width : Int32, height : Int32, rgba : Bytes
+
+    # A decode answer plus the layer that produced it — the [img] log
+    # lines say "crystal way" / "C way" so the engine is visible
+    # straight from a run's STDERR. `engine` is `:crystal` (the
+    # pure-Crystal images.cr JPEG layer) or `:c` (the installed
+    # provider or the NanoSvgCr shim).
+    record Decoded, frame : Frame, engine : Symbol do
+      def way : String
+        @engine == :c ? "C way" : "Crystal way"
+      end
+    end
 
     class_getter implementation : Implementation = Implementation.new
 
@@ -33,16 +55,79 @@ module Egui
     end
 
     # Decode a full frame; nil = undecodable (unknown format, corrupt
-    # data or no provider installed — the headless default). Bitmap
-    # providers (stb) never answer SVG — the pure-Crystal NanoSvgCr
-    # fallback below does, at the SVG's intrinsic size.
-    def self.decode(bytes : Bytes) : Frame?
-      implementation.decode(bytes) || svg_decode(bytes)
+    # data). Layer order: the pure-Crystal images.cr set (JPEG — it
+    # needs no backend shim, so the answer is identical headless and
+    # cross-compiled), then the installed provider (stb: PNG/GIF/BMP),
+    # then the NanoSvgCr SVG fallback at the SVG's intrinsic size.
+    #
+    # `box_w/box_h` — the DISPLAY box in px, when the caller knows it:
+    # the images.cr layer decodes SCALED to it — the largest 1/2..1/8
+    # step that still COVERS the box (a texture never comes back
+    # smaller than what is on screen), so a 48 MP photo behind a
+    # 300 px tile never materializes full-frame. Pass the box ALWAYS
+    # when one exists (the scaled-decode contract). Layers without
+    # scaled decode (stb, SVG) ignore the box and decode full-frame.
+    def self.decode(bytes : Bytes, box_w : Int32? = nil,
+                    box_h : Int32? = nil) : Frame?
+      decode_with_engine(bytes, box_w, box_h).try(&.frame)
+    end
+
+    # Same decode, reporting WHICH layer answered (see `Decoded`) —
+    # the logging callers (ImageLoader, Context#load_image) tag their
+    # [img] lines with it. Layer order: images.cr first by default
+    # (see the file header), C provider first under -Degui_img_c (dev
+    # builds — stb's JPEG at any opt level; the images.cr layer stays
+    # the fallback for dev-headless runs without a provider).
+    def self.decode_with_engine(bytes : Bytes, box_w : Int32? = nil,
+                                box_h : Int32? = nil) : Decoded?
+      {% if flag?(:egui_img_c) %}
+      if (frame = implementation.decode(bytes))
+        return Decoded.new(frame, :c)
+      end
+      if (frame = images_decode(bytes, box_w, box_h))
+        return Decoded.new(frame, :crystal)
+      end
+      {% else %}
+      if (frame = images_decode(bytes, box_w, box_h))
+        return Decoded.new(frame, :crystal)
+      end
+      if (frame = implementation.decode(bytes))
+        return Decoded.new(frame, :c)
+      end
+      {% end %}
+      if (frame = svg_decode(bytes))
+        return Decoded.new(frame, :c)
+      end
     end
 
     # Pixel dimensions without decoding the pixels — nil = unknown.
+    # Same layer order as #decode (the images.cr probe is
+    # header-only, pure Crystal).
     def self.image_size(bytes : Bytes) : Vec2?
-      implementation.image_size(bytes) || svg_image_size(bytes)
+      images_size(bytes) || implementation.image_size(bytes) || svg_image_size(bytes)
+    end
+
+    # The images.cr layer: JPEG only (the pure-Crystal PNG/BMP/GIF
+    # ports are the library's roadmap; until they land the provider
+    # covers those formats). The box goes to decode_at_least — the
+    # scaled step that still covers it.
+    private def self.images_decode(bytes : Bytes, box_w : Int32?,
+                                   box_h : Int32?) : Frame?
+      return nil unless sniff(bytes) == :jpeg
+      frame = if box_w && box_h
+        Images.decode_at_least(bytes, box_w, box_h)
+      else
+        Images.decode(bytes)
+      end
+      if frame
+        Frame.new(width: frame.width, height: frame.height, rgba: frame.rgba)
+      end
+    end
+
+    private def self.images_size(bytes : Bytes) : Vec2?
+      if (size = Images.probe(bytes))
+        Vec2.new(size.width.to_f64, size.height.to_f64)
+      end
     end
 
     # An SVG payload: `<svg` within the head (an optional <?xml?/doctype/
@@ -76,9 +161,9 @@ module Egui
     # Magic-byte sniffer: which image format these bytes are, or nil
     # for "not a recognized image" / too short. Pure Crystal — it never
     # consults the provider, so it works headless and stays correct
-    # across providers. Note the DEFAULT provider (stb_image) decodes
-    # :png/:jpeg/:gif/:bmp only — sniffing :webp/:ico/:tiff says what
-    # the data IS, not that this provider can decode it.
+    # across providers. Note the images.cr layer decodes :jpeg and the
+    # stb provider :png/:jpeg/:gif/:bmp — sniffing :webp/:ico/:tiff
+    # says what the data IS, not that a layer can decode it.
     def self.sniff(bytes : Bytes) : Symbol?
       return nil if bytes.size < 12
       case

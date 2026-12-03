@@ -1758,3 +1758,32 @@ describe "exml scoped template classes (этап 5)" do
     nodes.first.attrs.has_key?("scoped").should be_false
   end
 end
+
+describe "exml img blur (filter: blur(Rpx))" do
+  it "reads the radius off the class chain's filter property" do
+    ctx = Egui::Context.new
+    path = File.join(Dir.tempdir,
+      "exml_blur_spec_#{Random.rand(1_000_000_000)}.ecss")
+    File.write(path, "fc-poster { filter: blur(15px); }")
+    Egui::Ecss::Session.new(ctx, path)
+    rt = Egui::Exml::Runtime.new
+    node = Egui::Exml::Node.new(Egui::Exml::Kind::Custom, "img",
+      {"class" => "fc-poster"}, [] of Egui::Exml::Node, "/t.exml")
+    Egui::Exml.img_blur(node, rt, ctx).should eq 15.0
+    File.delete(path) if File.exists?(path)
+  end
+
+  it "the blur= attribute wins over the class property" do
+    ctx = Egui::Context.new
+    path = File.join(Dir.tempdir,
+      "exml_blur_spec_#{Random.rand(1_000_000_000)}.ecss")
+    File.write(path, "fc-poster { filter: blur(15px); }")
+    Egui::Ecss::Session.new(ctx, path)
+    rt = Egui::Exml::Runtime.new
+    node = Egui::Exml::Node.new(Egui::Exml::Kind::Custom, "img",
+      {"class" => "fc-poster", "blur" => "4"},
+      [] of Egui::Exml::Node, "/t.exml")
+    Egui::Exml.img_blur(node, rt, ctx).should eq 4.0
+    File.delete(path) if File.exists?(path)
+  end
+end

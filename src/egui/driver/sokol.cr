@@ -487,6 +487,10 @@ lib LibEguiCr
   fun pkt_video = egui_cr_pkt_video(x : Float32, y : Float32, w : Float32,
     h : Float32, cx : Float32, cy : Float32, cw : Float32, ch : Float32,
     vid : UInt32, rot : Int32)
+  fun pkt_blur = egui_cr_pkt_blur(x : Float32, y : Float32, w : Float32,
+    h : Float32, cx : Float32, cy : Float32, cw : Float32, ch : Float32,
+    view : UInt32, u0 : Float32, v0 : Float32, u1 : Float32, v1 : Float32,
+    radius : Float32)
   fun sgl_bind_texture = egui_cr_sgl_texture(view_id : UInt32)
   fun sgl_bind_texture_nearest = egui_cr_sgl_texture_nearest(view_id : UInt32)
   fun sgl_enable_texture = egui_cr_sgl_enable_texture
@@ -4975,6 +4979,11 @@ module Egui
 
       def self.paint_image(cmd : Egui::ImageCmd) : Nil
         return if cmd.texture_id.zero? # failed loads paint nothing
+        if cmd.blur > 0.0
+          apply_scissor(cmd.clip)
+          paint_image_blur(cmd)
+          return
+        end
         apply_scissor(cmd.clip)
 
         r = cmd.rect
@@ -4993,6 +5002,23 @@ module Egui
           r.min.x.to_f32, r.min.y.to_f32, r.max.x.to_f32, r.max.y.to_f32,
           uv.min.x.to_f32, uv.min.y.to_f32, uv.max.x.to_f32, uv.max.y.to_f32,
           t.r, t.g, t.b, t.a, cmd.nearest? ? 1 : 0)
+      end
+
+      # `filter: blur(Rpt)` — the Gaussian blur quad (the backend's
+      # kind-4 segment; see egui_cr_pkt_blur). Radius converts to
+      # framebuffer px with the frame's ppp.
+      def self.paint_image_blur(cmd : Egui::ImageCmd) : Nil
+        return if cmd.texture_id.zero?
+        r = cmd.rect
+        uv = cmd.uv
+        c = cmd.clip
+        ppp = @@pixels_per_point
+        LibEguiCr.pkt_blur(
+          r.min.x.to_f32, r.min.y.to_f32, r.width.to_f32, r.height.to_f32,
+          c.min.x.to_f32, c.min.y.to_f32, c.width.to_f32, c.height.to_f32,
+          cmd.texture_id.to_u32!,
+          uv.min.x.to_f32, uv.min.y.to_f32, uv.max.x.to_f32, uv.max.y.to_f32,
+          (cmd.blur * ppp).to_f32)
       end
 
       # Zero-copy video quad: the rect/clip ride the opstream as one

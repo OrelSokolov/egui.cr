@@ -516,6 +516,17 @@ explicit id to persist element overrides"
             key = "transition.#{split[0]}"
             vs = split[1]
           end
+          # `filter: blur(Rpx)` — the CSS spelling of the img `blur`
+          # key (the Gaussian blur pipeline, see exml_img). Only blur
+          # exists — anything else warns and drops.
+          if key == "filter"
+            if (px = blur_filter_px?(vs))
+              yield "blur", px
+            else
+              warn "bad filter \"#{vs}\" — only blur(<len>) is supported"
+            end
+            next
+          end
           # `transform` / `transform-origin` — parsed here so the bag
           # carries the structs (see Egui::CssTransform).
           if key == "transform"
@@ -834,6 +845,19 @@ explicit id to persist element overrides"
         return nil unless n
         ms = rest.ends_with?("ms") ? n : n * 1000.0
         {name, (ms % 1 == 0 ? ms.to_i64.to_s : ms.to_s)}
+      end
+
+      # `blur(15px)` / `blur(15)` / `blur(1.5pt)` → 15.0 (pt/px both map
+      # to points — px is the engine's only length unit, exml's `blur=`
+      # attr spells the same number). nil for anything else — other
+      # filter functions or `none` (the caller warns).
+      private def self.blur_filter_px?(s : String) : Float64?
+        v = s.strip
+        return nil unless v.starts_with?("blur(") && v.ends_with?(")")
+        arg = v[5...v.size - 1].strip
+        arg = arg[0...arg.size - 2] if arg.ends_with?("px") ||
+                                       arg.ends_with?("pt")
+        arg.to_f64?
       end
 
       private def self.hex_val(c : Char) : Int32?

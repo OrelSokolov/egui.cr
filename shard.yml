@@ -13,6 +13,14 @@ description: |
 license: AGPL-3.0
 
 dependencies:
+  # Pure-Crystal image decoding (a zune-jpeg port): the ImageCodec's
+  # first-choice bitmap layer — no C shim, so JPEG decoding works
+  # headless (specs) and on every cross-compile target, including the
+  # off-frame ImageLoader worker thread. PNG/GIF/BMP still go through
+  # the installable provider (stb_image on the sokol backend) until
+  # the pure-Crystal ports land.
+  images:
+    github: OrelSokolov/images.cr
   nanosvg:
     github: OrelSokolov/nanosvg.cr
   # Pure-Crystal Lottie player — a twin of rlottie's evaluation model

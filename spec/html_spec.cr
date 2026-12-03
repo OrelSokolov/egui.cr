@@ -21,6 +21,30 @@ def html_texts(ctx : Egui::Context) : Array(Egui::TextCmd)
   ctx.painter.commands.select(Egui::TextCmd)
 end
 
+# Minimal texture registry stand-in for the `<img>` specs: the ids
+# only have to be non-zero for the quad to paint.
+class HtmlImgRegistry < Egui::TextureRegistry
+  def graphical? : Bool
+    true
+  end
+
+  def register_rgba(width, height, data) : UInt64
+    1_u64
+  end
+
+  def create_stream(width, height) : UInt64
+    0_u64
+  end
+
+  def update(id, width, height, data) : Nil
+  end
+
+  def destroy(id) : Nil
+  end
+end
+
+HTML_IMG_FIXTURE = File.join(__DIR__, "dataset", "odd_7x5.jpg")
+
 describe "html vocabulary" do
   it "div classes chain inner widgets onto the scoped rule" do
     ctx = Egui::Context.new
@@ -534,5 +558,37 @@ describe "html display:flex" do
     b_y = texts.find { |t| t.text == "b" }.not_nil!.pos.y
     x_y = texts.find { |t| t.text == "x" }.not_nil!.pos.y
     x_y.should be > b_y
+  end
+
+  describe "img" do
+    it "inline border-radius clips the picture (replaced element)" do
+      ctx = Egui::Context.new
+      ctx.textures = HtmlImgRegistry.new
+      html_frame(ctx) do |c|
+        c.central_panel do |ui|
+          ui.img(HTML_IMG_FIXTURE, width: 40.0, height: 30.0,
+            style: "border-radius: 12px")
+        end
+      end
+      cmd = ctx.painter.commands.select(Egui::ImageCmd)
+        .first.should_not be_nil
+      corners = cmd.not_nil!.clip_corners.should_not be_nil
+      corners.not_nil!.max.should be_close(12.0, 1e-9)
+      cmd.not_nil!.clip.min.x.should be >= cmd.not_nil!.rect.min.x - 1e-9
+      cmd.not_nil!.clip.max.x.should be <= cmd.not_nil!.rect.max.x + 1e-9
+    end
+
+    it "border-radius 50% resolves to half the short side" do
+      ctx = Egui::Context.new
+      ctx.textures = HtmlImgRegistry.new
+      html_frame(ctx) do |c|
+        c.central_panel do |ui|
+          ui.img(HTML_IMG_FIXTURE, width: 40.0, height: 30.0,
+            style: "border-radius: 50%")
+        end
+      end
+      cmd = ctx.painter.commands.select(Egui::ImageCmd).first.not_nil!
+      cmd.clip_corners.not_nil!.max.should be_close(15.0, 1e-9)
+    end
   end
 end

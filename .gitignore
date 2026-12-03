@@ -37,6 +37,7 @@ perf.data*
 # Local debug/repro scripts
 /repro*.cr
 /tmp_*.cr
+/tmp_*.dwarf
 scripts/*.py
 # …except the committed bench-font generator (source of backend/bench_font.h)
 !scripts/make_bench_font.py

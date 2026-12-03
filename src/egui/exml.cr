@@ -115,6 +115,28 @@
 #            row write "_i" to the root store first; `key` gives
 #            stable widget ids across reorders
 #   markdown text, base_dir?                     the markdown widget
+#   img      src, alt?, width?, height?,         a picture FILE (JPEG
+#            fit? (fit: cover|contain|fill,      via the pure-Crystal
+#            default cover)                      images.cr layer,
+#                                               PNG/GIF/BMP via stb) —
+#                                               decoded OFF-frame
+#                                               (Context#load_image_
+#                                               async, an Isolated
+#                                               execution context);
+#                                               relative src resolves
+#                                               against the document's
+#                                               dir. States: loading —
+#                                               a spinner arc, no
+#                                               background (the
+#                                               folder_gallery tile);
+#                                               failed — a flat gray
+#                                               placeholder (alt text
+#                                               is never rendered; the
+#                                               attr exists for HTML
+#                                               parity); ready —
+#                                               object-fit into the
+#                                               box (cover/contain/
+#                                               fill, cover default)
 #   window-frame style?, title?                  the stock client-side
 #                                               window chrome — one
 #                                               line, the style's
@@ -2891,6 +2913,10 @@ module Egui
       alias CustomHandler = Node, Ui, Context, Runtime, Renderer ->
 
       @custom = {} of String => CustomHandler
+      # File context for file-referencing tags (`<img src=…>`): the
+      # last document rendered through #render_routes — a relative
+      # src resolves against its dirname (HTML document semantics).
+      getter doc_path : String? = nil
       @warned_custom = Set(String).new
       # flex-only attrs (align/justify/gap) on a plain <box> — one warn
       # per node+attr, the render-time twin of the linter rule
@@ -2975,6 +3001,7 @@ module Egui
       private def render_routes_body(ctx : Context, doc : Document,
                                      rt : Runtime) : Nil
         @refs.clear # refs describe the frame being rendered
+        @doc_path = doc.path # file context for <img src=…> resolution
         # The router's navigation lock covers the slot idiom too: while
         # locked, the standard navigation slots are frozen — every
         # write (ios-row nav=, sub-page back=, bottom-nav bind=, app

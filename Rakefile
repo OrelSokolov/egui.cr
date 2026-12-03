@@ -665,7 +665,15 @@ task "build:dev", [:name] => ["build:native"] do |_, args|
   # (*.o3.o), so a dev-warmed slot does not warm them.
   opt = ENV.fetch("OPT", "").strip
   opt = "#{opt} " unless opt.empty?
-  build_examples(example_names_for(args), opt, "dev#{opt.empty? ? "" : " #{opt.strip}"}")
+  # Dev binaries decode bitmaps through the C provider: -Degui_img_c
+  # flips ImageCodec's layer order (stb first, the pure-Crystal
+  # images.cr layer as fallback) — an unoptimized Crystal JPEG decode
+  # is 10-100x slower and folder_gallery crawls. Release and headless
+  # builds keep the images.cr layer first. Part of opt so the cache
+  # warm-up compiles the same units the examples will.
+  opt = "#{opt}-Degui_img_c "
+  build_examples(example_names_for(args), opt,
+                 "dev#{opt.empty? ? "" : " #{opt.strip}"}")
 end
 
 # Release build scoped to what you need — the same --release path as

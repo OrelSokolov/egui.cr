@@ -50,6 +50,44 @@ class Egui::Capybara::Raster
     tinted = tint.r != 255 || tint.g != 255 || tint.b != 255 ||
              tint.a != 255
 
+    # `filter: blur(Rpt)`: the CPU raster's own 9×9-tap gaussian
+    # kernel (spacing R/2, sigma 2 grid units → the effective screen σ
+    # is R — CSS filter semantics; box-shadow's σ = R/2 does not apply
+    # here), offsets in TEXTURE pixels. The GPU path is the Dual
+    # Kawase chain (σ = blur, see backend/sokol_shim.c) — the raster's
+    # ppp is 1, so texture == screen pixels there and the results stay
+    # visually comparable.
+    blur = cmd.blur
+    if blur > 0.0
+      radius_px = blur # the raster's pixels-per-point is 1
+      taps = [] of {Float64, Float64, Float64}
+      (-4..4).each do |j|
+        (-4..4).each do |i|
+          w = Math.exp(-(i * i + j * j).to_f64 / 8.0)
+          taps << {i * radius_px / 2.0 / tw, j * radius_px / 2.0 / th, w}
+        end
+      end
+      wsum = taps.sum(&.[2])
+      (r.top.to_i...r.bottom.to_i).each do |y|
+        (r.left.to_i...r.right.to_i).each do |x|
+          u = (x + 0.5 - r.min.x) / r.width
+          v = (y + 0.5 - r.min.y) / r.height
+          ar = ag = ab = 0.0
+          taps.each do |du, dv, w|
+            cr, cg, cb, _ca = sample(rgba, tw, th, cmd, u + du, v + dv)
+            ar += cr * w
+            ag += cg * w
+            ab += cb * w
+          end
+          blend_px(x, y,
+            Egui::Color32.rgba((ar / wsum).round.to_u8,
+              (ag / wsum).round.to_u8, (ab / wsum).round.to_u8, 255u8),
+            1.0, cmd.clip, corners: cmd.clip_corners)
+        end
+      end
+      return
+    end
+
     (r.top.to_i...r.bottom.to_i).each do |y|
       (r.left.to_i...r.right.to_i).each do |x|
         # screen → uv window (0..1) → texture space

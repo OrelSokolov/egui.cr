@@ -554,7 +554,7 @@ module Egui
                                    italic : Bool) do
         fonts_for(family, bold: bold, italic: italic).measure(text, size).x
       end
-      # The Fonts-stack resolver for Painter#text(max_width:) — the
+      # The Fonts-stack resolver for Painter#text(box_width:) — the
       # ellipsis fit goes through the same stack that will rasterize
       # the TextCmd (see Painter#text).
       @painter.text_fonts = ->(family : String?, bold : Bool,
@@ -579,6 +579,9 @@ module Egui
       @app_screen_rect = Rect.zero
       @texture_cache = {} of String => UInt64
       @url_images = {} of String => Http::UrlImage
+      # Off-frame file-image decoding (see image_loader.cr — the
+      # folder_gallery worker, framework-side).
+      @image_loader = ImageLoader.new
       @hotkeys = HotkeyMap.new
       @fired_actions = [] of HotkeyAction
       @hotkey_capture = false
@@ -1216,9 +1219,21 @@ module Egui
     # installed — the headless default).
     def load_image(path : String) : UInt64
       @texture_cache[path] ||= begin
-        frame = read_image_bytes(path).try { |b| ImageCodec.decode(b) }
-        frame ? @textures.register_rgba(frame.width, frame.height,
-          frame.rgba) : 0_u64
+        t0 = Time.monotonic
+        result = read_image_bytes(path).try { |b| ImageCodec.decode_with_engine(b) }
+        frame = result.try(&.frame)
+        id = if (f = frame)
+          @textures.register_rgba(f.width, f.height, f.rgba)
+        else
+          0_u64
+        end
+        Egui::ImageLoader::LOG_MX.synchronize do
+          STDERR.puts("[img] sync #{File.basename(path)}: " \
+                      "#{(Time.monotonic - t0).total_milliseconds.round(1)}ms " \
+                      "(#{frame ? "#{frame.width}x#{frame.height}" : "undecodable"}" \
+                      "#{result ? " — #{result.way}" : ""}) → tex #{id}")
+        end
+        id
       end
     end
 
@@ -1227,6 +1242,45 @@ module Egui
     # nil = unknown.
     def image_size(path : String) : Vec2?
       read_image_bytes(path).try { |b| ImageCodec.image_size(b) }
+    end
+
+    # The off-frame counterpart of #load_image (image_loader.cr — the
+    # folder_gallery worker): decoding NEVER runs on the frame fiber.
+    #
+    #   * unseen path → submits to the Isolated-context worker (its
+    #     own OS thread) and returns 0;
+    #   * finished-but-unregistered → registers RGBA NOW (frame-side
+    #     by contract — a memcpy + GPU packet) and returns the id;
+    #   * ready → the texture id, cached for the Context lifetime.
+    #
+    # 0 means "not ready YET or failed" — #async_image_state tells the
+    # two apart (spinner vs broken placeholder). A headless registry
+    # (non-graphical) never decodes: 0/:failed, like ImageView.
+    #
+    # `box_w/box_h` — the display box in px: pass it ALWAYS when the
+    # caller knows it (the scaled-decode contract, image_loader.cr);
+    # nil = full-frame.
+    def load_image_async(path : String, box_w : Int32? = nil,
+                         box_h : Int32? = nil) : UInt64
+      return 0_u64 unless textures.graphical?
+      loader = @image_loader
+      loader.bind(self)
+      loader.submit(path, box_w, box_h)
+      loader.poll(self)
+      loader.textures[path]? || 0_u64
+    end
+
+    # Lifecycle of a #load_image_async slot: :loading (decode in
+    # flight), :ready, :failed (unreadable/undecodable — cached, no
+    # retry), or :idle for a path never asked for.
+    def async_image_state(path : String) : Symbol
+      @image_loader.state[path]? || :idle
+    end
+
+    # Decoded pixel size of a ready async image (the box for
+    # object-fit); nil otherwise.
+    def async_image_size(path : String) : Vec2?
+      @image_loader.sizes[path]?
     end
 
     # The IO half of the codec seam (the codec takes bytes, the caller

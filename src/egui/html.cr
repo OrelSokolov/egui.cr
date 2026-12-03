@@ -1025,7 +1025,9 @@ module Egui
     # `<img src: alt:>` — an image file (decoded and cached per path
     # through `Context#load_image`); width/height default to the
     # image's pixel size (a lone axis keeps the aspect), `alt:` is
-    # the tooltip fallback when `title:` is absent.
+    # the tooltip fallback when `title:` is absent. An inline
+    # `border-radius` clips the picture itself (CSS replaced-element
+    # semantics — `#html_img_rounding`).
     def img(src : String, **attrs) : Response?
       return html_skip(attrs) if html_hidden?(attrs)
       natural = ctx.image_size(src) || Vec2.new(100.0, 100.0)
@@ -1041,11 +1043,31 @@ module Egui
                natural
              end
       texture = ctx.load_image(src)
-      resp = html_widget(Image.new(texture, size), attrs)
+      image = Image.new(texture, size)
+      image.rounding = html_img_rounding(attrs, size)
+      resp = html_widget(image, attrs)
       if resp && (tip = html_str(attrs, :title) || html_str(attrs, :alt))
         resp.on_hover_text(tip)
       end
       resp
+    end
+
+    # The inline `border-radius`/`rounding` of an `<img>`: the CSS
+    # shorthand (1-4 radii, `px` optional), plus the two half-of-short-
+    # side spellings — CSS `50%` (the avatar/circle idiom) and the
+    # engine keyword "capsule". Resolved against the final size here
+    # because a radius only means something once the size exists. nil
+    # when the style names no radius.
+    private def html_img_rounding(attrs, size : Vec2) : CornerRadii?
+      style = html_str(attrs, :style) || return nil
+      Html.declarations(style).each do |key, val|
+        next unless {"border-radius", "rounding"}.includes?(key)
+        v = val.strip
+        return CornerRadii.uniform({size.x, size.y}.min / 2.0) \
+          if v == "50%" || v == "capsule"
+        return CornerRadii.parse?(v)
+      end
+      nil
     end
 
     # `<input>` — a text field (HTML `input[type=text]`):

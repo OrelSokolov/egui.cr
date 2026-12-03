@@ -43,6 +43,30 @@ describe "ecss" do
     doc.element(Egui::Id.new(0x1a2b3c)).should be_nil
   end
 
+  it "parses filter: blur(Rpx) into the img blur key" do
+    src = <<-ECSS
+      fc-poster {
+        filter: blur(15px);
+      }
+      small {
+        filter: blur(4);
+      }
+      caps {
+        filter: blur(1.5pt);
+      }
+      broken {
+        filter: saturate(0.5);
+      }
+    ECSS
+    doc = Egui::Ecss::Doc.parse(src)
+    doc.class_vars("fc-poster", nil).not_nil!.f64?("blur").should eq 15.0
+    doc.class_vars("small", nil).not_nil!.f64?("blur").should eq 4.0
+    doc.class_vars("caps", nil).not_nil!.f64?("blur").should eq 1.5
+    # Unsupported filter functions drop their declaration (warned) —
+    # the class never materializes.
+    doc.class_vars("broken", nil).should be_nil
+  end
+
   it "round-trips through serialize → parse" do
     src = <<-ECSS
       button {
