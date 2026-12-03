@@ -156,6 +156,13 @@ module Egui
     # ("button" → ["button", "sidebar.button"]). `#part` names the
     # scope segment explicitly; nil uses the base class name. Empty
     # when the widget has no class at all.
+    #
+    # `element_class` — the widget's OWN class (HTML `class=` on the
+    # element, exml `<button class="buy">`): a bare rule name appended
+    # LAST, the most specific layer before states. HTML parity: an
+    # element class beats the ancestor scope for the same key.
+    property element_class : String? = nil
+
     protected def class_paths(scope : String?) : Array(String)
       base = style_class
       part = @part_name || base
@@ -171,6 +178,9 @@ module Egui
         # inherit the outer box's padding/keys it never declared.
         scoped = "#{scope.split('.').last}.#{part}"
         paths << scoped unless paths.includes?(scoped)
+      end
+      if (ec = element_class) && !ec.empty? && !paths.includes?(ec)
+        paths << ec
       end
       paths
     end

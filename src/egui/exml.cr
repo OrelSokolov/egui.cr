@@ -3548,12 +3548,13 @@ module Egui
           # decoration flags (Label#strikethrough/underline). The CSS
           # spelling is the ecss `text_decoration` var.
           if (deco = node.attrs["strike"]? || node.attrs["strikethrough"]? ||
-                          node.attrs["underline"]?)
+                          node.attrs["underline"]?) || node.box_class
             lbl = Egui::Label.new(text_of(node, rt),
               wrap: node.label_wrap, align: node.label_align)
             lbl.strikethrough if truthy_attr?(node, rt, "strike") ||
                                    truthy_attr?(node, rt, "strikethrough")
             lbl.underline if truthy_attr?(node, rt, "underline")
+            lbl.element_class = node.box_class # HTML class= на метке
             ref_set(node, ui.add(lbl))
           else
             ref_set(node, ui.label(text_of(node, rt),
@@ -3572,6 +3573,7 @@ module Egui
           icon_kids = node.children.any? { |c| c.name == "svg" }
           button = Egui::Button.new(
             text_of(node, rt, icon_kids ? "" : "?"), id: node.path)
+          button.element_class = node.box_class # HTML class= на кнопке
           wire_button_icon(node, button)
           if ref_set(node, ui.add(button)).clicked?
             # `type="submit"` inside a `<form>`: the click only fires
