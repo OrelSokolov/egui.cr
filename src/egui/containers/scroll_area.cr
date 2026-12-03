@@ -91,6 +91,24 @@ module Egui
       @@subpixel
     end
 
+    # Spring overscroll (the rubber band): ON by default on the
+    # touch-first targets (Android/iOS — the same flag family as
+    # InputState::TOUCH_FIRST / KineticScroller::MOBILE_TARGET), where
+    # dragging a fully-scrolled page past its edge must stretch and
+    # spring back and a fast fling hitting the edge must bounce.
+    # Desktops keep the hard clamp (upstream egui). EGUI_OVERSCROLL=1
+    # forces it on for desktop A/B; ScrollArea.overscroll= at runtime.
+    @@overscroll : Bool = {{ flag?(:android) || flag?(:ios) }} ||
+                           ENV["EGUI_OVERSCROLL"]? == "1"
+
+    def self.overscroll=(v : Bool) : Nil
+      @@overscroll = v
+    end
+
+    def self.overscroll? : Bool
+      @@overscroll
+    end
+
     # Fractional GLYPH placement, latched per frame by any ScrollArea
     # that draws subpixel AND actually moved this frame (the browser
     # contract: snapped, crisp text at rest; fractional quads sampled
@@ -194,9 +212,22 @@ module Egui
       {c.x - v.x, 0.0}.max
     end
 
-    # The horizontal kinetic velocity (glide/fling estimate, px/s).
+    # The vertical kinetic velocity (glide/fling estimate, px/s).
     def self.h_velocity(ctx : Context, id : Id) : Float64
       ctx.memory.data.get_f64(id.child(HKIN_SALT), 0.0)
+    end
+
+    # The vertical rubber-band overshoot (px): 0 at rest, negative while
+    # the content is pulled past the top edge, positive past the bottom
+    # (a live gesture or the return spring in flight). Pull-to-refresh
+    # reads this (plans/todo/mobile_widgets.md #15).
+    def self.overscroll_y(ctx : Context, id : Id) : Float64
+      y = offset(ctx, id).y
+      if (c = content_size(ctx, id)) && (v = viewport_size(ctx, id))
+        max = {c.y - v.y, 0.0}.max
+        return y if y < 0.0 || y > max
+      end
+      0.0
     end
 
     # Jump to `x` with no animation; kills the horizontal glide.
@@ -292,13 +323,19 @@ module Egui
       # offset's History estimates a release velocity while direct
       # input drives the offset (wheel below, thumb later); once input
       # stops the offset glides on by that velocity, decaying (see
-      # KineticScroller).
+      # KineticScroller). On touch-first targets the scrollers also run
+      # the rubber band (ScrollArea.overscroll?) — the rubber depth is
+      # half the axis's viewport, like UIScrollView's band.
       max_v_prev = {prev_content.y - kbd_view_h, 0.0}.max
       max_h_prev = {prev_content.x - viewport.width, 0.0}.max
       v_kin = KineticScroller.new(offset.y,
-        memory.data.get_f64(kin_id, 0.0), memory.scroll_history(id))
+        memory.data.get_f64(kin_id, 0.0), memory.scroll_history(id),
+        overscroll: ScrollArea.overscroll?,
+        rubber_depth: {viewport.height * 0.5, 50.0}.max)
       h_kin = @hbar ? KineticScroller.new(offset.x,
-        memory.data.get_f64(h_kin_id, 0.0), memory.scroll_history(h_kin_id)) : nil
+        memory.data.get_f64(h_kin_id, 0.0), memory.scroll_history(h_kin_id),
+        overscroll: ScrollArea.overscroll?,
+        rubber_depth: {viewport.width * 0.5, 50.0}.max) : nil
 
       # Wheel scroll — only if this viewport owns the delta. The raw
       # delta is in wheel notches (±1.0 per click from the backend);
@@ -327,7 +364,16 @@ module Egui
       elsif canvas_drag
         v_kin.input(-memory.canvas_drag_delta(id).y, input.time, max_v_prev)
       elsif active && !input.scroll.y.zero? && !to_h
-        if input.scroll_precise?
+        if momentum_release?(v_kin, input, input.scroll.y * PRECISE_SCALE,
+                             max_v_prev)
+          # MOMENTUM-phase delta (the fingers are already off the glass
+          # — the OS tail after lift-off): the release owns the offset,
+          # the delta never lands as position. See #momentum_release?
+          # for the routing and KineticScroller#momentum_release for
+          # the semantics.
+          v_kin.momentum_release(input.scroll.y * PRECISE_SCALE, input.dt,
+            max_v_prev, ui.ctx)
+        elsif input.scroll_precise?
           # Trackpad precise stream: deltas carry the full motion
           # (OS momentum included) — apply directly, no extrapolation
           # between events (see KineticScroller#direct). Sokol hands
@@ -335,11 +381,24 @@ module Egui
           # that to native POINTS: a trackpad gesture must move the
           # content 1:1 like NSScrollView does. scroll_speed is the
           # per-NOTCH mouse-wheel knob and must not touch this path.
+          # While the fingers are on the glass this also STRETCHES the
+          # rubber band past an edge — the hold the release below
+          # respects.
           v_kin.direct(input.scroll.y * PRECISE_SCALE, max_v_prev)
         else
           v_kin.input(input.scroll.y * style.scroll_speed,
             input.time, max_v_prev)
         end
+      elsif input.scroll_gesture? && !input.scroll_end? && active
+        # Fingers resting on the glass (gesture phase, zero deltas): a
+        # resting finger holds a stretched band in place — the return
+        # spring must not fight it (see InputState#scroll_gesture?).
+        # The terminal ENDED bit means the fingers just LIFTED: fall
+        # through to #glide instead so the return spring starts THIS
+        # frame (a slow release carries no momentum tail to feed it
+        # later — without this the stretch would strand). Frames keep
+        # coming while the gesture lives (the backend repaints on its
+        # events).
       else
         v_kin.glide(input.dt, max_v_prev, ui.ctx)
       end
@@ -356,15 +415,38 @@ module Egui
           hk.input(-memory.canvas_drag_delta(id).x, input.time, max_h_prev)
           user_h_input = true
         elsif active && !dx.zero?
-          if input.scroll_precise?
+          if momentum_release?(hk, input, dx * PRECISE_SCALE, max_h_prev)
+            # Same release routing as the vertical axis (see there).
+            hk.momentum_release(dx * PRECISE_SCALE, input.dt,
+              max_h_prev, ui.ctx)
+          elsif input.scroll_precise?
             hk.direct(dx * PRECISE_SCALE, max_h_prev)
           else
             hk.input(dx * style.scroll_speed, input.time, max_h_prev)
           end
           user_h_input = true
+        elsif input.scroll_gesture? && !input.scroll_end? && active
+          # Same band hold as the vertical axis (see there).
         else
           hk.glide(input.dt, max_h_prev, ui.ctx)
         end
+      end
+      # A released band must never strand: a frame that leaves the
+      # offset out of range while the fingers are already OFF the glass
+      # — a momentum frame (the bounce above ran the spring itself) or
+      # the terminal ENDED bit sharing the frame with the last gesture
+      # delta (which #direct just applied) — buys the next frame, so
+      # #glide's return spring keeps running until the band settles
+      # (it requests its own repaints once started). A live gesture
+      # never does: while the finger holds the stretch, the band is the
+      # finger's — only its events drive frames (see the hold branch).
+      if active && v_kin.in_band?(max_v_prev) &&
+         (!input.scroll_gesture? || input.scroll_end?)
+        ui.ctx.request_repaint
+      end
+      if active && (hk = h_kin) && hk.in_band?(max_h_prev) &&
+         (!input.scroll_gesture? || input.scroll_end?)
+        ui.ctx.request_repaint
       end
       # Focus-driven scrolling — a direct, inertia-free adjustment (a
       # focus jump is discrete, not a fling). Two triggers:
@@ -597,7 +679,15 @@ module Egui
       content_size = inner.min_rect.size
       max_v = {content_size.y - kbd_view_h, 0.0}.max
       max_h = {content_size.x - viewport.width, 0.0}.max
-      offset = Vec2.new(offset.x.clamp(0.0, max_h), offset.y.clamp(0.0, max_v))
+      # The stored offset keeps a rubber-band overshoot (mobile) so the
+      # return spring can run on the next frames; anything further out
+      # than the band could have stretched is content shrinkage — hard
+      # clamp (see #band_clamp). The BARS work on the clamped value: a
+      # thumb never leaves its track while the content bounces.
+      offset = Vec2.new(band_clamp(h_kin, offset.x, max_h),
+        band_clamp(v_kin, offset.y, max_v))
+      bar_offset = Vec2.new(offset.x.clamp(0.0, max_h),
+        offset.y.clamp(0.0, max_v))
       memory.data.set_vec2(id, offset)
       memory.data.set_vec2(id.child(0), content_size)
 
@@ -621,10 +711,10 @@ module Egui
          viewport.height > 0.0
         if classic?
           _bar, v_direct = classic_vbar(ui, id, viewport, content_size.y,
-            max_v, offset, v_kin)
+            max_v, bar_offset, v_kin)
         else
           v_direct = overlay_vbar(ui, id, viewport, content_size.y,
-            max_v, offset, v_kin)
+            max_v, bar_offset, v_kin)
         end
       elsif @show_bars && classic?
         # Nothing to scroll: the column stays (stable layout) with a
@@ -637,10 +727,10 @@ module Egui
            viewport.width > 0.0
           if classic?
             _bar, h_direct = classic_hbar(ui, id, viewport, content_size.x,
-              max_h, offset, hk)
+              max_h, bar_offset, hk)
           else
             h_direct = overlay_hbar(ui, id, viewport, content_size.x,
-              max_h, offset, hk)
+              max_h, bar_offset, hk)
           end
           # A thumb drag owns the offset — cancel a programmatic
           # target (it would fight the finger next frame).
@@ -672,6 +762,38 @@ module Egui
     private def snap_nearest(off : Float64, step : Float64,
                              max_off : Float64) : Float64
       ((off / step).round * step).clamp(0.0, max_off)
+    end
+
+    # Momentum-phase routing for one axis (see KineticScroller#
+    # momentum_release): the fingers are off the glass, and the bounce
+    # owns the offset while the band is stretched — or while it rests
+    # AT an edge the tail still pushes against. The at-edge absorb is
+    # the anti-sawtooth: without it every late tail delta re-crosses
+    # the edge through #direct, re-arms the bounce's entry kick and
+    # the content lurches back and forth until the stream dies.
+    private def momentum_release?(kin : KineticScroller,
+                                  input : InputState, delta : Float64,
+                                  max_off : Float64) : Bool
+      return false unless input.scroll_precise? &&
+                          input.scroll_momentum? && !input.scroll_gesture?
+      return true if kin.in_band?(max_off)
+      (kin.offset <= KineticScroller::SETTLE_PX && delta < 0.0) ||
+        (kin.offset >= max_off - KineticScroller::SETTLE_PX && delta > 0.0)
+    end
+
+    # Range discipline of the STORED offset (see #render's tail): plain
+    # clamp — or, with overscroll, keep an out-of-range value within
+    # what the rubber band could have stretched to (the return spring
+    # needs the overshoot to survive the frame); anything further out
+    # is content shrinkage, hard-clamped.
+    private def band_clamp(kin : KineticScroller?, x : Float64,
+                           max_off : Float64) : Float64
+      if (k = kin) && k.overscroll? &&
+         x >= -k.rubber_depth * 3.0 && x <= max_off + k.rubber_depth * 3.0
+        x
+      else
+        x.clamp(0.0, max_off)
+      end
     end
 
     # The reserved strip's thickness (px) — the only geometric
