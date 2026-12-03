@@ -28,7 +28,11 @@ simctl, бут эмулятора/симулятора при отсутстви
 (`scripts/build_ios_deps.sh`). Иконка приложения — `assets: appicon:`
 в shard.yml проекта (ключ carat): `octo build android/ios` рендерит
 mipmap/AppIcon из PNG (`src/egui/cmd/appicon.cr`), без ключа —
-fallback-иконка фреймворка. Изменения CLI — проверять сборкой
+fallback-иконка фреймворка. `octo deploy example <name> [<device>]` —
+пример из `examples/` как готовое приложение на телефоне (без
+octo.yml: конфиг синтезируется на лету — заголовок из имени
+markdown → «Markdown», пакет `dev.egui.example_<name>`, дефолтная
+иконка; работает из любой директории). Изменения CLI — проверять сборкой
 `bin/octo` и тестовым проектом (`octo create` в tmp/), не скриптами.
 
 ## screens / mock (HTML-мокапы)

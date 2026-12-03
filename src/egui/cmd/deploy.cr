@@ -17,10 +17,18 @@
 # skips the build entirely: the artifact of the previous build in
 # builds/ is installed and launched as-is — the fast re-deploy loop
 # when only on-device testing is needed, not recompilation.
+#
+# `octo deploy example <name> [<device>]` — no project at all: an
+# example from the framework's examples/ dir IS the app. The identity
+# is derived on the fly (markdown → launcher label "Markdown", the
+# framework's default icon, package dev.egui.example_<name> so
+# several examples coexist on the phone); the build flags are exactly
+# the android app pipeline's.
 
 require "./builder"
 require "./android"
 require "./ios"
+require "./devices"
 
 module Egui
   module Cmd
@@ -66,6 +74,77 @@ module Egui
         end
         Cmd.log("now: #{path} (no rebuild)")
         path
+      end
+
+      # `octo deploy example <name> [<device>] [--release|--debug|--now]`
+      # — push a framework example to a phone as a full app. argv is
+      # everything after the word "example" (flags may sit anywhere —
+      # `deploy now example …` arrives with --now prepended): the
+      # first bare word is the example (examples/<name>.cr), the
+      # second an optional named device (~/.octo/devices.yml; without
+      # one, the first connected physical phone wins — no emulator
+      # fallback, same as every deploy).
+      #
+      # No octo.yml is consulted: the Config is synthesized here —
+      # launcher label from the example name on the fly (markdown →
+      # "Markdown"), the default framework icon (examples have no
+      # appicon, so stage_res passes the built-in "E" set through),
+      # package dev.egui.example_<name>. project_dir is the framework
+      # checkout itself (build/ and builds/ land next to examples/),
+      # so the command works from any directory.
+      def self.example(argv : Array(String)) : Nil
+        release = true # same default as the rest of deploy
+        now = false
+        name : String? = nil
+        device : String? = nil
+        while (arg = argv.shift?)
+          case arg
+          when "--release" then release = true
+          when "--debug"   then release = false
+          when "--now", "now" then now = true
+          else
+            if name.nil?
+              name = arg
+            elsif device.nil?
+              device = arg
+            else
+              raise "unexpected extra arg: #{arg}"
+            end
+          end
+        end
+        name ||= raise "usage: octo deploy example <name> [<device>] [--release|--debug|--now]"
+
+        example_cr = File.join(FRAMEWORK_ROOT, "examples", "#{name}.cr")
+        unless File.file?(example_cr)
+          raise "no example at examples/#{name}.cr (see the framework's examples/ dir)"
+        end
+
+        title = name.split('_').reject(&.empty?).map(&.capitalize).join(' ')
+        config = Config.new(
+          name: "example_#{name}",
+          display_name: title,
+          version: "0.1.0",
+          id: "dev.egui.example_#{name.gsub('-', '_')}",
+          entry: "examples/#{name}.cr",
+          framework: FRAMEWORK_ROOT
+        )
+
+        if d = device
+          unless Devices.known?(d)
+            raise "unknown device: #{d} — see `octo devices list` (octo devices search → octo device add <addr> <name>)"
+          end
+          resolved = Devices.resolve(d) # fails BEFORE the build when the phone is gone
+          unless resolved.kind.android?
+            raise "deploy example targets Android phones — #{d} is not one"
+          end
+        end
+        # A named device pins OCTO_ANDROID_SERIAL (Devices.resolve),
+        # which AndroidRunner honors; no device arg → first physical
+        # phone (require_device refuses the emulator fallback).
+
+        artifact = now ? existing_artifact(File.join(FRAMEWORK_ROOT, "builds", "#{config.name}.apk")) :
+                         AndroidBuilder.new(config, release, FRAMEWORK_ROOT).build
+        AndroidRunner.new(config, FRAMEWORK_ROOT, require_device: true).run(artifact)
       end
     end
   end
