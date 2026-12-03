@@ -64,8 +64,12 @@ markdown → «Markdown», пакет `dev.egui.example_<name>`, иконка-б
 растеризация host-тулом: qlmanage на macOS, rsvg-convert/inkscape/
 ImageMagick на Linux, кэш `build/<platform>/appicon.png`). Источник палитр —
 открытая коллекция uiGradients; набор заморожен по итогам ревью —
-HTML-дубликат для сверки: `gradient_icons.html` в корне, живой
-ревью-стенд: `examples/appicon_gallery.cr` (`rake appicon_gallery`).
+HTML-оракул для сверки: `appicon_gallery.html` в корне (статичный
+близнец без JS, генерится ECR-шаблоном из тех же данных:
+`crystal run scripts/make_appicon_oracle.cr` из корня; шаблон —
+`assets/appicon_gallery.html.ecr`), живой ревью-стенд:
+`examples/appicon_gallery.cr` (`rake appicon_gallery`, UI — exml+
+ecss `assets/appicon_gallery.*`).
 
 ## screens / mock (HTML-мокапы)
 
@@ -81,3 +85,13 @@ HTML-дубликат для сверки: `gradient_icons.html` в корне, 
 машинерии — прогон в живом проекте (quick-sync: `rake screens`,
 `rake mock2:shots`) и `octo screens init` в tmp/.
 
+
+
+## WPT
+
+При работе с WPT если обнаружен тест с Javascript - его нужно исключать из прогона, wpt-ignore.yaml
+
+Обнаруженные проблемы НЕ ДОЛЖНЫ чиниться костылями, если требуется архитектурное изменение в движке - делаем по образцу 
+движков HTML, потому что exml должен расширять обычный HTML, а не быть параллельной его сестрой, таким образом
+это относится и к CSS\ECSS, мы должны максимально соблюдать конвенции, это проще чем параллельно разрабатывать что-то
+и запоминать как оно работает, плюс проще будет переносить сразу код HTML в приложение
