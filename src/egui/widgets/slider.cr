@@ -247,6 +247,12 @@ module Egui
       # it. A flow context grants the requested size (the row-sibling
       # contract of e08ce12), a clamped one paints what it got.
       width = outer.width
+      # The granted width must flow into everything downstream too:
+      # reserved (the knob-containment warning), min_rect, the
+      # handle-position span — a stale natural width here reports
+      # false overflow for knobs past the natural extent and shifts
+      # the replayed cache layout.
+      outer_size = Vec2.new(width, outer_size.y)
       # The rail row sits under the label line and the up-tick band, at
       # the same offset from the outer rect's top every frame.
       rect = Rect.from_min_size(
@@ -328,11 +334,19 @@ module Egui
       # not the parent-clamped `outer`: a fixed-height panel clamps the
       # allocation all the time, and that is ordinary overflow (clipped
       # like any widget), not a handle bigger than its own rules
-      # reserved. The warning keeps meaning what it says above.
+      # reserved. The warning keeps meaning what it says above. The
+      # check uses the RESTING knob (what the class rules styled and
+      # the layout reserved): hover/active growth past the resting size
+      # is intentional paint-only overflow — the transition easing
+      # would otherwise warn on every hover.
+      resting_r = class_vars.f64?("handle_size") || HANDLE_R
+      resting_box = Rect.from_min_size(
+        Pos2.new(handle_x - resting_r, rail_y - resting_r),
+        Vec2.new(2 * resting_r, 2 * resting_r))
       reserved = Rect.from_min_size(outer.min, outer_size)
-      unless reserved.min.x <= knob_box.min.x && reserved.max.x >= knob_box.max.x &&
-             reserved.min.y <= knob_box.min.y && reserved.max.y >= knob_box.max.y
-        warn_knob_exceeds(id, knob_box, reserved)
+      unless reserved.min.x <= resting_box.min.x && reserved.max.x >= resting_box.max.x &&
+             reserved.min.y <= resting_box.min.y && reserved.max.y >= resting_box.max.y
+        warn_knob_exceeds(id, resting_box, reserved)
         ui.min_rect = ui.min_rect.union(knob_box)
       end
       saved_clip = ui.painter.clip
