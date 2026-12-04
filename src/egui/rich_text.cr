@@ -20,11 +20,21 @@ module Egui
     getter? italic : Bool
     getter? code : Bool
     getter? strikethrough : Bool
+    # The font family the string draws in (`nil` = the widget's stack —
+    # `Context#fonts_for`). The HTML layer threads CSS `font-family`
+    # (webfonts included) through it.
+    getter family : String?
 
     def initialize(@text : String, @size : Float64? = nil,
                    @color : Color32? = nil, @underline : Bool = false,
                    @bold : Bool = false, @italic : Bool = false,
-                   @code : Bool = false, @strikethrough : Bool = false)
+                   @code : Bool = false, @strikethrough : Bool = false,
+                   @family : String? = nil)
+    end
+
+    def family(f : String) : RichText
+      @family = f
+      self
     end
 
     def size(s : Float64) : RichText
@@ -84,7 +94,7 @@ module Egui
              override_size : Float64? = nil,
              override_bold : Bool? = nil) : Array(TextRun)
       [TextRun.new(@text, override_size || @size || default_size,
-        @color || default_color, @underline, @code ? "monospace" : nil,
+        @color || default_color, @underline, @code ? "monospace" : @family,
         override_bold.nil? ? @bold : override_bold, @italic, @strikethrough)]
     end
 
@@ -118,7 +128,7 @@ module Egui
       @link_spans.clear
       parse_inline(@text, runs, @link_spans, override_size || @size || default_size,
         @color || default_color, override_bold.nil? ? @bold : override_bold,
-        @italic, @code ? "monospace" : nil, link_color)
+        @italic, @code ? "monospace" : @family, link_color)
       runs
     end
 

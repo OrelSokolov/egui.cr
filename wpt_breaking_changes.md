@@ -3,6 +3,43 @@
 Движковые изменения под браузерную совместимость (WPT), которые меняют
 существующее поведение/визуал не-WPT сцен. Новые записи сверху.
 
+## 2026-12-04 — CSS-модель бордера, абсолютные единицы, `<link>`/`@font-face`, line-height ранов (`html.cr`, `html_doc.cr`, `stylesheet.cr`, `rich_text.cr`, `raster.cr`)
+
+- **Бордер красится только при ненулевом стиле** (`html.cr`,
+  `BoxParams#style_on`): CSS initial `border-style: none` — ширина
+  (`border: 25px`, `border-width`) и цвет (`border-color`) без стиля
+  больше НЕ рисуют рамку; `border-style: <keyword>` включает её.
+  Цвет без объявления падает в `currentColor` (чернила), ширина — в
+  `medium` (3px). Инлайн-стиль движкового размета `stroke:`-без-стиля
+  рамку терял (раньше рисовался 1px дефолтом) — CSS-семантика
+  победила.
+- **Абсолютные единицы в бордерах** (`stylesheet.cr#absolute_px`,
+  `html.cr#border_len`): `border: 1in`, `border-top-width: 2cm`,
+  `thin/medium/thick` парсятся (96px/inch reference), раньше читался
+  только `px`/число — `1in` молча давал 0. Таблицы
+  (`html_doc.cr#cell_border_v`) считают тем же парсером.
+- **`<link rel="stylesheet">` + `@font-face`** (`html_doc.cr`):
+  внешние локальные таблицы стилей читаются, root-absolute url
+  (`/fonts/ahem.css`) резолвится против suite root (`root_dir`),
+  `@font-face` регистрирует семейство — локальный файл синхронно
+  (deferred-путь + `fonts_changed!`), http(s) — через `WebFonts.load`.
+  Headless-раннер получил `ctx.font_loader` (CrystalFonts.from_system)
+  — без него deferred-семейство деградировало в primary при первом
+  использовании.
+- **`font`-шорткат + наследование ранов** (`html.cr#font_shorthand`,
+  `html_doc.cr#RunStyle`): `font: 50px/1em Ahem` разворачивается в
+  font-size/line-height/font-family; size/family/line-height
+  наследуются в inline-раны (`inherited("font-size")` и т.д.),
+  `Label#line_height` берёт CSS line-height (мультипликатор),
+  `RichText` получил `family`. Раньше webfont и крупный кегль
+  до ранов не доезжали.
+- **Растеризатор: stroke-sides-only RectCmd красится**
+  (`capybara/raster.cr`): ранний `return` не учитывал
+  `stroke_sides` — рамка «одни стороны без fill/stroke_color»
+  (например `border-bottom: solid green 3px` на row-group) терялась
+  целиком в CPU-растре (GPU-путь рисовал). Полоса sides также
+  клипится по SDF бокса (без капсульных «шапок» за границей box).
+
 ## 2026-12-04 — наследование с корня, reset `background`-шортката (`html_doc.cr`, `html.cr`)
 
 - **Декларации `<html>` открыли inherit-цепочку** (`html_doc.cr`,
@@ -162,9 +199,21 @@
   (96 px/inch).
 
 Известно красным после этого захода (не фазы, а следующие шаги движка):
-- `background-003` — inline-картинки в строках центруются движком,
-  браузер сажает на базлайн (фаза inline-layout);
-- `background-043/048/055/060/078/081/087/090/093/096` — референсы на
-  `<table>` (высота таблицы, `vertical-align` в ячейках) — фаза
-  табличного layout;
+- `syntax/at-charset-*`, `syntax/character-encoding-*` — декодирование
+  документа по `@charset`/BOM (UTF-16 и пр.) — фаза кодировок; до неё
+  недекодируемые байты скрабятся в U+FFFD (краша нет, тест красный);
 - bidi-группа — нет Unicode BiDi-алгоритма (фаза текстового шейпинга).
+
+Закрыто этим заходом (было в списке красным):
+- `background-003` — строчный бокс обнимает содержимое (`horizontal(seed:)`,
+  строчный сид без interact_size-стрида) — replaced-элемент прилегает к
+  краю блока;
+- `background-043..152` (див-ноги `bottom repeat-x` против табличных
+  рефов) — табличный layout с `vertical-align` ячеек, `border:`
+  шорткаты с именованными цветами, `stroke_width` в flex-пути `div`,
+  высота ячейки = строка минус вертикальные рамки;
+- `background-154..196` — тот же класс (тот же реф `background-090-ref`);
+- `background-328` — CSS `img{width:100%}` резолвится против containing
+  block (как атрибут `width`), без item_spacing-вычета;
+- `background-329` — длины в `background-position` (`0.5in`): едут как
+  px-офсеты `BackgroundLayer#ox/oy`, фракции — для ключевых слов/процентов.

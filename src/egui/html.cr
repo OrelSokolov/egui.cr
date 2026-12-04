@@ -140,7 +140,7 @@ module Egui
       tokens.each do |tok|
         if tok == "inset"
           inset = true
-        elsif (c = tok.starts_with?('#') ? color(tok) : rgba.call(tok))
+        elsif (c = color(tok) || rgba.call(tok))
           color = c
         elsif (n = tok.delete("px").to_f64?)
           nums << n
@@ -236,50 +236,6 @@ module Egui
       "right" => 1.0, "bottom" => 1.0,
     }
 
-    # One CSS length of a style declaration ("10", "10px", `1in` —
-    # the absolute units) → px; nil for relative units and junk. The
-    # bare-number and px spellings the padding keys take.
-    def self.style_len_px(val : String) : Float64?
-      t = val.strip.downcase
-      t.to_f64? || StyleLength.parse?(t).try(&.absolute_px)
-    end
-
-    # One length token of a border declaration ("3px", "1in", "2",
-    # the `thin`/`medium`/`thick` keywords) → px — CSS absolute units
-    # on the 96px/inch reference pixel; bare numbers read as px, like
-    # the engine's other style spellings. nil when the token is no
-    # length (`solid`, a color…).
-    def self.border_len(tok : String) : Float64?
-      t = tok.strip.downcase
-      {"thin" => 1.0, "medium" => 3.0, "thick" => 5.0}[t]? ||
-        t.to_f64? ||
-        StyleLength.parse?(t).try(&.absolute_px)
-    end
-
-    # The CSS `font` shorthand (`font: 25px/1 Ahem`,
-    # `font: italic bold 100px/1.2 "Fira Sans", sans-serif`) expanded
-    # into the longhands the style consumers already know: returns
-    # {"font-size" => …, "font-family" => …} (+ "line-height" when the
-    # `/height` slot is present). The keywords that carry no size
-    # (`font: caption` system fonts) expand to nothing. The family —
-    # the tail after the size — keeps quotes/comma list as written.
-    def self.font_shorthand(val : String) : Hash(String, String)
-      res = {} of String => String
-      toks = val.split
-      size_i = toks.index { |t| t =~ /^[0-9.]+(px|pt|em|rem|%)?(\/|$)/ }
-      return res unless size_i
-      size_t = toks[size_i]
-      if (slash = size_t.index('/'))
-        lh = size_t[(slash + 1)..]
-        res["line-height"] = lh unless lh.empty? || lh == "normal"
-        size_t = size_t[0...slash]
-      end
-      res["font-size"] = size_t
-      family = toks[(size_i + 1)..].join(" ")
-      res["font-family"] = family unless family.empty?
-      res
-    end
-
     # The CSS `background` shorthand → the paintable color: a token
     # list (paren re-joined, like #shadow) where the color may sit
     # anywhere among the image/repeat/attachment/position keywords.
@@ -317,6 +273,58 @@ module Egui
     SIDES = {"top" => :top, "right" => :right,
              "bottom" => :bottom, "left" => :left}
 
+    # One length token of a border declaration ("3px", "1in", "2",
+    # the `thin`/`medium`/`thick` keywords) → px — CSS absolute units
+    # on the 96px/inch reference pixel; bare numbers read as px, like
+    # the engine's other style spellings. nil when the token is no
+    # length (`solid`, a color…).
+    def self.border_len(tok : String) : Float64?
+      t = tok.strip.downcase
+      {"thin" => 1.0, "medium" => 3.0, "thick" => 5.0}[t]? ||
+        t.to_f64? ||
+        StyleLength.parse?(t).try(&.absolute_px)
+    end
+
+    # One CSS length of a style declaration ("10", "10px", `1in` —
+    # the absolute units) → px; nil for relative units and junk. The
+    # bare-number and px spellings the padding keys take.
+    def self.style_len_px(val : String) : Float64?
+      t = val.strip.downcase
+      t.to_f64? || StyleLength.parse?(t).try(&.absolute_px)
+    end
+
+    BORDER_STYLE_KEYWORDS = {"solid", "dashed", "dotted", "double",
+                             "groove", "ridge", "inset", "outset"}
+
+    BORDER_STYLE_SYMBOLS = {"solid" => :solid, "dashed" => :dashed,
+                            "dotted" => :dotted, "double" => :double,
+                            "groove" => :groove, "ridge" => :ridge,
+                            "inset" => :inset, "outset" => :outset}
+
+    # The CSS `font` shorthand (`font: 25px/1 Ahem`,
+    # `font: italic bold 100px/1.2 "Fira Sans", sans-serif`) expanded
+    # into the longhands the style consumers already know: returns
+    # {"font-size" => …, "font-family" => …} (+ "line-height" when the
+    # `/height` slot is present). The keywords that carry no size
+    # (`font: caption` system fonts) expand to nothing. The family —
+    # the tail after the size — keeps quotes/comma list as written.
+    def self.font_shorthand(val : String) : Hash(String, String)
+      res = {} of String => String
+      toks = val.split
+      size_i = toks.index { |t| t =~ /^[0-9.]+(px|pt|em|rem|%)?(\/|$)/ }
+      return res unless size_i
+      size_t = toks[size_i]
+      if (slash = size_t.index('/'))
+        lh = size_t[(slash + 1)..]
+        res["line-height"] = lh unless lh.empty? || lh == "normal"
+        size_t = size_t[0...slash]
+      end
+      res["font-size"] = size_t
+      family = toks[(size_i + 1)..].join(" ")
+      res["font-family"] = family unless family.empty?
+      res
+    end
+
     # The widget-level `style:` vocabulary — exactly the WidgetStyle
     # fields (CSS spellings accepted alongside the engine keys).
     def self.widget_style(style : String) : WidgetStyle
@@ -336,9 +344,20 @@ module Egui
         when "hyperlink-color", "hyperlink_color"
           ws.hyperlink_color = color(val)
         when "font-size", "font_size"
-          ws.font_size = val.to_f64?
+          ws.font_size = border_len(val) || val.to_f64?
         when "font-family", "font_family"
           ws.font_family = val
+        when "font"
+          # The CSS `font` shorthand — expanded to the longhands the
+          # widget style carries.
+          fs = font_shorthand(val)
+          if (sz = fs["font-size"]?)
+            ws.font_size = border_len(sz) || sz.to_f64?
+          end
+          if (fam = fs["font-family"]?)
+            ws.font_family = fam.strip.gsub('"', "").gsub('\'', "")
+              .split(',')[0].strip
+          end
         end
       end
       ws
@@ -366,6 +385,15 @@ module Egui
       # #stroke_sides? resolves them.
       property side_widths : Hash(Symbol, Float64) = {} of Symbol => Float64
       property side_colors : Hash(Symbol, Color32) = {} of Symbol => Color32
+      # CSS `border-style` gate: the uniform border paints only when a
+      # non-none style keyword is in play (the initial style is none —
+      # width/color alone paint nothing, like a browser). `none`/
+      # `hidden` resets it; the last declaration wins.
+      property style_on : Bool = false
+      # The per-side form of `style_on` (`border-bottom: none`,
+      # `border-left-style: solid`) — a side unset here falls back to
+      # the uniform gate when #stroke_sides? resolves.
+      property side_styles : Hash(Symbol, Bool) = {} of Symbol => Bool
       property rounding : Float64?
       property corners : CornerRadii?
       property margin : Vec2?
@@ -423,15 +451,21 @@ module Egui
 
       # The per-side declarations resolved into the
       # `Ui#box(stroke_sides:)` form; nil when no `border-<side>` key
-      # touched the params (the uniform stroke path). Untouched sides
-      # keep the uniform width/color defaults — width 0 (CSS
-      # `border-style: none`) when no uniform border was declared, the
-      # `stroke`/`stroke_width` uniform otherwise.
+      # touched the params (the uniform stroke path). A side paints
+      # only when its style gate is on (its own or the uniform one —
+      # CSS initial `border-style: none`); an on side takes its width
+      # from the per-side declaration or the uniform default, its
+      # color from the per-side declaration or `default_color`.
+      # `uniform_on`: a legacy engine `stroke:`/`border-color:` was
+      # declared — untouched sides fall back to the uniform stroke
+      # even though no `border-style` keyword turned the gate on.
       def stroke_sides?(default_width : Float64,
-                        default_color : Color32) : StrokeSides?
-        return nil if side_widths.empty? && side_colors.empty?
+                        default_color : Color32, uniform_on : Bool = false) : StrokeSides?
+        return nil if side_widths.empty? && side_colors.empty? &&
+                      side_styles.empty?
         side = ->(s : Symbol) do
-          SideStroke.new(side_widths[s]? || default_width,
+          on = side_styles[s]? || style_on || uniform_on
+          SideStroke.new(on ? (side_widths[s]? || default_width) : 0.0,
             side_colors[s]? || default_color)
         end
         StrokeSides.new(side.call(:top), side.call(:right),
@@ -500,38 +534,48 @@ module Egui
         when "border-style"
           # CSS `border-style`: the keyword re-styles the uniform
           # stroke (dashed/dotted/double/groove/ridge/inset/outset);
-          # `none`/`hidden` drop the stroke entirely.
-          case val.strip.downcase
-          when "none", "hidden" then base.stroke = nil
-          when "solid"          then base.stroke_style = :solid
-          when "dashed"         then base.stroke_style = :dashed
-          when "dotted"         then base.stroke_style = :dotted
-          when "double"         then base.stroke_style = :double
-          when "groove"         then base.stroke_style = :groove
-          when "ridge"          then base.stroke_style = :ridge
-          when "inset"          then base.stroke_style = :inset
-          when "outset"         then base.stroke_style = :outset
+          # `none`/`hidden` turn the border off (the style gate —
+          # width/color alone paint nothing).
+          if BORDER_STYLE_KEYWORDS.includes?(val.strip.downcase)
+            base.style_on = true
+            base.stroke_style = BORDER_STYLE_SYMBOLS[val.strip.downcase].not_nil!
+          else
+            base.style_on = false
+          end
+        when "border-width"
+          # The uniform width longhand (1-4 values, CSS slot order
+          # top right bottom left): one value → the scalar, several →
+          # per-side widths (their style gate falls back to the
+          # uniform `border-style`).
+          toks = val.split
+          lens = toks.map { |t| border_len(t) }
+          if (w = lens[0]?)
+            if lens.compact.size == 1
+              base.stroke_width = w
+            else
+              base.side_widths[:top] = w
+              base.side_widths[:right] = lens[1]? || w
+              base.side_widths[:bottom] = lens[2]? || lens[0]? || w
+              base.side_widths[:left] = lens[3]? || lens[1]? || lens[0]? || w
+            end
           end
         when "border"
           # The `border: <width> <style> <color>` shorthand (any order,
           # like CSS): width/color take their slots, a style keyword
-          # re-styles the stroke, `none` drops it entirely.
+          # re-styles the stroke and turns the border on, `none` turns
+          # it off (the style gate).
           val.split.each do |tok|
             case tok.downcase
-            when "solid" then base.stroke_style = :solid
-            when "dashed" then base.stroke_style = :dashed
-            when "dotted" then base.stroke_style = :dotted
-            when "double" then base.stroke_style = :double
-            when "groove" then base.stroke_style = :groove
-            when "ridge"  then base.stroke_style = :ridge
-            when "inset"  then base.stroke_style = :inset
-            when "outset" then base.stroke_style = :outset
+            when "solid", "dashed", "dotted", "double",
+                 "groove", "ridge", "inset", "outset"
+              base.stroke_style = BORDER_STYLE_SYMBOLS[tok.downcase].not_nil!
+              base.style_on = true
             when "none", "hidden"
-              base.stroke = nil
+              base.style_on = false
             else
-              if (c = tok.starts_with?('#') ? color(tok) : rgba_color?(tok))
+              if (c = color(tok) || rgba_color?(tok))
                 base.stroke = c
-              elsif (n = tok.delete("px").to_f64?)
+              elsif (n = border_len(tok))
                 base.stroke_width = n
               end
             end
@@ -539,36 +583,46 @@ module Egui
         when "border-top", "border-right", "border-bottom", "border-left"
           # The per-side shorthand `border-<side>: <width> <style>
           # <color>` (any order, like CSS): the tokens take that side's
-          # slots, `none` turns the side off (width 0). `dashed` is
-          # ignored — the engine's dash path is uniform-only.
+          # slots, `none` turns the side off (width 0).
           side = SIDES[key[7..]]?
           next unless side
           val.split.each do |tok|
-            if tok == "none"
+            case tok.downcase
+            when "none", "hidden"
               base.side_widths[side] = 0.0
-            elsif (c = tok.starts_with?('#') ? color(tok) : rgba_color?(tok))
-              base.side_colors[side] = c
-            elsif (n = tok.delete("px").to_f64?)
-              base.side_widths[side] = n
+              base.side_styles[side] = false
+            when "solid", "dashed", "dotted", "double",
+                 "groove", "ridge", "inset", "outset"
+              base.side_styles[side] = true
+            else
+              if (c = color(tok) || rgba_color?(tok))
+                base.side_colors[side] = c
+              elsif (n = border_len(tok))
+                base.side_widths[side] = n
+              end
             end
           end
         when /^border-(top|right|bottom|left)-(width|color|style)$/
           # The per-side longhands: `-width` a length, `-color` a
-          # color, `-style` `none`/`hidden` turns the side off
-          # (`solid`/`dashed` are the same solid line per-side).
+          # color, `-style` the side's gate (`none`/`hidden` off).
           side = SIDES[$1]?
           next unless side
           case $2
           when "width"
-            if (n = val.delete("px").to_f64?)
+            if (n = border_len(val))
               base.side_widths[side] = n
             end
           when "color"
-            if (c = val.starts_with?('#') ? color(val) : rgba_color?(val))
+            if (c = color(val) || rgba_color?(val))
               base.side_colors[side] = c
             end
           when "style"
-            base.side_widths[side] = 0.0 if {"none", "hidden"}.includes?(val)
+            if {"none", "hidden"}.includes?(val.strip.downcase)
+              base.side_widths[side] = 0.0
+              base.side_styles[side] = false
+            else
+              base.side_styles[side] = true
+            end
           end
         when "border-radius", "rounding"
           # The CSS shorthand (1-4 radii, `px` optional): multi-value
@@ -845,14 +899,28 @@ module Egui
               params.bg_ox, params.bg_oy, params.bg_fixed)
           end
         end
+        # CSS border resolution: the paint gate is the style (see
+        # BoxParams#style_on — width/color alone paint nothing). A
+        # border that is on takes its color from the declaration or
+        # falls back to currentColor (the text ink), its width to
+        # `medium` (3px) when none was declared; the legacy engine
+        # `stroke:`-only spelling keeps the 1.0 uniform default.
+        border_color = params.stroke
+        border_width = params.stroke_width
+        side_gate = params.side_styles.any? { |_, v| v }
+        if params.style_on || side_gate
+          border_color ||= ui.style.visuals.text_color
+          border_width ||= 3.0
+        end
         # CSS per-side borders (`border-left: 3px solid #f00`): a sides
         # build switches #box/#flex onto the StrokeSides path. Untouched
         # sides fall back to the uniform stroke — or to nothing (width
         # 0, CSS `border-style: none`) when no uniform border was
         # declared, like a browser's `border-left:`-only element.
         sides = params.stroke_sides?(
-          params.stroke_width || (params.stroke ? 1.0 : 0.0),
-          params.stroke || ui.style.visuals.window_stroke)
+          border_width || (params.stroke ? 1.0 : 0.0),
+          border_color || ui.style.visuals.window_stroke,
+          !params.stroke.nil?)
         rect = if params.flex
           # `display: flex` — the div lays out by flexbox (Ui#flex):
           # children added through the block's Ui (widgets, nested
@@ -865,7 +933,8 @@ module Egui
             justify: Flex.parse_justify(params.flex_justify),
             align: Flex.parse_cross_align(params.flex_align),
             gap: params.gap.try { |g| Vec2.new(g, g) },
-            fill: params.fill, stroke: params.stroke,
+            fill: params.fill, stroke: border_color,
+            stroke_width: border_width,
             rounding: params.rounding || params.corners.try(&.max) || 0.0,
             margin: params.margin || Vec2.zero, corners: params.corners,
             stroke_sides: sides,
@@ -873,14 +942,15 @@ module Egui
             position: Html.position_sym(params.position),
             top: params.top, right: params.right,
             bottom: params.bottom, left: params.left,
-            width: params.width, height: params.height) { |_f| block.call(ui) }
+            width: params.width, height: params.height,
+            bg_image: bg) { |_f| block.call(ui) }
         else
           ui.box(
             style_class: html_class_path(attrs),
-            fill: params.fill, stroke: params.stroke,
+            fill: params.fill, stroke: border_color,
             rounding: params.rounding || params.corners.try(&.max) || 0.0,
             margin: params.margin || Vec2.zero,
-            stroke_width: params.stroke_width || 1.0,
+            stroke_width: border_width || 1.0,
             stroke_style: params.stroke_style,
             corners: params.corners,
             stroke_sides: sides,

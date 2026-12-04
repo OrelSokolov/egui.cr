@@ -209,7 +209,10 @@ module Egui
           overlay.each { |sub| rect_cmd(sub) }
           return
         end
-        return if cmd.fill.nil? && cmd.stroke_color.nil? && cmd.gradient.nil?
+        # A stroke-only rect that carries its colors per side
+        # (`stroke_sides`) still paints — the sides band below.
+        return if cmd.fill.nil? && cmd.stroke_color.nil? && cmd.gradient.nil? &&
+                  cmd.stroke_sides.nil?
         r = cmd.rect
         # Browser pixel snapping (Blink): layout stays float, a
         # background/border box's edges snap to the device-pixel grid
@@ -265,12 +268,17 @@ module Egui
               # geometry (a shortened edge segment, plus a corner arc
               # where both adjacent sides are on — the join takes the
               # wider side's width/color); the nearest one wins the
-              # pixel. The CPU mirror of sokol's per-side bars + corner
-              # rings. Bordered backgrounds take the overlay path above.
+              # pixel. The band is clipped to the box itself (the CSS
+              # border box, not the segment's round caps). The CPU
+              # mirror of sokol's per-side bars + corner rings.
+              # Bordered backgrounds take the overlay path above.
               if (band = side_band(px, py, r, rounding, sides))
-                blend_px(x, y, band[:side].color,
-                  band_cov(band[:d], band[:side].width), cmd.clip,
-                  corners: cmd.clip_corners)
+                inside = (0.5 - d).clamp(0.0, 1.0)
+                cov = band_cov(band[:d], band[:side].width) * inside
+                if cov > 0.0
+                  blend_px(x, y, band[:side].color, cov, cmd.clip,
+                    corners: cmd.clip_corners)
+                end
               end
             elsif (sc = cmd.stroke_color) && cmd.stroke_width > 0.0
               # Band INSIDE the outline (the CSS two-rect model: the

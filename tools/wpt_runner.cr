@@ -148,6 +148,13 @@ class WptRunner
       Egui::Capybara::Fonts.install!(ctx)
       @@font_proto = ctx
     end
+    # The deferred-family stack builder (Context#fonts_for): without
+    # it a webfont (@font-face → register_deferred_font) degrades to
+    # the primary stack — the headless twin of the sokol backend's
+    # on_init loader. Every page's ctx needs it.
+    ctx.font_loader = ->(paths : Array(String)) do
+      Egui::Driver::CrystalFonts.from_system(paths).as(Egui::Fonts?)
+    end
   end
 
   # One page → RGBA raster. A fresh Context per page: state (memory
@@ -166,7 +173,8 @@ class WptRunner
     # propagates to the whole canvas — CSS background propagation;
     # the canvas text default is black, not the theme's UI ink)
     doc = Egui::Html::Document.new(File.read(path).scrub,
-      base_dir: File.dirname(File.expand_path(path)))
+      base_dir: File.dirname(File.expand_path(path)),
+      root_dir: Dir.exists?("wpt") ? "wpt" : nil)
     if (canvas = doc.canvas_fill)
       ctx.style.visuals.panel_fill = canvas
     end

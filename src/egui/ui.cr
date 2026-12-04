@@ -1864,10 +1864,8 @@ module Egui
     # (area - tile) per axis (keywords/percentages; the CSS `%`
     # model). Length offsets ride `ox`/`oy` (px from the area's origin,
     # CSS length semantics — a fraction can't know (area - tile) at
-    # parse time); a nil axis falls back to the fraction. `fixed` is
-    # CSS `background-attachment: fixed` — the pattern anchors to the
-    # viewport, the box only clips. Painted into a slot reserved
-    # BEFORE the contents
+    # parse time); a nil axis falls back to the fraction. Painted into
+    # a slot reserved BEFORE the contents
     # run (under the children, over the color fill — the CSS paint
     # order), expanded into tiles by the backends at draw time
     # (`ImageCmd#tile`).
@@ -1940,7 +1938,7 @@ module Egui
             transform_origin: transform_origin, overflow: overflow,
             position: position, top: top,
             right: right, bottom: bottom, left: left, z: z,
-            width: width, height: height, &block)
+            width: width, height: height, bg_image: bg_image, &block)
         end
         return Rect.zero
       end
@@ -3275,8 +3273,6 @@ module Egui
       # The pattern area is the padding box: the border insets it.
       if (bl = bg_image) && bl.texture != 0 && (idx = bgi_index)
         area = bg_area(outer, sides, stroke ? stroke_width.as?(Float64) || 1.0 : 0.0)
-        # `background-attachment: fixed`: the positioning area is the
-        # viewport (screen), the box only clips
         base = bl.fixed ? @ctx.visible_screen : area
         tile = bl.intrinsic.try(&.tile_for(Vec2.new(base.width, base.height))) ||
                Vec2.new(100.0, 100.0)

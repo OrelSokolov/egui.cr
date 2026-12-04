@@ -88,6 +88,13 @@ module Egui
       # author sheet.
       @rules = [] of StyleRule
 
+      # One `@font-face` rule: the family it declares and the already
+      # RESOLVED src (absolute local path, or an http(s) url for
+      # WebFonts). Collected from `<style>` blocks and linked
+      # stylesheets in document order.
+      record FontFace, family : String, src : String
+      @font_faces = [] of FontFace
+
       # The resolved declarations of the ancestors being walked
       # (innermost last) — the `inherit` keyword and the
       # default-inherited properties (`color`) resolve against it.
@@ -95,8 +102,16 @@ module Egui
 
       # `base_dir` resolves relative `img src` paths (the directory
       # of the HTML file being rendered); nil = only absolute srcs.
-      def initialize(source : String, @base_dir : String? = nil)
-        doc = XML.parse_html(source)
+      # `root_dir` resolves ROOT-ABSOLUTE urls (`/fonts/ahem.css` —
+      # the WPT suite root); nil = they resolve against `base_dir`.
+      def initialize(source : String, @base_dir : String? = nil,
+                     @root_dir : String? = nil)
+        # A document may carry bytes in an encoding the engine hasn't
+        # decoded yet (@charset/BOM tests): scrub to valid UTF-8 so no
+        # downstream regex raises mid-parse (the @charset decode phase
+        # is ahead — undecodable bytes become U+FFFD, the browser's
+        # replacement glyph).
+        doc = XML.parse_html(source.scrub)
         root = doc.root || raise ArgumentError.new("empty document")
         collect_styles(root)
         @body = find_body(root)
@@ -105,10 +120,57 @@ module Egui
       private def collect_styles(node : XML::Node) : Nil
         return unless node.element?
         if node.name == "style"
-          @rules.concat(parse_stylesheet(node.content))
+          sheet(node.content, @base_dir)
+          return
+        end
+        if node.name == "link" &&
+           (node["rel"]?.try { |r| r.includes?("stylesheet") })
+          if (href = node["href"]?) && (path = resolve_sheet_url(href))
+            sheet(File.read(path), File.dirname(path))
+          end
           return
         end
         node.children.each { |c| collect_styles(c) }
+      end
+
+      # One author sheet (`<style>` block or a linked stylesheet
+      # file): the @font-face rules register, the rest joins the
+      # cascade. `css_dir` resolves the sheet's own relative url()s.
+      private def sheet(css : String, css_dir : String?) : Nil
+        # Linked files and libxml2 style content can carry raw bytes of
+        # an undeclared encoding — same scrub contract as the document
+        # source (see #initialize).
+        css = css.scrub
+        css.scan(/@font-face\s*\{([^}]*)\}/m) do |m|
+          body = m[1]
+          fam = body[/font-family\s*:\s*['"]?([^;'"]+)['"]?\s*;/, 1]?
+            .try(&.strip)
+          src = body[/src\s*:\s*url\(\s*['"]?([^'")]+?)['"]?\s*\)/i, 1]?
+            .try(&.strip)
+          next unless fam && src && !src.empty?
+          @font_faces << FontFace.new(fam, resolve_sheet_url(src, css_dir) || src)
+        end
+        @rules.concat(parse_stylesheet(css))
+      end
+
+      # A stylesheet/font url → local path: root-absolute (`/fonts/…`)
+      # resolves against the suite root, relative against the given
+      # dir (the sheet's dir, or the document's base dir); remote urls
+      # pass through untouched. nil when the url is remote or no local
+      # file exists.
+      private def resolve_sheet_url(url : String, from : String? = nil) : String?
+        return url if url.starts_with?("http://") || url.starts_with?("https://")
+        base = url.starts_with?('/') ? (@root_dir || @base_dir) :
+                 (from || @base_dir)
+        return nil unless base
+        # root-absolute urls (`/fonts/…`) JOIN with the suite root —
+        # expand_path would discard the base for a leading `/`
+        path = if url.starts_with?('/')
+          File.join(base, url.lstrip('/'))
+        else
+          File.expand_path(url, base)
+        end
+        File.file?(path) ? path : nil
       end
 
       # `sel1, sel2 { decls }` blocks in source order; comments are
@@ -353,12 +415,28 @@ module Egui
       # Render the document into the given Ui (the browser's
       # scrollable page area — a central panel in practice). The
       # body's declarations open the inherit chain (canvas-level
-      # `color` etc. reach every descendant). The root (`<html>`)
-      # declarations open it before `<body>` — CSS: inherited
-      # properties (`color`, `font-*`) propagate from the root element
-      # into every descendant, `<body>` reads them exactly like its
-      # children.
+      # `color` etc. reach every descendant). The @font-face rules
+      # register first: local files synchronously (the deferred
+      # family is usable THIS frame), remote urls through WebFonts.
       def show(ui : Ui) : Nil
+        @font_faces.each do |face|
+          ctx = ui.ctx
+          if ctx.font_families.has_key?(face.family) ||
+             ctx.deferred_font_paths.has_key?(face.family)
+            next
+          end
+          if face.src.starts_with?("http://") || face.src.starts_with?("https://")
+            Egui::WebFonts.load(ctx, face.family, face.src)
+          elsif File.file?(face.src)
+            ctx.register_deferred_font(face.family, [face.src])
+            ctx.font_register.try &.call(face.family, [face.src])
+            ctx.fonts_changed!
+          end
+        end
+        # The root (`<html>`) declarations open the inherit chain —
+        # CSS: inherited properties (`color`, `font-*`) propagate from
+        # the root element into every descendant, `<body>` reads them
+        # exactly like its children.
         root = body.parent
         if root && root.element?
           with_decls(root) do
@@ -1014,13 +1092,14 @@ module Egui
 
       # Formatting flags carried across nested inline elements
       # (`<b><i>x</i></b>` renders bold-italic), the inline-run twin
-      # of the browser's inherited text properties. `color`/`size`
-      # come from the matched CSS declarations of the enclosing
-      # element(s) — the run-style slice of the cascade.
+      # of the browser's inherited text properties. `color`/`size`/
+      # `family` come from the matched CSS declarations of the
+      # enclosing element(s) — the run-style slice of the cascade.
       record RunStyle, bold : Bool = false, italic : Bool = false,
         underline : Bool = false, strike : Bool = false,
         code : Bool = false, script : Float64 = 1.0,
-        color : Color32? = nil, size : Float64? = nil
+        color : Color32? = nil, size : Float64? = nil,
+        family : String? = nil, line_height : Float64? = nil
 
       private def render_inline_nodes(ui : Ui, nodes,
                                       s : RunStyle = RunStyle.new) : Nil
@@ -1038,6 +1117,17 @@ module Egui
           return if text.empty?
           if s.color.nil? && (c = inherited("color"))
             s = s.copy_with(color: Html.color(c))
+          end
+          # font-size / font-family inherit inward (the CSS computed
+          # values — `font: 50px/1 Ahem` on an ancestor sizes THIS run)
+          if s.size.nil? && (fs = inherited("font-size"))
+            s = s.copy_with(size: css_px(fs))
+          end
+          if s.family.nil? && (fam = inherited("font-family"))
+            s = s.copy_with(family: css_family(fam))
+          end
+          if s.line_height.nil? && (lh = inherited("line-height"))
+            s = s.copy_with(line_height: css_line_height(lh, s.size))
           end
           ui.add(label_run(text, s, ui.style.font_size))
           return
@@ -1122,13 +1212,57 @@ module Egui
                                  s : RunStyle) : RunStyle
         st = css_style(node) || return s
         ws = Html.widget_style(st)
+        fam = ws.font_family
         s.copy_with(color: ws.text_color || s.color,
-          size: ws.font_size || s.size)
+          size: ws.font_size || s.size,
+          family: fam ? css_family(fam) : s.family)
+      end
+
+      # A CSS line-height value → the Label multiplier (relative to
+      # font size): a bare number is the multiplier itself, `em`/`%`
+      # read against the run size, a px length divides out.
+      private def css_line_height(v : String, size : Float64?) : Float64?
+        s = v.strip.downcase
+        if (n = s.to_f64?)
+          n
+        elsif s.ends_with?("em")
+          s.rchop("em").to_f64?
+        elsif s.ends_with?("%")
+          s.rchop("%").to_f64?.try { |p| p / 100.0 }
+        elsif (px = Html.border_len(s)) && size && size > 0
+          px / size
+        end
+      end
+
+      # A CSS font-size value ("50px", "1.5em" → the em reads against
+      # the default body size) → px.
+      private def css_px(v : String) : Float64?
+        s = v.strip.downcase
+        if s.ends_with?("em") || s.ends_with?("rem")
+          s.rchop("em").rchop("r").to_f64?.try { |n| n * 16.0 }
+        elsif s.ends_with?("pt")
+          s.rchop("pt").to_f64?.try { |n| n * 96.0 / 72.0 }
+        else
+          Html.border_len(s)
+        end
+      end
+
+      # A CSS font-family list ("Ahem", `"Fira Sans", sans-serif") →
+      # the FIRST family, quotes stripped (the engine's family stack
+      # routing needs the bare name; fallbacks re-resolve downstream).
+      private def css_family(v : String) : String
+        first = v.split(',')[0].strip
+        first = first.gsub('"', "").gsub('\'', "")
+        first.empty? ? v.strip : first
       end
 
       private def label_run(text : String, s : RunStyle,
                             base_size : Float64) : Label
-        Label.new(label_rich(text, s, base_size))
+        label = Label.new(label_rich(text, s, base_size))
+        # CSS line-height (the `font: 50px/1 …` shorthand slot): a
+        # multiplier over the run size (nil = the engine default).
+        label.line_height = s.line_height if s.line_height
+        label
       end
 
       private def label_rich(text : String, s : RunStyle,
@@ -1144,6 +1278,9 @@ module Egui
         end
         base = s.size || base_size
         rt = rt.size(base * s.script) if s.script != 1.0 || s.size
+        if (fam = s.family)
+          rt = rt.family(fam)
+        end
         rt
       end
 
