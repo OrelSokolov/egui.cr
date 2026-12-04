@@ -40,8 +40,8 @@ module Egui
     # Aggregated numbers for one span name (or widget class).
     class Agg
       property calls : Int32 = 0
-      property self_ns : Int64 = 0_i64   # exclusive of nested spans
-      property incl_ns : Int64 = 0_i64   # wall time inside, nested included
+      property self_ns : Int64 = 0_i64 # exclusive of nested spans
+      property incl_ns : Int64 = 0_i64 # wall time inside, nested included
 
       def self_per_call_ns : Float64
         @calls.zero? ? 0.0 : @self_ns.to_f64 / @calls
@@ -229,6 +229,11 @@ module Egui
           fs.end_ns = elapsed(t2)
           count_commands(commands, fs.commands)
           stats << fs if i >= warmup
+          # Counters measure the MEASURED frames only: cleared after
+          # warmup so a cache's fill-up doesn't read as misses in the
+          # hit-rate table (spans keep their warmup half — one-time
+          # costs like Svg bakes live there by design).
+          @@counters.clear if i == warmup - 1
         end
       ensure
         @@collecting = false
@@ -263,11 +268,11 @@ module Egui
         when TextCmd
           bump.call("text")
           glyphs += cmd.text.size
-        when ImageCmd    then bump.call("image")
-        when LineCmd     then bump.call("line")
-        when CircleCmd   then bump.call("circle")
-        when ArcCmd      then bump.call("arc")
-        when ShadowCmd   then bump.call("shadow")
+        when ImageCmd  then bump.call("image")
+        when LineCmd   then bump.call("line")
+        when CircleCmd then bump.call("circle")
+        when ArcCmd    then bump.call("arc")
+        when ShadowCmd then bump.call("shadow")
         end
       end
       into["text-glyphs"] = glyphs
@@ -300,10 +305,10 @@ module Egui
         io << " end_frame — see the span table)\n\n"
 
         io << "phases (ms)            p50     mean     p95     max\n"
-        data = { {"begin_frame",    ->(fs : FrameStats) { fs.begin_ns }},
-                 {"update",         ->(fs : FrameStats) { fs.update_ns }},
-                 {"end_frame",      ->(fs : FrameStats) { fs.end_ns }},
-                 {"frame(pre-FFI)", ->(fs : FrameStats) { fs.total_ns }} }
+        data = { {"begin_frame", ->(fs : FrameStats) { fs.begin_ns }},
+                {"update", ->(fs : FrameStats) { fs.update_ns }},
+                {"end_frame", ->(fs : FrameStats) { fs.end_ns }},
+                {"frame(pre-FFI)", ->(fs : FrameStats) { fs.total_ns }} }
         total_p50 = 0.0
         data.each do |name, key|
           vals = @frame_stats.map { |fs| key.call(fs) }
@@ -342,6 +347,39 @@ module Egui
           io << ms(a.incl_ns) << "\n"
         end
         io << "\n"
+
+        # Paired *.hit / *.miss counters → per-cache hit rates. The
+        # number that says whether a cache earns its keep; counters
+        # cover the measured frames only (cleared after warmup in
+        # Bench.run), so a steady-state app reads ~100% and a
+        # thrashing cache shows the bleed per frame.
+        rates = [] of {String, Int32, Int32}
+        @counters.each do |k, v|
+          next unless k.ends_with?(".hit")
+          base = k[0...-4]
+          misses = @counters[base + ".miss"]? || 0
+          rates << {base, v, misses}
+        end
+        @counters.each do |k, v|
+          next unless k.ends_with?(".miss")
+          base = k[0...-5]
+          next if rates.any? { |(b, _, _)| b == base }
+          rates << {base, 0, v}
+        end
+        unless rates.empty?
+          io << "cache hit rates (measured frames):\n"
+          rates.sort_by! { |(_, h, m)| -(h + m) }
+          rates.each do |base, hits, misses|
+            total = hits + misses
+            pct = total.zero? ? 100.0 : hits.to_f64 * 100.0 / total
+            per_frame = @frames.zero? ? 0.0 : misses.to_f64 / @frames
+            io << "  " << base.ljust(36)
+            io << "%5.1f%% hit" % pct
+            io << "  misses " << misses.to_s.rjust(7)
+            io << "  (" << per_frame.round(2) << "/frame)\n"
+          end
+          io << "\n"
+        end
 
         io << "counters:\n"
         @counters.to_a.sort_by! { |k, _| k }.each do |k, v|
@@ -385,15 +423,15 @@ module Egui
     # self time excludes the Svg it painted; the Svg shows up as its
     # own row.
     module PerfOverlay
-      WINDOW = 120 # full frames aggregated per table
-      TOP    = 20  # rows shown
+      WINDOW =  120 # full frames aggregated per table
+      TOP    =   20 # rows shown
       PT     = 12.0
       LINE   = 15.0
 
       @@on = ENV["PERFORMANCE_OVERLAY"]? ? ENV["PERFORMANCE_OVERLAY"] != "0" : false
       @@display = {} of String => Agg # the last completed window
       @@display_frames = 0
-      @@frames = 0                     # frames in the current window
+      @@frames = 0 # frames in the current window
 
       def self.on? : Bool
         @@on
@@ -447,10 +485,8 @@ module Egui
         y = y0 + 6.0
         painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
           "widget self time — last #{WINDOW} frames", 12.0, white, bold: true)
-        total = @@display_frames.zero? ? 0.0 :
-          @@display.values.sum(&.self_ns).to_f64 / @@display_frames / 1_000_000.0
-        sum = total > 0.0 ? "Σ self %.2f ms/frame ≈ %d fps" % {total, (1000.0 / total).round.to_i} :
-          "Σ self %.2f ms/frame" % total
+        total = @@display_frames.zero? ? 0.0 : @@display.values.sum(&.self_ns).to_f64 / @@display_frames / 1_000_000.0
+        sum = total > 0.0 ? "Σ self %.2f ms/frame ≈ %d fps" % {total, (1000.0 / total).round.to_i} : "Σ self %.2f ms/frame" % total
         painter.text(Pos2.new(right.call(sum, 11.0, x0 + panel_w - 10.0),
           y + LINE / 2), sum, 11.0, accent)
         y += LINE + 6.0

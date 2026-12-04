@@ -17,7 +17,7 @@ require "../../egui"
 require "./text"
 require "./crystalfonts"
 require "./camera"
-require "./headless" # --headless windowless selftest loop (no GL)
+require "./headless"      # --headless windowless selftest loop (no GL)
 require "../capybara/png" # --screenshot PNG encode
 # Win32 detached loop: the doorbell's A-side end is an overlapped socket
 # (see run_detached) — Socket comes from the stdlib, egui itself never
@@ -279,12 +279,12 @@ lib LibEguiCr
   # libegui_cr_sokol.a, which may predate the symbol.
   {% if flag?(:ios) || flag?(:android) %}
     fun safe_area = egui_cr_safe_area(top : Float32*, right : Float32*,
-      bottom : Float32*, left : Float32*) : Void
+                                      bottom : Float32*, left : Float32*) : Void
     # OS font scale + reduced-motion flag (Dynamic Type + Reduce Motion
     # on iOS, Configuration.fontScale + animator_duration_scale on
     # Android). Same prebuilt-library caveat as safe_area above.
     fun system_prefs = egui_cr_system_prefs(font_scale : Float32*,
-      reduced_motion : Int32*) : Void
+                                            reduced_motion : Int32*) : Void
     # On-screen keyboard height in points (0 = hidden) — IME insets via
     # JNI on Android, the UIKeyboard notifications on iOS. Same
     # prebuilt-library caveat as safe_area above.
@@ -396,9 +396,9 @@ lib LibEguiCr
   # once — the ~11 wrapper calls per ImageCmd it replaces were the
   # last per-vertex emit path (see egui_cr_image_quad).
   fun image_quad = egui_cr_image_quad(view_id : UInt32,
-    x0 : Float32, y0 : Float32, x1 : Float32, y1 : Float32,
-    u0 : Float32, v0 : Float32, u1 : Float32, v1 : Float32,
-    r : UInt8, g : UInt8, b : UInt8, a : UInt8, nearest : Int32)
+                                      x0 : Float32, y0 : Float32, x1 : Float32, y1 : Float32,
+                                      u0 : Float32, v0 : Float32, u1 : Float32, v1 : Float32,
+                                      r : UInt8, g : UInt8, b : UInt8, a : UInt8, nearest : Int32)
   # 3D mesh (Viewport3D): one batched SoA mesh under `mvp` (16 floats,
   # column-major) mapped onto the framebuffer-pixel viewport rect;
   # primitive 0 = triangles, 1 = lines. Self-contained: pushes a
@@ -420,9 +420,9 @@ lib LibEguiCr
   # numbers #apply_scissor computes); the shim scales it like every
   # packet clip.
   fun text_quads = egui_cr_text_quads(view_id : UInt32, glyphs : Float32*,
-    count : Int32)
+                                      count : Int32)
   fun sdf_batch = egui_cr_sdf_batch(view : UInt32, clip : Float32*,
-    instances : Float32*, count : Int32)
+                                    instances : Float32*, count : Int32)
 
   # Rounded content clip (border-radius): open/close a stencil mask
   # bracket around a run of commands sharing one rounded clip shape.
@@ -445,21 +445,21 @@ lib LibEguiCr
   # under a translate of (applied - offset) and re-clips every scissor
   # inside to `window`.
   fun pkt_scroll_begin = egui_cr_pkt_scroll_begin(id : UInt64,
-    wx : Float32, wy : Float32, ww : Float32, wh : Float32,
-    ox : Float32, oy : Float32, mx : Float32, my : Float32,
-    band_x : Float32, band_y : Float32, speed : Float32, z : Float32,
-    vertical : Int32, horizontal : Int32)
+                                                  wx : Float32, wy : Float32, ww : Float32, wh : Float32,
+                                                  ox : Float32, oy : Float32, mx : Float32, my : Float32,
+                                                  band_x : Float32, band_y : Float32, speed : Float32, z : Float32,
+                                                  vertical : Int32, horizontal : Int32)
   fun pkt_scroll_end = egui_cr_pkt_scroll_end
   # A non-composited scroll sink (textarea, terminal, …) under this
   # packet's layers: the render thread forwards wheel events over it
   # to A instead of consuming them for a scroll layer.
   fun pkt_blocker = egui_cr_pkt_blocker(x : Float32, y : Float32,
-    w : Float32, h : Float32, z : Float32, can_v : Int32,
-    can_h : Int32)
+                                        w : Float32, h : Float32, z : Float32, can_v : Int32,
+                                        can_h : Int32)
   # Read-back of the render thread's applied offsets (points): per-id
   # x/y pair, NAN in both when the id has no live gesture.
   fun scroll_offsets = egui_cr_scroll_offsets(ids : UInt64*,
-    offs : Float64*, n : Int32) : Int32
+                                              offs : Float64*, n : Int32) : Int32
   # Clear-on-read: the render thread scrolled since the last adoption.
   fun scroll_dirty = egui_cr_scroll_dirty : Int32
 
@@ -477,32 +477,33 @@ lib LibEguiCr
   fun video_failed = egui_cr_video_failed : Int32
   fun video_last_fd = egui_cr_video_last_fd : Int32
   fun video_frame = egui_cr_video_frame(id : UInt32, fd : Int32, size : Int32,
-    w : Int32, h : Int32, pitch_y : Int32, pitch_uv : Int32, off_y : Int32,
-    off_uv : Int32, modifier : UInt64, fc_y : UInt32, fc_uv : UInt32,
-    cmat : Float32*, range : Float32*)
+                                        w : Int32, h : Int32, pitch_y : Int32, pitch_uv : Int32, off_y : Int32,
+                                        off_uv : Int32, modifier : UInt64, fc_y : UInt32, fc_uv : UInt32,
+                                        cmat : Float32*, range : Float32*)
   # macOS fast path (GL shim section): VideoToolbox copy-back NV12/P010
   # planes → GL stream images, drawn via the same video pipeline
   fun video_frame_nv12 = egui_cr_video_frame_nv12(id : UInt32, w : Int32,
-    h : Int32, y : UInt8*, y_stride : Int32, uv : UInt8*, uv_stride : Int32,
-    tenbit : Int32, cmat : Float32*, range : Float32*)
+                                                  h : Int32, y : UInt8*, y_stride : Int32, uv : UInt8*, uv_stride : Int32,
+                                                  tenbit : Int32, cmat : Float32*, range : Float32*)
   # macOS Metal fast path (shim section): CVPixelBuffer IOSurface planes
   # wrapped zero-copy as MTLTextures via CVMetalTextureCache
   fun video_zc_supported = egui_cr_video_zc_supported : Int32
   fun video_clear_fail = egui_cr_video_clear_fail
   fun video_frame_cvpixelbuffer = egui_cr_video_frame_cvpixelbuffer(
     id : UInt32, cvb : Void*, w : Int32, h : Int32, tenbit : Int32,
-    cmat : Float32*, range : Float32*)
+    cmat : Float32*, range : Float32*,
+  )
   # Windows fast path (DXZC shim section): the VP output ring slot's
   # shared D3D11 texture pointer → GL samples it via WGL_NV_DX_interop2
   fun video_frame_dx = egui_cr_video_frame_dx(id : UInt32, tex : Void*,
                                               w : Int32, h : Int32)
   fun pkt_video = egui_cr_pkt_video(x : Float32, y : Float32, w : Float32,
-    h : Float32, cx : Float32, cy : Float32, cw : Float32, ch : Float32,
-    vid : UInt32, rot : Int32)
+                                    h : Float32, cx : Float32, cy : Float32, cw : Float32, ch : Float32,
+                                    vid : UInt32, rot : Int32)
   fun pkt_blur = egui_cr_pkt_blur(x : Float32, y : Float32, w : Float32,
-    h : Float32, cx : Float32, cy : Float32, cw : Float32, ch : Float32,
-    view : UInt32, u0 : Float32, v0 : Float32, u1 : Float32, v1 : Float32,
-    radius : Float32)
+                                  h : Float32, cx : Float32, cy : Float32, cw : Float32, ch : Float32,
+                                  view : UInt32, u0 : Float32, v0 : Float32, u1 : Float32, v1 : Float32,
+                                  radius : Float32)
   fun sgl_bind_texture = egui_cr_sgl_texture(view_id : UInt32)
   fun sgl_bind_texture_nearest = egui_cr_sgl_texture_nearest(view_id : UInt32)
   fun sgl_enable_texture = egui_cr_sgl_enable_texture
@@ -644,7 +645,7 @@ module Egui
           # elsewhere the loop ticks every vsync on its own and wake is
           # a no-op.
           {% if (flag?(:linux) && !flag?(:android)) || flag?(:win32) ||
-                flag?(:darwin) %}
+                  flag?(:darwin) %}
             LibEguiCr.wake_main if Sokol.natural_scheduler?
           {% end %}
         end
@@ -670,7 +671,7 @@ module Egui
         # and via the EGUI_COMPOSITED_SCROLL=0 kill-switch.
         def composited_scroll? : Bool
           {% if (flag?(:linux) && !flag?(:android)) || flag?(:win32) ||
-                (flag?(:darwin) && !flag?(:ios)) %}
+                  (flag?(:darwin) && !flag?(:ios)) %}
             return false if ENV["EGUI_COMPOSITED_SCROLL"]? == "0"
             Sokol.natural_scheduler? && !Sokol.sdf?
           {% else %}
@@ -732,6 +733,7 @@ module Egui
       def self.loop_started? : Bool
         @@loop_started
       end
+
       # On-demand repaint: the last painted command list (re-emitted
       # verbatim on idle frames) and the framebuffer size it matched.
       @@last_commands : Array(Egui::PaintCmd)?
@@ -826,6 +828,7 @@ module Egui
       def self.grid_time : Float64
         @@grid_t
       end
+
       @@cursor : Egui::CursorIcon? = nil
       # Last applied bitmap cursor — holds the object alive too, so the
       # buffer pointer #same? dedupes against can't be GC-recycled.
@@ -847,6 +850,7 @@ module Egui
       def self.sdf? : Bool
         @@sdf
       end
+
       # PAUSE=1: детерминированные скриншоты — время кадра заморожено
       # (on_frame_inner), так что mesh-дрейф, визуализатор и appear-
       # анимации стоят; любые два запуска (напр. EGUI_SDF=1 vs
@@ -858,7 +862,7 @@ module Egui
       # freely across clip groups; only a TEXTURE change or a fallback
       # to the sgl path flushes.
       SDF_MAX_INSTANCES = 2048
-      SDF_INST_FLOATS = 40
+      SDF_INST_FLOATS   =   40
       @@sdf_buf = Slice(Float32).new(SDF_INST_FLOATS * SDF_MAX_INSTANCES)
       # Glyph-quad staging for #paint_text's one-FFI-per-run batches
       # (12 floats per glyph: corners, uv, rgba — see sh_text_run).
@@ -934,9 +938,9 @@ module Egui
       # Phase spans are captured unconditionally (two clock reads each)
       # so the loop code stays single-path.
       module FrameBench
-        HISTORY = 240 # frames kept per phase for the p50/p95 columns
-        PT = 12.0     # row font size (points)
-        LINE = 15.0   # row pitch
+        HISTORY =  240 # frames kept per phase for the p50/p95 columns
+        PT      = 12.0 # row font size (points)
+        LINE    = 15.0 # row pitch
 
         # The HUD's reserved TextCmd family: the backend resolves it to
         # its own private Noto stack (Sokol#bench_hud_stack), BEFORE
@@ -972,6 +976,18 @@ module Egui
         @@peak = {} of String => Int64
         @@frames = 0
 
+        # Cache hit/miss counters: the framework's Bench.count calls
+        # (paintcache.*, fonts.layout.*, style.resolve.*, svg.raster.*,
+        # …) accumulate monotonically in Egui::Bench.counters in EVERY
+        # frame; the HUD shows DELTAS over a sliding window of
+        # CACHE_WINDOW full frames — the current miss rate, not an
+        # all-time average. A negative delta (Bench.reset from
+        # PerfOverlay/Bench.run running alongside) clamps to absent.
+        CACHE_WINDOW = 60 # full frames per cache-rate window
+        @@cache_snap = {} of String => Int32
+        @@cache_win = {} of String => Int32
+        @@cache_frames = 0
+
         private def self.record_peak(name : String, v : Int64) : Nil
           cur = @@peak[name]?
           @@peak[name] = v if !cur || v > cur
@@ -993,6 +1009,9 @@ module Egui
           @@ns.clear
           @@peak.clear
           @@frames = 0
+          @@cache_snap.clear
+          @@cache_win.clear
+          @@cache_frames = 0
           @@on
         end
 
@@ -1025,6 +1044,9 @@ module Egui
             @@ns.clear
             @@peak.clear
             @@frames = 0
+            @@cache_snap.clear
+            @@cache_win.clear
+            @@cache_frames = 0
             self.full = true
             # The HUD paints from recorded frames (show's @@frames > 0
             # guard) — kick one so an idle app shows it immediately;
@@ -1070,6 +1092,40 @@ module Egui
           a.shift if a.size > HISTORY
           record_peak("cmds", commands.to_i64)
           @@frames &+= 1
+          # Cache-rate window (see CACHE_WINDOW): snapshot the
+          # monotonic counters once per window, keep the deltas.
+          @@cache_frames += 1
+          if @@cache_frames >= CACHE_WINDOW
+            c = Egui::Bench.counters
+            win = {} of String => Int32
+            c.each do |k, v|
+              d = v - (@@cache_snap[k]? || 0)
+              win[k] = d if d > 0
+            end
+            @@cache_win = win
+            @@cache_snap = c.dup
+            @@cache_frames = 0
+          end
+        end
+
+        # Pair the window's *.hit / *.miss counter deltas into
+        # per-cache rows (base, hits, misses), noisiest (most misses)
+        # first.
+        private def self.cache_rows : Array({String, Int32, Int32})
+          rows = [] of {String, Int32, Int32}
+          @@cache_win.each do |k, v|
+            next unless k.ends_with?(".hit")
+            base = k[0...-4]
+            rows << {base, v, @@cache_win[base + ".miss"]? || 0}
+          end
+          @@cache_win.each do |k, v|
+            next unless k.ends_with?(".miss")
+            base = k[0...-5]
+            next if rows.any? { |(b, _, _)| b == base }
+            rows << {base, 0, v}
+          end
+          rows.sort_by! { |(_, _, m)| -m }
+          rows
         end
 
         # --logfps: the ALWAYS-ON half of the HUD's data (see cli.cr).
@@ -1099,7 +1155,7 @@ module Egui
         # 1µs…16ms and beyond — an O(1) insert and all-time percentiles
         # without storing per-frame samples (a 60fps hour-long session
         # would be 216k of them).
-        FT_HIST = 256
+        FT_HIST    = 256
         FT_FLUSH_S = 1.0
         @@ft_hist = Array(Int32).new(FT_HIST, 0)
 
@@ -1208,10 +1264,10 @@ module Egui
                 gpu_max = vals.last * 1000.0
                 gpu_mean = vals.sum / vals.size * 1000.0
                 io << "  gpu frame ms: p50 #{"%.2f" % gpu_p50}" \
-                  " · p95 #{"%.2f" % gpu_p95}" \
-                  " · worst #{"%.2f" % gpu_max}" \
-                  " · mean #{"%.2f" % gpu_mean}" \
-                  " (#{vals.size} samples, GL timer query)\n"
+                      " · p95 #{"%.2f" % gpu_p95}" \
+                      " · worst #{"%.2f" % gpu_max}" \
+                      " · mean #{"%.2f" % gpu_mean}" \
+                      " (#{vals.size} samples, GL timer query)\n"
               end
             end
             # Where inside the frame it went, when the HUD was on too.
@@ -1304,8 +1360,10 @@ module Egui
 
           rows = {"begin_frame", "update", "end_frame", "paint.fonts",
                   "paint.emit", "bench.hud", "frame"}
+          caches = cache_rows.first(6)
           panel_w = 332.0
           panel_h = LINE + 22.0 + LINE + rows.size * LINE + LINE + 8.0
+          panel_h += LINE + caches.size * LINE unless caches.empty?
           # The raw canvas starts at the glass: on Android/iOS the status
           # bar / notch covers the top strip. The app's own panels get
           # the inset through VisibleScreen; this HUD anchors to the RAW
@@ -1322,6 +1380,7 @@ module Egui
           white = Color32.rgba(235, 235, 245, 255)
           dim = Color32.rgba(150, 150, 165, 255)
           accent = Color32.rgba(120, 220, 160, 255)
+          hot = Color32.rgba(240, 160, 120, 255)
           right = ->(text : String, size : Float64, x : Float64) do
             x - ctx.fonts.measure_cached(text, size).x
           end
@@ -1361,6 +1420,26 @@ module Egui
               "paint cmds/frame mean #{(cmds.sum / cmds.size).round.to_i}" \
               " · max #{@@peak["cmds"]? || cmds.max}", 11.0, dim)
           end
+
+          # Cache hit rates over the last completed window — hot
+          # (orange) once a cache misses more than 5% of lookups.
+          unless caches.empty?
+            y += LINE
+            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
+              "caches — last #{CACHE_WINDOW} frames", 11.0, dim)
+            y += LINE
+            caches.each do |base, hits, misses|
+              total = hits + misses
+              pct = total.zero? ? 100.0 : hits.to_f64 * 100.0 / total
+              color = pct >= 95.0 ? white : hot
+              painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), base, PT, color)
+              text = "%5.1f%% hit · %4.1f m/f" %
+                     {pct, misses.to_f64 / CACHE_WINDOW}
+              painter.text(Pos2.new(right.call(text, PT, x0 + panel_w - 10.0),
+                y + LINE / 2), text, PT, color)
+              y += LINE
+            end
+          end
         end
 
         private def self.ms(a : Array(Int64)?, q : Float64) : Float64
@@ -1389,8 +1468,8 @@ module Egui
               p95 = pct(a, 0.95)
               peak = (@@peak[name]? || a.max)
               io << " last %.2f p50 %.2f p95 %.2f max %.2f" %
-                {last / 1_000_000.0, p50 / 1_000_000.0,
-                 p95 / 1_000_000.0, peak / 1_000_000.0}
+                    {last / 1_000_000.0, p50 / 1_000_000.0,
+                     p95 / 1_000_000.0, peak / 1_000_000.0}
             else
               io << " (no samples)"
             end
@@ -1399,8 +1478,19 @@ module Egui
           if (cmds = @@ns["cmds"]?) && !cmds.empty?
             io << "bench: paint cmds/frame mean #{(cmds.sum / cmds.size).round} · max #{cmds.max}\n"
           end
+          caches = cache_rows.first(6)
+          unless caches.empty?
+            io << "bench: caches (last #{CACHE_WINDOW} frames):\n"
+            caches.each do |base, hits, misses|
+              total = hits + misses
+              pct = total.zero? ? 100.0 : hits.to_f64 * 100.0 / total
+              io << "bench:   %-24s %5.1f%% hit · %4.1f misses/frame\n" %
+                    {base, pct, misses.to_f64 / CACHE_WINDOW}
+            end
+          end
         end
       end
+
       # Win32 detached loop: R's doorbell write end. Pinned in a class var
       # so the GC can never collect (and finalize) the TCPSocket whose fd
       # the shim now owns — run_detached hands it over before #start and
@@ -1454,7 +1544,7 @@ module Egui
           @@dbg_beat = now
         elsif kind == "idle" && now - @@dbg_beat >= 2.0
           STDERR.puts "[frame] %8.3f still idle (%.1fs)  #{detail}" %
-            {now, now - @@dbg_idle_since}
+                      {now, now - @@dbg_idle_since}
           @@dbg_beat = now
         elsif kind == "full" && now - @@dbg_beat >= 5.0
           # A run of full frames is the healthy state while a session
@@ -1537,7 +1627,7 @@ module Egui
         def image_size(bytes : Bytes) : Egui::Vec2?
           w, h = 0, 0
           if LibEguiCr.image_info_mem(bytes.to_unsafe, bytes.size,
-                                      pointerof(w), pointerof(h)) == 1 &&
+               pointerof(w), pointerof(h)) == 1 &&
              w > 0 && h > 0
             Egui::Vec2.new(w.to_f, h.to_f)
           end
@@ -1762,24 +1852,24 @@ module Egui
       end
 
       # sapp_event_type values (sokol_app.h)
-      KEY_DOWN      =  1
-      KEY_UP        =  2
-      CHAR          =  3
-      MOUSE_DOWN    =  4
-      MOUSE_UP      =  5
-      MOUSE_SCROLL  =  6
-      MOUSE_MOVE    =  7
-      RESIZED       = 14
-      ICONIFIED     = 15
-      RESTORED      = 16
-      FOCUSED       = 17
-      UNFOCUSED     = 18
+      KEY_DOWN       =  1
+      KEY_UP         =  2
+      CHAR           =  3
+      MOUSE_DOWN     =  4
+      MOUSE_UP       =  5
+      MOUSE_SCROLL   =  6
+      MOUSE_MOVE     =  7
+      RESIZED        = 14
+      ICONIFIED      = 15
+      RESTORED       = 16
+      FOCUSED        = 17
+      UNFOCUSED      = 18
       QUIT_REQUESTED = 21
-      FILES_DROPPED = 23
+      FILES_DROPPED  = 23
       # The shim's synthesized pinch-zoom event (backend/sokol_shim.c,
       # SH_EVENT_PINCH) — not a sapp_event_type value. mx/my = centroid
       # in framebuffer pixels, sx = multiplicative zoom factor.
-      PINCH         = 100
+      PINCH = 100
 
       # ---- runtime frame pacing (floating_fps.md) ---------------------
       # The present-rate lever: divide the monitor refresh instead of
@@ -1922,9 +2012,9 @@ module Egui
         si = false if ENV["EGUI_NO_SINGLE_INSTANCE"]? == "1"
         if si
           app_id = case si
-                    when String then si
-                    else             File.basename(PROGRAM_NAME)
-                    end
+                   when String then si
+                   else             File.basename(PROGRAM_NAME)
+                   end
           unless Egui::SingleInstance.acquire(app_id)
             Egui::SingleInstance.forward(app_id, ARGV)
             Egui::Log.error "single-instance: '#{app_id}' is already running — focused the existing window, exiting"
@@ -1967,7 +2057,7 @@ module Egui
         # old meaning: true = 4x, false = off). EGUI_MSAA can still
         # override this in the shim — this is just the parameter path.
         msaa = case msaa
-               in Bool then msaa ? 4 : 0
+               in Bool  then msaa ? 4 : 0
                in Int32 then msaa
                end
         @@chrome_enabled = chrome.nil? ? !decorations && !transparent : chrome.not_nil!
@@ -2218,14 +2308,14 @@ module Egui
           if ENV["EGUI_RENDER_THREAD"]? != "0"
             @@loop_started = true
             return if run_detached_mac(title, width, height, decorations,
-              transparent, msaa, vsync, init, frame, event, cleanup)
+                        transparent, msaa, vsync, init, frame, event, cleanup)
             # start failed — fall through to the legacy loop below
           end
         {% elsif flag?(:ios) %}
           if ENV["EGUI_RENDER_THREAD"]? != "0"
             @@loop_started = true
             return if run_detached_ios(title, width, height, decorations,
-              transparent, msaa, vsync, init, frame, event, cleanup)
+                        transparent, msaa, vsync, init, frame, event, cleanup)
             # start failed — fall through to the legacy loop below
           end
         {% end %}
@@ -3218,8 +3308,8 @@ module Egui
         # operators, so without the chain the overlay logs .notdef.
         dir = File.dirname(FrameBench::FONT_PATH)
         @@bench_hud_stack ||= fonts_from_system([FrameBench::FONT_PATH,
-          File.join(dir, "NotoSansSymbols2-Regular.ttf"),
-          File.join(dir, "NotoSansMath-Arrows-Regular.ttf")])
+                                                 File.join(dir, "NotoSansSymbols2-Regular.ttf"),
+                                                 File.join(dir, "NotoSansMath-Arrows-Regular.ttf")])
       end
 
       # The one glyph atlas the backend's stacks bake into (see
@@ -3304,7 +3394,7 @@ module Egui
         bold_italic = fonts_from_system(
           [File.join(dir, "NotoSans-SemiBoldItalic.ttf"), symbols, arrows])
         select_fonts(regular, bold: bold, italic: italic,
-                     bold_italic: bold_italic)
+          bold_italic: bold_italic)
       end
 
       # Register a NAMED font stack (`Context#font_families`): a widget
@@ -3586,7 +3676,7 @@ module Egui
         type -= 200 if from_touch
         if @@frame_debug && type != MOUSE_MOVE
           STDERR.puts "[event] %8.3f type=#{type} btn=#{btn} key=#{key} chr=#{chr}" %
-            dbg_now
+                      dbg_now
         end
         case type
         when MOUSE_MOVE
@@ -3611,12 +3701,12 @@ module Egui
             from_touch: from_touch)
         when MOUSE_UP
           button = case btn
-                    when 1 then PointerButton::Secondary
-                    when 2 then PointerButton::Middle
-                    when 3 then PointerButton::Extra1
-                    when 4 then PointerButton::Extra2
-                    else        PointerButton::Primary
-                    end
+                   when 1 then PointerButton::Secondary
+                   when 2 then PointerButton::Middle
+                   when 3 then PointerButton::Extra1
+                   when 4 then PointerButton::Extra2
+                   else        PointerButton::Primary
+                   end
           @@events << Egui::Event.pointer_released(Egui::Pos2.new(mx, my), button,
             from_touch: from_touch)
         when MOUSE_SCROLL
@@ -3642,7 +3732,7 @@ module Egui
             now = dbg_now
             gap = now - (@@scroll_dbg_last || 0.0)
             STDERR.puts "[scroll] %8.3f sy=%+.4f sx=%+.4f gap=%.1fms%s" %
-              {now, sy, sx, gap * 1000.0, marker}
+                        {now, sy, sx, gap * 1000.0, marker}
             @@scroll_dbg_last = now
           end
           return if momentum && !gesture && ENV["EGUI_SCROLL_MOMENTUM"]? == "0"
@@ -3782,8 +3872,7 @@ module Egui
         w = LibEguiCr.sapp_width
         h = LibEguiCr.sapp_height
         return if w <= 0 || h <= 0
-        orientation = w >= h ? Egui::Orientation::Landscape
-                             : Egui::Orientation::Portrait
+        orientation = w >= h ? Egui::Orientation::Landscape : Egui::Orientation::Portrait
         return if Egui::SystemPorts::Screen.orientation == orientation
         Egui::SystemPorts::Screen.orientation = orientation
         Egui::SystemPorts::Events.enqueue(
@@ -3951,37 +4040,37 @@ module Egui
         # hierarchy behind !without_mt) build without the watchdog
         # tier instead of failing on the missing constant.
         {% if compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:without_mt) %}
-        Fiber::ExecutionContext::Isolated.new("egui-wd") do
-          reported = false
-          stuck_reported = false
-          loop do
-            sleep 1.second
-            started = @@wd_frame_ns.get
-            next if started.zero?
-            elapsed_ms = ((Time.instant - WD_EPOCH).total_nanoseconds.to_i64! - started) // 1_000_000
-            if elapsed_ms > 3000 && !reported
-              reported = true
-              STDERR.puts "[watchdog:crystal] frame stuck for #{elapsed_ms} ms " \
-                          "(threshold #{threshold_ms}; EGUI_WATCHDOG_ABORT=0 disables the abort)" \
-                          "#{(page = Egui::Router.last_page) ? "; page: #{page}" : ""}" \
-                          "#{(input = Egui::InputLog.last_description) ? "; input: #{input}" : ""}"
-            end
-            if threshold_ms > 0 && elapsed_ms >= threshold_ms && !stuck_reported
-              stuck_reported = true
-              # Router.last_page / InputLog.last_description — which
-              # route the app hung on/under and what the user last
-              # pressed (nil for page-less/click-less apps; strings
-              # snapshot by the frame thread — see Router#render and
-              # egui/input_log.cr).
-              ex = Egui::FrameStuckError.new(elapsed_ms.to_i32,
-                Egui::Router.last_page, Egui::InputLog.last_description)
-              STDERR.puts ex # the standard STDERR line; the window shows it too
-              # Don't clobber a genuine crash already captured — the
-              # stuck frame may itself be the crash window's draw.
-              Egui::CrashReport.capture(ex) unless Egui::CrashReport.captured?
+          Fiber::ExecutionContext::Isolated.new("egui-wd") do
+            reported = false
+            stuck_reported = false
+            loop do
+              sleep 1.second
+              started = @@wd_frame_ns.get
+              next if started.zero?
+              elapsed_ms = ((Time.instant - WD_EPOCH).total_nanoseconds.to_i64! - started) // 1_000_000
+              if elapsed_ms > 3000 && !reported
+                reported = true
+                STDERR.puts "[watchdog:crystal] frame stuck for #{elapsed_ms} ms " \
+                            "(threshold #{threshold_ms}; EGUI_WATCHDOG_ABORT=0 disables the abort)" \
+                            "#{(page = Egui::Router.last_page) ? "; page: #{page}" : ""}" \
+                            "#{(input = Egui::InputLog.last_description) ? "; input: #{input}" : ""}"
+              end
+              if threshold_ms > 0 && elapsed_ms >= threshold_ms && !stuck_reported
+                stuck_reported = true
+                # Router.last_page / InputLog.last_description — which
+                # route the app hung on/under and what the user last
+                # pressed (nil for page-less/click-less apps; strings
+                # snapshot by the frame thread — see Router#render and
+                # egui/input_log.cr).
+                ex = Egui::FrameStuckError.new(elapsed_ms.to_i32,
+                  Egui::Router.last_page, Egui::InputLog.last_description)
+                STDERR.puts ex # the standard STDERR line; the window shows it too
+                # Don't clobber a genuine crash already captured — the
+                # stuck frame may itself be the crash window's draw.
+                Egui::CrashReport.capture(ex) unless Egui::CrashReport.captured?
+              end
             end
           end
-        end
         {% end %}
       end
 
@@ -4149,7 +4238,7 @@ module Egui
           if (@@dbg_last_entry > 0.0) &&
              (gap = now - @@dbg_last_entry) > 0.15
             STDERR.puts "[frame] %8.3f frame GAP %.0fms (swap/C-loop stall)" %
-              {now, gap * 1000.0}
+                        {now, gap * 1000.0}
           end
           @@dbg_last_entry = now
         end
@@ -4390,7 +4479,7 @@ module Egui
         # egui_cr_android_ime_set_state hops to the UI thread, so debounce.
         @@ime_last = {false, TextInputKind::Plain, TextInputAction::Done}
         # Last editor mirror pushed ({text, cursor, anchor}).
-        @@ime_ed_last = {"" , 0, -1}
+        @@ime_ed_last = {"", 0, -1}
         # BACK-key arbitration: the shim counter value already processed
         # (see the frame loop's BACK check).
         @@back_count_seen = 0
@@ -4477,7 +4566,7 @@ module Egui
       # the right scale).
       private def self.set_stack_scales : Nil
         [@@fonts, @@mono_fonts, @@bold_fonts, @@italic_fonts,
-          @@bold_italic_fonts].concat(@@named_fonts.values)
+         @@bold_italic_fonts].concat(@@named_fonts.values)
           .concat(@@materialized.values.compact).each do |f|
           f.try &.scale = @@pixels_per_point
         end
@@ -4849,7 +4938,8 @@ module Egui
       # glyphs want DIFFERENT fragment execution under MSAA (per-sample
       # vs per-pixel — see sh_draw_sdf), so a batch stays homogeneous.
       private def self.sdf_slot_tex(
-          clip : Tuple(Float64, Float64, Float64, Float64), view : UInt32)
+        clip : Tuple(Float64, Float64, Float64, Float64), view : UInt32,
+      )
         sdf_flush if @@sdf_n > 0 && @@sdf_view != view
         d = sdf_slot(clip)
         @@sdf_view = view
@@ -4860,7 +4950,8 @@ module Egui
       # batch first — same homogeneity rule as above, from the other
       # side of the transition.
       private def self.sdf_fill_slot(
-          clip : Tuple(Float64, Float64, Float64, Float64))
+        clip : Tuple(Float64, Float64, Float64, Float64),
+      )
         sdf_flush if @@sdf_view
         sdf_slot(clip)
       end
@@ -5264,8 +5355,7 @@ module Egui
           # background-gradient: the general path — perimeter polygon
           # (uniform or per-corner rounding) + exact linear bands /
           # radial rings (see #gradient_fill). Wins over fill/fill2.
-          pts = (c = cmd.corners) ? corners_perimeter(r, c)
-                                  : rounded_perimeter(r, round)
+          pts = (c = cmd.corners) ? corners_perimeter(r, c) : rounded_perimeter(r, round)
           gradient_fill(r, pts, grad)
         elsif (fill = cmd.fill) && (corners = cmd.corners)
           # Per-corner rounding (the inner rect of the two-rect border
@@ -5453,8 +5543,7 @@ module Egui
         quads_end
 
         rad = Math::PI
-        corner = ->(a : Egui::SideStroke, b : Egui::SideStroke,
-                    cx : Float64, cy : Float64, a0 : Float64) do
+        corner = ->(a : Egui::SideStroke, b : Egui::SideStroke, cx : Float64, cy : Float64, a0 : Float64) do
           # The wider adjacent side defines the join; both off = no
           # corner at all (that side's neighbor is width 0 too).
           j = Egui::StrokeSides.wider(a, b)
@@ -5547,8 +5636,7 @@ module Egui
                                         c2 : Egui::Color32, diag : Bool)
         mx = r.min.x
         my = r.min.y
-        den = diag ? {r.max.x - mx + r.max.y - my, 1e-9}.max
-                   : {r.max.y - my, 1e-9}.max
+        den = diag ? {r.max.x - mx + r.max.y - my, 1e-9}.max : {r.max.y - my, 1e-9}.max
         inv = 1.0 / den
         ->(x : Float64, y : Float64) do
           t = ((diag ? x - mx + (y - my) : y - my) * inv).clamp(0.0, 1.0)
@@ -5614,10 +5702,10 @@ module Egui
           end
         end
         rad = Math::PI
-        corner.call(r.min.x + tl, r.min.y + tl, Math::PI, tl)        # top-left
-        corner.call(r.max.x - tr, r.min.y + tr, Math::PI * 1.5, tr)  # top-right
-        corner.call(r.max.x - br, r.max.y - br, 0.0, br)             # bottom-right
-        corner.call(r.min.x + bl, r.max.y - bl, Math::PI / 2.0, bl)  # bottom-left
+        corner.call(r.min.x + tl, r.min.y + tl, Math::PI, tl)       # top-left
+        corner.call(r.max.x - tr, r.min.y + tr, Math::PI * 1.5, tr) # top-right
+        corner.call(r.max.x - br, r.max.y - br, 0.0, br)            # bottom-right
+        corner.call(r.min.x + bl, r.max.y - bl, Math::PI / 2.0, bl) # bottom-left
         pts
       end
 
@@ -5746,7 +5834,7 @@ module Egui
       def self.grad_color_diag(c1 : Egui::Color32, c2 : Egui::Color32,
                                x : Float64, y : Float64, r : Egui::Rect) : Egui::Color32
         t = (((x - r.min.x) + (y - r.min.y)) /
-          {r.width + r.height, 1e-9}.max).clamp(0.0, 1.0)
+             {r.width + r.height, 1e-9}.max).clamp(0.0, 1.0)
         Egui::Color32.new(
           (c1.r.to_f + (c2.r.to_f - c1.r.to_f) * t).round.to_u8,
           (c1.g.to_f + (c2.g.to_f - c1.g.to_f) * t).round.to_u8,
@@ -6403,19 +6491,19 @@ module Egui
             if width != dims[0] || height != dims[1] ||
                data.size != width * height * 4
               warn_once(:bad_size, "update of stream texture #{id} with " \
-                "#{width}x#{height}/#{data.size}B dropped (created " \
-                "#{dims[0]}x#{dims[1]})")
+                                   "#{width}x#{height}/#{data.size}B dropped (created " \
+                                   "#{dims[0]}x#{dims[1]})")
               return
             end
             if @frame_updated.includes?(id)
               warn_once(:twice, "second update of texture #{id} in one " \
-                "frame dropped (sokol: one sg_update_image per image " \
-                "and frame)")
+                                "frame dropped (sokol: one sg_update_image per image " \
+                                "and frame)")
               return
             end
           else
             warn_once(:not_stream, "update of unknown or static " \
-              "texture #{id} dropped")
+                                   "texture #{id} dropped")
             return
           end
           @frame_updated << id
