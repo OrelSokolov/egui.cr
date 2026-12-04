@@ -3566,15 +3566,17 @@ module Egui
       end
 
       # The per-widget dispatch — the hot path (microseconds per page).
-      # Below-clip culling — the incremental-layout layer. A node whose
-      # cursor starts fully below the ambient clip is invisible; its
-      # flow extent (dx, dy) and widget-id span, recorded the last time
-      # it really rendered, replay in O(1) (Ui#cull_subtree). The
-      # record refreshes on every real render, so scrolling it back
-      # into view (or a structure change under the same path) rebuilds
-      # it for real. Trade-offs, the same contract as a virtualized
-      # row: markup hotkeys and refs of a culled subtree lapse for the
-      # culled frames, and its Memory state (hover) may be pruned —
+      # Off-band culling — the incremental-layout layer. A subtree
+      # lying fully outside the visible band — starting below the
+      # clip bottom, or (per its recorded extent) ending above the
+      # clip top — is invisible; its flow extent (dx, dy) and
+      # widget-id span, recorded the last time it really rendered,
+      # replay in O(1) (Ui#cull_subtree). The record refreshes on
+      # every real render, so scrolling it back into view (or a
+      # structure change under the same path) rebuilds it for real.
+      # Trade-offs, the same contract as a virtualized row: markup
+      # hotkeys and refs of a culled subtree lapse for the culled
+      # frames, and its Memory state (hover) may be pruned —
       # invisible widgets have none of that anyway.
 
       @culled = {} of String => Tuple(Float64, Float64, UInt64)
@@ -3615,18 +3617,38 @@ module Egui
 
       def render(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
         unless ctx.measuring?
+          # Below-clip: the subtree STARTS past the viewport bottom —
+          # in a downward flow everything inside it is below too, so
+          # the start-y alone is a verdict. Above-clip: the subtree's
+          # RECORDED end-y must be fully past the viewport top — a
+          # subtree straddling the top edge (starts above, ends
+          # inside) renders for real; culling it by start-y alone
+          # would replay away its visible lower half. Both replays
+          # advance the cursor/ids in O(1) (Ui#cull_subtree); the
+          # record refreshes on every real render, so a record that
+          # went stale (a resize re-flowing content above) heals as
+          # soon as the subtree scrolls back near the band.
+          #
           # A subtree carrying `position: sticky` must keep rendering
-          # below the fold: its box floats back into the viewport
+          # outside the band: its box floats back into the viewport
           # (Ui#sticky_shift), while the extent replay below paints
-          # nothing — the stuck footer would vanish from the second
-          # frame on.
-          if ui.cursor.y >= ui.clip.max.y && !subtree_sticky?(node, ctx)
-            if (rec = @culled[node.path]?)
-              Egui::Bench.count("exml.cull.replay")
-              ui.cull_subtree(rec[0], rec[1], rec[2])
-              return
+          # nothing — a stuck header/footer would vanish from the
+          # second frame on.
+          if ui.cursor.y >= ui.clip.max.y
+            unless subtree_sticky?(node, ctx)
+              if (rec = @culled[node.path]?)
+                Egui::Bench.count("exml.cull.replay")
+                ui.cull_subtree(rec[0], rec[1], rec[2])
+                return
+              end
+              Egui::Bench.count("exml.cull.first")
             end
-            Egui::Bench.count("exml.cull.first")
+          elsif (rec = @culled[node.path]?) && rec[1] > 0.0 &&
+                ui.cursor.y + rec[1] <= ui.clip.min.y &&
+                !subtree_sticky?(node, ctx)
+            Egui::Bench.count("exml.cull.above")
+            ui.cull_subtree(rec[0], rec[1], rec[2])
+            return
           end
         end
         x0 = ui.cursor.x

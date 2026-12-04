@@ -805,16 +805,18 @@ module Egui
     # tag lands here, on the widget that is rendering this frame.
     def render_tag(node : Exml::Node, ui : Ui) : Nil
       style = ui.style
-      case node.name
-      when "p", "li" then ui.add(inline_label(node.children, style))
-      when "h1", "h2", "h3", "h4", "h5", "h6"
-        render_heading(node, ui, style)
-      when "pre" then render_code_node(node, ui, style)
-      when "blockquote" then render_quote(node, ui, style)
-      when "ul", "ol" then render_list(node, ui, style)
-      when "hr" then render_hr(ui, style)
-      when "img" then render_image_node(node, ui, style)
-      when "table" then render_table(node, ui, style)
+      Egui::Bench.span("md.#{node.name}") do
+        case node.name
+        when "p", "li" then ui.add(inline_label(node.children, style))
+        when "h1", "h2", "h3", "h4", "h5", "h6"
+          render_heading(node, ui, style)
+        when "pre" then render_code_node(node, ui, style)
+        when "blockquote" then render_quote(node, ui, style)
+        when "ul", "ol" then render_list(node, ui, style)
+        when "hr" then render_hr(ui, style)
+        when "img" then render_image_node(node, ui, style)
+        when "table" then render_table(node, ui, style)
+        end
       end
     end
 
