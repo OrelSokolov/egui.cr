@@ -78,16 +78,55 @@ module Egui
     # scroll_speed (px per notch) stays a mouse-wheel-only knob.
     PRECISE_SCALE = 1.0
 
-    # Живой лог пропавшего скроллбара (scroll_sweep.cr): контент
-    # скроллится (max > 0) — полоса обязана быть отрисована в КАЖДОМ
-    # кадре. Не отрисовалась — FLAG-строка пишется в .<app>_scroll
-    # НЕМЕДЛЕННО (append + flush): на macOS закрытие окна убивает
-    # процесс из Obj-C event loop и at_exit не вызывается — писать
-    # «на выходе» нельзя в принципе. Повторные обнаружения того же
-    # 10px-диапазона не дублируются.
+    # Детект на стороне КОМАНД отрисовки (NO_MUTATIONS/scroll_sweep):
+    # пока контент скроллится, полоса обязана присутствовать в
+    # командном стриме КАЖДОГО кадра. render регистрирует strip-
+    # прямоугольник полосы (vbar_rect), detect_in_commands на
+    # end_frame ищет в стриме хоть одну команду в нём; ни одной —
+    # FLAG немедленно (stdout + .<app>_scroll, 10px-диапазоны без
+    # дублей). CPU-хук «overlay_vbar отрисовалась» не годится: команды
+    # может выкинуть/занулить уже конвейер после неё.
+    @@detect_strips : Hash(UInt64, Rect) = {} of UInt64 => Rect
+    @@detect_meta : Hash(UInt64, Tuple(Id, Float64, Bool)) = {} of UInt64 => Tuple(Id, Float64, Bool)
+
+    def self.detect_begin_frame : Nil
+      @@detect_strips.clear
+      @@detect_meta.clear
+    end
+
+    def self.detect_register(id : Id, strip : Rect, offset : Float64,
+                             scrollable : Bool) : Nil
+      @@detect_strips[id.value] = strip
+      @@detect_meta[id.value] = {id, offset, scrollable}
+    end
+
+    def self.detect_in_commands(cmds : Array(PaintCmd)) : Nil
+      return if @@detect_strips.empty?
+      @@detect_meta.each do |value, (id, offset, scrollable)|
+        next unless scrollable
+        strip = @@detect_strips[value]?
+        next unless strip
+        present = false
+        # Ищем ТРЕК: RectCmd, совпадающий с strip-прямоугольником
+        # (overlay/classic track рисуются ровно по vbar_rect). Пересечение
+        # не годится — фон панели пересекается с любым strip.
+        cmds.each do |cmd|
+          next unless cmd.is_a?(RectCmd)
+          r = cmd.rect
+          if (r.min.x - strip.min.x).abs < 0.5 &&
+             (r.max.x - strip.max.x).abs < 0.5 &&
+             (r.min.y - strip.min.y).abs < 0.5 &&
+             (r.max.y - strip.max.y).abs < 0.5
+            present = true
+            break
+          end
+        end
+        log_flag!(id, offset) unless present
+      end
+    end
+
     @@log_path : String? = nil
     @@log_flagged : Hash(UInt64, Set(Int64)) = Hash(UInt64, Set(Int64)).new
-    @@bar_seen : Set(Id) = Set(Id).new
 
     def self.log_install! : Nil
       return if ENV["EGUI_SCROLL_LOG"]? == "0"
@@ -116,14 +155,6 @@ module Egui
         f.puts line
         f.flush
       end
-    end
-
-    def self.log_seen!(id : Id) : Nil
-      @@bar_seen << id
-    end
-
-    def self.log_clear!(id : Id) : Nil
-      @@bar_seen.delete(id)
     end
 
     # Subpixel draw-offset switch (see the draw_offset comment in
@@ -339,7 +370,6 @@ module Egui
       input = ui.ctx.input
       id = @id || ui.next_widget_id
       @resp_id = id
-      ScrollArea.log_clear!(id)
 
       height = {@max_height || ui.available_height, ui.available_height}.min
       # The scrollbar strips are reserved up front — both flavors — so
@@ -821,6 +851,11 @@ module Egui
         offset.y.clamp(0.0, max_v))
       memory.data.set_vec2(id, offset)
       memory.data.set_vec2(id.child(0), content_size)
+      # Регистрация strip-прямоугольника полосы для командного детекта
+      # (detect_in_commands на end_frame): скроллится + полосы
+      # включены — в стриме обязана быть команда в этом прямоугольнике.
+      ScrollArea.detect_register(id, vbar_rect(viewport), offset.y,
+        max_v > 0.0 && @show_bars)
 
       ui.painter.clip = outer_clip
       ui.painter.shadow_clip = outer_shadow
@@ -886,10 +921,6 @@ module Egui
       # Живой детект пропавшего скроллбара: контент скроллится, а
       # полоса в ЭТОМ кадре не отрисована — FLAG в .<app>_scroll
       # немедленно, в моменте обнаружения (см. log_flag!).
-      max_v = {content_size.y - viewport.height, 0.0}.max
-      if max_v > 0.0 && !@@bar_seen.includes?(id)
-        ScrollArea.log_flag!(id, offset.y)
-      end
       ui.min_rect = ui.min_rect.union(covering)
       ui.cursor = ui.cursor + Vec2.new(0.0, height + style.spacing.item_spacing.y)
       viewport
@@ -1035,7 +1066,7 @@ module Egui
         memory.data.set_f64(bar_id, Float64::NAN)
       end
 
-      visuals = ui.style.visuals
+            visuals = ui.style.visuals
       saved_clip = ui.painter.clip
       ui.painter.clip = saved_clip.union(track)
       ui.painter.rect(track, 4.0, visuals.button_weak)
@@ -1054,7 +1085,6 @@ module Egui
       thumb_color ||= visuals.button_weak
       ui.painter.rect(thumb, 3.0, thumb_color, visuals.button_stroke, 1.0)
       ui.painter.clip = saved_clip
-      ScrollArea.log_seen!(id)
       direct
     end
 
@@ -1253,7 +1283,6 @@ module Egui
         Icons.bevel(painter, thumb.call(offset.y),
           strip || visuals.button_fill(thumb_hover, dragging), dragging)
       end
-      ScrollArea.log_seen!(id)
 
       {bar, direct_ctrl}
     end

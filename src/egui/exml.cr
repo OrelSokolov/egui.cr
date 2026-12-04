@@ -3434,7 +3434,6 @@ module Egui
               # (inner scroll sinks — textareas — still take the wheel
               # first; see ScrollArea).
               panel.scroll_area do |scroll|
-                STDERR.puts "central child name=#{child.name.inspect} kind=#{child.kind.inspect}" if ENV["EXML_DUMP"]?
                 # Scroll-container tags (`<vscroll>`/`<hscroll>`) manage
                 # their own ScrollArea and run the band flow themselves
                 # (exml_scroll.cr → render_flow) — banding them HERE
@@ -3778,10 +3777,6 @@ module Egui
           off = ui.scroll_port.try(&.offset.y) || 0.0
           off_x = ui.scroll_port.try(&.offset.x) || 0.0
           from, till = tbl.band_range(ui.clip.min.y + off, ui.clip.max.y + off)
-          if ENV["EXML_DUMP"]?
-            STDERR.puts "band2: off=#{off.round(1)} clip=#{ui.clip.min.y.round(1)}..#{ui.clip.max.y.round(1)} " \
-              "range=#{from}...#{till} kids=#{kids.size} sticky=#{@band2_sticky.inspect}"
-          end
           kids.each_with_index do |c, i|
             e = tbl.entries.unsafe_fetch(i)
             # Восстановить входящее flow-состояние ребёнка: коррекция
@@ -3912,12 +3907,6 @@ module Egui
           Pos2.new(t.entries[0].x - off_x, top_w),
           Vec2.new(ui.max_rect.width, t.painted_height)))
         ui.cursor = Pos2.new(ui.cursor.x, top_w + t.total_height)
-        if ENV["EXML_DUMP"]?
-          STDERR.puts "vls band: off=#{off.round(1)} top=#{t.top.round(1)} " \
-            "painted=#{t.painted_height.round(1)} total=#{t.total_height.round(1)} " \
-            "top_w=#{top_w.round(1)} min_rect=#{ui.min_rect.min.y.round(1)}..#{ui.min_rect.max.y.round(1)} " \
-            "clip=#{ui.clip.min.y.round(1)}..#{ui.clip.max.y.round(1)}"
-        end
       end
 
       private def render_band_child(t : FlowTable, kids : Array(Node),
@@ -3982,13 +3971,6 @@ module Egui
           tbl.confirmed = true
         end
         st.age = 0
-        if ENV["EXML_DUMP"]?
-          STDERR.puts "vls walk: pname=#{parent.name} maxw=#{ui.max_rect.width.round(1)} " \
-            "path=#{parent.path} kids=#{kids.size} " \
-            "cap=#{st.capture.size} h0=#{st.capture[0]?.try(&.h)} " \
-            "hlast=#{st.capture.last?.try(&.h)} off=#{off.round(1)} " \
-            "min_rect=#{ui.min_rect.min.y.round(1)}..#{ui.min_rect.max.y.round(1)}"
-        end
         # Shadow-поиск полосы (контроль эквивалентности на холодном
         # пути): выборка сверяется с реальными рендерами детей в
         # bench-отчёте (span'ы/widgets).

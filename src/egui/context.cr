@@ -666,6 +666,9 @@ module Egui
 
     def begin_frame(raw : RawInput) : Nil
       @in_frame = true
+      # Реестр strip-прямоугольников полос — собирается заново каждый
+      # кадр (ScrollArea#render), детект команд — на end_frame.
+      Egui::ScrollArea.detect_begin_frame
       # Per-frame fractional-glyph latch (ScrollArea#subpixel_text!) —
       # set during update by a MOVING subpixel scroll area, consumed by
       # the backend's text paint, cleared here for the next frame.
@@ -911,6 +914,9 @@ module Egui
       cmds = Egui::Bench.span("Painter#commands_in_layer_order") do
         @painter.commands_in_layer_order
       end
+      # Детект на стороне команд: в стриме финальных команд каждая
+      # скроллящаяся полоса обязана присутствовать (scroll_sweep.cr).
+      Egui::ScrollArea.detect_in_commands(cmds)
       # Frame-scratch lifetime ends here: the command list above must
       # not reference arena memory (see FrameArena's scope note).
       @frame_arena.reset
