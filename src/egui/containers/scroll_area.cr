@@ -92,6 +92,15 @@ module Egui
     def self.log_install! : Nil
       return if ENV["EGUI_SCROLL_LOG"]? == "0"
       @@log_path = ".#{File.basename(PROGRAM_NAME)}_scroll"
+      # Файл и строка в stdout — СРАЗУ при старте: живой лог виден
+      # без всяких условий.
+      File.open(@@log_path.not_nil!, "w") do |f|
+        f.puts "# scroll log: включён #{Time.utc} — FLAG пишется в " \
+               "кадре обнаружения (10px-диапазоны), отключение " \
+               "EGUI_SCROLL_LOG=0"
+        f.flush
+      end
+      STDOUT.puts "scroll log: .#{File.basename(PROGRAM_NAME)}_scroll"
     end
 
     def self.log_flag!(id : Id, offset : Float64) : Nil
@@ -100,9 +109,11 @@ module Egui
       flagged = @@log_flagged[id.value] ||= Set(Int64).new
       return if flagged.includes?(range)
       flagged << range
+      line = "FLAG o=#{offset.round(1)} (диапазон " \
+             "#{(range * 10).to_f}..#{(range * 10 + 10).to_f}) id=#{id}"
+      STDOUT.puts line
       File.open(path, "a") do |f|
-        f.puts "FLAG o=#{offset.round(1)} (диапазон " \
-               "#{(range * 10).to_f}..#{(range * 10 + 10).to_f}) id=#{id}"
+        f.puts line
         f.flush
       end
     end
