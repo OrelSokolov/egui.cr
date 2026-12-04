@@ -6,22 +6,22 @@
 # FlowTable (flow_table.cr) и живёт в том же BandFlow-слоте: версия
 # контента {store-writes, stylesheet version, doc version} — та же.
 #
-# Порядок узлов — DFS, поддерево целиком перед следующим братом:
-# top-level дети потока занимают индексы 0..n-1 (индекс i в таблице ==
-# индекс ребёнка i в kids массиве flow-корня), потомки идут следом.
-# Дети узла i — сплошной диапазон
-# [first_child(i), first_child(i) + child_count(i)); подъём — parent
-# (NT_NO_PARENT = top-level). sticky-вердикты (position: sticky,
-# в т.ч. где-нибудь в поддереве) считаются при сплющивании одним
-# пост-ордером и читаются битом флага — вместо рекурсии с hash-мемо
-# на hot-пути.
+# Раскладка: top-level дети потока занимают индексы 0..n-1 — ИНВАРИАНТ
+# «индекс i в таблице == индекс ребёнка i в kids массиве flow-корня»
+# (FlowEntry#node и band2-фильтр ходят по нему напрямую); поддеревья
+# дописываются курсором в порядке заполнения. Дети КАЖДОГО узла —
+# сплошной диапазон [first_child(i), first_child(i) + child_count(i));
+# подъём — parent (NT_NO_PARENT = top-level). sticky-вердикты
+# (position: sticky, в т.ч. где-нибудь в поддереве) считаются при
+# сплющивании одним пост-ордером и читаются битом флага — вместо
+# рекурсии с hash-мемо на hot-пути.
 #
 # SoA-payload'ы — тексты узлов (text_attr/label_attr) одним сегментом
 # байт с оффсетами UInt32: чтение текста не трогает Node.
 #
 # Отступление от буквы плана: рендер по-прежнему получает Node
 # (полная payload-таблица атрибутов — следующий этап); `nodes` —
-# параллельный DFS-порядок, index→Node O(1) для стадий, которым нужен
+# параллельный слот-порядок, index→Node O(1) для стадий, которым нужен
 # живой узел. Структурные запросы (дети, sticky, наличие детей) —
 # только из таблицы.
 
@@ -52,7 +52,7 @@ module Egui
   class NodeTable
     getter entries : Slice(NodeEntry)
     getter child_counts : Slice(UInt32)
-    getter nodes : Array(Exml::Node)    # параллельный DFS-порядок
+    getter nodes : Array(Exml::Node)    # параллельный слот-порядок
     getter texts : Slice(UInt8)         # SoA: все тексты одним сегментом
     getter text_offsets : Slice(UInt32) # size+1 оффсентов
 
@@ -63,13 +63,18 @@ module Egui
                    @text_offsets : Slice(UInt32))
     end
 
+    # Корни — слоты 0..n-1 (инвариант kids-индекса), поддеревья —
+    # дописью. sticky_leaf — листовой вердикт (node_sticky?).
     def self.build(kids : Array(Exml::Node),
                    &sticky_leaf : Exml::Node -> Bool) : NodeTable
       if NT_ENTRY_SIZE != 16
         raise "NodeEntry must pack to exactly 16 bytes " \
               "(got #{NT_ENTRY_SIZE}) — see NO_MUTATIONS.md"
       end
-      Builder.new(sticky_leaf).tap { |b| kids.each { |k| b.add_root(k) } }.finish
+      b = Builder.new(sticky_leaf)
+      kids.each { |k| b.push_entry(k, NT_NO_PARENT) }
+      kids.each_with_index { |k, i| b.fill(k, i) }
+      b.finish
     end
 
     def size : Int32
@@ -122,7 +127,8 @@ module Egui
       o = @text_offsets
       from = o.unsafe_fetch(i).to_i32!
       till = o.unsafe_fetch(i + 1).to_i32!
-      from == till ? "" : String.new(@texts[from, till - from])    end
+      from == till ? "" : String.new(@texts[from, till - from])
+    end
 
     # ── сборка ──────────────────────────────────────────────────────
 
@@ -131,60 +137,62 @@ module Egui
         @entries = Array(NodeEntry).new(64)
         @counts = Array(UInt32).new(64)
         @nodes = Array(Exml::Node).new(64)
-        @text_parts = Array(Slice(UInt8)).new(64)
-        @text_offsets = [0_u32]
+        @text_offsets = Array(UInt32).new(64)
         @text_total = 0_u32
       end
 
-      def add_root(kid : Exml::Node) : Nil
-        add(kid, NT_NO_PARENT)
-      end
-
-      # Pre-order укладка записи, пост-ордер досчёт (после детей):
-      # first_child, child_count и sticky-поддерево известны, когда все
-      # дети уложены следом за родителем.
-      private def add(node : Exml::Node, parent : UInt32) : Nil
-        i = @entries.size
+      # Слот узла: текст в SoA, живой узел, запись-заглушка (fc/флаги
+      # дозаполняются в fill после детей).
+      def push_entry(node : Exml::Node, parent : UInt32) : Nil
         text = node.text_attr || node.label_attr || ""
-        bytes = text.to_slice
-        @text_parts << bytes
+        size = text.bytesize.to_u32
         @text_offsets << @text_total
-        @text_total += bytes.size.to_u32
+        @text_total += size
         @nodes << node
         @entries << NodeEntry.new(node.kind.value.to_u16!, 0_u16,
-          @text_offsets[-1], parent, 0_u32)
+          @text_total - size, parent, 0_u32)
         @counts << 0_u32
+      end
 
-        node.children.each { |c| add(c, i.to_u32!) }
-
+      # Дети узла slot: смежный диапазон дописью, затем рекурсия в
+      # каждого; пост-ордером — флаги, first_child, child_count.
+      def fill(node : Exml::Node, slot : Int32) : Nil
         cc = node.children.size
-        flags = 0_u16
-        fc = cc.zero? ? 0_u32 : (i + 1).to_u32
+        return set_leaf(slot, node) if cc.zero?
+        fc = @entries.size
+        node.children.each { |c| push_entry(c, slot.to_u32!) }
+        node.children.each_with_index { |c, k| fill(c, fc + k) }
         sticky = @sticky_leaf.call(node)
+        flags = NodeFlags::HAS_CHILDREN
         flags |= NodeFlags::STICKY_SELF if sticky
-        if cc > 0
-          flags |= NodeFlags::HAS_CHILDREN
-          # дети лежат [i+1, i+1+cc) — их флаги уже финальные
-          (i + 1...i + 1 + cc).each do |j|
-            sticky ||= (@entries.unsafe_fetch(j).flags & NodeFlags::STICKY) != 0
-          end
+        (fc...fc + cc).each do |j|
+          sticky ||= (@entries.unsafe_fetch(j).flags & NodeFlags::STICKY) != 0
         end
         flags |= NodeFlags::STICKY if sticky
-        @entries[i] = NodeEntry.new(node.kind.value.to_u16!, flags,
-          @text_offsets[i], parent, fc)
-        @counts[i] = cc.to_u32
+        set_slot(slot, flags, fc.to_u32, cc.to_u32)
+      end
+
+      private def set_leaf(slot : Int32, node : Exml::Node) : Nil
+        sticky = @sticky_leaf.call(node)
+        flags = sticky ? (NodeFlags::STICKY | NodeFlags::STICKY_SELF) : 0_u16
+        set_slot(slot, flags, 0_u32, 0_u32)
+      end
+
+      private def set_slot(slot : Int32, flags : UInt16,
+                           fc : UInt32, cc : UInt32) : Nil
+        e = @entries.unsafe_fetch(slot)
+        @entries[slot] = NodeEntry.new(e.kind, flags, e.payload, e.parent, fc)
+        @counts[slot] = cc
       end
 
       def finish : NodeTable
-        offsets = Slice(UInt32).new(@text_offsets.size)
+        offsets = Slice(UInt32).new(@text_offsets.size + 1)
         @text_offsets.each_with_index { |v, i| offsets[i] = v }
-        parts = @text_parts
-        total = @text_total.to_i32
-        texts = Slice(UInt8).new(total)
-        pos = 0
-        parts.each do |p|
-          p.copy_to(texts + pos)
-          pos += p.size
+        offsets[@text_offsets.size] = @text_total
+        texts = Slice(UInt8).new(@text_total.to_i32)
+        @nodes.each_with_index do |n, i|
+          text = n.text_attr || n.label_attr || ""
+          text.to_slice.copy_to(texts + offsets[i].to_i32)
         end
         entries = Slice(NodeEntry).new(@entries.size) { |i| @entries[i] }
         counts = Slice(UInt32).new(@counts.size) { |i| @counts[i] }
