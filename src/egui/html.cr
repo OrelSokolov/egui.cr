@@ -467,9 +467,12 @@ module Egui
     def self.box_style(style : String, base : BoxParams) : BoxParams      declarations(style).each do |key, val|
         case key
         when "background"
-          if (c = background_fill(val))
-            base.fill = c
-          end
+          # The shorthand RESETS background-color to its initial value
+          # (transparent), then applies whatever it spells: a shorthand
+          # without a color clears a previously declared color
+          # (`background-color: red; background: bottom fixed` paints
+          # nothing), with one it wins by declaration order.
+          base.fill = background_fill(val)
           background_url(val).try { |u| base.bg_image = u }
           background_repeat(val).try { |r| base.bg_repeat = r }
           frac, ox, oy = background_position_spec(val)

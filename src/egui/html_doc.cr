@@ -353,10 +353,23 @@ module Egui
       # Render the document into the given Ui (the browser's
       # scrollable page area — a central panel in practice). The
       # body's declarations open the inherit chain (canvas-level
-      # `color` etc. reach every descendant).
+      # `color` etc. reach every descendant). The root (`<html>`)
+      # declarations open it before `<body>` — CSS: inherited
+      # properties (`color`, `font-*`) propagate from the root element
+      # into every descendant, `<body>` reads them exactly like its
+      # children.
       def show(ui : Ui) : Nil
-        with_decls(body) do
-          walk_children(ui, body.children)
+        root = body.parent
+        if root && root.element?
+          with_decls(root) do
+            with_decls(body) do
+              walk_children(ui, body.children)
+            end
+          end
+        else
+          with_decls(body) do
+            walk_children(ui, body.children)
+          end
         end
       end
 
