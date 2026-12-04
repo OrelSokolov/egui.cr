@@ -1257,7 +1257,7 @@ module Egui
           STDERR.puts("[img] sync #{File.basename(path)}: " \
                       "#{(Time.instant - t0).total_milliseconds.round(1)}ms " \
                       "(#{frame ? "#{frame.width}x#{frame.height}" : "undecodable"}" \
-                      "#{result ? " — #{result.way}" : ""}) → tex #{id}")
+                      "#{result ? " — #{result.way}" : ""}) → tex #{id}") if Egui::ImageLoader.log?
         end
         id
       end

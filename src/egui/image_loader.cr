@@ -52,6 +52,13 @@ module Egui
     # [img] lines. Shared with Context#load_image's sync log.
     LOG_MX = Mutex.new
 
+    # The [img] lines are opt-in (EGUI_IMG_LOG=1): engine visibility
+    # when debugging images, pure noise everywhere else (a WPT run
+    # syncs two textures per test — hundreds of lines per page).
+    def self.log? : Bool
+      ENV["EGUI_IMG_LOG"]? == "1"
+    end
+
     # path → lifecycle: :loading (in flight), :ready, :failed.
     # Touched only by the frame thread (submit/poll) — the workers
     # communicate through the mutex-guarded mailboxes.
@@ -127,7 +134,7 @@ module Egui
           LOG_MX.synchronize do
             STDERR.puts("[img] upload #{File.basename(res.path)}: " \
                         "#{(Time.instant - t0).total_milliseconds.round(2)}ms " \
-                        "(#{res.w}x#{res.h}) → tex #{id}")
+                        "(#{res.w}x#{res.h}) → tex #{id}") if ImageLoader.log?
           end
           if id > 0_u64
             @textures[res.path] = id
@@ -139,7 +146,7 @@ module Egui
         else
           LOG_MX.synchronize do
             STDERR.puts("[img] failed #{File.basename(res.path)}: " \
-                        "unreadable or undecodable")
+                        "unreadable or undecodable") if ImageLoader.log?
           end
           @state[res.path] = :failed
         end
@@ -197,7 +204,7 @@ module Egui
                       "decode #{(dt - t_read).total_milliseconds.round(1)}ms " \
                       "(#{frame.width}x#{frame.height}" \
                       "#{job.box_w ? " scaled for box #{job.box_w}x#{job.box_h}" : ""})" \
-                      " — #{result.way}")
+                      " — #{result.way}") if ImageLoader.log?
         end
         Finished.new(job.path, frame.width, frame.height, frame.rgba)
       end
