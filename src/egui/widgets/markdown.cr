@@ -174,12 +174,15 @@ module Egui
           end
           # Полный экстент из таблицы: ScrollArea измеряет размер
           # контента из inner.min_rect — полоса не строила поток,
-          # размер восстанавливается (фон ниже патчится той же
-          # величиной, ui.interact получает его же).
+          # размер восстанавливается по НАРИСОВАННОЙ границе
+          # (painted_height; длина потока уходит в курсор — иначе
+          # хвостовой зазор последнего блока даёт фантомную высоту,
+          # перелетающую knife-edge guard скроллбара). Фон ниже
+          # патчится той же величиной, ui.interact получает её же.
           top_w = t.top - off
           body.min_rect = body.min_rect.union(Rect.from_min_size(
             Pos2.new(origin.x + @pad_x, top_w),
-            Vec2.new(body_width, t.total_height)))
+            Vec2.new(body_width, t.painted_height)))
           body.cursor = Pos2.new(origin.x + @pad_x, top_w + t.total_height)
         else
           # Холодный путь (первый кадр, смена ширины/контента, роловбэк
@@ -196,7 +199,7 @@ module Egui
                 (body.child_counter - c0).to_u32!, i.to_u32!,
                 (x0 + off_x).to_f32!,
                 Markdown.kind_code(node.name), Markdown.kind_level(node.name),
-                0_u16, 0_u64)
+                0_u16, FlowEntry.pack_bottom(body.min_rect.max.y - y0))
             end
           end
           # Верификация: кэш жив (та же ширина, наблюдение совпадает) —
@@ -205,9 +208,9 @@ module Egui
           Egui::Bench.span("md.layout.verify") do
             if table.nil? || table.width != body_width ||
                table.size != nodes.size ||
-               Markdown.drifted?(table.entries, @@capture)
+               Egui::FlowTable.drifted?(table.entries, @@capture)
               Egui::Bench.count("md.layout.miss")
-              table = Markdown.build_table(@@capture, body_width)
+              table = Egui::FlowTable.build(@@capture, body_width)
               Markdown::LAYOUT_CACHE.clear if Markdown::LAYOUT_CACHE.size >= 32
               Markdown::LAYOUT_CACHE[@source] = table
               Egui::Bench.count("md.layout.gap") if table.integrity_violations > 0

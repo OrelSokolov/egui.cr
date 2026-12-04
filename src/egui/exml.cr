@@ -3434,7 +3434,7 @@ module Egui
               # (inner scroll sinks — textareas — still take the wheel
               # first; see ScrollArea).
               panel.scroll_area do |scroll|
-                render_children_of(child, scroll, ctx, rt)
+                render_flow(child, scroll, ctx, rt)
               end
             end
           when .statusbar?
@@ -3678,6 +3678,171 @@ module Egui
         dx = ui.cursor.x - x0
         dy = ui.cursor.y - y0
         @culled[node.path] = {dx, dy, ui.child_counter - c0} if dy > 0.0 || dx > 0.0
+      end
+
+      # ── band rendering (NO_MUTATIONS, этап 4) ───────────────────────
+      #
+      # Результат обхода потока <central> — ДАННЫЕ: FlowTable
+      # (flow_table.cr). Холодный путь (первый кадр, смена версии
+      # контента/ширины, периодическая ревалидация): полный обход с
+      # capture'ом каждого top-level ребёнка central'а в рабочий буфер.
+      # Band-кадр: lower_bound находит полосу, рендерятся только
+      # пересекающие её дети ПЛЮС sticky-дети (position:sticky
+      # всплывает обратно во вьюпорт — в потоке полосы их нет,
+      # пропуск стёр бы прилипший бокс со второго кадра); child_counter
+      # сеется префиксной id-базой (пропущенные блоки не сдвигают id
+      # видимых — Memory-состояние переживает прокрутку), полный
+      # экстент синтезируется из таблицы (ScrollArea измеряет content
+      # size из inner.min_rect).
+      #
+      # Версия контента — {store-writes, stylesheet version, doc
+      # version}: ЛЮБАЯ запись в стор инвалидирует таблицу целиком
+      # (динамическая страница живёт на холодном пути — та же цена,
+      # что и раньше; статическая получает полосу). Страховка от
+      # нетрекаемых изменений layout (async <img> грузится и меняет
+      # высоту без записи в стор — урок cull-записей 403fa2a):
+      # периодическая ревалидация — раз в REVALIDATE_FRAMES кадров
+      # холодный ход переснимает поток и сверяет дрифт (расхождение →
+      # явная пересборка, счётчик exml.band.miss).
+      #
+      # Откат: EGUI_EXML_BAND=0. EXML_REVALIDATE переопределяет период
+      # ревалидации (тесты сети).
+      REVALIDATE_FRAMES = (ENV["EXML_REVALIDATE"]? || "90").to_i
+
+      @@exml_band : Bool = ENV["EGUI_EXML_BAND"]? ? ENV["EGUI_EXML_BAND"] != "0" : true
+
+      def self.exml_band=(v : Bool) : Bool
+        @@exml_band = v
+      end
+
+      def self.exml_band? : Bool
+        @@exml_band
+      end
+
+      @band_table : FlowTable? = nil
+      @band_page : String = ""
+      @band_version : UInt64 = 0
+      @band_width : Float64 = -1.0
+      @band_age : Int32 = 0
+      @band_sticky : Array(Int32) = [] of Int32
+      @band_capture : Array(FlowEntry) = Array(FlowEntry).new(256)
+
+      # Версия контента: записи в стор, версия стилей (хот-релоад/
+      # тема) и версия документа. hash кортежа — без аллокаций.
+      private def band_version(ctx : Context, rt : Runtime) : UInt64
+        {rt.total_writes, ctx.stylesheet.version, @doc_version}.hash.to_u64!
+      end
+
+      # Диспетчер потока <central>: band-кадр или холодный ход.
+      private def render_flow(parent : Node, ui : Ui, ctx : Context,
+                              rt : Runtime) : Nil
+        kids = parent.children
+        return render_children_of(parent, ui, ctx, rt) if kids.empty?
+        width = ui.available_width
+        version = band_version(ctx, rt)
+        sp = ui.scroll_port
+        off = sp.try(&.offset.y) || 0.0
+        off_x = sp.try(&.offset.x) || 0.0
+        table = @band_table
+        if @@exml_band && table && @band_page == parent.path &&
+           @band_version == version && @band_width == width &&
+           table.size == kids.size && @band_age < REVALIDATE_FRAMES &&
+           (t = table)
+          @band_age += 1
+          render_band(t, kids, ui, ctx, rt, off, off_x)
+        else
+          walk_flow(parent, kids, ui, ctx, rt, version, width, off, off_x)
+        end
+      end
+
+      private def render_band(t : FlowTable, kids : Array(Node), ui : Ui,
+                              ctx : Context, rt : Runtime, off : Float64,
+                              off_x : Float64) : Nil
+        Egui::Bench.span("exml.band") do
+          from, till = t.band_range(ui.clip.min.y + off, ui.clip.max.y + off)
+          (from...till).each { |i| render_band_child(t, kids, ui, ctx, rt, i, off, off_x) }
+          # sticky-дети всегда в отрисовке: их бокс всплывает обратно
+          # во вьюпорт (Ui#sticky_shift), в потоке полосы их нет.
+          @band_sticky.each do |i|
+            render_band_child(t, kids, ui, ctx, rt, i, off, off_x) if i < from || i >= till
+          end
+          Egui::Bench.count("exml.band.frames") if till > from
+        end
+        # Полный экстент из таблицы по НАРИСОВАННОЙ границе (см.
+        # FlowTable#painted_height — синтез по длине потока давал
+        # фантомные 6px и зажигал скроллбар там, где полный обход его
+        # не рисовал). Курсор уходит на длину потока.
+        top_w = t.top - off
+        ui.min_rect = ui.min_rect.union(Rect.from_min_size(
+          Pos2.new(t.entries[0].x - off_x, top_w),
+          Vec2.new(ui.max_rect.width, t.painted_height)))
+        ui.cursor = Pos2.new(ui.cursor.x, top_w + t.total_height)
+      end
+
+      private def render_band_child(t : FlowTable, kids : Array(Node),
+                                    ui : Ui, ctx : Context, rt : Runtime,
+                                    i : Int32, off : Float64, off_x : Float64) : Nil
+        e = t.entries[i]
+        ui.cursor = Pos2.new(e.x - off_x, e.y - off)
+        ui.child_counter = t.id_base(i)
+        render(kids[e.node], ui, ctx, rt)
+        Egui::Bench.count("exml.band.block")
+      end
+
+      private def walk_flow(parent : Node, kids : Array(Node), ui : Ui,
+                            ctx : Context, rt : Runtime, version : UInt64,
+                            width : Float64, off : Float64, off_x : Float64) : Nil
+        @band_capture.clear
+        Egui::Bench.span("exml.walk") do
+          kids.each_with_index do |child, i|
+            y0 = ui.cursor.y
+            x0 = ui.cursor.x
+            c0 = ui.child_counter
+            render(child, ui, ctx, rt)
+            @band_capture << FlowEntry.new(
+              (y0 + off).to_f32!, (ui.cursor.y - y0).to_f32!,
+              (ui.child_counter - c0).to_u32!, i.to_u32!,
+              (x0 + off_x).to_f32!,
+              (child.name.hash & 0xFF).to_u8!, 0_u8, 0_u16,
+              FlowEntry.pack_bottom(ui.min_rect.max.y - y0))
+          end
+        end
+        t = @band_table
+        same = t && @band_page == parent.path && @band_version == version &&
+               @band_width == width && t.size == kids.size
+        # Дрифт при НЕизменившейся версии — нетрекаемое изменение
+        # layout (async-картинка и т.п.): явная пересборка, счётчик
+        # ловит частоту (норма — 0 на стационаре).
+        drifted = same && (tbl = t) &&
+                  FlowTable.drifted?(tbl.entries, @band_capture)
+        if drifted || !same
+          Egui::Bench.count("exml.band.miss") if drifted
+          Egui::Bench.count("exml.band.miss") unless t
+          built = FlowTable.build(@band_capture, width)
+          @band_table = built
+          @band_page = parent.path
+          @band_version = version
+          @band_width = width
+          @band_sticky.clear
+          kids.each_with_index do |c, i|
+            @band_sticky << i if subtree_sticky?(c, ctx)
+          end
+          Egui::Bench.count("exml.band.gap") if built.integrity_violations > 0
+        end
+        @band_age = 0
+        # Shadow-поиск полосы (контроль эквивалентности на холодном
+        # пути): выборка сверяется с реальными рендерами детей в
+        # bench-отчёте (span'ы/widgets).
+        Egui::Bench.span("exml.band.search") do
+          @band_table.try do |t2|
+            in_band = false
+            t2.band(ui.clip.min.y + off, ui.clip.max.y + off) do
+              Egui::Bench.count("exml.band.block")
+              in_band = true
+            end
+            Egui::Bench.count("exml.band.frames") if in_band
+          end
+        end
       end
 
       def render_body(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
