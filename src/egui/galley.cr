@@ -43,6 +43,25 @@ module Egui
       h &* 1_000_003_u64 &+ @background.hash
     end
 
+    # The hasher protocol (Array#hash walks elements through it): the
+    # default Reference#hash(hasher) keys on object_id, and the preset
+    # runs are REBUILT every frame (markdown's HTML path) — without
+    # this override `Array(TextRun)#hash` would churn per frame and the
+    # RichLabel/Label preset keys would miss the paint cache forever
+    # (the scrolled-away frame rebuilt every preset label each tick).
+    def hash(hasher)
+      hasher = @text.hash(hasher)
+      hasher = @size.hash(hasher)
+      hasher = @color.hash(hasher)
+      hasher = @underline.hash(hasher)
+      hasher = @family.hash(hasher)
+      hasher = @bold.hash(hasher)
+      hasher = @italic.hash(hasher)
+      hasher = @strikethrough.hash(hasher)
+      @background.hash(hasher)
+      hasher
+    end
+
     def ==(other : TextRun) : Bool
       text == other.text && size == other.size && color == other.color &&
         underline? == other.underline? && family == other.family &&
