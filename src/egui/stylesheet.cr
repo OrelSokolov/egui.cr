@@ -119,11 +119,27 @@ module Egui
       end
     end
 
+    # The absolute-length spellings (`px`/`in`/`cm`/`mm`/`pt`/`pc`)
+    # → px (the 96px/inch reference pixel), nil for every relative
+    # unit — the `%`/viewport family has no meaning at parse sites
+    # with no Ui/Context to resolve against (inline border widths).
+    def absolute_px : Float64?
+      case @unit
+      when :px   then @value
+      when :in   then @value * 96.0
+      when :cm   then @value * 96.0 / 2.54
+      when :mm   then @value * 96.0 / 25.4
+      when :pt   then @value * 96.0 / 72.0
+      when :pc   then @value * 96.0 / 6.0
+      else            nil
+      end
+    end
+
     # Every Context-derived unit (`px`, `rem`, `vw`/`vh`/`vmin`/`vmax`,
     # `env()` insets) — shared by #resolve and #resolve_in.
     private def resolve_ctx(ctx : Context, axis : Symbol) : Float64?
       case @unit
-      when :px   then @value
+      when :px, :in, :cm, :mm, :pt, :pc then absolute_px
       when :rem  then @value * ctx.style.font_size * ctx.font_scale
       when :vw   then @value / 100.0 * ctx.visible_screen.width
       when :vh   then @value / 100.0 * ctx.visible_screen.height
@@ -137,12 +153,6 @@ module Egui
       when :safe_right  then @value * ctx.safe_area.right
       when :safe_bottom then @value * ctx.safe_area.bottom
       when :safe_left   then @value * ctx.safe_area.left
-      # CSS absolute units (96 px/inch reference pixel)
-      when :in          then @value * 96.0
-      when :cm          then @value * 96.0 / 2.54
-      when :mm          then @value * 96.0 / 25.4
-      when :pt          then @value * 96.0 / 72.0
-      when :pc          then @value * 96.0 / 6.0
       else nil
       end
     end

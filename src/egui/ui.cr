@@ -1817,15 +1817,61 @@ module Egui
     # `:dotted` round dots, `:double`/`:groove`/`:ridge`/`:inset`/
     # `:outset` the layered CSS bands — see
     # `.styled_stroke_commands`; per-side borders ignore it). `shadow` is the CSS `box-shadow` (an explicit
-    # CSS `background-image` layer of a box: the uploaded texture, its
-    # natural tile size, the `repeat` mode and the `background-position`
-    # as fractions of (area - tile) per axis (keywords/percentages; the
-    # CSS `%` model). Painted into a slot reserved BEFORE the contents
+    # CSS intrinsic dimensions of a background image: px width/height
+    # (nil = absent), the percentage flags (the SVG root
+    # `width="40%"` spelling), and the intrinsic ratio (a viewBox
+    # ratio for SVGs). `tile_for` resolves the per-tile size against
+    # the background positioning area — css3-background default
+    # sizing: both dimensions win, one + ratio derives the other, one
+    # alone takes the positioning area on the missing axis, a
+    # ratio-only image contain-fits, a fully dimensionless image
+    # stretches to the area (`background-intrinsic-*`).
+    record BgIntrinsic, width : Float64?, height : Float64?,
+      width_pct : Bool = false, height_pct : Bool = false,
+      ratio : Float64? = nil do
+      def tile_for(area : Vec2) : Vec2
+        iw = width
+        ih = height
+        w = iw && (width_pct ? area.x * iw / 100.0 : iw)
+        h = ih && (height_pct ? area.y * ih / 100.0 : ih)
+        if w && h
+          Vec2.new(w, h)
+        elsif w && (r = ratio)
+          Vec2.new(w, w / r)
+        elsif h && (r = ratio)
+          Vec2.new(h * r, h)
+        elsif w
+          Vec2.new(w, area.y)
+        elsif h
+          Vec2.new(area.x, h)
+        elsif (r = ratio)
+          # the largest rectangle at the ratio inside the area
+          if area.x / area.y > r
+            Vec2.new(area.y * r, area.y)
+          else
+            Vec2.new(area.x, area.x / r)
+          end
+        else
+          area
+        end
+      end
+    end
+
+    # CSS `background-image` layer of a box: the uploaded texture, the
+    # CSS intrinsic spec (`BgIntrinsic`) the per-tile size resolves
+    # from at paint time — the positioning area exists only there —
+    # the `repeat` mode and the `background-position` as fractions of
+    # (area - tile) per axis (keywords/percentages; the CSS `%`
+    # model). Length offsets ride `ox`/`oy` (px from the area's origin,
+    # CSS length semantics — a fraction can't know (area - tile) at
+    # parse time); a nil axis falls back to the fraction. Painted into
+    # a slot reserved BEFORE the contents
     # run (under the children, over the color fill — the CSS paint
     # order), expanded into tiles by the backends at draw time
     # (`ImageCmd#tile`).
-    record BackgroundLayer, texture : UInt64, tile : Vec2, repeat : Symbol,
-      position : Vec2 = Vec2.zero
+    record BackgroundLayer, texture : UInt64, intrinsic : BgIntrinsic?,
+      repeat : Symbol, position : Vec2 = Vec2.zero,
+      ox : Float64? = nil, oy : Float64? = nil
 
     # The background positioning area of a box: CSS `background-origin:
     # padding-box` — the border insets it (uniform width, or the
@@ -2251,8 +2297,14 @@ module Egui
       box_pos_id : Id? = nil
       if positioning
         box_pos_id = next_widget_id
-        last_h = @ctx.memory.layer_sizes[box_pos_id]?.try(&.y) ||
-                 Overlay::ESTIMATE.y
+        # The settle scheme (last frame's measured height) — except a
+        # DEFINITE CSS `height` is known right away: the containing
+        # block is correct on the FIRST frame (a headless reftest
+        # renders a page once, and an absolute child of a
+        # definite-height relative parent must not wait for settle).
+        last_h = definite_h ? definite_h + mt + mb
+          : (@ctx.memory.layer_sizes[box_pos_id]?.try(&.y) ||
+             Overlay::ESTIMATE.y)
         child.pos_context = Rect.from_min_size(child.max_rect.min - Vec2.new(ml, mt),
           Vec2.new(child.max_rect.width + ml + mr, last_h))
         @ctx.memory.use_id(box_pos_id)
@@ -2529,13 +2581,15 @@ module Egui
         # The pattern area is the padding box: the border insets it.
         if (bl = bg_image) && bl.texture != 0 && (idx = bgi_index)
           area = bg_area(outer, sides, stroke ? eff_width : 0.0)
+          tile = bl.intrinsic.try(&.tile_for(Vec2.new(area.width, area.height))) ||
+                 Vec2.new(100.0, 100.0)
           painter.set(idx, ImageCmd.new(painter.clip, area,
             Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
             bl.texture, Color32.new(255, 255, 255, 255),
-            tile: bl.tile, repeat: bl.repeat,
+            tile: tile, repeat: bl.repeat,
             tile_pos: Vec2.new(
-              bl.position.x.clamp(0.0, 1.0) * (area.width - bl.tile.x),
-              bl.position.y.clamp(0.0, 1.0) * (area.height - bl.tile.y))))
+              bl.ox || bl.position.x.clamp(0.0, 1.0) * (area.width - tile.x),
+              bl.oy || bl.position.y.clamp(0.0, 1.0) * (area.height - tile.y))))
         end
         # The pseudo-element rects — `::before` (under contents) and
         # `::after` (over) — resolved against `outer` as the containing
@@ -3189,13 +3243,15 @@ module Egui
       # The pattern area is the padding box: the border insets it.
       if (bl = bg_image) && bl.texture != 0 && (idx = bgi_index)
         area = bg_area(outer, sides, stroke ? stroke_width.as?(Float64) || 1.0 : 0.0)
+        tile = bl.intrinsic.try(&.tile_for(Vec2.new(area.width, area.height))) ||
+               Vec2.new(100.0, 100.0)
         painter.set(idx, ImageCmd.new(painter.clip, area,
           Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
           bl.texture, Color32.new(255, 255, 255, 255),
-          tile: bl.tile, repeat: bl.repeat,
+          tile: tile, repeat: bl.repeat,
           tile_pos: Vec2.new(
-            bl.position.x.clamp(0.0, 1.0) * (area.width - bl.tile.x),
-            bl.position.y.clamp(0.0, 1.0) * (area.height - bl.tile.y))))
+            bl.ox || bl.position.x.clamp(0.0, 1.0) * (area.width - tile.x),
+            bl.oy || bl.position.y.clamp(0.0, 1.0) * (area.height - tile.y))))
       end
       if (s = sh)
         slot = s.inset? ? sh_over : sh_under

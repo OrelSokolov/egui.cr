@@ -143,16 +143,79 @@ module Egui
 
     # SVG → RGBA at the viewBox's intrinsic size (the caller scales);
     # `currentColor` resolves to black, like an <img> with no CSS color.
-    # nil for sources NanoSVG cannot size.
+    # A source without intrinsic dimensions rasterizes at the CSS
+    # default object size (300×150) — NanoSVG cannot size it, but the
+    # rasterizer scales the bitmap to the consumer's box anyway
+    # (`ImageCmd#tile`, `Svg`'s fit). nil when even that fails.
     private def self.svg_decode(bytes : Bytes) : Frame?
       return nil unless svg?(bytes)
       source = String.new(bytes)
-      img = NanoSvgCr.image(source, Color32.new(0, 0, 0))
-      return nil unless img
-      w = {img.width.ceil.to_i, 1}.max
-      h = {img.height.ceil.to_i, 1}.max
-      rgba = NanoSvgCr.rasterize(source, Color32.new(0, 0, 0), w, h)
+      tint = Color32.new(0, 0, 0)
+      intr = svg_intrinsic(bytes)
+      img = NanoSvgCr.image(source, tint)
+      w, h = if img
+        {img.width.ceil.to_i, img.height.ceil.to_i}
+      else
+        # no intrinsic size — or a LONE axis (width-only/height-only):
+        # the missing axes decode at the CSS default object size, the
+        # known axis at its intrinsic px (the sized-viewport rewrite
+        # makes the SVG's own percentages fill it exactly — a blind
+        # 300×150 would letterbox a width-only source into a
+        # transparent band)
+        {(intr.try(&.width) || 300.0).ceil.to_i,
+         (intr.try(&.height) || 150.0).ceil.to_i}
+      end
+      w = {w, 1}.max
+      h = {h, 1}.max
+      rgba = NanoSvgCr.rasterize(source, tint, w, h)
       rgba ? Frame.new(width: w, height: h, rgba: rgba) : nil
+    end
+
+    # CSS intrinsic dimensions of an image payload (the
+    # `background-image` tile sizing): the SVG root's
+    # width/height/viewBox (percentages flagged, the viewBox ratio),
+    # bitmaps as both dims. nil = unknown.
+    def self.intrinsic(bytes : Bytes) : Ui::BgIntrinsic?
+      if svg?(bytes)
+        svg_intrinsic(bytes)
+      else
+        (images_size(bytes) || implementation.image_size(bytes)).try do |s|
+          Ui::BgIntrinsic.new(s.x, s.y)
+        end
+      end
+    end
+
+    # The root `<svg …>` tag's own sizing attributes: width/height as
+    # px values (a `%` sets the pct flag — CSS: a percentage of the
+    # positioning area) and the aspect ratio from the viewBox.
+    private def self.svg_intrinsic(bytes : Bytes) : Ui::BgIntrinsic?
+      tag = String.new(bytes[0, {bytes.size, 2048}.min])[/<svg\b[^>]*>/im]?
+      return nil unless tag
+      w = svg_len(tag, "width")
+      h = svg_len(tag, "height")
+      ratio = nil
+      if (m = tag.match(/\bviewBox\s*=\s*["']([^"']*)["']/i)) &&
+         (nums = $1.split(/[,\s]+/).map(&.to_f64?)) &&
+         nums.size == 4 && (vw = nums[2]?) && (vh = nums[3]?) &&
+         vw > 0 && vh > 0
+        ratio = vw / vh
+      end
+      Ui::BgIntrinsic.new(w.try(&.[0]), h.try(&.[0]),
+        w.try(&.[1]) || false, h.try(&.[1]) || false, ratio)
+    end
+
+    # One root-tag length: `"40"`, `"40px"` (absolute units through
+    # the engine's StyleLength) or `"40%"` → the value + pct flag.
+    private def self.svg_len(tag : String, attr : String) : {Float64, Bool}?
+      m = tag.match(/\b#{attr}\s*=\s*["']([^"']*)["']/i) || return nil
+      t = m[1].strip
+      return nil if t.empty?
+      if t.ends_with?("%")
+        (v = t.rchop("%").to_f64?) ? {v, true} : nil
+      else
+        (v = StyleLength.parse?(t).try(&.absolute_px) || t.to_f64?) ?
+          {v, false} : nil
+      end
     end
 
     private def self.svg_image_size(bytes : Bytes) : Vec2?

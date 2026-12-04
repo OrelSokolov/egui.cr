@@ -578,6 +578,7 @@ module Egui
       @available_rect = Rect.zero
       @app_screen_rect = Rect.zero
       @texture_cache = {} of String => UInt64
+      @image_intrinsic_cache = {} of String => Ui::BgIntrinsic?
       @url_images = {} of String => Http::UrlImage
       # Off-frame file-image decoding (see image_loader.cr — the
       # folder_gallery worker, framework-side).
@@ -1267,6 +1268,17 @@ module Egui
     # nil = unknown.
     def image_size(path : String) : Vec2?
       read_image_bytes(path).try { |b| ImageCodec.image_size(b) }
+    end
+
+    # The CSS intrinsic dimensions of an image file (`Ui::BgIntrinsic`)
+    # — the `background-image` tile sizing consumes them. Memoized per
+    # path (the bytes re-read per frame otherwise); nil = unknown.
+    def image_intrinsic(path : String) : Ui::BgIntrinsic?
+      unless @image_intrinsic_cache.has_key?(path)
+        @image_intrinsic_cache[path] =
+          read_image_bytes(path).try { |b| ImageCodec.intrinsic(b) }
+      end
+      @image_intrinsic_cache[path]
     end
 
     # The off-frame counterpart of #load_image (image_loader.cr — the

@@ -69,6 +69,9 @@ module Egui
     # declaration is skipped, not guessed).
     def self.color(s : String) : Color32?
       return NAMED_COLORS[s.strip.downcase] if NAMED_COLORS.has_key?(s.strip.downcase)
+      # CSS `transparent` — a fully transparent black (works as a
+      # background fill, a border color, anything a color fits)
+      return Color32.new(0, 0, 0, 0) if s.strip.downcase == "transparent"
       return nil unless s.starts_with?('#')
       hex = s[1..]
       hex = hex.chars.map { |c| "#{c}#{c}" }.join if hex.size == 3
@@ -167,40 +170,57 @@ module Egui
       :repeat if tokens.includes?("repeat")
     end
 
-    # The `background-position` of a declaration → the CSS fractions
-    # of (area - tile) per axis. One or two keywords (`bottom`,
-    # `left top`), percentages (`0% 50%`); a lone keyword sets its
-    # axis, the other stays centered (CSS one-value form). Length
-    # offsets parse as area fractions — an approximation, noted in the
-    # BoxParams docs. nil when nothing position-like is present.
-    def self.background_position(val : String) : Vec2?
-      frac = ->(tok : String) do
-        if (p = tok.rchop("%").to_f64?)
-          p / 100.0
+    # The `background-position` of a declaration. Keywords and
+    # percentages resolve to the CSS fractions of (area - tile) per
+    # axis; LENGTH offsets (`48px`, `0.5in`, …) can't be fractions at
+    # parse time — they ride `ox`/`oy` (px from the area origin, the
+    # BackgroundLayer paint resolves them per axis). A lone value sets
+    # its axis, the other stays centered (CSS one-value form); the
+    # first of two values is X unless it is a vertical keyword (CSS
+    # `bottom 5px`). Returns {fractions, offset_x, offset_y} — nil
+    # members mean "no value" / "no px offset for this axis". All-nil
+    # when nothing position-like is present.
+    def self.background_position_spec(val : String) : {Vec2?, Float64?, Float64?}
+      pos = ->(tok : String) do
+        if (p = tok.rchop("%").to_f64?) && tok.ends_with?("%")
+          {:frac, p / 100.0}
+        elsif KEYWORD_POS[tok]?
+          {:frac, KEYWORD_POS[tok]}
+        elsif (l = StyleLength.parse?(tok).try(&.absolute_px))
+          {:px, l}
         else
-          KEYWORD_POS[tok]?
+          nil
         end
       end
       tokens = val.split.map(&.downcase).select do |t|
         {"left", "right", "top", "bottom", "center"}.includes?(t) ||
-          t.ends_with?("%")
+          t.ends_with?("%") || StyleLength.parse?(t).try(&.absolute_px)
       end
-      return nil if tokens.empty?
-      return nil if tokens.size > 2
+      return {nil, nil, nil} if tokens.empty? || tokens.size > 2
       if tokens.size == 1
         t = tokens[0]
-        if (f = frac.call(t))
-          if {"left", "right", "center"}.includes?(t)
-            return Vec2.new(f, 0.5)
-          end
-          return Vec2.new(0.5, f)
+        kind, v = pos.call(t).not_nil!
+        if kind == :px
+          # one length: X offset, Y stays centered (CSS)
+          return {Vec2.new(0.0, 0.5), v.as(Float64), nil}
         end
-        return nil
+        f = v.as(Float64)
+        return {Vec2.new(f, 0.5), nil, nil} \
+          if {"left", "right", "center"}.includes?(t)
+        return {Vec2.new(0.5, f), nil, nil}
       end
-      x = frac.call(tokens[0])
-      y = frac.call(tokens[1])
-      return nil unless x && y
-      Vec2.new(x, y)
+      # two values: X first, unless the first is a vertical keyword
+      a, b = tokens[0], tokens[1]
+      a, b = b, a if {"top", "bottom"}.includes?(a) &&
+                     !{"top", "bottom"}.includes?(b)
+      ka, va = pos.call(a).not_nil!
+      kb, vb = pos.call(b).not_nil!
+      fx = ka == :px ? nil : va.as(Float64)
+      fy = kb == :px ? nil : vb.as(Float64)
+      ox = ka == :px ? va.as(Float64) : nil
+      oy = kb == :px ? vb.as(Float64) : nil
+      fr = (fx || fy) ? Vec2.new(fx || 0.0, fy || 0.5) : nil
+      {fr, ox, oy}
     end
 
     # The position keywords → their axis fractions.
@@ -208,6 +228,14 @@ module Egui
       "left" => 0.0, "top" => 0.0, "center" => 0.5,
       "right" => 1.0, "bottom" => 1.0,
     }
+
+    # One CSS length of a style declaration ("10", "10px", `1in` —
+    # the absolute units) → px; nil for relative units and junk. The
+    # bare-number and px spellings the padding keys take.
+    def self.style_len_px(val : String) : Float64?
+      t = val.strip.downcase
+      t.to_f64? || StyleLength.parse?(t).try(&.absolute_px)
+    end
 
     # The CSS `background` shorthand → the paintable color: a token
     # list (paren re-joined, like #shadow) where the color may sit
@@ -330,11 +358,16 @@ module Egui
       # CSS `background-image`: the image url (resolved against the
       # document base before it reaches here) + the `repeat` mode and
       # the position as fractions of (area - tile) per axis (the CSS
-      # keyword/percentage model; length offsets read as fractions of
-      # the area — a close-enough approximation for now).
+      # keyword/percentage model); length offsets ride `bg_ox`/`bg_oy`
+      # (px from the area origin — a fraction can't know (area - tile)
+      # at parse time).
       property bg_image : String?
       property bg_repeat : Symbol = :repeat
       property bg_position : Vec2 = Vec2.zero
+      # CSS length `background-position` offsets per axis (nil = the
+      # fraction axis of `bg_position` applies).
+      property bg_ox : Float64? = nil
+      property bg_oy : Float64? = nil
 
       def initialize(@fill = nil, @stroke = nil, @rounding = nil,
                      @corners = nil, @margin = nil,
@@ -393,9 +426,10 @@ module Egui
           end
           background_url(val).try { |u| base.bg_image = u }
           background_repeat(val).try { |r| base.bg_repeat = r }
-          if (pos = background_position(val))
-            base.bg_position = pos
-          end
+          frac, ox, oy = background_position_spec(val)
+          base.bg_position = frac if frac
+          base.bg_ox = ox if ox
+          base.bg_oy = oy if oy
         when "background-color"
           if (c = color(val))
             base.fill = c
@@ -405,9 +439,10 @@ module Egui
         when "background-repeat"
           base.bg_repeat = background_repeat(val) || :repeat
         when "background-position"
-          if (pos = background_position(val))
-            base.bg_position = pos
-          end
+          frac, ox, oy = background_position_spec(val)
+          base.bg_position = frac if frac
+          base.bg_ox = ox if ox
+          base.bg_oy = oy if oy
         when "stroke", "border-color"
           base.stroke = color(val)
         when "border-style"
@@ -497,16 +532,16 @@ module Egui
             base.rounding = val.to_f64?
           end
         when "padding"
-          if (n = val.to_f64?)
+          if (n = style_len_px(val))
             base.margin = Vec2.new(n, n)
           end
         when "padding-x", "padding-left", "padding-right"
-          if (n = val.to_f64?)
+          if (n = style_len_px(val))
             m = base.margin || Vec2.zero
             base.margin = Vec2.new(n, m.y)
           end
         when "padding-y", "padding-top", "padding-bottom"
-          if (n = val.to_f64?)
+          if (n = style_len_px(val))
             m = base.margin || Vec2.zero
             base.margin = Vec2.new(m.x, n)
           end
@@ -745,16 +780,17 @@ module Egui
       rect = nil
       html_block(attrs, scoped: false) do |ui|
         # CSS `background-image`: the texture loads here (the engine's
-        # image seam), the tile size is the image's natural size, the
-        # pattern paints under the box's contents (`Ui#box` reserved
-        # slot).
+        # image seam), the tile size resolves at paint time from the
+        # CSS intrinsic spec against the positioning area
+        # (`Ui::BgIntrinsic#tile_for`), the pattern paints under the
+        # box's contents (`Ui#box` reserved slot).
         bg = nil
         if (src = params.bg_image) && !src.empty?
           tex = ui.ctx.load_image(src)
           if tex != 0
-            natural = ui.ctx.image_size(src) || Vec2.new(100.0, 100.0)
-            bg = Ui::BackgroundLayer.new(tex, natural, params.bg_repeat,
-              params.bg_position)
+            bg = Ui::BackgroundLayer.new(tex, ui.ctx.image_intrinsic(src),
+              params.bg_repeat, params.bg_position,
+              params.bg_ox, params.bg_oy)
           end
         end
         # CSS per-side borders (`border-left: 3px solid #f00`): a sides

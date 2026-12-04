@@ -161,19 +161,34 @@ class WptRunner
     # the texture compositor: ImageCmds composite real pixels (the
     # checker placeholder otherwise)
     Egui::Capybara::Images.install!(ctx)
+    # the document parses BEFORE the frame so the same Document
+    # renders twice (see below)
+    doc = Egui::Html::Document.new(File.read(path).scrub,
+      base_dir: File.dirname(File.expand_path(path)))
     screen = Egui::Rect.from_min_size(Egui::Pos2.zero,
       Egui::Vec2.new(WIDTH.to_f64, HEIGHT.to_f64))
     ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, 0.016))
     begin
-      ctx.central_panel do |ui|
-        doc = Egui::Html::Document.new(File.read(path).scrub,
-          base_dir: File.dirname(File.expand_path(path)))
-        doc.show(ui)
+      # Two frames: settle-dependent layout (the relative box's
+      # containing block, sticky shifts — Memory#layer_sizes from last
+      # frame) needs a prior pass, like a browser's steady state. The
+      # raster comes from the SECOND frame.
+      commands = nil
+      2.times do |i|
+        # Iteration 0 reuses the frame begun above; later iterations
+        # begin their own. A new frame must NOT be begun after the
+        # last capture: #end_frame hands out the painter's LIVE
+        # command list — the next #begin_frame resets it (a dangling
+        # begin here blanked every page).
+        ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, 0.016)) if i > 0
+        ctx.central_panel do |ui|
+          doc.show(ui)
+        end
+        commands = ctx.end_frame
       end
-      commands = ctx.end_frame
       raster = Egui::Capybara::Raster.new(WIDTH, HEIGHT,
         Egui::Color32.rgb(255, 255, 255))
-      raster.render(commands)
+      raster.render(commands.not_nil!)
       raster
     ensure
       # async decoders/HTTP the img path may have started: don't let

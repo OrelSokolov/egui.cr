@@ -42,8 +42,19 @@ module Egui
     # `<img>` object-fit), or nil when the source is unusable.
     def self.rasterize(source : String, tint : Color32,
                        w : Int32, h : Int32) : Bytes?
-      image = image(source, tint)
-      return nil unless image
+      root = source.match(/<svg\b[^>]*>/im).try(&.[0]) || return nil
+      # NanoSVG resolves the SVG's own percentage geometry against the
+      # viewBox ONLY — without one, `rect width="100%"` degenerates to
+      # 0 even when the root carries width/height. A viewBox-less
+      # source always rasterizes through the viewport rewrite (the
+      # injected viewBox maps user units 1:1, so absolute-unit content
+      # is unaffected), a viewBox-bearing one through the memoized
+      # parse.
+      image = if root.matches?(/\bviewBox\s*=/i)
+        image(source, tint) || return nil
+      else
+        sized_image(source, tint, w, h) || return nil
+      end
       iw = image.width
       ih = image.height
       scale = {w / iw, h / ih}.min
@@ -53,6 +64,41 @@ module Egui
       # there is nothing to gain from keeping one alive (same call
       # pattern as the C shim's parse/rasterize pair).
       NanoSVG::Rasterizer.rasterize(image, tx, ty, scale, w, h)
+    end
+
+    # A source without intrinsic dimensions, reparsed at an EXPLICIT
+    # target viewport (w×h): width/height are injected when absent and
+    # a viewBox-less root gets `viewBox="0 0 W H"` — the SVG's own
+    # percentage geometry (`rect width="100%"`) then resolves against
+    # the target, like a browser sizing the SVG viewport to the box.
+    # Not memoized (the caller's bakes are cache misses only); nil
+    # when even this parse fails.
+    private def self.sized_image(source : String, tint : Color32,
+                                 w : Int32, h : Int32) : NanoSVG::Image?
+      root = source.match(/<svg\b[^>]*>/im).try(&.[0]) || return nil
+      iw = root.match(/\bwidth\s*=\s*["']([^"']*)["']/i).try { |m| len_px(m[1]) }
+      ih = root.match(/\bheight\s*=\s*["']([^"']*)["']/i).try { |m| len_px(m[1]) }
+      vw = iw || w.to_f64
+      vh = ih || h.to_f64
+      attrs = String.build do |b|
+        b << %( width="#{vw}" height="#{vh}") unless iw && ih
+        b << %( width="#{vw}") unless iw
+        b << %( height="#{vh}") unless ih
+        b << %( viewBox="0 0 #{vw} #{vh}") unless root.matches?(/\bviewBox\s*=/i)
+      end
+      # a self-closing root inserts before the slash
+      rewritten = root.matches?(%r{/>\z}) ?
+        root.sub(%r{/>\z}, "#{attrs}/>") : root.sub(/>$/, "#{attrs}>")
+      NanoSVG.parse(prepare(source.sub(root, rewritten), tint), "px", DPI)
+    end
+
+    # One length token of the root tag → px (`"40"`, `"40px"`, the
+    # absolute units); nil for percentages and junk (those are what
+    # the viewport rewrite is FOR).
+    private def self.len_px(s : String) : Float64?
+      t = s.strip
+      return nil if t.empty? || t.ends_with?("%")
+      StyleLength.parse?(t).try(&.absolute_px) || t.to_f64?
     end
 
     # Shared pre-bake rewrite (the C backend runs it too): resolve
