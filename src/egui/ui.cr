@@ -181,6 +181,11 @@ module Egui
     @child_counter : UInt64 = 0
     # read by the exml renderer's below-clip culling (extent records)
     getter child_counter : UInt64
+    # Band rendering (NO_MUTATIONS): the band path seeds the counter
+    # with the table's cumulative id base so skipped off-band blocks
+    # never shift the ids of the rendered ones (same trick as
+    # #cull_subtree / #virtual_row, applied at block granularity).
+    setter child_counter : UInt64
 
     # Horizontal-row cross-axis extent (upstream's cursor cross sides):
     # the height of the row built so far — the max of every widget

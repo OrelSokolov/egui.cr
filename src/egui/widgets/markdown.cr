@@ -140,8 +140,93 @@ module Egui
       renderer, rt = Markdown.renderer_cached(@source)
       @@current = self
       begin
-        Markdown.nodes_cached(@source).each do |node|
-          renderer.render(node, body, ui.ctx, rt)
+        nodes = Markdown.nodes_cached(@source)
+        body_width = width - @pad_x * 2.0
+        # Координаты потока — вьюпорт-относительные (cursor.y =
+        # content_y − offset: clip в том же пространстве); таблица
+        # хранит CONTENT-space (capture прибавляет scroll_port.offset,
+        # поиск полосы отнимает) — кэш переживает скролл.
+        sp = ui.scroll_port
+        off = sp.try(&.offset.y) || 0.0
+        off_x = sp.try(&.offset.x) || 0.0
+        table = Markdown::LAYOUT_CACHE[@source]?
+
+        if !Markdown.fullwalk? && table && table.width == body_width &&
+           table.size == nodes.size && (t = table)
+          # NO_MUTATIONS, этап 3 — band-кадр: документ НЕ обходится.
+          # lower_bound находит полосу, рендерятся только пересекающие
+          # её блоки (~13 на вьюпорт); курсор блока ставится из записи
+          # (content-space → вьюпорт), child_counter — из префиксной
+          # id-базы, так что пропущенные блоки не сдвигают id видимых
+          # (тот же приём, что cull_subtree/virtual_row, на уровне
+          # блоков) и Memory-состояние переживает прокрутку.
+          Egui::Bench.span("md.band") do
+            from, till = t.band_range(body.clip.min.y + off,
+              body.clip.max.y + off)
+            (from...till).each do |idx|
+              e = t.entries[idx]
+              body.cursor = Pos2.new(e.x - off_x, e.y - off)
+              body.child_counter = t.id_base(idx)
+              renderer.render(nodes[e.node], body, ui.ctx, rt)
+              Egui::Bench.count("md.layout.band.block")
+            end
+            Egui::Bench.count("md.layout.band.frames") if till > from
+          end
+          # Полный экстент из таблицы: ScrollArea измеряет размер
+          # контента из inner.min_rect — полоса не строила поток,
+          # размер восстанавливается (фон ниже патчится той же
+          # величиной, ui.interact получает его же).
+          top_w = t.top - off
+          body.min_rect = body.min_rect.union(Rect.from_min_size(
+            Pos2.new(origin.x + @pad_x, top_w),
+            Vec2.new(body_width, t.total_height)))
+          body.cursor = Pos2.new(origin.x + @pad_x, top_w + t.total_height)
+        else
+          # Холодный путь (первый кадр, смена ширины/контента, роловбэк
+          # EGUI_MD_FULLWALK): полный обход + capture в рабочий буфер.
+          @@capture.clear
+          Egui::Bench.span("md.walk") do
+            nodes.each_with_index do |node, i|
+              y0 = body.cursor.y
+              x0 = body.cursor.x
+              c0 = body.child_counter
+              renderer.render(node, body, ui.ctx, rt)
+              @@capture << LayoutEntry.new(
+                (y0 + off).to_f32!, (body.cursor.y - y0).to_f32!,
+                (body.child_counter - c0).to_u32!, i.to_u32!,
+                (x0 + off_x).to_f32!,
+                Markdown.kind_code(node.name), Markdown.kind_level(node.name),
+                0_u16, 0_u64)
+            end
+          end
+          # Верификация: кэш жив (та же ширина, наблюдение совпадает) —
+          # кадр его только читает; иначе ЯВНАЯ пересборка
+          # (md.layout.miss).
+          Egui::Bench.span("md.layout.verify") do
+            if table.nil? || table.width != body_width ||
+               table.size != nodes.size ||
+               Markdown.drifted?(table.entries, @@capture)
+              Egui::Bench.count("md.layout.miss")
+              table = Markdown.build_table(@@capture, body_width)
+              Markdown::LAYOUT_CACHE.clear if Markdown::LAYOUT_CACHE.size >= 32
+              Markdown::LAYOUT_CACHE[@source] = table
+              Egui::Bench.count("md.layout.gap") if table.integrity_violations > 0
+            end
+          end
+          # Shadow-поиск полосы (этап 1, только на холодном пути):
+          # выборка (md.layout.band.block) сверяется с реальными
+          # рендерами блоков (span'ы md.*) — контроль эквивалентности
+          # на сборке таблицы.
+          Egui::Bench.span("md.layout.search") do
+            if (t = table)
+              in_band = false
+              t.band(body.clip.min.y + off, body.clip.max.y + off) do
+                Egui::Bench.count("md.layout.band.block")
+                in_band = true
+              end
+              Egui::Bench.count("md.layout.band.frames") if in_band
+            end
+          end
         end
       ensure
         @@current = nil
