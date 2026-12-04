@@ -3051,6 +3051,12 @@ void egui_cr_sapp_run(cr_init_cb init, cr_frame_cb frame, cr_event_cb event,
 #endif
 }
 
+// The sgl vertex cap, mirrored into the sgl_setup call below (and the
+// tick sampler's overflow warning). Past the cap sokol_gl silently
+// drops geometry — the "elements disappear" bug on tessellation-heavy
+// frames (see sh_rt_frame_cb's overflow warning).
+#define SH_SGL_VERTEX_CAP (1 << 18)
+
 void egui_cr_gfx_init(void) {
 #if defined(__ANDROID__)
     // DBG (splash-лаг crash): sg_setup момент + поток
@@ -3084,8 +3090,12 @@ void egui_cr_gfx_init(void) {
         // stroke quads each) needs well beyond sokol_gl's 64k-vertex
         // default; past the cap geometry is silently dropped
         // (_sgl_next_vertex error path). ~6 MB of vertex memory for
-        // 256k vertices.
-        .max_vertices = 1 << 18,
+        // 256k vertices. SH_SGL_VERTEX_CAP (above) mirrors this — the
+        // tick sampler counts replayed vertices against it and warns
+        // when a frame's tessellation crossed the cap (very_long_scroll:
+        // the tessellated path loses whole tiles this way; the SDF
+        // instanced path never comes close).
+        .max_vertices = SH_SGL_VERTEX_CAP,
         .max_commands = 1 << 16,
         // Must match the swapchain sample count requested in
         // egui_cr_sapp_run, or sokol_gfx validation fails.
@@ -12323,8 +12333,8 @@ static void sh_tex_run(const sh_texop_t* op) {
 // after submission, so it OVERLAPS the CPU segments rather than adding
 // to the tick; "did the GPU itself choke on this frame") / red line =
 // 16.7 ms budget; a magenta top edge warns the newest tick replayed
-// past 75% of the sgl vertex cap (1<<18 — geometry past the cap is
-// silently dropped, see sgl_setup).
+// past 75% of the sgl vertex cap (SH_SGL_VERTEX_CAP — geometry past
+// the cap is silently dropped, see sgl_setup).
 #define SH_BN 240
 static int sh_b_on = -1;
 // Runtime toggle request from the A thread (egui_cr_bench_set →
@@ -12337,6 +12347,9 @@ static int sh_b_verts[SH_BN];
 static int sh_b_n, sh_b_head;
 static double sh_b_last_entry, sh_b_tex_acc, sh_b_rep_acc, sh_b_gpu_acc;
 static int sh_b_verts_acc;
+// Rising-edge latch for the vertex-cap overflow warning (see
+// sh_rt_frame_cb): one stderr line per overflow episode.
+static int sh_b_ovf_warned;
 
 // --logfps's SILENT sampling (FrameBench.logfps_enable →
 // egui_cr_bench_sample): the tick sampler above only runs on the
@@ -12741,8 +12754,9 @@ static void sh_bench_overlay(sh_packet_t* p) {
     // …and 5.0 ms (the 200 Hz frame).
     sh_bench_quad(x0 - 4.0f, y0 + gh - 0.005f * scale, graph_w + 8.0f,
                   1.0f, 60, 220, 235, 255);
-    // sgl vertex-cap warning on the newest tick (>75% of 1<<18).
-    if (sh_b_verts[(sh_b_head + SH_BN - 1) % SH_BN] > (1 << 18) / 4 * 3)
+    // sgl vertex-cap warning on the newest tick (>75% of the cap).
+    if (sh_b_verts[(sh_b_head + SH_BN - 1) % SH_BN] >
+        SH_SGL_VERTEX_CAP / 4 * 3)
         sh_bench_quad(x0 - 4.0f, y0 - 4.0f, graph_w + 8.0f, 2.0f,
                       255, 60, 255, 255);
     sgl_pop_pipeline();
@@ -12874,7 +12888,7 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
         case SH_OP_END:     sgl_end(); break;
         case SH_OP_V: {
             uint32_t c = op[2];
-            if (sh_b_on > 0 && !strip) sh_b_verts_acc++;
+            if (!strip) sh_b_verts_acc++;
             sgl_v2f_c4b(sh_u2f(op[0]), sh_u2f(op[1]),
                         c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF,
                         (c >> 24) & 0xFF);
@@ -12883,7 +12897,7 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
         }
         case SH_OP_VT: {
             uint32_t c = op[4];
-            if (sh_b_on > 0 && !strip) sh_b_verts_acc++;
+            if (!strip) sh_b_verts_acc++;
             sgl_v2f_t2f_c4b(sh_u2f(op[0]), sh_u2f(op[1]), sh_u2f(op[2]),
                             sh_u2f(op[3]), c & 0xFF, (c >> 8) & 0xFF,
                             (c >> 16) & 0xFF, (c >> 24) & 0xFF);
@@ -13728,13 +13742,34 @@ static void sh_rt_frame_cb(void) {
         }
         sh_b_last_entry = enter;
         sh_b_tex_acc = sh_b_rep_acc = sh_b_gpu_acc = 0.0;
-        sh_b_verts_acc = 0;
+        // sh_b_verts_acc is NOT reset here: the replay below accumulates
+        // into it and the post-replay block (right after sh_rt_frame)
+        // warns + resets — it must fire even with the overlay off, so a
+        // vertex-cap overflow is never a silent one again.
     }
     egui_cr_wd_on_frame_begin();
     sh_scroll_fling_tick(); // advance live flings BEFORE the replay —
                             // this tick presents the moved content
     sh_packet_t* pl_before = g_pkt_last;
     sh_rt_frame();
+    // sgl vertex-cap overflow watch (the "elements disappear" bug):
+    // the replay just counted every emitted vertex into sh_b_verts_acc.
+    // Past SH_SGL_VERTEX_CAP sokol_gl has silently dropped the tail of
+    // the geometry — warn on the rising edge (once per overflow
+    // episode, not per tick) and reset for the next tick.
+    if (sh_b_verts_acc > SH_SGL_VERTEX_CAP) {
+        if (!sh_b_ovf_warned) {
+            fprintf(stderr,
+                    "[sgl] vertex cap exceeded: %d verts this tick, "
+                    "geometry past %d was DROPPED (tessellation too "
+                    "heavy — missing elements are this, not layout)\n",
+                    sh_b_verts_acc, SH_SGL_VERTEX_CAP);
+            sh_b_ovf_warned = 1;
+        }
+    } else {
+        sh_b_ovf_warned = 0;
+    }
+    sh_b_verts_acc = 0;
     sh_present_log_tick(pl_before);
     egui_cr_wd_on_frame_end();
 #if defined(_SAPP_LINUX)
