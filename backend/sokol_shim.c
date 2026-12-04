@@ -4295,8 +4295,9 @@ static int g_sdf_ring_next;
 // 0 = not tried, 1 = ready, -1 = unsupported/failed on this backend.
 // g_mask_state tracks the MASK subset alone (quad buffer + mask shader +
 // mask/unmask pipelines): Vulkan builds it from SPIR-V while the full
-// batch path stays GLSL-only — sh_stencil_ok() keys on this, so the
-// rounded-clip bracket works there while EGUI_SDF keeps falling back.
+// batch path stays unavailable there — sh_stencil_ok() keys on this, so
+// the rounded-clip bracket works on Metal/Vulkan while EGUI_SDF falls
+// back on Vulkan (Metal has full MSL twins — see SH_SDF_VS_MTL).
 static int g_sdf_state;
 static int g_mask_state;
 #if defined(SOKOL_VULKAN)
@@ -4357,9 +4358,177 @@ static const char SH_SDF_MASK_FS_MTL[] =
     "fragment float4 _main(fs_in in [[stage_in]]) {\n"
     "    float ppp = max(in.v_ppp, 1.0);\n"
     "    float d = sd_round_box(in.v_p, in.v_half, in.v_radii) * ppp;\n"
-    "    float cov = 1.0 - smoothstep(-1.0, 1.0, d);\n"
+    // Hard pixel-center edge (the GL SDF_MASK_EDGE): the smoothstep band
+    // would extend the stencil write ~1px OUTSIDE the shape — content
+    // drawn inside the bracket then fattens every rounded corner by a
+    // pixel ring (the sdftest corner diffs). The stencil is binary; the
+    // visible edge keeps its AA from the content itself.
+    "    float cov = d > 0.0 ? 0.0 : 1.0;\n"
     "    if (cov <= 0.0) discard_fragment();\n"
     "    return float4(1.0);\n"
+    "}\n";
+
+// Instanced batch twins of SH_SDF_VS/SH_SDF_FS (the FULL EGUI_SDF=1
+// path on Metal — sokol's vertex descriptor maps the pipeline layout
+// attrs onto [[attribute(n)]], per-instance step included).
+//
+// The FS can't run per SAMPLE (no sample shading on Metal), so it runs
+// per PIXEL and integrates the shape over the swapchain's fixed MSAA
+// sample pattern analytically: the coverage fraction k/N times the
+// straight alpha blends to exactly the resolved per-sample mean of the
+// tessellated leg — blending is linear, the pattern is centrally
+// symmetric (odd interpolation terms cancel in the resolve average),
+// and the quad covers every pattern sample that can see the shape
+// (samples outside the quad get alpha 0, the same no-op the uncovered
+// tessellated sample produces). Glyph quads (kind 2) stay per-pixel —
+// the atlas is one texel per framebuffer pixel, so the resolve of the
+// tessellated text leg averages four fetches of the same texel (same
+// reasoning as the GL hard-mode branch).
+//
+// Two orientation differences from GL, both folded here: [[position]]
+// is y-DOWN (gl_FragCoord is bottom-up), and the per-instance clip
+// rides bottom-up — every y converts through fb_h, which the Crystal
+// side writes into the spare ext float (v_ext.w). Sample offsets use
+// the same y-down texel space as [[position]].
+static const char SH_SDF_VS_MTL[] =
+    "#include <metal_stdlib>\n"
+    "#include <simd/simd.h>\n"
+    "using namespace metal;\n"
+    "struct sdf_vs_t { float4x4 mvp; };\n"
+    "struct vs_in {\n"
+    "    float2 corner [[attribute(0)]];\n"
+    "    float4 i_rect [[attribute(1)]];\n"
+    "    float4 i_radii [[attribute(2)]];\n"
+    "    float4 i_fill [[attribute(3)]];\n"
+    "    float4 i_fill2 [[attribute(4)]];\n"
+    "    float4 i_stroke [[attribute(5)]];\n"
+    "    float4 i_params [[attribute(6)]];\n"
+    "    float4 i_ext [[attribute(7)]];\n"
+    "    float4 i_clip [[attribute(8)]];\n"
+    "    float4 i_uv [[attribute(9)]];\n"
+    "};\n"
+    "struct vs_out {\n"
+    "    float4 pos [[position]];\n"
+    "    float2 v_p;\n"
+    "    float2 v_uv01;\n"
+    "    float2 v_half [[flat]];\n"
+    "    float4 v_radii [[flat]];\n"
+    "    float4 v_fill [[flat]];\n"
+    "    float4 v_fill2 [[flat]];\n"
+    "    float4 v_stroke [[flat]];\n"
+    "    float4 v_params [[flat]];\n"
+    "    float4 v_ext [[flat]];\n"
+    "    float4 v_clip [[flat]];\n"
+    "    float4 v_uv [[flat]];\n"
+    "};\n"
+    "vertex vs_out _main(vs_in in [[stage_in]],\n"
+    "                    constant sdf_vs_t& u [[buffer(0)]]) {\n"
+    "    vs_out o;\n"
+    "    o.v_p = in.corner * in.i_rect.zw;\n"
+    "    o.v_uv01 = in.corner * 0.5 + 0.5;\n"
+    "    o.v_half = in.i_params.xy;\n"
+    "    o.v_radii = in.i_radii;\n"
+    "    o.v_fill = in.i_fill;\n"
+    "    o.v_fill2 = in.i_fill2;\n"
+    "    o.v_stroke = in.i_stroke;\n"
+    "    o.v_params = in.i_params;\n"
+    "    o.v_ext = in.i_ext;\n"
+    "    o.v_clip = in.i_clip;\n"
+    "    o.v_uv = in.i_uv;\n"
+    "    o.pos = u.mvp * float4(in.i_rect.xy + o.v_p, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+// SDF_SAMPLES is injected by sh_sdf_ensure: 4 under MSAA (the pattern
+// below), 1 on a single-sample swapchain (the plain pixel-center test).
+static const char SH_SDF_FS_MTL[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "#if SDF_SAMPLES == 4\n"
+    "// Metal's fixed 4x MSAA sample positions, measured off the\n"
+    "// tessellated leg empirically (tmp/sdf_sample_probe.cr — per-axis\n"
+    "// stripes, tmp/sdf_pair_probe.cr — corner coverage matrix; the\n"
+    "// classic rotated grid, y-down like [[position]] here).\n"
+    "constant float2 sdf_smp[4] = {\n"
+    "    {0.125, 0.625}, {0.375, 0.125}, {0.625, 0.875}, {0.875, 0.375}\n"
+    "};\n"
+    "#else\n"
+    "constant float2 sdf_smp[1] = {{0.5, 0.5}};\n"
+    "#endif\n"
+    "struct fs_in { float4 pos [[position]];\n"
+    "               float2 v_p;\n"
+    "               float2 v_uv01;\n"
+    "               float2 v_half [[flat]];\n"
+    "               float4 v_radii [[flat]];\n"
+    "               float4 v_fill [[flat]];\n"
+    "               float4 v_fill2 [[flat]];\n"
+    "               float4 v_stroke [[flat]];\n"
+    "               float4 v_params [[flat]];\n"
+    "               float4 v_ext [[flat]];\n"
+    "               float4 v_clip [[flat]];\n"
+    "               float4 v_uv [[flat]]; };\n"
+    "static float sd_round_box(float2 p, float2 half_size, float4 radii) {\n"
+    "    float r = p.x < 0.0 ? (p.y < 0.0 ? radii.x : radii.w)\n"
+    "                        : (p.y < 0.0 ? radii.y : radii.z);\n"
+    "    r = min(r, min(half_size.x, half_size.y));\n"
+    "    float2 q = abs(p) - half_size + r;\n"
+    "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+    "}\n"
+    "fragment float4 _main(fs_in in [[stage_in]],\n"
+    "    texture2d<float> atlas_tex [[texture(0)]],\n"
+    "    sampler atlas_smp [[sampler(0)]]) {\n"
+    "    float ppp = max(in.v_ext.y, 1.0);\n"
+    "    float fb_h = in.v_ext.w;\n"
+    "    float2 pc = floor(in.pos.xy) + 0.5;\n"
+    "    float ty_c = fb_h - pc.y;\n"
+    "    float cmc = step(in.v_clip.x, pc.x) * step(pc.x, in.v_clip.z)\n"
+    "              * step(in.v_clip.y, ty_c) * step(ty_c, in.v_clip.w);\n"
+    "    if (in.v_params.z > 1.5) {\n"
+    "        float4 t = atlas_tex.sample(atlas_smp,\n"
+    "            mix(in.v_uv.xy, in.v_uv.zw, in.v_uv01));\n"
+    "        float a = t.a * t.r * in.v_fill.a * cmc;\n"
+    "        if (a <= 0.0) discard_fragment();\n"
+    "        return float4(in.v_fill.rgb, a);\n"
+    "    }\n"
+    "    float acc_a = 0.0;\n"
+    "    float3 acc_rgb = float3(0.0);\n"
+    "    float sw = in.v_ext.x * ppp;\n"
+    "    float has_stroke = (in.v_stroke.a > 0.0 && in.v_ext.x > 0.0) ? 1.0 : 0.0;\n"
+    "    for (int i = 0; i < SDF_SAMPLES; i++) {\n"
+    "        float2 p_i = in.v_p + (sdf_smp[i] - 0.5) / ppp;\n"
+    "        float2 fp_i = pc + sdf_smp[i];\n"
+    "        float ty_i = fb_h - fp_i.y;\n"
+    "        float cm = step(in.v_clip.x, fp_i.x) * step(fp_i.x, in.v_clip.z)\n"
+    "                 * step(in.v_clip.y, ty_i) * step(ty_i, in.v_clip.w);\n"
+    "        float d = sd_round_box(p_i, in.v_half, in.v_radii) * ppp;\n"
+    "        float4 col;\n"
+    "        float cov;\n"
+    "        if (in.v_params.z > 0.5) {\n"
+    "            float blur = max(in.v_params.w * ppp, 1.0);\n"
+    "            float t = d / (blur * 1.5);\n"
+    "            if (t >= 1.0) continue;\n"
+    "            float g = (exp(-2.0 * t * t) - 0.135335) * 1.156818;\n"
+    "            cov = (t <= 0.0 ? 1.0 - 0.5 * g : 0.5 * g) * cm;\n"
+    "            col = in.v_fill;\n"
+    "        } else {\n"
+    "            cov = (d <= 0.0 ? 1.0 : 0.0) * cm;\n"
+    "            float t = in.v_ext.z > 0.5\n"
+    "                ? clamp((p_i.x / max(2.0 * in.v_half.x, 1e-4)\n"
+    "                       + p_i.y / max(2.0 * in.v_half.y, 1e-4) + 1.0) * 0.5,\n"
+    "                       0.0, 1.0)\n"
+    "                : clamp(p_i.y / max(2.0 * in.v_half.y, 1e-4) + 0.5, 0.0, 1.0);\n"
+    "            float4 fill = mix(in.v_fill, in.v_fill2, t);\n"
+    "            col = has_stroke > 0.5\n"
+    "                ? mix(in.v_stroke, fill, (d + sw) > 0.0 ? 0.0 : 1.0)\n"
+    "                : fill;\n"
+    "        }\n"
+    "        acc_a += cov * col.a;\n"
+    "        acc_rgb += cov * col.a * col.rgb;\n"
+    "    }\n"
+    "    float inv = 1.0 / float(SDF_SAMPLES);\n"
+    "    float a_out = acc_a * inv;\n"
+    "    if (a_out <= 0.0) discard_fragment();\n"
+    "    return float4(acc_rgb * inv / a_out, a_out);\n"
     "}\n";
 #endif
 static int g_sdf_drawn; // draws this frame (EGUI_DRAW_STATS)
@@ -5057,11 +5226,11 @@ static void sh_sdf_ensure(void) {
                     g_sdf_mask_pip.id && g_sdf_unmask_pip.id) ? 1 : -1;
 #elif defined(SOKOL_METAL)
     // Runtime-compiled MSL (the video pipeline's route — see
-    // SH_VIDEO_VS_MTL): the rounded-clip MASK subset only, the full SDF
-    // batch path stays GLSL-only (g_sdf_state -1 → EGUI_SDF keeps its
-    // tessellated fallback). Same shader interface as the Vulkan SPIR-V
-    // twin, same pipelines — sh_stencil_ok() lights up and the bracket
-    // works like on GL/Vulkan.
+    // SH_VIDEO_VS_MTL): the FULL batch path via the instanced MSL twins
+    // (SH_SDF_VS_MTL/SH_SDF_FS_MTL — the FS integrates over the MSAA
+    // sample pattern; no per-sample shading exists on Metal), plus the
+    // rounded-clip MASK subset as before — sh_stencil_ok() lights up
+    // and the bracket works like on GL/Vulkan.
     static const float quad[12] = {
         -1.0f, -1.0f,  1.0f, -1.0f,  1.0f,  1.0f,
         -1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,
@@ -5072,7 +5241,80 @@ static void sh_sdf_ensure(void) {
         .data = {.ptr = quad, .size = sizeof quad},
         .label = "egui-cr-sdf-quad",
     });
+    // Instance-append ring (same as the GL branch — sg_append_buffer
+    // allows many appends per frame, batches share slots).
+    g_sdf_ring = (sg_buffer*)calloc((size_t)SH_SDF_RING, sizeof(sg_buffer));
+    g_sdf_ring_cap = g_sdf_ring ? SH_SDF_RING : 0;
+    for (int i = 0; g_sdf_ring && i < g_sdf_ring_cap; i++) {
+        g_sdf_ring[i] = sg_make_buffer(&(sg_buffer_desc){
+            .size = (size_t)SH_SDF_MAX_INST * SH_SDF_INST_BYTES,
+            .usage = {.vertex_buffer = true, .dynamic_update = true},
+            .label = "egui-cr-sdf-inst",
+        });
+    }
+    // NOT sglue_swapchain(): the Vulkan comment — a second acquire on a
+    // frame that already holds one asserts. sglue_environment() carries
+    // the same formats/sample count with no swapchain side effects.
+    sg_environment env = sglue_environment();
+    sg_pipeline_desc pd;
     sg_shader_desc sd;
+    if (g_sdf_ring) {
+        // Batch shader: instanced MSL twins — VS mvp at buffer(0), FS
+        // atlas at texture(0)/sampler(0). SDF_SAMPLES follows the
+        // swapchain sample count (4 → pattern loop, 1 → center test).
+        char fs_src[8192];
+        snprintf(fs_src, sizeof fs_src, "#define SDF_SAMPLES %d\n%s",
+                 env.defaults.sample_count > 1 ? 4 : 1, SH_SDF_FS_MTL);
+        memset(&sd, 0, sizeof sd);
+        sd.uniform_blocks[0].stage = SG_SHADERSTAGE_VERTEX;
+        sd.uniform_blocks[0].size = 64;
+        sd.uniform_blocks[0].msl_buffer_n = 0;
+        sd.views[0].texture.stage = SG_SHADERSTAGE_FRAGMENT;
+        sd.views[0].texture.image_type = SG_IMAGETYPE_2D;
+        sd.views[0].texture.sample_type = SG_IMAGESAMPLETYPE_FLOAT;
+        sd.views[0].texture.msl_texture_n = 0;
+        sd.samplers[0].stage = SG_SHADERSTAGE_FRAGMENT;
+        sd.samplers[0].sampler_type = SG_SAMPLERTYPE_FILTERING;
+        sd.samplers[0].msl_sampler_n = 0;
+        sd.texture_sampler_pairs[0].stage = SG_SHADERSTAGE_FRAGMENT;
+        sd.texture_sampler_pairs[0].view_slot = 0;
+        sd.texture_sampler_pairs[0].sampler_slot = 0;
+        sd.vertex_func.source = SH_SDF_VS_MTL;
+        sd.fragment_func.source = fs_src;
+        sd.label = "egui-cr-sdf-shader";
+        g_sdf_shd = sg_make_shader(&sd);
+        // Inherit the environment's formats/sample count (the GL branch
+        // takes them from the swapchain view).
+        memset(&pd, 0, sizeof pd);
+        pd.shader = g_sdf_shd;
+        pd.index_type = SG_INDEXTYPE_NONE;
+        pd.sample_count = env.defaults.sample_count;
+        pd.depth.pixel_format = env.defaults.depth_format;
+        pd.colors[0].pixel_format = env.defaults.color_format;
+        pd.colors[0].write_mask = SG_COLORMASK_RGBA;
+        pd.colors[0].blend = (sg_blend_state){
+            .enabled = true, // same blend as the alpha pipeline
+            .src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA,
+            .dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+            .src_factor_alpha = SG_BLENDFACTOR_ONE,
+            .dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        };
+        pd.layout.buffers[0].stride = 8; // static quad: 2 floats
+        pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
+        pd.layout.buffers[1].stride = SH_SDF_INST_BYTES; // PER_INSTANCE vec4×10
+        pd.layout.buffers[1].step_func = SG_VERTEXSTEP_PER_INSTANCE;
+        for (int i = 0; i < 10; i++)
+            pd.layout.attrs[1 + i] = (sg_vertex_attr_state){
+                .buffer_index = 1, .offset = (uint16_t)(i * 16),
+                .format = SG_VERTEXFORMAT_FLOAT4,
+            };
+        pd.label = "egui-cr-sdf-pip";
+        g_sdf_pip = sg_make_pipeline(&pd);
+        // Rounded-clip content twin (same setup as the GL branch).
+        pd.stencil = sh_clip_stencil();
+        pd.label = "egui-cr-sdf-pip-st";
+        g_sdf_pip_st = sg_make_pipeline(&pd);
+    }
     memset(&sd, 0, sizeof sd);
     // MSL bind slots (see SH_SDF_MASK_VS_MTL): VS mvp at buffer(0), the
     // shape block at buffer(1) — mirrors sh_draw_seg_mask's
@@ -5087,11 +5329,6 @@ static void sh_sdf_ensure(void) {
     sd.fragment_func.source = SH_SDF_MASK_FS_MTL;
     sd.label = "egui-cr-sdf-mask-shader";
     g_sdf_mask_shd = sg_make_shader(&sd);
-    // NOT sglue_swapchain(): the Vulkan comment — a second acquire on a
-    // frame that already holds one asserts. sglue_environment() carries
-    // the same formats/sample count with no swapchain side effects.
-    sg_environment env = sglue_environment();
-    sg_pipeline_desc pd;
     memset(&pd, 0, sizeof pd);
     pd.shader = g_sdf_mask_shd;
     pd.index_type = SG_INDEXTYPE_NONE;
@@ -5119,7 +5356,11 @@ static void sh_sdf_ensure(void) {
     pd.stencil.ref = 0;
     pd.label = "egui-cr-sdf-unmask-pip";
     g_sdf_unmask_pip = sg_make_pipeline(&pd);
-    g_sdf_state = -1;
+    bool batch_ok = g_sdf_shd.id && g_sdf_pip.id && g_sdf_pip_st.id &&
+                    g_sdf_quad.id;
+    for (int i = 0; batch_ok && i < g_sdf_ring_cap; i++)
+        batch_ok = g_sdf_ring[i].id != 0;
+    g_sdf_state = batch_ok ? 1 : -1;
     g_mask_state = (g_sdf_quad.id && g_sdf_mask_shd.id &&
                     g_sdf_mask_pip.id && g_sdf_unmask_pip.id) ? 1 : -1;
 #else // D3D11/WGPU: no source path — SDF unavailable
@@ -8311,15 +8552,16 @@ void egui_cr_image_quad(uint32_t view_id, float x0, float y0, float x1,
 }
 #endif
 
-// Whether this build's backend can run the instanced SDF batch shader
-// at all: it is GLSL-only (see sh_sdf_ensure — GLCore/GLES3 compile
-// runtime GLSL, Metal/Vulkan/D3D11/WGPU only get the rounded-clip MASK
-// subset). The Crystal emit path keys #sdf_live? on this: without it
-// EGUI_SDF=1 on Metal/Vulkan fed batches sh_draw_sdf drops at draw
-// time (g_sdf_state -1) — the whole frame rendered blank. Compile-time
-// answer, no GL context touched, safe from any thread.
+// Whether this build's backend can run the instanced SDF batch shader:
+// GLCore/GLES3 compile runtime GLSL (see sh_sdf_ensure), Metal uses the
+// MSL twins (SH_SDF_VS_MTL/SH_SDF_FS_MTL); Vulkan/D3D11/WGPU only get
+// the rounded-clip MASK subset. The Crystal emit path keys #sdf_live?
+// on this: without it EGUI_SDF=1 on a non-batching backend feeds
+// batches sh_draw_sdf drops at draw time (g_sdf_state -1) — the whole
+// frame rendered blank. Compile-time answer, no context touched, safe
+// from any thread.
 int egui_cr_sdf_supported(void) {
-#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3) || defined(SOKOL_METAL)
     return 1;
 #else
     return 0;

@@ -37,12 +37,24 @@ Vulkan-опцией Linux-сборки: один и тот же проект с�
   (`_sgl_shd_*_metal_macos`), ничего компилировать не нужно. GL-специфика
   изолирована `#ifdef`-ами по образцу Vulkan:
   - `sh_gl_ok()` (guard macOS-26 nil-контекста) — только под GLCORE;
-  - rounded-clip маска: MSL-двойник `SH_SDF_MASK_VS/FS_MTL`
-    (рантайм-компиляция, как у видео-пайплайна) в `sh_sdf_ensure` —
-    интерфейс как у SPIR-V-двойника Vulkan (backend/shaders/
-    sdf_mask.*); полный SDF-батч-путь остаётся GLSL-only (EGUI_SDF
-    держит тесселлированный фолбэк), маски достаточно для стенсил-
-    брекетов;
+  - SDF-путь (EGUI_SDF=1): полные MSL-двойники `SH_SDF_VS/FS_MTL`
+    (рантайм-компиляция, как у видео-пайплайна) в `sh_sdf_ensure`.
+    Пер-сэмплного шейдинга на Metal нет, поэтому батч-FS исполняется
+    per-pixel и аналитически интегрирует форму по фиксированному
+    4-сэмплному MSAA-паттерну (измерен эмпирически —
+    tmp/sdf_sample_probe.cr, tmp/sdf_pair_probe.cr): альфа =
+    доля покрытия × α — ровно resolve-mean тесселлированной ноги.
+    Квад растёт от формы на сэмпл-запас (1.5/ppp pt), чтобы каждый
+    пиксель кромки блендил все 4 семпла. fb_h едет в запасном float
+    инстанса (v_ext.w) — [[position]] у Metal y-down, клип хранится
+    bottom-up. Остаток против тесселляции — скругления углов
+    (±1 MSAA-шаг, ~0.13% px в tmp/sdftest/hello; порог twinshot
+    0.5%). Глифы — per-pixel (атлас 1 texel/px), как на GL hard-
+    mode. Rounded-clip маска — MSL-двойник `SH_SDF_MASK_VS/FS_MTL`
+    с жёстким пиксельным краем (глад smoothstep раздувал стенсил
+    на пиксель наружу — углы в брекетах толстели). Vulkan по-прежнему
+    без батч-пути (нет рантайм-GLSL — EGUI_SDF держит тесселляцию
+    через `egui_cr_sdf_supported`/`Sokol.sdf_live?`);
   - прозрачность: `CAMetalLayer.opaque = NO` вместо
     `NSOpenGLContextParameterSurfaceOpacity`;
   - `present_clear`: end_default_pass сам презентует drawable — без

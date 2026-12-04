@@ -424,8 +424,9 @@ lib LibEguiCr
   fun sdf_batch = egui_cr_sdf_batch(view : UInt32, clip : Float32*,
                                     instances : Float32*, count : Int32)
   # Whether the shim's backend can run the instanced SDF batch shader
-  # at all (GLSL-only: GLCore/GLES3; Metal/Vulkan report 0 — see
-  # #sdf_live?): a compile-time answer, safe to call from any thread.
+  # at all (GLCore/GLES3 — runtime GLSL; Metal — MSL twins; Vulkan/
+  # D3D11/WGPU report 0 — see #sdf_live?): a compile-time answer, safe
+  # to call from any thread.
   fun sdf_supported = egui_cr_sdf_supported : Int32
 
   # Rounded content clip (border-radius): open/close a stencil mask
@@ -855,14 +856,13 @@ module Egui
         @@sdf
       end
 
-      # @@sdf AND a backend that can actually run the batches: the
-      # instanced SDF shader is GLSL-only (see sh_sdf_ensure in the
-      # shim), and on Metal/Vulkan sh_draw_sdf drops every batch at
-      # draw time (g_sdf_state -1) — the EGUI_SDF=1 blank frame (see
-      # tmp/sdftest). A non-GL build keeps the tessellated path for the
-      # whole frame, byte-identical to EGUI_SDF=0 — what the sdftest
-      # parity legs compare. Cached: the answer never changes at
-      # runtime.
+      # @@sdf AND a backend that can actually run the batches: GLCore/
+      # GLES3 (runtime GLSL) and Metal (MSL twins) can; Vulkan/D3D11/
+      # WGPU can't, and sh_draw_sdf would drop every batch at draw time
+      # (g_sdf_state -1) — the EGUI_SDF=1 blank frame (see tmp/sdftest).
+      # An unsupported backend keeps the tessellated path for the whole
+      # frame, byte-identical to EGUI_SDF=0 — what the sdftest parity
+      # legs compare. Cached: the answer never changes at runtime.
       @@sdf_live : Bool? = nil
 
       def self.sdf_live? : Bool
@@ -4944,11 +4944,15 @@ module Egui
       # Reserve one instance slot, flushing on overflow first, and
       # write the per-instance clip (the #scissor_rect tuple, fb px
       # top-down → gl_FragCoord bottom-up). The caller fills the rest
-      # of the 40 floats and bumps @@sdf_n.
+      # of the 40 floats and bumps @@sdf_n — EXCEPT d[27] (v_ext.w):
+      # that's the framebuffer height the Metal FS needs to flip the
+      # clip (its [[position]] is y-down, gl_FragCoord is bottom-up;
+      # the GLSL FS ignores .w).
       private def self.sdf_slot(clip : Tuple(Float64, Float64, Float64, Float64))
         sdf_flush if @@sdf_n >= SDF_MAX_INSTANCES
         d = @@sdf_buf.to_unsafe + @@sdf_n * SDF_INST_FLOATS
         x, y, w, h = clip
+        d[27] = @@sdf_fb_h.to_f32
         d[28] = x.to_f32
         d[29] = (@@sdf_fb_h - (y + h)).to_f32
         d[30] = (x + w).to_f32
@@ -5036,8 +5040,17 @@ module Egui
         hh = r.height / 2.0
         d[0] = ((r.min.x + r.max.x) / 2.0).to_f32
         d[1] = ((r.min.y + r.max.y) / 2.0).to_f32
-        d[2] = hw.to_f32
-        d[3] = hh.to_f32
+        # The QUAD grows past the shape by the sample-margin: on Metal the
+        # FS runs per pixel and integrates the shape over the fixed MSAA
+        # pattern — alpha = coverage-fraction × fill.alpha must blend into
+        # ALL 4 samples of every edge pixel, or the quad-covered fraction
+        # attenuates it a second time (the separator rendered one MSAA
+        # step darker than the tessellated leg). Pixels the extra margin
+        # adds evaluate k=0 → alpha 0 → blend no-op. Shape half (d[20/21])
+        # stays the true rect.
+        margin = 1.5 / @@pixels_per_point
+        d[2] = (hw + margin).to_f32
+        d[3] = (hh + margin).to_f32
         # Radii pre-clamped onto the half-size (capsule semantics); the
         # shader clamps again defensively.
         clamp = ->(v : Float64) { {v.clamp(0.0, {hw, hh}.min), 0.0}.max.to_f32 }
@@ -5063,7 +5076,6 @@ module Egui
         d[23] = 0.0f32
         d[25] = @@pixels_per_point.to_f32
         d[26] = cmd.diag? ? 1.0f32 : 0.0f32
-        d[27] = 0.0f32
         @@sdf_n += 1
         true
       end
@@ -5108,7 +5120,6 @@ module Egui
         d[24] = 0.0f32
         d[25] = @@pixels_per_point.to_f32
         d[26] = 0.0f32
-        d[27] = 0.0f32
         @@sdf_n += 1
         true
       end
@@ -5150,7 +5161,6 @@ module Egui
         d[23] = 0.0f32
         d[25] = @@pixels_per_point.to_f32
         d[26] = 0.0f32
-        d[27] = 0.0f32
         @@sdf_n += 1
         true
       end
@@ -5928,7 +5938,6 @@ module Egui
             d[24] = 0.0f32
             d[25] = ppp.to_f32
             d[26] = 0.0f32
-            d[27] = 0.0f32
             d[32] = g.ax * inv_uv
             d[33] = g.ay * inv_uv
             d[34] = (g.ax + g.w) * inv_uv
