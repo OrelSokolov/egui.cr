@@ -151,8 +151,8 @@ module Egui
         off_x = sp.try(&.offset.x) || 0.0
         table = Markdown::LAYOUT_CACHE[@source]?
 
-        if !Markdown.fullwalk? && table && table.width == body_width &&
-           table.size == nodes.size && (t = table)
+        if !Markdown.fullwalk? && table && table.confirmed &&
+           table.width == body_width && table.size == nodes.size && (t = table)
           # NO_MUTATIONS, этап 3 — band-кадр: документ НЕ обходится.
           # lower_bound находит полосу, рендерятся только пересекающие
           # её блоки (~13 на вьюпорт); курсор блока ставится из записи
@@ -199,12 +199,14 @@ module Egui
                 (body.child_counter - c0).to_u32!, i.to_u32!,
                 (x0 + off_x).to_f32!,
                 Markdown.kind_code(node.name), Markdown.kind_level(node.name),
-                0_u16, FlowEntry.pack_bottom(body.min_rect.max.y - y0))
+                0_u16, FlowEntry.pack_state(body.min_rect.max.y - y0, body.flow_prev_v))
             end
           end
           # Верификация: кэш жив (та же ширина, наблюдение совпадает) —
           # кадр его только читает; иначе ЯВНАЯ пересборка
-          # (md.layout.miss).
+          # (md.layout.miss). Свежая таблица provision-альная
+          # (FlowTable#confirmed): первый кадр меряет поток коряво —
+          # подтверждение вторым снятием, и только потом band.
           Egui::Bench.span("md.layout.verify") do
             if table.nil? || table.width != body_width ||
                table.size != nodes.size ||
@@ -214,6 +216,8 @@ module Egui
               Markdown::LAYOUT_CACHE.clear if Markdown::LAYOUT_CACHE.size >= 32
               Markdown::LAYOUT_CACHE[@source] = table
               Egui::Bench.count("md.layout.gap") if table.integrity_violations > 0
+            elsif !table.confirmed
+              table.confirmed = true
             end
           end
           # Shadow-поиск полосы (этап 1, только на холодном пути):

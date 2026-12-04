@@ -3434,7 +3434,20 @@ module Egui
               # (inner scroll sinks — textareas — still take the wheel
               # first; see ScrollArea).
               panel.scroll_area do |scroll|
-                render_flow(child, scroll, ctx, rt)
+                STDERR.puts "central child name=#{child.name.inspect} kind=#{child.kind.inspect}" if ENV["EXML_DUMP"]?
+                # Scroll-container tags (`<vscroll>`/`<hscroll>`) manage
+                # their own ScrollArea and run the band flow themselves
+                # (exml_scroll.cr → render_flow) — banding them HERE
+                # would run render_flow twice on the same node with two
+                # different inner Ui (один ключ состояния, два
+                # контекста: таблица второго уровня собиралась на
+                # чужом измерении). Оpaque render: их widget всё
+                # сделает сам.
+                if child.name == "vscroll" || child.name == "hscroll"
+                  render(child, scroll, ctx, rt)
+                else
+                  render_flow(child, scroll, ctx, rt)
+                end
               end
             end
           when .statusbar?
@@ -3449,6 +3462,8 @@ module Egui
 
       private def render_children_of(node : Node, ui : Ui, ctx : Context,
                                      rt : Runtime) : Nil
+        return if flow_children_band2(node.path, node.children, ui, ctx, rt,
+          false, ui)
         node.children.each { |c| render(c, ui, ctx, rt) }
       end
 
@@ -3456,6 +3471,8 @@ module Egui
       # a `<my_panel>` element lays out its own chrome, then walks the
       # element's children through the regular dispatch.
       def render_each(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
+        return if flow_children_band2(node.path, node.children, ui, ctx, rt,
+          false, ui)
         node.children.each { |c| render(c, ui, ctx, rt) }
       end
 
@@ -3566,118 +3583,14 @@ module Egui
       end
 
       # The per-widget dispatch — the hot path (microseconds per page).
-      # Off-band culling — the incremental-layout layer. A subtree
-      # lying fully outside the visible band — starting below the
-      # clip bottom, or (per its recorded extent) ending above the
-      # clip top — is invisible; its flow extent (dx, dy) and
-      # widget-id span, recorded the last time it really rendered,
-      # replay in O(1) (Ui#cull_subtree). The record refreshes on
-      # every real render, so scrolling it back into view (or a
-      # structure change under the same path) rebuilds it for real.
-      # Trade-offs, the same contract as a virtualized row: markup
-      # hotkeys and refs of a culled subtree lapse for the culled
-      # frames, and its Memory state (hover) may be pruned —
-      # invisible widgets have none of that anyway.
-
-      @culled = {} of String => Tuple(Float64, Float64, UInt64)
-
-      # Off-band culling master switch. Default OFF (a misjudged
-      # record costs a visible widget — opt in per app while the
-      # extent bookkeeping settles): EGUI_EXML_CULL=<non-"0"> boots
-      # it on, `Renderer.cull=` flips it at runtime (next frame).
-      @@cull : Bool = ENV["EGUI_EXML_CULL"]? ? ENV["EGUI_EXML_CULL"] != "0" : false
-
-      def self.cull=(v : Bool) : Bool
-        @@cull = v
-      end
-
-      def self.cull? : Bool
-        @@cull
-      end
-
-      # `position: sticky` subtree memo (the render cull bypass above):
-      # verdict per node.path, dropped when the stylesheet's resolve
-      # cache drops (hot reload). Consulted only for below-the-clip
-      # nodes — the walk costs nothing on the visible hot path.
-      @sticky_subtrees = {} of String => Bool
-      @sticky_subtrees_version = UInt64::MAX
-
-      # Does this subtree contain a `position: sticky` box (its ecss
-      # class chain resolving `position: sticky`)? Memoized per
-      # node.path against the stylesheet version.
-      private def subtree_sticky?(node : Node, ctx : Context) : Bool
-        if @sticky_subtrees_version != ctx.stylesheet.version
-          @sticky_subtrees.clear
-          @sticky_subtrees_version = ctx.stylesheet.version
-        end
-        if (hit = @sticky_subtrees[node.path]?)
-          return hit
-        end
-        verdict = node_sticky?(node, ctx) ||
-                  node.children.any? { |c| subtree_sticky?(c, ctx) }
-        @sticky_subtrees[node.path] = verdict
-        verdict
-      end
-
-      private def node_sticky?(node : Node, ctx : Context) : Bool
-        # the exml `position=` attr spelling or the ecss class chain
-        return true if node.kind.box? &&
-                       node.attrs["position"]? == "sticky"
-        return false unless node.kind.box?
-        cls = node.box_class
-        return false unless cls && !cls.empty?
-        ctx.stylesheet.resolve_chain(["*", cls]).str?("position") == "sticky"
-      end
-
+      # Off-band culling lives in the band tables now (render_flow /
+      # NO_MUTATIONS, этапы 4–5): FlowTable picks the visible band and
+      # the id-prefix bases skip the rest in O(1) — the per-path
+      # `@culled` replay hash (below-clip subtree extents recorded by
+      # the full walk) is retired, its work is taken by the buffer.
+      # `Ui#cull_subtree` stays for virtual rows / composited scroll.
       def render(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
-        if @@cull && !ctx.measuring?
-          # Below-clip only. The subtree STARTS past the viewport
-          # bottom — in a downward flow everything inside it is below
-          # too, so the start-y alone is a verdict, and any error in
-          # the replayed extent lands off-screen where it can't be
-          # seen. The replay advances the cursor/ids in O(1)
-          # (Ui#cull_subtree); the record refreshes on every real
-          # render, so a stale record (a resize re-flowing content
-          # below) heals as soon as the subtree scrolls back into
-          # view.
-          #
-          # A subtree carrying `position: sticky` must keep rendering
-          # outside the band: its box floats back into the viewport
-          # (Ui#sticky_shift), while the extent replay paints nothing
-          # — a stuck header/footer would vanish from the second
-          # frame on.
-          #
-          # NO above-clip culling. The verdict for content above the
-          # viewport needs the RECORDED end-y, and the per-path record
-          # is not an invariant of the subtree: the same node renders
-          # under different geometries across a frame (flex measure
-          # cells vs slot cells vs cache replays) and every pass
-          # overwrites the record — measured empirically
-          # (APPICON_SCROLL_AUTO on appicon_gallery): a tile's dy
-          # flips 169.2↔163.2 between renders, a legend pill's
-          # 42.9↔0.0. An above-verdict built on such a record culls
-          # subtrees whose real bottom is still on screen (content
-          # disappears, everything below jumps by the wrong dy).
-          # Below-cull never reads the record for its verdict, which
-          # is why it stays safe.
-          if ui.cursor.y >= ui.clip.max.y
-            unless subtree_sticky?(node, ctx)
-              if (rec = @culled[node.path]?)
-                Egui::Bench.count("exml.cull.replay")
-                ui.cull_subtree(rec[0], rec[1], rec[2])
-                return
-              end
-              Egui::Bench.count("exml.cull.first")
-            end
-          end
-        end
-        x0 = ui.cursor.x
-        y0 = ui.cursor.y
-        c0 = ui.child_counter
         render_body(node, ui, ctx, rt)
-        dx = ui.cursor.x - x0
-        dy = ui.cursor.y - y0
-        @culled[node.path] = {dx, dy, ui.child_counter - c0} if dy > 0.0 || dx > 0.0
       end
 
       # ── band rendering (NO_MUTATIONS, этап 4) ───────────────────────
@@ -3719,13 +3632,220 @@ module Egui
         @@exml_band
       end
 
-      @band_table : FlowTable? = nil
-      @band_page : String = ""
-      @band_version : UInt64 = 0
-      @band_width : Float64 = -1.0
-      @band_age : Int32 = 0
-      @band_sticky : Array(Int32) = [] of Int32
-      @band_capture : Array(FlowEntry) = Array(FlowEntry).new(256)
+      # Состояние band-потока — PER FLOW ROOT (по пути узла-контейнера):
+      # render_flow зовётся вложенно (central → vscroll → …), общий
+      # слот затирался соседним уровнем (вложенный walk_flow дочищал
+      # capture родителя — смешанная таблица), поэтому каждый
+      # скролл-контейнер ведёт свою таблицу/версию/возраст.
+      private class BandFlow
+        property table : FlowTable? = nil
+        # Сплющенное дерево детей flow-корня (node_table.cr): строится
+        # рядом с таблицей на холодном кадре, sticky-вердикты и
+        # структурные запросы (дети монолита) читаются из него.
+        property nodes : NodeTable? = nil
+        property version : UInt64 = 0
+        property width : Float64 = -1.0
+        property age : Int32 = 0
+        property sticky : Array(Int32) = [] of Int32
+        property capture : Array(FlowEntry) = Array(FlowEntry).new(256)
+      end
+
+      @band_flows : Hash(String, BandFlow) = {} of String => BandFlow
+
+      # Листовой sticky-вердикт: exml `position=` attr или цепочка ecss
+      # классов с `position: sticky`. Поддеревьевый вердикт считается
+      # пост-ордером при сплющивании (NodeTable#sticky?) — рекурсии и
+      # hash-мемо на hot-пути больше нет.
+      private def node_sticky?(node : Node, ctx : Context) : Bool
+        return true if node.kind.box? &&
+                       node.attrs["position"]? == "sticky"
+        return false unless node.kind.box?
+        cls = node.box_class
+        return false unless cls && !cls.empty?
+        ctx.stylesheet.resolve_chain(["*", cls]).str?("position") == "sticky"
+      end
+
+      # ── раскрытие монолита (band leaves) ────────────────────────────
+      # Обёртка `<vscroll><box class="body">…` (appicon_gallery и родня):
+      # весь контент — в ОДНОМ ребёнке потока, L0-таблица из одной
+      # записи выбирает его целиком и band ничего не экономит. Тогда
+      # строится ВТОРАЯ таблица — дети монолита, — а ход монолита по
+      # детям на band-кадре идёт через фильтр: в полосе — рендер,
+      # вне полосы — cull-реплей с id-базой. Wrapper рендерится своим
+      # обычным обработчиком (фон/padding/стили родные); sticky-дети
+      # L1 всегда в отрисовке. Кэпшур L1 — на холодных и
+      # ревалидационных кадрах (те же version/width, что у L0);
+      # фильтр включается только при свежей L1.
+      @band2_table : FlowTable? = nil
+      @band2_path : String = ""
+      @band2_version : UInt64 = 0
+      @band2_width : Float64 = -1.0
+      @band2_sticky : Array(Int32) = [] of Int32
+      @band2_capture : Array(FlowEntry) = Array(FlowEntry).new(64)
+      @band2_armed : Bool = false
+      @band2_capture_on : Bool = false
+
+      # Кандидат на раскрытие: ребёнок потока, несущий весь контент
+      # (один-два детей, один из них выше полутора вьюпортов, и у него
+      # есть что индексировать). Возвращает индекс в kids.
+      private def band2_candidate(table : FlowTable, kids : Array(Node),
+                                  ui : Ui, nodes : NodeTable?) : Int32?
+        vh = ui.clip.max.y - ui.clip.min.y
+        return nil unless vh > 0.0 && table.size <= 2
+        found = nil
+        table.entries.each_with_index do |e, i|
+          next unless e.h.to_f64 >= vh * 1.5
+          return nil if found # два монолита — не расширяем
+          if (nt = nodes) && e.node < nt.size
+            # Структура — из NodeTable: без касания heap-дерева.
+            return nil unless nt.has_children?(e.node.to_i32!) &&
+                              nt.child_count(e.node.to_i32!) > 1
+          else
+            kid = kids[e.node]?
+            return nil unless kid && kid.children.size > 1
+          end
+          found = e.node.to_i32
+        end
+        found
+      end
+
+      private def band2_prepare(table : FlowTable, kids : Array(Node),
+                                ui : Ui, nodes : NodeTable?,
+                                version : UInt64, width : Float64) : Nil
+        @band2_armed = false
+        @band2_capture_on = false
+        ci = band2_candidate(table, kids, ui, nodes) || return
+        path = kids[ci].path
+        t = @band2_table
+        fresh = t && t.confirmed && @band2_path == path &&
+                @band2_version == version && @band2_width == width &&
+                t.size == kids[ci].children.size
+        @band2_path = path
+        if fresh
+          @band2_armed = true
+        else
+          @band2_capture_on = true
+        end
+      end
+
+      private def band2_settle(kids : Array(Node), nodes : NodeTable?,
+                               ctx : Context, version : UInt64,
+                               width : Float64) : Nil
+        return unless @band2_capture_on
+        @band2_capture_on = false
+        @band2_armed = false
+        return if @band2_capture.empty?
+        t = @band2_table
+        fresh = t && @band2_version == version && @band2_width == width &&
+                t.size == @band2_capture.size
+        drifted = fresh && (tbl = t) &&
+                  FlowTable.drifted?(tbl.entries, @band2_capture)
+        if drifted || !fresh
+          built2 = FlowTable.build(@band2_capture, width)
+          @band2_table = built2
+          @band2_version = version
+          @band2_width = width
+          @band2_sticky.clear
+          ci = kids.index { |k| k.path == @band2_path }
+          if (ci2 = ci) && (nt = nodes) && ci2 < nt.size &&
+             nt.has_children?(ci2)
+            # sticky-дети монолита — из NodeTable (диапазон детей +
+            # пост-ордерный бит поддерева), без рекурсии по heap-дереву.
+            base = nt.children_range(ci2).begin
+            nt.children_range(ci2).each do |j|
+              @band2_sticky << (j - base) if nt.sticky?(j)
+            end
+          end
+          Egui::Bench.count("exml.band2.miss") if drifted
+          Egui::Bench.count("exml.band2.miss") unless t
+          Egui::Bench.count("exml.band2.gap") if built2.integrity_violations > 0
+        elsif (tbl2 = t) && !tbl2.confirmed
+          tbl2.confirmed = true
+        end
+        @band2_capture.clear
+      end
+
+      # Ход детей контейнера под фильтром/кэптурой L1. true — вызов
+      # ЗАМЕНИЛ обычный цикл (вызывающий обработчик дальше детей не
+      # идёт). `markers` — структурные :first-child/:last-child
+      # метки по исходному индексу (как в полном обходе).
+      private def flow_children_band2(path : String, kids : Array(Node),
+                                      ui : Ui, ctx : Context, rt : Runtime,
+                                      markers : Bool, marker_ui : Ui) : Bool
+        return false unless @band2_armed || @band2_capture_on
+        return false unless @band2_path == path
+        if @band2_armed && (tbl = @band2_table) && !@band2_capture_on
+          off = ui.scroll_port.try(&.offset.y) || 0.0
+          off_x = ui.scroll_port.try(&.offset.x) || 0.0
+          from, till = tbl.band_range(ui.clip.min.y + off, ui.clip.max.y + off)
+          if ENV["EXML_DUMP"]?
+            STDERR.puts "band2: off=#{off.round(1)} clip=#{ui.clip.min.y.round(1)}..#{ui.clip.max.y.round(1)} " \
+              "range=#{from}...#{till} kids=#{kids.size} sticky=#{@band2_sticky.inspect}"
+          end
+          kids.each_with_index do |c, i|
+            e = tbl.entries.unsafe_fetch(i)
+            # Восстановить входящее flow-состояние ребёнка: коррекция
+            # #apply_flow_gap на allocate_space зависит от хвостового
+            # margin ПРЕДЫДУЩЕГО брата — на band-кадре это пропущенный
+            # вне полосы сосед, его margin в состоянии не лежит —
+            # поэтому он снят в таблице (pack_state) и ставится здесь.
+            ui.flow_prev_v = e.prev_margin
+            ui.flow_started = (i > 0)
+            if markers
+              marker_ui.pending_first_child = (i == 0)
+              marker_ui.pending_last_child = (i == kids.size - 1)
+            end
+            if (i >= from && i < till) || @band2_sticky.includes?(i)
+              ui.cursor = Pos2.new(e.x - off_x, e.y - off)
+              ui.child_counter = tbl.id_base(i)
+              render(c, ui, ctx, rt)
+              Egui::Bench.count("exml.band2.block")
+            else
+              # Скип: курсор — на конец потока ребёнка, id-span вперёд;
+              # min_rect — по НАРИСОВАННОЙ границе (фантомная длина
+              # потока зажигала бы скроллбар — урок painted_height).
+              ui.cursor = Pos2.new(e.x - off_x, e.y + e.h - off)
+              ui.child_counter += e.id_span
+              bottom = (e.y + e.bottom_delta - off).to_f64
+              top_w = (e.y - off).to_f64
+              ui.min_rect = ui.min_rect.union(Rect.from_min_size(
+                Pos2.new(e.x - off_x, top_w),
+                Vec2.new(ui.max_rect.width, {bottom - top_w, 0.0}.max)))
+              Egui::Bench.count("exml.band2.skip")
+            end
+          end
+          if markers
+            marker_ui.pending_first_child = false
+            marker_ui.pending_last_child = false
+          end
+          return true
+        end
+        # Кэпшур L1: холодный/ревалидационный кадр, дети идут целиком.
+        off = ui.scroll_port.try(&.offset.y) || 0.0
+        off_x = ui.scroll_port.try(&.offset.x) || 0.0
+        kids.each_with_index do |c, i|
+          if markers
+            marker_ui.pending_first_child = (i == 0)
+            marker_ui.pending_last_child = (i == kids.size - 1)
+          end
+          y0 = ui.cursor.y
+          x0 = ui.cursor.x
+          c0 = ui.child_counter
+          prev_margin = ui.flow_prev_v
+          render(c, ui, ctx, rt)
+          @band2_capture << FlowEntry.new(
+            (y0 + off).to_f32!, (ui.cursor.y - y0).to_f32!,
+            (ui.child_counter - c0).to_u32!, i.to_u32!,
+            (x0 + off_x).to_f32!,
+            (c.name.hash & 0xFF).to_u8!, 0_u8, 0_u16,
+            FlowEntry.pack_state(ui.min_rect.max.y - y0, prev_margin))
+        end
+        if markers
+          marker_ui.pending_first_child = false
+          marker_ui.pending_last_child = false
+        end
+        true
+      end
 
       # Версия контента: записи в стор, версия стилей (хот-релоад/
       # тема) и версия документа. hash кортежа — без аллокаций.
@@ -3733,9 +3853,13 @@ module Egui
         {rt.total_writes, ctx.stylesheet.version, @doc_version}.hash.to_u64!
       end
 
-      # Диспетчер потока <central>: band-кадр или холодный ход.
-      private def render_flow(parent : Node, ui : Ui, ctx : Context,
-                              rt : Runtime) : Nil
+      # Диспетчер потока скролл-контента: band-кадр или холодный ход.
+      # Публичный: зовётся и из центрального скролла (render_children),
+      # и из widget-тегов скролл-контейнеров (`vscroll` в
+      # exml_scroll.cr) — таблица строится на контенте КАЖДОГО
+      # вертикального скролла, а не только центрального.
+      def render_flow(parent : Node, ui : Ui, ctx : Context,
+                      rt : Runtime) : Nil
         kids = parent.children
         return render_children_of(parent, ui, ctx, rt) if kids.empty?
         width = ui.available_width
@@ -3743,27 +3867,38 @@ module Egui
         sp = ui.scroll_port
         off = sp.try(&.offset.y) || 0.0
         off_x = sp.try(&.offset.x) || 0.0
-        table = @band_table
-        if @@exml_band && table && @band_page == parent.path &&
-           @band_version == version && @band_width == width &&
-           table.size == kids.size && @band_age < REVALIDATE_FRAMES &&
-           (t = table)
-          @band_age += 1
-          render_band(t, kids, ui, ctx, rt, off, off_x)
+        st = @band_flows[parent.path] ||= BandFlow.new
+        table = st.table
+        hot = @@exml_band && table && table.confirmed &&
+              st.version == version && st.width == width &&
+              table.size == kids.size
+        if hot && (t = table) && st.age < REVALIDATE_FRAMES
+          st.age += 1
+          band2_prepare(t, kids, ui, st.nodes, version, width)
+          render_band(t, st, kids, ui, ctx, rt, off, off_x)
+          band2_settle(kids, st.nodes, ctx, version, width)
         else
-          walk_flow(parent, kids, ui, ctx, rt, version, width, off, off_x)
+          # Холодный ход (первый кадр / версия / ревалидация): если L0
+          # уже указывает на монолита, кэпшур L1 вооружается ДО хода —
+          # дети идут целиком, settle после.
+          if hot && (t = table)
+            st.age = 0
+            band2_prepare(t, kids, ui, st.nodes, version, width)
+          end
+          walk_flow(parent, kids, ui, ctx, rt, version, width, off, off_x, st)
+          band2_settle(kids, st.nodes, ctx, version, width) if hot
         end
       end
 
-      private def render_band(t : FlowTable, kids : Array(Node), ui : Ui,
-                              ctx : Context, rt : Runtime, off : Float64,
-                              off_x : Float64) : Nil
+      private def render_band(t : FlowTable, st : BandFlow, kids : Array(Node),
+                              ui : Ui, ctx : Context, rt : Runtime,
+                              off : Float64, off_x : Float64) : Nil
         Egui::Bench.span("exml.band") do
           from, till = t.band_range(ui.clip.min.y + off, ui.clip.max.y + off)
           (from...till).each { |i| render_band_child(t, kids, ui, ctx, rt, i, off, off_x) }
           # sticky-дети всегда в отрисовке: их бокс всплывает обратно
           # во вьюпорт (Ui#sticky_shift), в потоке полосы их нет.
-          @band_sticky.each do |i|
+          st.sticky.each do |i|
             render_band_child(t, kids, ui, ctx, rt, i, off, off_x) if i < from || i >= till
           end
           Egui::Bench.count("exml.band.frames") if till > from
@@ -3777,6 +3912,12 @@ module Egui
           Pos2.new(t.entries[0].x - off_x, top_w),
           Vec2.new(ui.max_rect.width, t.painted_height)))
         ui.cursor = Pos2.new(ui.cursor.x, top_w + t.total_height)
+        if ENV["EXML_DUMP"]?
+          STDERR.puts "vls band: off=#{off.round(1)} top=#{t.top.round(1)} " \
+            "painted=#{t.painted_height.round(1)} total=#{t.total_height.round(1)} " \
+            "top_w=#{top_w.round(1)} min_rect=#{ui.min_rect.min.y.round(1)}..#{ui.min_rect.max.y.round(1)} " \
+            "clip=#{ui.clip.min.y.round(1)}..#{ui.clip.max.y.round(1)}"
+        end
       end
 
       private def render_band_child(t : FlowTable, kids : Array(Node),
@@ -3791,50 +3932,68 @@ module Egui
 
       private def walk_flow(parent : Node, kids : Array(Node), ui : Ui,
                             ctx : Context, rt : Runtime, version : UInt64,
-                            width : Float64, off : Float64, off_x : Float64) : Nil
-        @band_capture.clear
+                            width : Float64, off : Float64, off_x : Float64,
+                            st : BandFlow) : Nil
+        st.capture.clear
         Egui::Bench.span("exml.walk") do
           kids.each_with_index do |child, i|
             y0 = ui.cursor.y
             x0 = ui.cursor.x
             c0 = ui.child_counter
             render(child, ui, ctx, rt)
-            @band_capture << FlowEntry.new(
+            st.capture << FlowEntry.new(
               (y0 + off).to_f32!, (ui.cursor.y - y0).to_f32!,
               (ui.child_counter - c0).to_u32!, i.to_u32!,
               (x0 + off_x).to_f32!,
               (child.name.hash & 0xFF).to_u8!, 0_u8, 0_u16,
-              FlowEntry.pack_bottom(ui.min_rect.max.y - y0))
+              FlowEntry.pack_state(ui.min_rect.max.y - y0, ui.flow_prev_v))
           end
         end
-        t = @band_table
-        same = t && @band_page == parent.path && @band_version == version &&
-               @band_width == width && t.size == kids.size
+        t = st.table
+        same = t && st.version == version && st.width == width &&
+               t.size == kids.size
         # Дрифт при НЕизменившейся версии — нетрекаемое изменение
         # layout (async-картинка и т.п.): явная пересборка, счётчик
-        # ловит частоту (норма — 0 на стационаре).
+        # ловит частоту (норма — 0 на стационаре). Неподтверждённая
+        # таблица (первый кадр меряет поток коряво — см.
+        # FlowTable#confirmed) на повторном снятии либо подтверждается,
+        # либо пересобирается — и только после подтверждения ведёт
+        # band-рендер.
         drifted = same && (tbl = t) &&
-                  FlowTable.drifted?(tbl.entries, @band_capture)
+                  FlowTable.drifted?(tbl.entries, st.capture)
         if drifted || !same
           Egui::Bench.count("exml.band.miss") if drifted
           Egui::Bench.count("exml.band.miss") unless t
-          built = FlowTable.build(@band_capture, width)
-          @band_table = built
-          @band_page = parent.path
-          @band_version = version
-          @band_width = width
-          @band_sticky.clear
+          built = FlowTable.build(st.capture, width)
+          st.table = built
+          st.version = version
+          st.width = width
+          # NodeTable строится рядом с таблицей: одна версия контента —
+          # одно чтение дерева (см. node_table.cr). sticky-дети — биты
+          # из таблицы вместо рекурсии с hash-мемо.
+          nt = NodeTable.build(kids) { |n| node_sticky?(n, ctx) }
+          st.nodes = nt
+          st.sticky.clear
           kids.each_with_index do |c, i|
-            @band_sticky << i if subtree_sticky?(c, ctx)
+            st.sticky << i if nt.sticky?(i)
           end
           Egui::Bench.count("exml.band.gap") if built.integrity_violations > 0
+        elsif (tbl = t) && !tbl.confirmed
+          tbl.confirmed = true
         end
-        @band_age = 0
+        st.age = 0
+        if ENV["EXML_DUMP"]?
+          STDERR.puts "vls walk: pname=#{parent.name} maxw=#{ui.max_rect.width.round(1)} " \
+            "path=#{parent.path} kids=#{kids.size} " \
+            "cap=#{st.capture.size} h0=#{st.capture[0]?.try(&.h)} " \
+            "hlast=#{st.capture.last?.try(&.h)} off=#{off.round(1)} " \
+            "min_rect=#{ui.min_rect.min.y.round(1)}..#{ui.min_rect.max.y.round(1)}"
+        end
         # Shadow-поиск полосы (контроль эквивалентности на холодном
         # пути): выборка сверяется с реальными рендерами детей в
         # bench-отчёте (span'ы/widgets).
         Egui::Bench.span("exml.band.search") do
-          @band_table.try do |t2|
+          st.table.try do |t2|
             in_band = false
             t2.band(ui.clip.min.y + off, ui.clip.max.y + off) do
               Egui::Bench.count("exml.band.block")
@@ -3983,12 +4142,15 @@ module Egui
               # children before they render (Ui#box folds the
               # :first-child/:last-child state layer in).
               total = node.children.size
-              node.children.each_with_index do |c, i|
-                b.pending_first_child = (i == 0)
-                b.pending_last_child = (i == total - 1)
-                render(c, b, ctx, rt)
-                b.pending_first_child = false
-                b.pending_last_child = false
+              unless flow_children_band2(node.path, node.children, b, ctx, rt,
+                  true, b)
+                node.children.each_with_index do |c, i|
+                  b.pending_first_child = (i == 0)
+                  b.pending_last_child = (i == total - 1)
+                  render(c, b, ctx, rt)
+                  b.pending_first_child = false
+                  b.pending_last_child = false
+                end
               end
             end
           end

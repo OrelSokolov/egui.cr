@@ -35,18 +35,30 @@ module Egui
                    @level : UInt8, @flags : UInt16, @reserved : UInt64)
     end
 
-    # reserved хранит дельту нарисованной границы (painted bottom):
-    # min_rect.max.y − y0 в content-space, битами Float32. Длина
-    # потока (h) — это курсор; нарисованная граница меньше на хвостовые
-    # отступы последнего блока — ScrollArea/фон/фоны панелей судят по
-    # min_rect, и синтез по длине потока даёт фантомную высоту (те 6px,
-    # что перелетали knife-edge guard скроллбара).
-    def self.pack_bottom(painted_bottom_delta : Float64) : UInt64
-      painted_bottom_delta.to_f32!.unsafe_as(UInt32).to_u64
+    # reserved — бит-пак состояния потока ребёнка: младшие 32 бита —
+    # дельта нарисованной границы (min_rect.max.y − y0 в content-
+    # space; длина потока h — это курсор, нарисованная граница меньше
+    # на хвостовые отступы последнего блока — ScrollArea/фоны судят
+    # по min_rect, и синтез по длине потока давал фантомную высоту,
+    # перелетавшую knife-edge guard скроллбара); старшие 32 — входящий
+    # хвостовой margin предыдущего брата (Float32, NaN = не задан) —
+    # источник коррекции #apply_flow_gap: фильтр band-кадра
+    # восстанавливает его ПЕРЕД ребёнком, и коррекция совпадает с
+    # полным обходом (иначе первый после пропусков отрисованный блок
+    # уезжал на gap-коррекции пропущенных соседей).
+    def self.pack_state(bottom_delta : Float64, prev_margin : Float64?) : UInt64
+      low = bottom_delta.to_f32!.unsafe_as(UInt32).to_u64
+      hi = (prev_margin || Float64::NAN).to_f32!.unsafe_as(UInt32).to_u64
+      low | (hi << 32)
     end
 
     def bottom_delta : Float32
       @reserved.to_u32!.unsafe_as(Float32)
+    end
+
+    def prev_margin : Float64?
+      hi = (@reserved >> 32).to_u32!.unsafe_as(Float32).to_f64
+      hi.nan? ? nil : hi
     end
   end
 
@@ -62,26 +74,34 @@ module Egui
     # верха — то, чем был бы inner.min_rect при полном обходе
     # (ScrollArea/фоны судят по нему). Длина потока — total_height.
     getter painted_height : Float64
+    # Подтверждена ли таблица вторым независимым снятием. На первом
+    # кадре поток меряется КОРЯВО (первокадровый квирк движка: тело
+    # very_long_scroll меряется 2072px вместо 12021 — воспроизводится
+    # чистым walk'ом без band-кода) — свежесобранная таблица
+    # provision-альная и НЕ ведёт рендер, пока следующее снятие не
+    # совпало (drift → пересборка, снова provision-альная). Цена —
+    # один лишний холодный кадр на холодный старт.
+    property confirmed : Bool = false
 
-    def self.build(capture : Array(FlowEntry), width : Float64) : FlowTable
-      if FLOW_ENTRY_SIZE != 32
-        raise "FlowEntry must pack to exactly 32 bytes " \
-              "(got #{FLOW_ENTRY_SIZE}) — see NO_MUTATIONS.md"
+      def self.build(capture : Array(FlowEntry), width : Float64) : FlowTable
+        if FLOW_ENTRY_SIZE != 32
+          raise "FlowEntry must pack to exactly 32 bytes " \
+                "(got #{FLOW_ENTRY_SIZE}) — see NO_MUTATIONS.md"
+        end
+        entries = Slice(FlowEntry).new(capture.size) { |i| capture[i] }
+        # Префиксные суммы id_span: id-база блока i — сколько child-id
+        # накопили ВСЕ блоки выше.
+        bases = Slice(UInt64).new(capture.size)
+        acc = 0_u64
+        capture.each_with_index do |e, i|
+          bases[i] = acc
+          acc += e.id_span
+        end
+        top = capture.empty? ? 0.0 : capture[0].y.to_f64
+        painted = capture.max_by? { |e| e.y.to_f64 + e.bottom_delta.to_f64 }
+        painted = painted ? (painted.y.to_f64 + painted.bottom_delta.to_f64 - top) : 0.0
+        FlowTable.new(entries, bases, width, painted)
       end
-      entries = Slice(FlowEntry).new(capture.size) { |i| capture[i] }
-      # Префиксные суммы id_span: id-база блока i — сколько child-id
-      # накопили ВСЕ блоки выше.
-      bases = Slice(UInt64).new(capture.size)
-      acc = 0_u64
-      capture.each_with_index do |e, i|
-        bases[i] = acc
-        acc += e.id_span
-      end
-      top = capture.empty? ? 0.0 : capture[0].y.to_f64
-      painted = capture.max_by? { |e| e.y.to_f64 + e.bottom_delta.to_f64 }
-      painted = painted ? (painted.y.to_f64 + painted.bottom_delta.to_f64 - top) : 0.0
-      FlowTable.new(entries, bases, width, painted)
-    end
 
     def initialize(@entries : Slice(FlowEntry),
                    @id_bases : Slice(UInt64), @width : Float64,

@@ -51,6 +51,10 @@ widget "vscroll" do |node, ui, ctx, rt, r|
   bars = rt.interpolate(node.attrs["bars"]? || "") != "none"
   Egui::ScrollArea.new(height, :overlay, :right, nil,
     id, snap_step: snap, show_bars: bars).show(ui) do |inner|
-    r.render_each(node, inner, ctx, rt)
+    # Band-ход потока (NO_MUTATIONS, этап 4): таблица детей контента
+    # + раскрытие монолита (обёртка `box.body` в appicon_gallery —
+    # её дети индексируются вторым уровнем). render_each — прежний
+    # полный ход, живёт в Renderer (EGUI_EXML_BAND=0 откатывает).
+    r.render_flow(node, inner, ctx, rt)
   end
 end

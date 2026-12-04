@@ -109,6 +109,14 @@ module Egui
     @flow_gap_applied : Float64 = 0.0
     @flow_gap_prev : Float64? = nil
 
+    # Band leaves (NO_MUTATIONS): фильтрованный ход детей контейнера
+    # восстанавливает входящее flow-состояние каждого ребёнка из
+    # layout-таблицы (capture его снял на холодном кадре) — тогда
+    # коррекция #apply_flow_gap на band-кадре совпадает с полным
+    # обходом попиксно, каким бы ни был набор отрисованных детей.
+    property flow_prev_v : Float64?
+    property flow_started : Bool
+
     # Horizontal-row line wrapping (CSS `flex-wrap: wrap`, on by
     # default in #horizontal): when the next widget does not fit the
     # remaining row width — and would fit on a fresh line — the
