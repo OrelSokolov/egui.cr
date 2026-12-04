@@ -3581,6 +3581,20 @@ module Egui
 
       @culled = {} of String => Tuple(Float64, Float64, UInt64)
 
+      # Off-band culling master switch. Default OFF (a misjudged
+      # record costs a visible widget — opt in per app while the
+      # extent bookkeeping settles): EGUI_EXML_CULL=<non-"0"> boots
+      # it on, `Renderer.cull=` flips it at runtime (next frame).
+      @@cull : Bool = ENV["EGUI_EXML_CULL"]? ? ENV["EGUI_EXML_CULL"] != "0" : false
+
+      def self.cull=(v : Bool) : Bool
+        @@cull = v
+      end
+
+      def self.cull? : Bool
+        @@cull
+      end
+
       # `position: sticky` subtree memo (the render cull bypass above):
       # verdict per node.path, dropped when the stylesheet's resolve
       # cache drops (hot reload). Consulted only for below-the-clip
@@ -3616,24 +3630,36 @@ module Egui
       end
 
       def render(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
-        unless ctx.measuring?
-          # Below-clip: the subtree STARTS past the viewport bottom —
-          # in a downward flow everything inside it is below too, so
-          # the start-y alone is a verdict. Above-clip: the subtree's
-          # RECORDED end-y must be fully past the viewport top — a
-          # subtree straddling the top edge (starts above, ends
-          # inside) renders for real; culling it by start-y alone
-          # would replay away its visible lower half. Both replays
-          # advance the cursor/ids in O(1) (Ui#cull_subtree); the
-          # record refreshes on every real render, so a record that
-          # went stale (a resize re-flowing content above) heals as
-          # soon as the subtree scrolls back near the band.
+        if @@cull && !ctx.measuring?
+          # Below-clip only. The subtree STARTS past the viewport
+          # bottom — in a downward flow everything inside it is below
+          # too, so the start-y alone is a verdict, and any error in
+          # the replayed extent lands off-screen where it can't be
+          # seen. The replay advances the cursor/ids in O(1)
+          # (Ui#cull_subtree); the record refreshes on every real
+          # render, so a stale record (a resize re-flowing content
+          # below) heals as soon as the subtree scrolls back into
+          # view.
           #
           # A subtree carrying `position: sticky` must keep rendering
           # outside the band: its box floats back into the viewport
-          # (Ui#sticky_shift), while the extent replay below paints
-          # nothing — a stuck header/footer would vanish from the
-          # second frame on.
+          # (Ui#sticky_shift), while the extent replay paints nothing
+          # — a stuck header/footer would vanish from the second
+          # frame on.
+          #
+          # NO above-clip culling. The verdict for content above the
+          # viewport needs the RECORDED end-y, and the per-path record
+          # is not an invariant of the subtree: the same node renders
+          # under different geometries across a frame (flex measure
+          # cells vs slot cells vs cache replays) and every pass
+          # overwrites the record — measured empirically
+          # (APPICON_SCROLL_AUTO on appicon_gallery): a tile's dy
+          # flips 169.2↔163.2 between renders, a legend pill's
+          # 42.9↔0.0. An above-verdict built on such a record culls
+          # subtrees whose real bottom is still on screen (content
+          # disappears, everything below jumps by the wrong dy).
+          # Below-cull never reads the record for its verdict, which
+          # is why it stays safe.
           if ui.cursor.y >= ui.clip.max.y
             unless subtree_sticky?(node, ctx)
               if (rec = @culled[node.path]?)
@@ -3643,12 +3669,6 @@ module Egui
               end
               Egui::Bench.count("exml.cull.first")
             end
-          elsif (rec = @culled[node.path]?) && rec[1] > 0.0 &&
-                ui.cursor.y + rec[1] <= ui.clip.min.y &&
-                !subtree_sticky?(node, ctx)
-            Egui::Bench.count("exml.cull.above")
-            ui.cull_subtree(rec[0], rec[1], rec[2])
-            return
           end
         end
         x0 = ui.cursor.x
