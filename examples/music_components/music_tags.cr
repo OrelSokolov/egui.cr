@@ -1186,7 +1186,11 @@ widget :panel, cache: true do |node, ui, ctx, rt, r|
   vars = hovered ? hvars : cvars
   p = ui.painter
   prev_clip = p.clip
-  p.clip = rect
+  # фон панели — внутри rect, но не шире ambient-клипа: ScrollArea
+  # сужает painter.clip до окна прокрутки, подмена его на rect пускала
+  # фон панели наружу вьюпорта при прокрутке (дети клипались — у них
+  # свой ui.clip, а фон рисуется в этом брикете)
+  p.clip = MusicTags.clip_intersect(rect, prev_clip)
   # фон: базовый ↔ hover с переходом `transition: background <ms>`
   # (ECSS); без правила — snap, как в CSS
   bg_base = cvars.color?("background")
@@ -1542,7 +1546,8 @@ widget :hero, cache: true do |node, ui, ctx, rt, r|
   rect = ui.allocate_space(Egui::Vec2.new(ui.available_width, h))
   p = ui.painter
   prev = p.clip
-  p.clip = rect
+  # то же, что в panel: не расширять ambient-клип до rect
+  p.clip = MusicTags.clip_intersect(rect, prev)
   p.rect(rect, 0.0, fill: Egui::Color32.rgb(0x11, 0x11, 0x17))
   c1 = MusicTags.hex(MusicTags.a(node, rt, "c1")) ||
        Egui::Color32.rgba(0xe9, 0x22, 0x36, 0xFF)
