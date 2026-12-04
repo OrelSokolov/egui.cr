@@ -929,10 +929,18 @@ end
 # Shared build+run plumbing of the wpt:* tasks.
 WPT_FAILS = "tmp/wpt_fails.txt"
 
+# The runner is a batch CPU benchmark: a debug binary costs ~7× on the
+# per-pixel raster (measured: 18.3 s → 2.7 s for 15 abspos tests). The
+# stamp proves the binary came from THIS release recipe — a manual
+# `crystal build` without --release is newer than the source by mtime,
+# yet rake would otherwise keep it forever.
+WPT_BUILD_STAMP = "bin/.wpt_runner_release"
+
 task "wpt:build" do
-  if !File.exist?("bin/wpt_runner") ||
-     File.mtime("tools/wpt_runner.cr") > File.mtime("bin/wpt_runner")
+  if !File.exist?("bin/wpt_runner") || !File.exist?(WPT_BUILD_STAMP) ||
+     File.mtime("tools/wpt_runner.cr") > File.mtime(WPT_BUILD_STAMP)
     sh "crystal build --release tools/wpt_runner.cr -o bin/wpt_runner"
+    File.write(WPT_BUILD_STAMP, Time.now.utc.to_s)
   end
 end
 
@@ -952,8 +960,10 @@ end
 
 desc "Run WPT reftests through the native HTML renderer — one line" \
   " per test, green or red (exit 1 on any red). The red list" \
-  " (fails+crashes) is saved to #{WPT_FAILS} for wpt:lastfails." \
-  " Runner args via WPT_ARGS: WPT_ARGS='--filter bidi --limit 20'" \
+  " (fails+crashes) is saved to #{WPT_FAILS} for wpt:lastfails," \
+  " test/ref PNGs of every fail to tmp/wpt_shots — debugging a" \
+  " red never re-runs the suite. Runner args via WPT_ARGS:" \
+  " WPT_ARGS='--filter bidi --limit 20'" \
   " rake wpt:verify (also --shots tmp/wpt, --fuzzy 0.5). Slicing" \
   " for parallel workers, 100 tests per group: rake 'wpt:verify[100]'" \
   " runs tests 100..199, [200] → 200..299 … Ctrl+C" \
@@ -987,6 +997,112 @@ task "wpt:lastfails" => ["wpt:build"] do
   puts "wpt: #{reds.size} red test(s) from #{WPT_FAILS}"
   args = (ENV["WPT_ARGS"] || "").split
   wpt_run(["--from-file", WPT_FAILS].concat(args))
+end
+
+# Shared body of the parallel wpt tasks: N worker processes, one
+# interleaved stdout stream, per-worker red lists concatenated into
+# WPT_FAILS in worker order.
+def wpt_par_run(n)
+  n = n.to_i
+  abort "wpt: worker count must be >= 1" if n < 1
+  argv = (ENV["WPT_ARGS"] || "").split
+  # Per-worker red lists: the runner refuses to save an interrupted
+  # run, so a missing part means that worker never finished cleanly —
+  # the master list is then left untouched.
+  parts = (0...n).map { |i| "#{WPT_FAILS}.#{i}.part" }
+  puts "wpt: #{n} parallel worker(s), stdout interleaved"
+  trap("INT") { }
+  # --workers N --worker I: without --workers the runner never slices
+  # (@workers stays 0) and every process would run the whole list.
+  pids = (0...n).map do |i|
+    Process.spawn("bin/wpt_runner", *argv, "--workers", n.to_s,
+      "--worker", i.to_s, "--save-fails", parts[i])
+  end
+  statuses = pids.map { |pid| Process.waitpid2(pid)[1] }
+  reds = parts.flat_map do |p|
+    File.file?(p) ? File.readlines(p).map(&:strip).reject(&:empty?) : []
+  end
+  unless reds.empty?
+    File.write(WPT_FAILS, reds.join("\n") + "\n")
+    puts "wpt: red list: #{reds.size} test(s) → #{WPT_FAILS}"
+  end
+  parts.each { |p| FileUtils.rm_f(p) }
+  code = 130 if statuses.any? { |s| s.exitstatus == 130 }
+  code ||= statuses.all?(&:success?) ? 0 : 1
+  exit code
+end
+
+desc "Run WPT reftests on N parallel worker processes (default: all" \
+  " CPUs) — one interleaved stdout stream, per-worker summary lines," \
+  " red lists concatenate into #{WPT_FAILS} in worker order." \
+  " rake wpt:par            # all CPUs" \
+  " rake wpt:par[10]        # 10 workers" \
+  " WPT_ARGS='--filter bidi' rake wpt:par[8] … Ctrl+C reaches the" \
+  " workers (partial summaries, no red list saved)"
+task "wpt:par", [:workers] => ["wpt:clone", "wpt:build"] do |_, args|
+  require "etc"
+  wpt_par_run(args[:workers] || ENV["WPT_WORKERS"] || Etc.nprocessors)
+end
+
+desc "Run WPT reftests on 10 parallel worker processes — workers" \
+  " report JSON (tmp/wpt_report.N.json), rake sums the reports and" \
+  " prints the aggregate statistics; red list (fails+crashes) is" \
+  " rebuilt into #{WPT_FAILS} in worker order, exit 1 on any red." \
+  " WPT_ARGS='--filter bidi' rake wpt:verify_async …"
+task "wpt:verify_async" => ["wpt:clone", "wpt:build"] do
+  require "json"
+  n = 10
+  reports = (0...n).map { |i| "tmp/wpt_report.#{i}.json" }
+  argv = (ENV["WPT_ARGS"] || "").split
+  puts "wpt:verify_async: #{n} worker(s), JSON reports → rake summary"
+  trap("INT") { }
+  # --workers N --worker I: without --workers the runner never slices
+  # (@workers stays 0) and every process would run the whole list.
+  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  pids = (0...n).map do |i|
+    Process.spawn("bin/wpt_runner", *argv, "--workers", n.to_s,
+      "--worker", i.to_s, "--json", reports[i])
+  end
+  statuses = pids.map { |pid| Process.waitpid2(pid)[1] }
+  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+
+  # Ruby-side runner: sum the per-worker JSON reports into one
+  # verdict. A missing report means that worker died before writing
+  # one (segfault, OOM) — counted as crashed work, exit stays red.
+  total = ran = passes = fails = crashes = 0
+  skipped = nil
+  interrupted = false
+  reds = []
+  reports.each_with_index do |path, i|
+    unless File.file?(path)
+      puts "wpt:verify_async: worker ##{i} left no report (process died?)"
+      crashes += 1
+      next
+    end
+    r = JSON.parse(File.read(path))
+    total += r["total"]
+    ran += r["ran"]
+    passes += r["passes"].size
+    fails += r["fails"].size
+    crashes += r["crashes"].size
+    interrupted |= r["interrupted"]
+    skipped ||= r["skipped"]
+    (r["fails"] + r["crashes"]).each { |e| reds << e["name"] }
+  end
+  pct = ->(part, whole) { whole > 0 ? (100.0 * part / whole).round(1) : 0.0 }
+  puts "wpt:verify_async: #{n} worker(s) in #{elapsed.round(1)}s — " \
+    "#{total} test(s), #{skipped} skipped (wpt-ignore)"
+  puts "  pass:   #{passes} (#{pct.call(passes, total)}%)"
+  puts "  fail:   #{fails} (#{pct.call(fails, total)}%)"
+  puts "  crash:  #{crashes} (#{pct.call(crashes, total)}%)"
+  puts "  not run: #{total - ran}" if total > ran
+  unless reds.empty?
+    File.write(WPT_FAILS, reds.join("\n") + "\n")
+    puts "wpt:verify_async red list: #{reds.size} test(s) → #{WPT_FAILS}"
+  end
+  code = 130 if interrupted || statuses.any? { |s| s.exitstatus == 130 }
+  code ||= statuses.all?(&:success?) && crashes.zero? && fails.zero? ? 0 : 1
+  exit code
 end
 
 desc "Refresh icons/bootstrap from upstream (SVG set + MIT license)"

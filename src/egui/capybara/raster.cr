@@ -226,6 +226,91 @@ module Egui
         y1 = {(r.bottom + 2).ceil.to_i, @height}.min
         rounding = cmd.rounding.clamp(0.0, {r.width, r.height}.min / 2.0)
 
+        # EGUI_NOGRADIENTS=1: gradient-carrying fills (the full
+        # background-gradient and the fill/fill2 pair) paint nothing,
+        # matching the GPU backends' A/B leg. Hoisted out of the pixel
+        # loop — the probe is a constant for the whole command.
+        nograd = Egui.no_gradients? && (cmd.gradient || cmd.fill2)
+
+        # Fast path: a solid unrounded fill with no stroke and no
+        # clip-corner tests — the page's full-canvas background layers
+        # and plain blocks, the bulk of a suite's raster time. Same
+        # coverage algebra as the SDF loop below (rad 0), but the
+        # invariants hoist out of the pixel loop: per-row dy, the blend
+        # math inlined without blend_px's clip plumbing. An opaque
+        # interior pixel overwrites the destination outright (src-over
+        # with alpha 1 → k = 1), so interior rows cost bare index
+        # writes. Pixel parity with the generic loop is exact — the AA
+        # ring recomputes the same SDF expression, verified
+        # byte-identical PNGs on abspos/backgrounds/borders slices.
+        if (fill = cmd.fill) && fill.a > 0 && cmd.corners.nil? &&
+           rounding <= 0.0 && cmd.gradient.nil? && cmd.fill2.nil? &&
+           cmd.stroke_sides.nil? &&
+           (cmd.stroke_color.nil? || cmd.stroke_width <= 0.0) &&
+           cmd.clip_corners.nil? &&
+           (cmd.clip.nil? || begin
+             # the clip test in blend_px is a no-op when every pixel
+             # center of the scan span sits inside the clip
+             c = cmd.clip.not_nil!
+             x0 + 0.5 >= c.min.x && x1 - 0.5 < c.max.x &&
+               y0 + 0.5 >= c.min.y && y1 - 0.5 < c.max.y
+           end)
+          cx = (r.min.x + r.max.x) / 2.0
+          cy = (r.min.y + r.max.y) / 2.0
+          hx = (r.max.x - r.min.x) / 2.0
+          hy = (r.max.y - r.min.y) / 2.0
+          solid = fill.a == 255 && !cmd.replace?
+          repl = cmd.replace?
+          fa = fill.a.to_f64
+          (y0...y1).each do |y|
+            py = y + 0.5
+            dy = (py - cy).abs - hy
+            next if dy >= 0.5 # no coverage on the whole row
+            edge_row = dy > -0.5
+            cov_row = 0.5 - dy
+            row = y * @width * 4
+            (x0...x1).each do |x|
+              dx = (x + 0.5 - cx).abs - hx
+              next if dx >= 0.5
+              if dx <= -0.5 && !edge_row
+                cov = 1.0
+              else
+                # the AA ring: the same expression the generic loop's
+                # sd_rounded_rect evaluates at rad 0
+                ax = dx > 0.0 ? dx : 0.0
+                ay = dy > 0.0 ? dy : 0.0
+                outside = ax <= 0.0 && ay <= 0.0 ? 0.0 : Math.sqrt(ax * ax + ay * ay)
+                inside = {dx, dy}.max
+                cov = 0.5 - (outside + (inside < 0.0 ? inside : 0.0))
+                next if cov <= 0.0
+              end
+              i = row + x * 4
+              if solid && cov == 1.0
+                @pixels[i] = fill.r
+                @pixels[i + 1] = fill.g
+                @pixels[i + 2] = fill.b
+                @pixels[i + 3] = 255u8
+              elsif repl
+                @pixels[i] = fill.r
+                @pixels[i + 1] = fill.g
+                @pixels[i + 2] = fill.b
+                @pixels[i + 3] = (fa * cov).round.clamp(0.0, 255.0).to_u8
+              else
+                sa = fa * cov / 255.0
+                da = @pixels[i + 3].to_f64 / 255.0
+                out_a = sa + da * (1.0 - sa)
+                next if out_a <= 0.0
+                k = sa / out_a
+                @pixels[i] = blend_channel(fill.r, @pixels[i], k)
+                @pixels[i + 1] = blend_channel(fill.g, @pixels[i + 1], k)
+                @pixels[i + 2] = blend_channel(fill.b, @pixels[i + 2], k)
+                @pixels[i + 3] = (out_a * 255.0).round.clamp(0.0, 255.0).to_u8
+              end
+            end
+          end
+          return
+        end
+
         (y0...y1).each do |y|
           py = y + 0.5
           (x0...x1).each do |x|
@@ -239,10 +324,8 @@ module Egui
             else
               sd_rounded_rect(px, py, r, rounding)
             end
-            # EGUI_NOGRADIENTS=1: gradient-carrying fills (the full
-            # background-gradient and the fill/fill2 pair) paint
-            # nothing, matching the GPU backends' A/B leg.
-            nograd = Egui.no_gradients? && (cmd.gradient || cmd.fill2)
+            # EGUI_NOGRADIENTS=1: see the hoisted probe above the fast
+            # path.
             if !nograd &&
                ((grad = cmd.gradient) || (fill = cmd.fill) || (g2 = cmd.fill2))
               cov = cov_from_sdf(d)
@@ -264,17 +347,17 @@ module Egui
             end
             if (sides = cmd.stroke_sides)
               # Per-side borders on a stroke-only rect (no background
-              # under the border): each side contributes its own
-              # geometry (a shortened edge segment, plus a corner arc
-              # where both adjacent sides are on — the join takes the
-              # wider side's width/color); the nearest one wins the
-              # pixel. The band is clipped to the box itself (the CSS
-              # border box, not the segment's round caps). The CPU
-              # mirror of sokol's per-side bars + corner rings.
-              # Bordered backgrounds take the overlay path above.
+              # under the border): each side contributes its band
+              # geometry (see #side_band — full band rectangles at
+              # square corners, bars + corner rings rounded); the
+              # deepest side wins the pixel. The band is clipped to
+              # the box itself (the CSS border box, not the segment's
+              # round caps). The CPU mirror of sokol's per-side bars +
+              # corner rings. Bordered backgrounds take the overlay
+              # path above.
               if (band = side_band(px, py, r, rounding, sides))
                 inside = (0.5 - d).clamp(0.0, 1.0)
-                cov = band_cov(band[:d], band[:side].width) * inside
+                cov = band[:cov] * inside
                 if cov > 0.0
                   blend_px(x, y, band[:side].color, cov, cmd.clip,
                     corners: cmd.clip_corners)
@@ -294,39 +377,63 @@ module Egui
         end
       end
 
-      # The nearest per-side border geometry under (px, py), mirroring
-      # the CSS two-rect model as tessellated by sokol: every ON side
-      # offers its straight band sitting INSIDE the edge (centerline
-      # edge + w/2, shortened by the corner radius), every corner
-      # touched by at least one on side offers its ring band
-      # [rad - w, rad] (the join takes the wider side's width/color).
-      # Returns {d, side} — the caller bands with that side's width —
-      # or nil when no side is on at all.
+      # The nearest per-side border geometry under (px, py). Square
+      # corners (rad 0): each ON side offers its full BAND RECTANGLE —
+      # [edge .. edge + width] strip spanning the box (the CSS border
+      # areas; a width-0-content box tiles completely, no corner
+      # gaps) — the pixel takes the side whose rectangle it is deepest
+      # inside (the miter approximation; equal widths match the CSS
+      # 45° join). Rounded corners keep the tessellated model: bands
+      # shortened by the corner radius plus the corner ring the wider
+      # side owns. Returns the coverage (0..1, ~1px AA) and the owning
+      # side, or nil when no side is on at all.
       private def side_band(px : Float64, py : Float64, r : Rect, rad : Float64,
-                            sides : Egui::StrokeSides) : NamedTuple(d: Float64, side: Egui::SideStroke)?
-        cands = [] of {Float64, Egui::SideStroke}
-        if sides.top.on?
-          y = r.top + sides.top.width / 2.0
-          cands << {sd_segment(px, py, Pos2.new(r.left + rad, y),
-            Pos2.new(r.right - rad, y)), sides.top}
+                            sides : Egui::StrokeSides) : NamedTuple(cov: Float64, side: Egui::SideStroke)?
+        best : {Float64, Egui::SideStroke}? = nil
+        offer = ->(sd : Float64, side : Egui::SideStroke) do
+          if side.on? && (best.nil? || sd < best.not_nil![0])
+            best = {sd, side}
+          end
         end
-        if sides.bottom.on?
-          y = r.bottom - sides.bottom.width / 2.0
-          cands << {sd_segment(px, py, Pos2.new(r.left + rad, y),
-            Pos2.new(r.right - rad, y)), sides.bottom}
-        end
-        if sides.left.on?
-          x = r.left + sides.left.width / 2.0
-          cands << {sd_segment(px, py, Pos2.new(x, r.top + rad),
-            Pos2.new(x, r.bottom - rad)), sides.left}
-        end
-        if sides.right.on?
-          x = r.right - sides.right.width / 2.0
-          cands << {sd_segment(px, py, Pos2.new(x, r.top + rad),
-            Pos2.new(x, r.bottom - rad)), sides.right}
-        end
-        return nil if cands.empty?
-        if rad > 0.0
+        if rad <= 0.0
+          # full band rectangles (the CSS border areas)
+          if sides.top.on?
+            offer.call(sd_band_rect(px, py, r.left, r.top, r.right,
+              r.top + sides.top.width), sides.top)
+          end
+          if sides.bottom.on?
+            offer.call(sd_band_rect(px, py, r.left, r.bottom - sides.bottom.width,
+              r.right, r.bottom), sides.bottom)
+          end
+          if sides.left.on?
+            offer.call(sd_band_rect(px, py, r.left, r.top,
+              r.left + sides.left.width, r.bottom), sides.left)
+          end
+          if sides.right.on?
+            offer.call(sd_band_rect(px, py, r.right - sides.right.width, r.top,
+              r.right, r.bottom), sides.right)
+          end
+        else
+          if sides.top.on?
+            y = r.top + sides.top.width / 2.0
+            offer.call(sd_segment(px, py, Pos2.new(r.left + rad, y),
+              Pos2.new(r.right - rad, y)) - sides.top.width / 2.0, sides.top)
+          end
+          if sides.bottom.on?
+            y = r.bottom - sides.bottom.width / 2.0
+            offer.call(sd_segment(px, py, Pos2.new(r.left + rad, y),
+              Pos2.new(r.right - rad, y)) - sides.bottom.width / 2.0, sides.bottom)
+          end
+          if sides.left.on?
+            x = r.left + sides.left.width / 2.0
+            offer.call(sd_segment(px, py, Pos2.new(x, r.top + rad),
+              Pos2.new(x, r.bottom - rad)) - sides.left.width / 2.0, sides.left)
+          end
+          if sides.right.on?
+            x = r.right - sides.right.width / 2.0
+            offer.call(sd_segment(px, py, Pos2.new(x, r.top + rad),
+              Pos2.new(x, r.bottom - rad)) - sides.right.width / 2.0, sides.right)
+          end
           corners = {
             {sides.top, sides.left, r.left + rad, r.top + rad},
             {sides.top, sides.right, r.right - rad, r.top + rad},
@@ -339,11 +446,24 @@ module Egui
             # ring band [rad - w, rad]: centerline at rad - w/2
             arc = Math.sqrt((px - ccx) ** 2 + (py - ccy) ** 2) -
                   (rad - j.width / 2.0)
-            cands << {arc.abs, j}
+            offer.call(arc.abs - j.width / 2.0, j)
           end
         end
-        best = cands.min_by { |(d, _)| d }
-        {d: best[0], side: best[1]}
+        return nil unless best
+        {cov: cov_from_sdf(best.not_nil![0]), side: best.not_nil![1]}
+      end
+
+      # Signed distance to a rectangle (negative inside) — the box SDF
+      # the other `sd_*` helpers share.
+      private def sd_band_rect(px : Float64, py : Float64, x0 : Float64,
+                               y0 : Float64, x1 : Float64, y1 : Float64) : Float64
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        qx = (px - cx).abs - (x1 - x0) / 2.0
+        qy = (py - cy).abs - (y1 - y0) / 2.0
+        ax = {qx, 0.0}.max
+        ay = {qy, 0.0}.max
+        {qx, qy}.max + Math.sqrt(ax * ax + ay * ay)
       end
 
       private def circle_cmd(cmd : CircleCmd) : Nil

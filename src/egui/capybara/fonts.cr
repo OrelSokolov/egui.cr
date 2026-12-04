@@ -41,21 +41,41 @@ module Egui
          bold_italic: "#{dir}/NotoSans-SemiBoldItalic.ttf"}
       end
 
+      # FULL-coverage system faces appended as the TAIL of the default
+      # chain: the bundled Noto is a Latin subset, so non-Latin scripts
+      # (Georgian, Armenian, …) rendered .notdef in headless runs
+      # (WPT). The bundled primary stays first — metrics and Latin
+      # glyphs are untouched, only previously-missing codepoints fall
+      # through to a wide-coverage face. Missing files are skipped by
+      # from_system, so a machine without them keeps the bare bundled
+      # chain.
+      def self.coverage_paths : Array(String)
+        {% if flag?(:win32) %}
+          ["C:\\Windows\\Fonts\\segoeui.ttf"]
+        {% elsif flag?(:darwin) %}
+          ["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]
+        {% else %}
+          ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+           "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"]
+        {% end %}
+      end
+
       # Install primary (+ optional mono) stacks, the bundled primary's
       # variant faces, and the Raster text renderer. `paths` defaults to
-      # the bundled Noto Sans; pass `SystemPorts::Fonts.search_paths` to
-      # match a live app instead (variants then stay off — a custom
-      # primary keeps its own family's faces, never a Noto bolt-on).
-      # Each bundled variant chains the same symbols/arrows fallbacks
-      # as the primary stack.
+      # the bundled Noto Sans + the full-coverage tail (#coverage_paths);
+      # pass `SystemPorts::Fonts.search_paths` to match a live app
+      # instead (variants then stay off — a custom primary keeps its own
+      # family's faces, never a Noto bolt-on). Each bundled variant
+      # chains the same fallbacks as the primary stack.
       def self.install!(ctx : Egui::Context,
                         paths : Array(String)? = nil,
                         mono_paths : Array(String)? = nil) : Nil
-        paths ||= bundled_paths
+        default = bundled_paths + coverage_paths
+        paths ||= default
         font = Egui::Driver::CrystalFonts.from_system(paths)
         ctx.fonts = font if font
-        if font && paths == bundled_paths
-          fallbacks = bundled_paths[1..]
+        if font && paths == default
+          fallbacks = paths[1..]
           bundled_variants.each do |slot, path|
             stack = Egui::Driver::CrystalFonts.from_system([path] + fallbacks)
             next unless stack

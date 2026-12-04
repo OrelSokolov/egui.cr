@@ -73,12 +73,14 @@ module Egui
     def initialize(@value : Float64, @unit : Symbol)
     end
 
-    # "50%" / "10vw" / "1.5rem" / "12px" — nil when the string is not
-    # a number with a known unit suffix. No suffix is a suffix of
-    # another, so iteration order never matters. The bare `env(top)`
-    # forms carry an implicit 1.0 multiplier.
+    # "50%" / "10vw" / "1.5rem" / "12px" / "2em" / "6.25ex" — nil when
+    # the string is not a number with a known unit suffix. No suffix is
+    # a suffix of another, so iteration order never matters. The bare
+    # `env(top)` forms carry an implicit 1.0 multiplier. The unitless
+    # zero is a valid length everywhere in CSS.
     UNITS = {"%" => :percent, "vmin" => :vmin, "vmax" => :vmax,
-             "rem" => :rem, "vw" => :vw, "vh" => :vh, "px" => :px,
+             "rem" => :rem, "em" => :em, "ex" => :ex,
+             "vw" => :vw, "vh" => :vh, "px" => :px,
              "in" => :in, "cm" => :cm, "mm" => :mm, "pt" => :pt,
              "pc" => :pc,
              "env(safe-area-inset-top)" => :safe_top,
@@ -87,6 +89,7 @@ module Egui
              "env(safe-area-inset-left)" => :safe_left}
 
     def self.parse?(s : String) : StyleLength?
+      return new(0.0, :px) if s == "0"
       UNITS.each do |suffix, unit|
         next unless s.ends_with?(suffix)
         num_s = s[0...s.size - suffix.size]
@@ -101,8 +104,45 @@ module Egui
       if @unit == :percent
         base = axis == :x ? percent_base_x(ui) : percent_base_y(ui)
         base ? @value / 100.0 * base : nil
+      elsif @unit == :em || @unit == :ex
+        # The font-relative units read the AMBIENT style (the CSS
+        # computed `font-size` of the element resolving the length).
+        resolve_font_relative(ui.style.font_size, ui)
       else
         resolve_ctx(ui.ctx, axis)
+      end
+    end
+
+    # The font-relative units: `em` multiplies the given size, `ex`
+    # reads the font stack's x-height (CSS `ex`). Shared by #resolve
+    # (the Ui's own style) and #resolve_in/#resolve_ctx (the Context
+    # default — the caller has no per-element style there).
+    private def resolve_font_relative(size : Float64, ui : Ui? = nil,
+                                      ctx : Context? = nil,
+                                      fonts : Fonts? = nil) : Float64
+      if @unit == :em
+        @value * size
+      elsif fonts
+        @value * fonts.x_height_at(size)
+      elsif ui
+        @value * ui.fonts.x_height_at(size)
+      else
+        @value * ctx.not_nil!.fonts.x_height_at(size)
+      end
+    end
+
+    # Resolve against an EXPLICIT font size (the CSS computed
+    # font-size of the element the length belongs to): font-relative
+    # units read it, everything else resolves as in #resolve. The
+    # background-propagation path (canvas paint, before the element
+    # boxes exist) rides it. `fonts` overrides the stack the `ex` unit
+    # measures through — the element's own family stack (the caller's
+    # Ui may still carry the PARENT's ambient family).
+    def resolve_at(size : Float64, ui : Ui, fonts : Fonts? = nil) : Float64?
+      if @unit == :em || @unit == :ex
+        resolve_font_relative(size, ui, fonts: fonts)
+      else
+        resolve(ui, :x)
       end
     end
 
@@ -135,12 +175,16 @@ module Egui
       end
     end
 
-    # Every Context-derived unit (`px`, `rem`, `vw`/`vh`/`vmin`/`vmax`,
-    # `env()` insets) — shared by #resolve and #resolve_in.
+    # Every Context-derived unit (`px`, `rem`, `em`/`ex` (the Context
+    # default size — resolve(ui) reads the ambient style instead),
+    # `vw`/`vh`/`vmin`/`vmax`, `env()` insets) — shared by #resolve and
+    # #resolve_in.
     private def resolve_ctx(ctx : Context, axis : Symbol) : Float64?
       case @unit
       when :px, :in, :cm, :mm, :pt, :pc then absolute_px
       when :rem  then @value * ctx.style.font_size * ctx.font_scale
+      when :em, :ex then resolve_font_relative(
+        ctx.style.font_size * ctx.font_scale, ctx: ctx)
       when :vw   then @value / 100.0 * ctx.visible_screen.width
       when :vh   then @value / 100.0 * ctx.visible_screen.height
       when :vmin

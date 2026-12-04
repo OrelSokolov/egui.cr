@@ -72,6 +72,13 @@ module Egui
       {size, -size * 0.3}
     end
 
+    # The x-height in px at a size (the CSS `ex` unit): stacks with
+    # face metrics (OS/2 `sxHeight`) override; the default here is the
+    # engines' classic no-metrics fallback, 0.5em.
+    def x_height_at(size : Float64) : Float64
+      size * 0.5
+    end
+
     # Memoized `measure` for STATIC text (label-like widgets — see
     # AtlasFonts#measure_cached for the cache design). The base class
     # and every non-AtlasFonts backend just measure; only the real

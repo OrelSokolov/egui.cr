@@ -86,12 +86,38 @@ module Egui
     end
 
     # "key: value; key: value" → the parsed per-key pairs (empty
-    # keys/values dropped).
+    # keys/values dropped). CSS error handling: an invalid declaration
+    # is ignored, not guessed — `background-image` takes `none` or a
+    # comma list of <image>s (url()/gradient() calls); anything else
+    # riding on the value ("url(x.png) repeat" — a shorthand tail in
+    # the wrong property) is a parse error and drops the whole
+    # declaration.
     def self.declarations(style : String) : Array({String, String})
       style.split(';').map do |decl|
         key, _, val = decl.partition(':')
         {key.strip.downcase, val.strip}
-      end.reject { |k, v| k.empty? || v.empty? }
+      end.reject do |k, v|
+        next true if k.empty? || v.empty?
+        next true if k == "background-image" && !background_image_value?(v)
+        false
+      end
+    end
+
+    # A valid `background-image` value: `none` or a comma list of
+    # url()/gradient() calls — after stripping the calls with their
+    # names, nothing remains but commas and whitespace.
+    def self.background_image_value?(v : String) : Bool
+      return true if {"none", "inherit", "initial", "unset", "revert"}
+        .includes?(v.strip.downcase)
+      rest = v
+      # strip the image calls (two passes cover a nested rgb() inside
+      # a gradient())
+      2.times do
+        rest = rest.gsub(
+          /((?:repeating-)?(?:linear|radial|conic)-gradient|url)\([^()]*\)/i, "")
+      end
+      return false unless rest.gsub(/[\s,]/, "").empty?
+      v.downcase.includes?("url(") || v.downcase.includes?("gradient(")
     end
 
     # "rgb(r, g, b)" / "rgba(r, g, b, a)" → Color32 (a as 0..1 float);
@@ -177,39 +203,38 @@ module Egui
       val.split.map(&.downcase).includes?("fixed")
     end
 
-    # The `background-position` of a declaration. Keywords and
-    # percentages resolve to the CSS fractions of (area - tile) per
-    # axis; LENGTH offsets (`48px`, `0.5in`, …) can't be fractions at
-    # parse time — they ride `ox`/`oy` (px from the area origin, the
-    # BackgroundLayer paint resolves them per axis). A lone value sets
-    # its axis, the other stays centered (CSS one-value form); the
-    # first of two values is X unless it is a vertical keyword (CSS
-    # `bottom 5px`). Returns {fractions, offset_x, offset_y} — nil
-    # members mean "no value" / "no px offset for this axis". All-nil
-    # when nothing position-like is present.
-    def self.background_position_spec(val : String) : {Vec2?, Float64?, Float64?}
+    # The CSS `background-position` → {fraction axes, X length, Y
+    # length}: keywords/percentages ride the fraction axis (the CSS
+    # `%` model resolves against (area − tile) at paint), lengths stay
+    # `StyleLength`s (`px`/`em`/`ex` — resolved at paint where the
+    # ambient font size lives). Keywords/percentages sit on their axis,
+    # the other stays centered (CSS one-value form); the first of two
+    # values is X unless it is a vertical keyword (CSS `bottom 5px`).
+    # nil axes fall back to the fraction; all-nil when nothing
+    # position-like is present.
+    def self.background_position_spec(val : String) : {Vec2?, StyleLength?, StyleLength?}
       pos = ->(tok : String) do
         if (p = tok.rchop("%").to_f64?) && tok.ends_with?("%")
           {:frac, p / 100.0}
         elsif KEYWORD_POS[tok]?
           {:frac, KEYWORD_POS[tok]}
-        elsif (l = StyleLength.parse?(tok).try(&.absolute_px))
-          {:px, l}
+        elsif (l = StyleLength.parse?(tok))
+          {:len, l}
         else
           nil
         end
       end
       tokens = val.split.map(&.downcase).select do |t|
         {"left", "right", "top", "bottom", "center"}.includes?(t) ||
-          t.ends_with?("%") || StyleLength.parse?(t).try(&.absolute_px)
+          t.ends_with?("%") || !StyleLength.parse?(t).nil?
       end
       return {nil, nil, nil} if tokens.empty? || tokens.size > 2
       if tokens.size == 1
         t = tokens[0]
         kind, v = pos.call(t).not_nil!
-        if kind == :px
+        if kind == :len
           # one length: X offset, Y stays centered (CSS)
-          return {Vec2.new(0.0, 0.5), v.as(Float64), nil}
+          return {Vec2.new(0.0, 0.5), v.as(StyleLength), nil}
         end
         f = v.as(Float64)
         return {Vec2.new(f, 0.5), nil, nil} \
@@ -222,10 +247,10 @@ module Egui
                      !{"top", "bottom"}.includes?(b)
       ka, va = pos.call(a).not_nil!
       kb, vb = pos.call(b).not_nil!
-      fx = ka == :px ? nil : va.as(Float64)
-      fy = kb == :px ? nil : vb.as(Float64)
-      ox = ka == :px ? va.as(Float64) : nil
-      oy = kb == :px ? vb.as(Float64) : nil
+      fx = ka == :len ? nil : va.as(Float64)
+      fy = kb == :len ? nil : vb.as(Float64)
+      ox = ka == :len ? va.as(StyleLength) : nil
+      oy = kb == :len ? vb.as(StyleLength) : nil
       fr = (fx || fy) ? Vec2.new(fx || 0.0, fy || 0.5) : nil
       {fr, ox, oy}
     end
@@ -276,13 +301,37 @@ module Egui
     # One length token of a border declaration ("3px", "1in", "2",
     # the `thin`/`medium`/`thick` keywords) → px — CSS absolute units
     # on the 96px/inch reference pixel; bare numbers read as px, like
-    # the engine's other style spellings. nil when the token is no
-    # length (`solid`, a color…).
-    def self.border_len(tok : String) : Float64?
+    # the engine's other style spellings. The font-relative units
+    # (`1em`, `6ex`) and `%` resolve against the ambient context when
+    # the caller has one (`ui` + the element's computed `font_size`,
+    # the element's own family stack `fonts` for `ex` — see
+    # #box_style) — with none they stay unresolved (nil). A negative
+    # length is an invalid border width (CSS §border-width) — nil,
+    # like junk. nil when the token is no length (`solid`, a color…).
+    def self.border_len(tok : String, ui : Ui? = nil,
+                        font_size : Float64? = nil,
+                        fonts : Fonts? = nil) : Float64?
       t = tok.strip.downcase
       {"thin" => 1.0, "medium" => 3.0, "thick" => 5.0}[t]? ||
-        t.to_f64? ||
-        StyleLength.parse?(t).try(&.absolute_px)
+        t.to_f64?.try { |v| v >= 0 ? v : nil } ||
+        StyleLength.parse?(t).try do |sl|
+          # A negative length is an INVALID border-width (CSS §8.5 —
+          # the declaration is dropped, the side falls back to the
+          # initial `medium`): the absolute spelling rejects it here,
+          # same as the resolved-at path below. Only LENGTH units
+          # apply (CSS §border-width: `<length> | thin | medium |
+          # thick`) — a `%` (and the viewport/env spellings) is an
+          # invalid value, not a resolvable one.
+          next nil unless {:px, :em, :ex, :in, :cm, :mm, :pt, :pc}
+                           .includes?(sl.unit)
+          px = sl.absolute_px
+          next nil if px && px < 0
+          px || begin
+            next nil unless ui && font_size
+            px = sl.resolve_at(font_size, ui, fonts)
+            px && px >= 0 ? px : nil
+          end
+        end
     end
 
     # One CSS length of a style declaration ("10", "10px", `1in` —
@@ -291,6 +340,13 @@ module Egui
     def self.style_len_px(val : String) : Float64?
       t = val.strip.downcase
       t.to_f64? || StyleLength.parse?(t).try(&.absolute_px)
+    end
+
+    # A CSS font-family value → the one family name the engine
+    # resolves (`"Fira Sans", sans-serif` → Fira Sans): quotes off,
+    # the first name of the comma list.
+    def self.css_family_name(val : String) : String
+      val.strip.gsub('"', "").gsub('\'', "").split(',')[0].strip
     end
 
     BORDER_STYLE_KEYWORDS = {"solid", "dashed", "dotted", "double",
@@ -323,6 +379,29 @@ module Egui
       family = toks[(size_i + 1)..].join(" ")
       res["font-family"] = family unless family.empty?
       res
+    end
+
+    # One CSS margin length: the absolute units plus `auto` (0 in the
+    # block flow — auto margins center only in the flex layer). nil
+    # for `%`/junk — the declaration is dropped.
+    def self.css_margin_len(val : String) : Float64?
+      t = val.strip.downcase
+      return 0.0 if t == "auto"
+      style_len_px(t)
+    end
+
+    # The CSS margin shorthand (1-4 lengths, the TRBL expansion —
+    # `margin: 8px`, `margin: 0 auto`, `margin: 1px 2px 3px`).
+    def self.margin_box(val : String) : StyleBox?
+      vals = val.split.map { |s| css_margin_len(s) }
+      return nil if vals.empty? || vals.any?(&.nil?)
+      v = vals.compact
+      case v.size
+      when 1 then StyleBox.new(v[0], v[0], v[0], v[0])
+      when 2 then StyleBox.new(v[0], v[1], v[0], v[1])
+      when 3 then StyleBox.new(v[0], v[1], v[2], v[1])
+      else        StyleBox.new(v[0], v[1], v[2], v[3])
+      end
     end
 
     # The widget-level `style:` vocabulary — exactly the WidgetStyle
@@ -390,6 +469,10 @@ module Egui
       # width/color alone paint nothing, like a browser). `none`/
       # `hidden` resets it; the last declaration wins.
       property style_on : Bool = false
+      # The legacy engine `stroke:` spelling (vs the CSS
+      # `border-color`): it keeps painting the uniform border without
+      # a style keyword — back-compat for the engine's own styles.
+      property legacy_stroke : Bool = false
       # The per-side form of `style_on` (`border-bottom: none`,
       # `border-left-style: solid`) — a side unset here falls back to
       # the uniform gate when #stroke_sides? resolves.
@@ -397,6 +480,25 @@ module Egui
       property rounding : Float64?
       property corners : CornerRadii?
       property margin : Vec2?
+      # CSS `margin` — the OUTSIDE flow box (`margin: 60px`,
+      # `margin-left: 2em`), unlike the historical `margin` argument
+      # which behaves as padding. Resolved px per side; forwarded to
+      # `Ui#box`'s `css_margin` (the flow-gap mechanism).
+      property css_margin : StyleBox?
+      # The element's computed font (CSS): the size/family the
+      # font-relative lengths (`width: 1em`, `height: 2ex`) resolve
+      # against — `Ui#box`'s `font_size`/`font_family` arguments.
+      property css_font_size : Float64?
+      property css_font_family : String?
+      # CSS `padding` — the INSIDE insets (per-side, `padding: 10px 0`
+      # and `padding-bottom: 200px` spell them apart, unlike the
+      # historical `margin` Vec2 whose y insets top AND bottom).
+      # Forwarded to `Ui#box`'s `css_padding`; wins over `margin`.
+      property css_padding : StyleBox?
+      # CSS `float` (`left`/`right`/`none`): the minimal right-float
+      # slice lives in the html layer (`Html::Document#render_float`);
+      # the raw keyword rides here.
+      property float : String?
       property position : String?
       property top : String?
       property right : String?
@@ -435,10 +537,11 @@ module Egui
       property bg_image : String?
       property bg_repeat : Symbol = :repeat
       property bg_position : Vec2 = Vec2.zero
-      # CSS length `background-position` offsets per axis (nil = the
-      # fraction axis of `bg_position` applies).
-      property bg_ox : Float64? = nil
-      property bg_oy : Float64? = nil
+      # CSS `background-position` length offsets per axis (nil = the
+      # fraction axis of `bg_position` applies) — `StyleLength`s, the
+      # `em`/`ex` resolve at paint (the ambient font size lives there).
+      property bg_ox : StyleLength? = nil
+      property bg_oy : StyleLength? = nil
       # CSS `background-attachment: fixed` — the pattern anchors to
       # the viewport, the box clips (see Ui::BackgroundLayer#fixed).
       property bg_fixed : Bool = false
@@ -498,7 +601,76 @@ module Egui
 
     # The container-level `style:` vocabulary — the box (div) paint
     # parameters (CSS spellings accepted alongside the engine keys).
-    def self.box_style(style : String, base : BoxParams) : BoxParams      declarations(style).each do |key, val|
+    # `ui` is the element's Ui (the ambient style): it carries the
+    # inherited font-size the font-relative border widths resolve
+    # against.
+    # The element's computed font (CSS): the final `font-size` /
+    # `font-family` / `font` shorthand over the ambient Ui size — the
+    # font the element's own font-relative lengths (`1em`, `1ex` in
+    # `width:`/`height:`/border widths) resolve against, regardless of
+    # declaration order relative to the consuming declaration. The
+    # family picks the stack `ex` measures through (the ambient Ui may
+    # still carry the parent's family). Shared by #box_style (border
+    # widths) and #div (the definite extents).
+    def self.computed_font(style : String?, ui : Ui?) : {Float64?, String?}
+      return {nil, nil} if style.nil? || style.empty?
+      decls = declarations(style)
+      font_size : Float64? = ui.try(&.style.font_size)
+      font_family : String? = nil
+      if font_size
+        decls.each do |key, val|
+          case key
+          when "font-size"
+            font_size = border_len(val, ui, font_size) || font_size
+          when "font-family"
+            font_family = css_family_name(val)
+          when "font"
+            fs = font_shorthand(val)
+            if (sz = fs["font-size"]?)
+              font_size = border_len(sz, ui, font_size) || font_size
+            end
+            if (fam = fs["font-family"]?)
+              font_family = css_family_name(fam)
+            end
+          end
+        end
+      end
+      {font_size, font_family}
+    end
+
+    def self.box_style(style : String, base : BoxParams,
+                       ui : Ui? = nil) : BoxParams
+      decls = declarations(style)
+      # CSS computed font: the element's final font declarations
+      # (`font-size`, `font-family`, the `font` shorthand) are what
+      # the font-relative border widths (`1em`, `6ex`) resolve
+      # against — regardless of declaration order relative to the
+      # border declarations (see #computed_font).
+      font_size, font_family = computed_font(style, ui)
+      fonts = if ui && font_family
+        ui.ctx.fonts_for(font_family)
+      else
+        nil
+      end
+      # The computed font rides on the params: `Ui#box` resolves the
+      # element's font-relative extents against it (CSS computed
+      # font-size is inherited — the ambient Ui's size is the value
+      # when no declaration overrides it).
+      base.css_font_size = font_size
+      base.css_font_family = font_family if font_family
+      # CSS `color` — the element's computed ink: `currentColor` is the
+      # initial border-color, so a border shorthand omitting the color
+      # slot resets it HERE (not to the theme ink — the element's own
+      # cascade color, `.test { border: solid 1em }` over
+      # `div { color: green }` paints green).
+      ink : Color32? = nil
+      decls.each do |key, val|
+        if key == "color"
+          ink = color(val) || ink
+        end
+      end
+      fallback_ink = ink || ui.try(&.style.visuals.text_color)
+      decls.each do |key, val|
         case key
         when "background"
           # The shorthand RESETS background-color to its initial value
@@ -529,28 +701,40 @@ module Egui
           base.bg_oy = oy if oy
         when "background-attachment"
           base.bg_fixed = background_fixed?(val)
-        when "stroke", "border-color"
+        when "stroke"
+          # The engine's legacy spelling: a lone `stroke:` keeps
+          # painting the uniform border (back-compat) — unlike the CSS
+          # `border-color`, which the style gate turns off.
+          base.stroke = color(val)
+          base.legacy_stroke = true
+        when "border-color"
           base.stroke = color(val)
         when "border-style"
           # CSS `border-style`: the keyword re-styles the uniform
           # stroke (dashed/dotted/double/groove/ridge/inset/outset);
           # `none`/`hidden` turn the border off (the style gate —
-          # width/color alone paint nothing).
-          if BORDER_STYLE_KEYWORDS.includes?(val.strip.downcase)
+          # width/color alone paint nothing). VALIDATE FIRST: an
+          # invalid value drops the declaration — junk must not turn
+          # the border off, only `none`/`hidden` do.
+          v = val.strip.downcase
+          if BORDER_STYLE_KEYWORDS.includes?(v)
             base.style_on = true
-            base.stroke_style = BORDER_STYLE_SYMBOLS[val.strip.downcase].not_nil!
-          else
+            base.stroke_style = BORDER_STYLE_SYMBOLS[v].not_nil!
+          elsif {"none", "hidden"}.includes?(v)
             base.style_on = false
           end
         when "border-width"
           # The uniform width longhand (1-4 values, CSS slot order
           # top right bottom left): one value → the scalar, several →
           # per-side widths (their style gate falls back to the
-          # uniform `border-style`).
+          # uniform `border-style`). VALIDATE FIRST: any invalid token
+          # (junk, a negative length, the `%` unit — CSS §border-width
+          # takes lengths only) drops the whole declaration.
           toks = val.split
-          lens = toks.map { |t| border_len(t) }
+          lens = toks.map { |t| border_len(t, ui, font_size, fonts) }
+          next unless lens.all? && !lens.empty?
           if (w = lens[0]?)
-            if lens.compact.size == 1
+            if lens.size == 1
               base.stroke_width = w
             else
               base.side_widths[:top] = w
@@ -563,44 +747,92 @@ module Egui
           # The `border: <width> <style> <color>` shorthand (any order,
           # like CSS): width/color take their slots, a style keyword
           # re-styles the stroke and turns the border on, `none` turns
-          # it off (the style gate).
+          # it off (the style gate). VALIDATE FIRST — CSS drops the
+          # whole declaration when any token is invalid (a negative
+          # width, junk) or a slot repeats (`border: red solid 1px
+          # red`): nothing applies, not even the parseable part. The
+          # shorthand RESETS the color component to its initial
+          # `currentColor` at its cascade position (CSS: the omitted
+          # slot is set, not left alone).
+          bwidth : Float64? = nil
+          bcol : Color32? = nil
+          bstyle : String? = nil
+          boff = false
+          n_width = n_color = 0
+          valid = true
           val.split.each do |tok|
             case tok.downcase
             when "solid", "dashed", "dotted", "double",
                  "groove", "ridge", "inset", "outset"
-              base.stroke_style = BORDER_STYLE_SYMBOLS[tok.downcase].not_nil!
-              base.style_on = true
+              bstyle = tok.downcase
             when "none", "hidden"
-              base.style_on = false
+              boff = true
             else
               if (c = color(tok) || rgba_color?(tok))
-                base.stroke = c
-              elsif (n = border_len(tok))
-                base.stroke_width = n
+                n_color += 1
+                bcol = c
+              elsif (n = border_len(tok, ui, font_size, fonts))
+                n_width += 1
+                bwidth = n
+              else
+                valid = false
+                break
               end
             end
+          end
+          if valid && n_width <= 1 && n_color <= 1
+            base.stroke_style = BORDER_STYLE_SYMBOLS[bstyle].not_nil! if bstyle
+            base.style_on = !boff
+            base.stroke_width = bwidth if bwidth
+            base.stroke = bcol || fallback_ink
           end
         when "border-top", "border-right", "border-bottom", "border-left"
           # The per-side shorthand `border-<side>: <width> <style>
           # <color>` (any order, like CSS): the tokens take that side's
-          # slots, `none` turns the side off (width 0).
+          # slots, `none` turns the side off (width 0). The same
+          # validate-first contract as the uniform `border` above —
+          # an invalid token or a repeated slot drops the declaration.
           side = SIDES[key[7..]]?
           next unless side
+          swidth : Float64? = nil
+          scol : Color32? = nil
+          sstyle : String? = nil
+          soff = false
+          n_width = n_color = 0
+          valid = true
           val.split.each do |tok|
             case tok.downcase
             when "none", "hidden"
-              base.side_widths[side] = 0.0
-              base.side_styles[side] = false
+              soff = true
             when "solid", "dashed", "dotted", "double",
                  "groove", "ridge", "inset", "outset"
-              base.side_styles[side] = true
+              sstyle = tok.downcase
             else
               if (c = color(tok) || rgba_color?(tok))
-                base.side_colors[side] = c
-              elsif (n = border_len(tok))
-                base.side_widths[side] = n
+                n_color += 1
+                scol = c
+              elsif (n = border_len(tok, ui, font_size, fonts))
+                n_width += 1
+                swidth = n
+              else
+                valid = false
+                break
               end
             end
+          end
+          next unless valid && n_width <= 1 && n_color <= 1
+          if soff
+            base.side_widths[side] = 0.0
+            base.side_styles[side] = false
+          elsif sstyle
+            base.side_styles[side] = true
+          end
+          base.side_widths[side] = swidth if swidth
+          # the omitted color slot resets to `currentColor` (the
+          # element's computed ink) — only when an ink is known (the
+          # ui-less box_style spellings keep the previous color)
+          if (c = scol || fallback_ink)
+            base.side_colors[side] = c
           end
         when /^border-(top|right|bottom|left)-(width|color|style)$/
           # The per-side longhands: `-width` a length, `-color` a
@@ -609,7 +841,7 @@ module Egui
           next unless side
           case $2
           when "width"
-            if (n = border_len(val))
+            if (n = border_len(val, ui, font_size, fonts))
               base.side_widths[side] = n
             end
           when "color"
@@ -617,11 +849,14 @@ module Egui
               base.side_colors[side] = c
             end
           when "style"
-            if {"none", "hidden"}.includes?(val.strip.downcase)
+            # VALIDATE FIRST (CSS: an invalid `border-style` value
+            # drops the declaration — junk must not turn the side
+            # off, only `none`/`hidden` do)
+            if BORDER_STYLE_KEYWORDS.includes?(val.strip.downcase)
+              base.side_styles[side] = true
+            elsif {"none", "hidden"}.includes?(val.strip.downcase)
               base.side_widths[side] = 0.0
               base.side_styles[side] = false
-            else
-              base.side_styles[side] = true
             end
           end
         when "border-radius", "rounding"
@@ -638,21 +873,53 @@ module Egui
             base.rounding = val.to_f64?
           end
         when "padding"
-          if (n = style_len_px(val))
+          # CSS §box: padding values are never negative — a negative
+          # length is an invalid declaration (dropped, like a length
+          # with a bad unit)
+          if (n = style_len_px(val)) && n >= 0
             base.margin = Vec2.new(n, n)
+            base.css_padding = StyleBox.new(n, n, n, n)
           end
         when "padding-x", "padding-left", "padding-right"
-          if (n = style_len_px(val))
+          if (n = style_len_px(val)) && n >= 0
             m = base.margin || Vec2.zero
             base.margin = Vec2.new(n, m.y)
+            p = base.css_padding || StyleBox.new(0.0, 0.0, 0.0, 0.0)
+            base.css_padding = case key
+              when "padding-left"  then StyleBox.new(p.top, p.right, p.bottom, n)
+              when "padding-right" then StyleBox.new(p.top, n, p.bottom, p.left)
+              else                      StyleBox.new(p.top, n, p.bottom, n)
+              end
           end
         when "padding-y", "padding-top", "padding-bottom"
-          if (n = style_len_px(val))
+          if (n = style_len_px(val)) && n >= 0
             m = base.margin || Vec2.zero
             base.margin = Vec2.new(m.x, n)
+            p = base.css_padding || StyleBox.new(0.0, m.x, 0.0, m.x)
+            base.css_padding = case key
+              when "padding-top"    then StyleBox.new(n, p.right, p.bottom, p.left)
+              when "padding-bottom" then StyleBox.new(p.top, p.right, n, p.left)
+              else                       StyleBox.new(n, p.right, n, p.left)
+              end
+          end
+        when "margin"
+          if (b = margin_box(val))
+            base.css_margin = b
+          end
+        when "margin-top", "margin-right", "margin-bottom", "margin-left"
+          if (n = css_margin_len(val))
+            b = base.css_margin || StyleBox.new
+            base.css_margin = case key
+              when "margin-top"    then StyleBox.new(n, b.right, b.bottom, b.left)
+              when "margin-right"  then StyleBox.new(b.top, n, b.bottom, b.left)
+              when "margin-bottom" then StyleBox.new(b.top, b.right, n, b.left)
+              else                      StyleBox.new(b.top, b.right, b.bottom, n)
+              end
           end
         when "position"
           base.position = val
+        when "float"
+          base.float = val.strip.downcase
         when "top"
           base.top = val
         when "right"
@@ -877,11 +1144,11 @@ module Egui
     # positioning — `position: fixed; top: 10; left: 10` (CSS §position,
     # `absolute`/`fixed` take the box out of the flow, `relative`
     # shifts it; offsets take units: `10`, `"10%"`, `"2vw"`).
-    def div(**attrs, &block : Ui ->) : Rect?
+    def div(first_margin_top : Float64? = nil, **attrs, &block : Ui ->) : Rect?
       return html_skip(attrs) if html_hidden?(attrs)
       params = Html::BoxParams.new
       if (style = html_str(attrs, :style))
-        Html.box_style(style, params)
+        Html.box_style(style, params, self)
       end
       rect = nil
       html_block(attrs, scoped: false) do |ui|
@@ -890,6 +1157,9 @@ module Egui
         # CSS intrinsic spec against the positioning area
         # (`Ui::BgIntrinsic#tile_for`), the pattern paints under the
         # box's contents (`Ui#box` reserved slot).
+        # the element's computed font: the font-relative definite
+        # extents (`width: 1ex` measures the element's own family —
+        # see #computed_font)
         bg = nil
         if (src = params.bg_image) && !src.empty?
           tex = ui.ctx.load_image(src)
@@ -911,6 +1181,13 @@ module Egui
         if params.style_on || side_gate
           border_color ||= ui.style.visuals.text_color
           border_width ||= 3.0
+        else
+          # CSS: width/color alone paint nothing (the initial border
+          # style is none) — a declared border-color stays in
+          # `params.stroke` for the side gates but turns no border on;
+          # the legacy engine `stroke:`-only spelling keeps the
+          # uniform border.
+          border_color = nil unless params.legacy_stroke
         end
         # CSS per-side borders (`border-left: 3px solid #f00`): a sides
         # build switches #box/#flex onto the StrokeSides path. Untouched
@@ -920,7 +1197,7 @@ module Egui
         sides = params.stroke_sides?(
           border_width || (params.stroke ? 1.0 : 0.0),
           border_color || ui.style.visuals.window_stroke,
-          !params.stroke.nil?)
+          params.legacy_stroke)
         rect = if params.flex
           # `display: flex` — the div lays out by flexbox (Ui#flex):
           # children added through the block's Ui (widgets, nested
@@ -949,7 +1226,10 @@ module Egui
             style_class: html_class_path(attrs),
             fill: params.fill, stroke: border_color,
             rounding: params.rounding || params.corners.try(&.max) || 0.0,
-            margin: params.margin || Vec2.zero,
+            margin: params.css_padding ? Vec2.zero : (params.margin || Vec2.zero),
+            # CSS per-side `padding` (inside insets) — beats the
+            # historical uniform `margin` argument when declared
+            css_padding: params.css_padding,
             stroke_width: border_width || 1.0,
             stroke_style: params.stroke_style,
             corners: params.corners,
@@ -963,6 +1243,18 @@ module Egui
             bottom: params.bottom, left: params.left,
             width: params.width, height: params.height,
             bg_image: bg,
+            # The element's computed font: `1em`/`1ex` extents resolve
+            # against it (CSS), not the Context default
+            font_size: params.css_font_size,
+            font_family: params.css_font_family,
+            # CSS parent-first-child top margin collapse — the caller
+            # (the document walker) knows the first in-flow block
+            # child's declared margin
+            first_margin_top: first_margin_top,
+            # CSS `margin` — the outside flow box (the div's
+            # declaration vocabulary), reserves/collapses through the
+            # flow-gap mechanism
+            css_margin: params.css_margin,
             # CSS block flow: divs stack contiguously (margins only)
             flow_gap: 0.0,
             &block
@@ -1048,12 +1340,11 @@ module Egui
     # === text (§5.3 sugar) ===========================================
 
     # `<p>` — a paragraph: a label with breathing room above and
-    # below (0.35 line heights; the flow's item spacing rides on top).
+    # below (the CSS UA default `1em` margins).
     def p(text : String, **attrs) : Response?
-      line_h = style.font_size * Fonts::LINE_H_FACTOR
-      allocate_space(Vec2.new(0.0, line_h * 0.35))
+      allocate_space(Vec2.new(0.0, style.font_size))
       html_widget(Label.new(text), attrs).tap do
-        allocate_space(Vec2.new(0.0, line_h * 0.35))
+        allocate_space(Vec2.new(0.0, style.font_size))
       end
     end
 

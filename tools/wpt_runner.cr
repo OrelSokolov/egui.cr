@@ -5,18 +5,23 @@
 # A reftest passes in a browser when its page renders IDENTICALLY to
 # its match page. The same contract here: both files go through the
 # engine's own HTML parse → DOM walk → layout → paint → CPU raster
-# (Capybara::Raster, bundled Noto glyphs — no window, no GL), and the
+# (Capybara::Raster, bundled Noto glyphs + a full-coverage system tail
+# — see Capybara::Fonts#coverage_paths; no window, no GL), and the
 # two RGBA buffers are compared pixel by pixel.
 #
 #   crystal build --release tools/wpt_runner.cr -o bin/wpt_runner
 #   ./bin/wpt_runner                      # wpt/css/CSS2, all match tests
 #   ./bin/wpt_runner --filter bidi        # substring on test path
 #   ./bin/wpt_runner --limit 50           # first 50 discovered
-#   ./bin/wpt_runner --shots tmp/wpt      # also dump test/ref PNGs
+#   ./bin/wpt_runner --shots tmp/wpt      # dump test/ref PNGs for EVERY test
+#                                         # (without it, only FAILs are dumped,
+#                                         # always into tmp/wpt_shots)
 #   ./bin/wpt_runner --fuzzy 0.5          # fail at >0.5% differing px
 #   ./bin/wpt_runner --save-fails tmp/wpt_fails.txt   # red list out
 #   ./bin/wpt_runner --from-file tmp/wpt_fails.txt --offset 100
 #                                        # re-run saved reds, shard slice
+#   ./bin/wpt_runner --json tmp/wpt_report.json    # structured report
+#                                        # (JSON) instead of just stdout
 #
 # wpt-ignore.yaml (repo root): tests never run. JavaScript is out of
 # scope for the renderer, so every discoverable test containing
@@ -54,9 +59,14 @@ require "../src/egui/capybara/raster"
 require "../src/egui/capybara/images"
 require "signal"
 require "yaml"
+require "json"
 
 WIDTH  = 800
 HEIGHT = 600
+
+# Every FAIL leaves its test/ref PNG pair here even without --shots —
+# debugging a red never re-runs the suite, the evidence is on disk.
+FAIL_SHOTS = "tmp/wpt_shots"
 
 # Per-test status line colors — only when writing to a terminal, so
 # redirected logs stay plain.
@@ -91,6 +101,17 @@ class WptRunner
   # workers slice the red list with offset+limit.
   @from_file : String? = nil
   @offset : Int32 = 0
+  # `--workers N --worker I`: this process runs slice I of N — the
+  # selected list is cut into N contiguous chunks after discovery,
+  # filter and ignore (slices never overlap; an out-of-range I runs
+  # nothing). The rake `wpt:par` task spawns the N processes and
+  # concatenates their per-worker red lists in worker order.
+  @workers : Int32 = 0
+  @worker_i : Int32 = 0
+  # `--json PATH`: structured run report (worker, totals, passes,
+  # fails+diffs, crashes, interrupted flag, wall seconds) — the rake
+  # parallel task reads these and does the aggregate statistics.
+  @json : String? = nil
   # Ignore list (default: wpt-ignore.yaml when it exists). Entries —
   # paths relative to the test root, see the header comment.
   @ignore_file : String? = "wpt-ignore.yaml"
@@ -118,6 +139,18 @@ class WptRunner
 
   def offset=(n : Int32)
     @offset = n
+  end
+
+  def workers=(n : Int32)
+    @workers = n
+  end
+
+  def worker_i=(n : Int32)
+    @worker_i = n
+  end
+
+  def json_output=(path : String)
+    @json = path
   end
 
   def ignore_file=(path : String)
@@ -148,6 +181,12 @@ class WptRunner
       Egui::Capybara::Fonts.install!(ctx)
       @@font_proto = ctx
     end
+    # The glyph compositor hook must point at THIS page's ctx: the
+    # first install! bound `Raster.text_renderer` to the proto ctx
+    # forever, so a family registered by a later page (@font-face —
+    # Ahem in the WPT sheets) painted through a ctx that never heard
+    # of it — fallback glyphs on every page after the first.
+    Egui::Capybara::Fonts.install_renderer!(ctx)
     # The deferred-family stack builder (Context#fonts_for): without
     # it a webfont (@font-face → register_deferred_font) degrades to
     # the primary stack — the headless twin of the sokol backend's
@@ -164,6 +203,10 @@ class WptRunner
     ctx.theme = Egui::Theme.light
     # the browser's default page color: white, not the theme's panel
     ctx.style.visuals.panel_fill = Egui::Color32.rgb(255, 255, 255)
+    # the browser viewport: content starts at the document edge — no
+    # panel chrome padding (the UA `body` margin is the page's own
+    # inset, the document flow carries it)
+    ctx.style.spacing.window_padding = Egui::Vec2.zero
     setup_fonts(ctx)
     # the texture compositor: ImageCmds composite real pixels (the
     # checker placeholder otherwise)
@@ -195,7 +238,12 @@ class WptRunner
         # command list — the next #begin_frame resets it (a dangling
         # begin here blanked every page).
         ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, 0.016)) if i > 0
-        ctx.central_panel do |ui|
+        # scroll: false — the browser's ICB has no scrollbar gutter
+        # (overlay scrollbars): the document flow region is the full
+        # viewport (800px), percentages resolve against it. The
+        # ScrollArea's reserved strip shrank the region to 792 and
+        # broke exactly that (html %-extents vs fixed-div refs).
+        ctx.central_panel(scroll: false) do |ui|
           doc.show(ui)
         end
         commands = ctx.end_frame
@@ -292,6 +340,7 @@ class WptRunner
   end
 
   def run(filter : String?, limit : Int32?) : Nil
+    i0 = Time.instant
     if (ig = @ignore_file) && File.file?(ig)
       entries = Array(String).from_yaml(File.read(ig))
         .map(&.strip.rstrip('/')).reject(&.empty?)
@@ -307,12 +356,21 @@ class WptRunner
     if @offset > 0
       links = @offset < links.size ? links[@offset..] : [] of MatchLink
     end
+    if @workers > 0
+      chunk = (links.size + @workers - 1) // @workers
+      start = @worker_i * chunk
+      links = start < links.size ? links[start, chunk] : [] of MatchLink
+    end
     links = links.first(limit) if limit
     total = links.size
     origin = @from_file ? " (from #{@from_file}" \
       "#{@offset > 0 ? ", offset #{@offset}" : ""})" : ""
     skipnote = skipped > 0 ? ", #{skipped} skipped (wpt-ignore)" : ""
-    puts "wpt reftests: #{total} test(s) under #{@root}#{origin}#{skipnote}"
+    wnote = @workers > 0 ? ", worker #{@worker_i + 1}/#{@workers}" : ""
+    # Parallel run: tag every line with the part number — stdout is
+    # interleaved and the part index matches the .N.part red-list file.
+    tag = @workers > 0 ? "[##{@worker_i}] " : ""
+    puts "wpt reftests: #{total} test(s) under #{@root}#{origin}#{skipnote}#{wnote}"
 
     # Ctrl+C: finish the current test, then stop and report the
     # partial summary (percent pass/fail, how much of the suite was
@@ -340,37 +398,36 @@ class WptRunner
         ref_r = render(l.ref)
         if (diff = compare(test_r, ref_r))
           @fails << {name, diff}
-          puts "#{Stat::RED}FAIL#{Stat::RESET}  #{at}  #{name} — #{diff}"
+          puts "#{tag}#{Stat::RED}FAIL#{Stat::RESET}  #{at}  #{name} — #{diff}"
         else
           @passes << name
           if inked?(test_r)
             @inked_passes << name
-            puts "#{Stat::GREEN}PASS#{Stat::RESET}  #{at}  #{name}"
+            puts "#{tag}#{Stat::GREEN}PASS#{Stat::RESET}  #{at}  #{name}"
           else
             # blank page on both legs — the payload lived in (ignored)
             # CSS; matching whites prove nothing about the HTML leg
-            puts "#{Stat::DIM}pass#{Stat::RESET}  #{at}  #{name} " \
+            puts "#{tag}#{Stat::DIM}pass#{Stat::RESET}  #{at}  #{name} " \
                  "(blank — CSS-only payload)"
           end
         end
         if (dir = @shots)
-          File.write(File.join(dir, "test_#{File.basename(name)}.png"),
-            test_r.to_png)
-          File.write(File.join(dir, "ref_#{File.basename(name)}.png"),
-            ref_r.to_png)
+          dump_shots(dir, name, test_r, ref_r)
+        elsif diff
+          dump_shots(FAIL_SHOTS, name, test_r, ref_r)
         end
       rescue ex : Exception
         @crashes << {name, "#{ex.class}: #{ex.message}"}
-        puts "#{Stat::RED}CRASH#{Stat::RESET} #{at}  #{name} — " \
+        puts "#{tag}#{Stat::RED}CRASH#{Stat::RESET} #{at}  #{name} — " \
              "#{ex.class}: #{ex.message}"
-        ex.backtrace.try &.first(6).each { |bt| puts "      #{bt}" }
+        ex.backtrace.try &.first(6).each { |bt| puts "#{tag}      #{bt}" }
       end
     end
 
     puts
     verdict = @fails.empty? && @crashes.empty? ? Stat::GREEN : Stat::RED
     ran = @passes.size + @fails.size + @crashes.size
-    puts "summary: #{verdict}#{@passes.size} pass " \
+    puts "#{tag}summary: #{verdict}#{@passes.size} pass " \
          "(#{pct(@passes.size, total)}%), " \
          "#{@fails.size} fail (#{pct(@fails.size, total)}%), " \
          "#{@crashes.size} crash (#{pct(@crashes.size, total)}%) — " \
@@ -387,8 +444,59 @@ class WptRunner
       reds = @fails.map(&.first) + @crashes.map(&.first)
       Dir.mkdir_p(File.dirname(path))
       File.write(path, reds.join("\n") + "\n")
-      puts "red list: #{reds.size} test(s) → #{path}"
+      puts "#{tag}red list: #{reds.size} test(s) → #{path}"
     end
+
+    # Structured report for the rake-side aggregator (`--json`): the
+    # full verdict machine-readably — unlike the red list it is
+    # written even on Ctrl+C, flagged interrupted, so the parent sees
+    # the partial numbers instead of a missing file.
+    if (path = @json)
+      report = JSON.build do |json|
+        json.object do
+          json.field "worker", @worker_i
+          json.field "total", total
+          json.field "ran", ran
+          json.field "skipped", skipped
+          json.field "interrupted", @interrupted
+          json.field "seconds", (Time.instant - i0).total_seconds.round(1)
+          json.field "passes", @passes
+          json.field "inked_passes", @inked_passes
+          json.field "fails" do
+            json.array do
+              @fails.each do |name, diff|
+                json.object do
+                  json.field "name", name
+                  json.field "diff", diff
+                end
+              end
+            end
+          end
+          json.field "crashes" do
+            json.array do
+              @crashes.each do |name, error|
+                json.object do
+                  json.field "name", name
+                  json.field "error", error
+                end
+              end
+            end
+          end
+        end
+      end
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, report)
+    end
+  end
+
+  # Test/ref PNG pair for one test — `--shots DIR` dumps every run,
+  # failures without --shots land in FAIL_SHOTS automatically.
+  private def dump_shots(dir : String, name : String, test_r, ref_r) : Nil
+    Dir.mkdir_p(dir)
+    File.write(File.join(dir, "test_#{File.basename(name)}.png"),
+      test_r.to_png)
+    File.write(File.join(dir, "ref_#{File.basename(name)}.png"),
+      ref_r.to_png)
   end
 
   # The percent of `n` over `total`, one decimal, never NaN.
@@ -412,12 +520,20 @@ while (arg = argv.shift?)
   when "--save-fails"  then runner.save_fails = argv.shift.not_nil!
   when "--from-file"   then runner.from_file = argv.shift.not_nil!
   when "--offset"      then runner.offset = argv.shift.not_nil!.to_i
+  when "--workers"     then runner.workers = argv.shift.not_nil!.to_i
+  when "--worker"      then runner.worker_i = argv.shift.not_nil!.to_i
+  when "--json"        then runner.json_output = argv.shift.not_nil!
   when "--ignore"      then runner.ignore_file = argv.shift.not_nil!
   when "--no-ignore"   then runner.no_ignore
   when "--help", "-h"
     puts "usage: wpt_runner [--root DIR] [--filter SUBSTR] " \
-         "[--limit N] [--offset N] [--shots DIR] [--fuzzy PCT] " \
-         "[--save-fails FILE] [--from-file FILE]"
+         "[--limit N] [--offset N] [--workers N --worker I] " \
+         "[--shots DIR] [--fuzzy PCT] " \
+         "[--save-fails FILE] [--from-file FILE] [--json FILE]"
+    puts "  --workers N --worker I  run slice I of N of the selected list " \
+         "(rake wpt:par spawns the processes)"
+    puts "  --json FILE       structured run report (worker, totals, " \
+         "passes, fails+diffs, crashes, interrupted flag)"
     puts "  --save-fails FILE  write the red list (fails+crashes) after the run"
     puts "  --from-file FILE   run a saved red list (paths relative to root)"
     puts "  --offset N         skip the first N tests of the selected list " \

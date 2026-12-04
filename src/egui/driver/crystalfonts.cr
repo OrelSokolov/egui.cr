@@ -68,6 +68,7 @@ module Egui
       @upem : Array(Float64) = [] of Float64   # per face, font units
       @asc : Array(Float64) = [] of Float64    # per face, font units
       @desc : Array(Float64) = [] of Float64   # per face, negative
+      @xh : Array(Float64) = [] of Float64     # per face, OS/2 sxHeight (0 = no metric)
       @ppem_set : Array(Int32) = [] of Int32   # armed ppem per face
       @x_scale : Array(Int64) = [] of Int64    # armed x_scale per face
       @glyph_ids = {} of Int32 => Int32
@@ -94,6 +95,7 @@ module Egui
           # the parser — same values the FFI backend reads off FT_FaceRec.
           @asc << font.ascender.to_f64
           @desc << font.descender.to_f64
+          @xh << font.sx_height.to_f64
           @ppem_set << -1
           @x_scale << 0_i64
         end
@@ -136,6 +138,15 @@ module Egui
           scale = size / @upem[0]
           {@asc[0] * scale, @desc[0] * scale}
         end
+      end
+
+      # The x-height (CSS `ex`) in px of the PRIMARY face: OS/2
+      # `sxHeight` scaled linearly like #metrics_at. A face without the
+      # metric (OS/2 version < 2 reports 0) falls back to the base
+      # 0.5em estimate.
+      def x_height_at(size : Float64) : Float64
+        return super if @xh.empty? || @xh[0] <= 0.0
+        @xh[0] * size / @upem[0]
       end
 
       # FT_Get_Kerning(FT_KERNING_DEFAULT): font units -> FT_MulFix by the

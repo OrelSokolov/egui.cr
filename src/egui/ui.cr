@@ -101,6 +101,13 @@ module Egui
     @flow_prev_h : Float64? = nil
     @flow_pending : StyleBox? = nil
     @flow_started : Bool = false
+    # The leading-gap correction the CURRENT item consumed at its start
+    # (#apply_flow_gap) and the previous sibling's trailing margin that
+    # went into it — a self-collapsing box (zero outer height) rolls the
+    # gap back and merges all adjoining margins into one (CSS 8.3.1,
+    # see the tail of #box).
+    @flow_gap_applied : Float64 = 0.0
+    @flow_gap_prev : Float64? = nil
 
     # Horizontal-row line wrapping (CSS `flex-wrap: wrap`, on by
     # default in #horizontal): when the next widget does not fit the
@@ -112,6 +119,14 @@ module Egui
     # `Ui#flex` / `Egui::Flex`, SPEC.md §8; this is the cursor-flow
     # wrap the default layout uses.)
     property wrap_x : Bool = false
+    # Tight flow (the CSS layout model, the document renderer): the
+    # flow advances by content sizes ALONE — no engine item spacing
+    # between siblings, between wrapped lines or across a `<br>` hard
+    # break. Gaps belong to margins (`Html`'s vocabulary reserves
+    # them); a browser's line boxes stack flush, `line-height` is the
+    # whole pitch. Off by default — the egui widget vocabulary keeps
+    # its spaced flow.
+    property? tight_flow : Bool = false
 
     # Set while a `display: flex` container's declaration block runs
     # (see Ui#flex / Html `div(style: "display:flex")`): every widget
@@ -184,6 +199,27 @@ module Egui
     # a row whose baseline height is known upfront.
     def seed_row_height(h : Float64) : Nil
       @row_h = {@row_h, h}.max
+    end
+
+    # The cross-axis alignment of the NEXT widget placed on a
+    # horizontal row (the CSS `vertical-align` of an inline replaced
+    # element — `:bottom` pins it to the row band's bottom edge, the
+    # default centers). Consumed once by #allocate_space.
+    @pending_cross_align : Symbol? = nil
+
+    def cross_align(a : Symbol) : Nil
+      @pending_cross_align = a
+    end
+
+    # CSS parent-first-child margin collapse: the enclosing box's own
+    # resolved top margin (see Ui#box). The FIRST flow item's leading
+    # margin collapses with it (#apply_flow_gap) — the gap shrinks by
+    # what the box already reserved outside its content area, to zero
+    # when the box's margin is the larger of the two.
+    getter margin_absorb : Float64 = 0.0
+
+    def margin_absorb=(v : Float64) : Nil
+      @margin_absorb = {v, 0.0}.max
     end
 
     # The current row band's cross extent — the tallest widget seen on
@@ -296,6 +332,12 @@ module Egui
     # unaffected by the clamp — and so are `v_overflow` regions (CSS
     # `overflow-y`: the content grows past the bottom on purpose,
     # clipped by `clip` and scrolled by the owning ScrollArea).
+    # The flow advance spacing: zero in tight flow (CSS — gaps are
+    # margins), the theme item spacing otherwise.
+    private def flow_spacing : Vec2
+      tight_flow? ? Vec2.zero : style.spacing.item_spacing
+    end
+
     def allocate_space(size : Vec2) : Rect
       Egui.finite_guard("Ui#allocate_space: non-finite widget size", size)
       if @layout.horizontal? && @wrap_x
@@ -310,7 +352,7 @@ module Egui
         remaining = @max_rect.right - @cursor.x
         if @cursor.x > @max_rect.min.x && size.x > remaining &&
            size.x <= @max_rect.width + style.spacing.item_spacing.x
-          step = @row_h + style.spacing.item_spacing.y
+          step = @row_h + flow_spacing.y
           @cursor = Pos2.new(@max_rect.min.x,
             @cursor.y + (@cross_up ? -step : step))
           @row_h = 0.0 # the new line's height starts fresh
@@ -343,7 +385,18 @@ module Egui
             Rect.new(Pos2.new(@cursor.x, {frame_top, @cursor.y}.min),
               Pos2.new(max_x, @cursor.y)))
         else
-          top = @cursor.y + (@row_h - size.y) / 2.0
+          # The pending cross alignment (see #cross_align): `:bottom`
+          # pins the widget to the row band's bottom edge (`vertical-
+          # align: bottom`), the default centers within the band.
+          top = case @pending_cross_align
+          when :bottom
+            @cursor.y + @row_h - size.y
+          when :top
+            @cursor.y
+          else
+            @cursor.y + (@row_h - size.y) / 2.0
+          end
+          @pending_cross_align = nil
           raw_bottom = top + size.y
           max_y = @v_overflow ? raw_bottom : {raw_bottom, @max_rect.bottom}.min
           max_y = {max_y, @cursor.y}.max
@@ -374,8 +427,7 @@ module Egui
         rect = Rect.new(@cursor, Pos2.new(max_x, max_y))
         @min_rect = @min_rect.union(rect)
       end
-      @cursor = @layout.advance(@cursor, rect.size,
-        style.spacing.item_spacing)
+      @cursor = @layout.advance(@cursor, rect.size, flow_spacing)
       # A clamped allocation must not march the cursor past the
       # region's far edge (egui.cr fix, no upstream counterpart): in
       # an already-full horizontal row the follow-up widgets would get
@@ -432,12 +484,16 @@ module Egui
     # the historical box behavior.
     private def apply_flow_gap : Nil
       pend = @flow_pending
+      # Per-item state: what this item's leading correction consumed
+      # (see the self-collapse rollback in #box).
+      @flow_gap_applied = 0.0
+      @flow_gap_prev = nil
       if @layout.horizontal?
         prev = @flow_prev_h
         cur = pend.try(&.left)
         if prev || cur
           desired = (prev || 0.0) + (cur || 0.0)
-          base = @flow_started ? style.spacing.item_spacing.x : 0.0
+          base = @flow_started ? flow_spacing.x : 0.0
           @cursor = Pos2.new(@cursor.x + desired - base, @cursor.y)
         end
       elsif @layout.vertical? && !@layout.bottom_up?
@@ -445,10 +501,58 @@ module Egui
         cur = pend.try(&.top)
         if prev || cur
           desired = {prev || 0.0, cur || 0.0}.max
-          base = @flow_started ? style.spacing.item_spacing.y : 0.0
-          @cursor = Pos2.new(@cursor.x, @cursor.y + desired - base)
+          # Parent-first-child collapse (see #margin_absorb): the
+          # enclosing box's top margin sits outside the region — the
+          # first item's leading margin collapses with it, only the
+          # remainder applies inside. FIRST item only (`!@flow_started`)
+          # — a margin-less previous sibling leaves `prev` nil too, and
+          # its follower is a normal collapsed pair (CSS: gap = max(0,
+          # cur.top)), not a parent-absorb case.
+          if !@flow_started && prev.nil? && cur && @margin_absorb > 0
+            desired = {cur - @margin_absorb, 0.0}.max
+          end
+          base = @flow_started ? flow_spacing.y : 0.0
+          @flow_gap_applied = desired - base
+          @flow_gap_prev = prev
+          @cursor = Pos2.new(@cursor.x, @cursor.y + @flow_gap_applied)
         end
       end
+      @flow_prev_v = nil
+      @flow_prev_h = nil
+    end
+
+    # Apply a pending leading flow margin as direct flow space (see
+    # #reserve_flow_margin / #apply_flow_gap): the same max-collapse
+    # against the previous sibling's trailing margin and the
+    # parent-first-child absorb, minus the item_spacing base. For
+    # containers whose next allocation happens on a CHILD Ui (a
+    # wrapping row — #flush_inline), the pending margin set before the
+    # container never reaches a consuming allocation on THIS Ui and
+    # would be lost — the gap goes in as plain space instead.
+    def flush_flow_gap : Nil
+      pend = @flow_pending
+      @flow_pending = nil
+      cur = pend.try(&.top)
+      if @layout.vertical? && !@layout.bottom_up? && (cur || @flow_prev_v)
+        desired = {cur || 0.0, @flow_prev_v || 0.0}.max
+        # Parent-first-child collapse (see #apply_flow_gap) — the
+        # first item only (`!@flow_started`), same sibling rule.
+        if !@flow_started && cur && @flow_prev_v.nil? && @margin_absorb > 0
+          desired = {desired - @margin_absorb, 0.0}.max
+        end
+        base = @flow_started ? flow_spacing.y : 0.0
+        gap = desired - base
+        # The sibling channels are CONSUMED into the gap here — clear
+        # them BEFORE the allocation, or #allocate_space's own
+        # #apply_flow_gap applies the same prev margin a second time
+        # (the gap rode the cursor twice: 16 → 32).
+        @flow_prev_v = nil
+        @flow_prev_h = nil
+        allocate_space(Vec2.new(0.0, gap)) if gap > 0.0
+      end
+      # The gap went in as plain space — the prev channel is consumed
+      # with it, or the wrapping row's own allocation would apply the
+      # same trailing margin a second time (#flush_inline).
       @flow_prev_v = nil
       @flow_prev_h = nil
     end
@@ -471,6 +575,31 @@ module Egui
       @flow_started = true
     end
 
+    # Record a trailing flow margin for the NEXT sibling's gap without
+    # an item of one's own — #record_flow_trailing for a synthetic
+    # block (the document's `p` frame): the value lands in the prev
+    # channel, which a following box's own #reserve_flow_margin cannot
+    # overwrite (the pending channel it would clobber), so CSS margin
+    # collapsing against the frame's `1em` still happens.
+    def record_flow_trailing_margin(v : Float64) : Nil
+      return if v.zero?
+      if @layout.horizontal?
+        @flow_prev_h = v
+      else
+        @flow_prev_v = v
+      end
+      @flow_started = true
+    end
+
+    # The trailing flow margin left in the prev channel when this
+    # region's content ended (the last in-flow item's `margin.bottom`
+    # — the box's parent merges it into its own trailing record, CSS
+    # 8.3.1: a child's bottom margin collapses with the parent's
+    # bottom margin across a padding-less border-less bottom edge).
+    def flow_tail_margin : Float64?
+      @layout.horizontal? ? nil : @flow_prev_v
+    end
+
     # End the current horizontal row: the cursor breaks to a fresh
     # line below (above in an up-flowing row) — upstream
     # `Layout::end_line`, the layout primitive behind the HTML `<br>`
@@ -482,7 +611,7 @@ module Egui
     # own line.
     def end_line : Nil
       return unless @layout.horizontal?
-      step = @row_h + style.spacing.item_spacing.y
+      step = @row_h + flow_spacing.y
       @cursor = Pos2.new(@max_rect.min.x,
         @cursor.y + (@cross_up ? -step : step))
       @row_h = 0.0
@@ -521,6 +650,7 @@ module Egui
       child.clip = @clip
       child.v_overflow = @v_overflow
       child.virtual_rows = @virtual_rows
+      child.tight_flow = @tight_flow
       # Menu rows inside a child Ui (e.g. `Ui#enabled` blocks grouping
       # disabled items) must still close their popup on click.
       child.menu_popup_key = @menu_popup_key
@@ -1862,16 +1992,16 @@ module Egui
     # from at paint time — the positioning area exists only there —
     # the `repeat` mode and the `background-position` as fractions of
     # (area - tile) per axis (keywords/percentages; the CSS `%`
-    # model). Length offsets ride `ox`/`oy` (px from the area's origin,
-    # CSS length semantics — a fraction can't know (area - tile) at
-    # parse time); a nil axis falls back to the fraction. Painted into
-    # a slot reserved BEFORE the contents
+    # model). Length offsets ride `ox`/`oy` (`StyleLength`s — px from
+    # the area's origin, CSS length semantics; `em`/`ex` resolve at
+    # paint where the box's ambient font size lives); a nil axis falls
+    # back to the fraction. Painted into a slot reserved BEFORE the contents
     # run (under the children, over the color fill — the CSS paint
     # order), expanded into tiles by the backends at draw time
     # (`ImageCmd#tile`).
     record BackgroundLayer, texture : UInt64, intrinsic : BgIntrinsic?,
       repeat : Symbol, position : Vec2 = Vec2.zero,
-      ox : Float64? = nil, oy : Float64? = nil, fixed : Bool = false
+      ox : StyleLength? = nil, oy : StyleLength? = nil, fixed : Bool = false
 
     # The background positioning area of a box: CSS `background-origin:
     # padding-box` — the border insets it (uniform width, or the
@@ -1919,6 +2049,23 @@ module Egui
             height : Float64 | Int32 | String? = nil,
             bg_image : BackgroundLayer? = nil,
             flow_gap : Float64? = nil,
+            css_margin : StyleBox? = nil,
+            # CSS first-in-flow-child margin collapse: with no top
+            # padding/border on the box, the first block child's
+            # margin-top collapses with the box's own — the MAX rides
+            # outside (the box's leading flow margin), nothing applies
+            # inside. The html layer computes it from the child's
+            # declarations (browsers resolve it before positioning
+            # the box too); nil = no collapsible first child.
+            first_margin_top : Float64? = nil,
+            # CSS per-side `padding` (the html layer's inside insets):
+            # wins over the uniform `margin` argument
+            css_padding : StyleBox? = nil,
+            # The element's computed font (CSS): font-relative extents
+            # (`width: 1em`, `height: 2ex`) resolve against it — the
+            # html layer threads BoxParams' computed size/family.
+            font_size : Float64? = nil,
+            font_family : String? = nil,
             &block : Ui ->) : Rect
       # Flex interception (see #flex_capture): the box becomes ONE
       # flex item — laid out in its own cell, chrome and all. The
@@ -1938,7 +2085,8 @@ module Egui
             transform_origin: transform_origin, overflow: overflow,
             position: position, top: top,
             right: right, bottom: bottom, left: left, z: z,
-            width: width, height: height, bg_image: bg_image, &block)
+            width: width, height: height, bg_image: bg_image,
+            css_margin: css_margin, &block)
         end
         return Rect.zero
       end
@@ -2027,9 +2175,9 @@ module Egui
         Vec2.new(pb.x, @max_rect.height)) : @max_rect
       h_base = pb ? Rect.from_min_size(@max_rect.min,
         Vec2.new(@max_rect.width, pb.y)) : @max_rect
-      definite_w = box_extent(width, :x, w_base) ||
+      definite_w = box_extent(width, :x, w_base, font_size, font_family) ||
                    size_vars.length_px_in?("width", w_base, @ctx, :x)
-      definite_h = box_extent(height, :y, h_base) ||
+      definite_h = box_extent(height, :y, h_base, font_size, font_family) ||
                    size_vars.length_px_in?("height", h_base, @ctx, :y)
       # The CSS box model, per side: `padding` insets the painted rect;
       # `margin.top/bottom` reserve flow space OUTSIDE it (unpainted —
@@ -2040,7 +2188,14 @@ module Egui
       # (the XML `padding` attr path) wins; a class-chrome box defaults
       # to no padding (a CSS div has none).
       ml = mr = mt = mb = 0.0
-      if margin
+      if css_padding
+        # CSS per-side padding (the html layer's inside insets) —
+        # wins over the uniform `margin` argument
+        ml = css_padding.left
+        mr = css_padding.right
+        mt = css_padding.top
+        mb = css_padding.bottom
+      elsif margin
         ml = margin.x
         mr = margin.x
         mt = margin.y
@@ -2081,14 +2236,19 @@ module Egui
       # path): top/bottom reserve flow space OUTSIDE the painted rect,
       # left shifts the slot. `margin.right` only shrinks
       # `width: auto` boxes — a no-op in the block flow (the converter
-      # reports it).
-      mar_top = margin_len(size_vars, "margin.top", :y) ||
-                 margin_len(size_vars, "margin", :y) || 0.0
-      mar_bottom = margin_len(size_vars, "margin.bottom", :y) ||
-                    margin_len(size_vars, "margin", :y) || 0.0
-      ml_margin = margin_len(size_vars, "margin.left", :x) ||
+      # reports it). The explicit `css_margin` argument (the HTML
+      # declaration vocabulary) wins over the class-chain keys.
+      mar_top = css_margin.try(&.top) ||
+                margin_len(size_vars, "margin.top", :y) ||
+                margin_len(size_vars, "margin", :y) || 0.0
+      mar_bottom = css_margin.try(&.bottom) ||
+                   margin_len(size_vars, "margin.bottom", :y) ||
+                   margin_len(size_vars, "margin", :y) || 0.0
+      ml_margin = css_margin.try(&.left) ||
+                  margin_len(size_vars, "margin.left", :x) ||
                   margin_len(size_vars, "margin", :x) || 0.0
-      mar_right = margin_len(size_vars, "margin.right", :x) ||
+      mar_right = css_margin.try(&.right) ||
+                  margin_len(size_vars, "margin.right", :x) ||
                   margin_len(size_vars, "margin", :x) || 0.0
       # CSS `margin.top`: the box (chrome and all) moves DOWN by the
       # margin — the space above reserved in the flow, outside the
@@ -2108,6 +2268,21 @@ module Egui
       positioning = box_positioning(style_class, position, top, right,
         bottom, left, z)
       if positioning.is_a?(BoxPlacement)
+        # CSS: an out-of-flow box's percentage extents resolve against
+        # the CONTAINING BLOCK (the positioned ancestor's box, else the
+        # initial containing block) — not the ambient flow region,
+        # whose height here is the unbounded flow remainder (a
+        # `height: 50%` fixed box would read half of 1e6). px/rem keep
+        # the values resolved above.
+        pcb = positioning.containing
+        w_base = Rect.from_min_size(@max_rect.min,
+          Vec2.new(pcb.width, @max_rect.height))
+        h_base = Rect.from_min_size(@max_rect.min,
+          Vec2.new(@max_rect.width, pcb.height))
+        definite_w = box_extent(width, :x, w_base, font_size, font_family) ||
+                     size_vars.length_px_in?("width", w_base, @ctx, :x)
+        definite_h = box_extent(height, :y, h_base, font_size, font_family) ||
+                     size_vars.length_px_in?("height", h_base, @ctx, :y)
         return placed_box(positioning, direction, wrap, style_class,
           flat_fill, grad, stroke, sides, rounding, corners,
           Vec2.new({ml, mr}.max, {mt, mb}.max),
@@ -2125,8 +2300,18 @@ module Egui
       # boxes (the return above) never touch the flow.
       if @layout.horizontal?
         reserve_flow_margin(StyleBox.new(0.0, mar_right, 0.0, 0.0)) if mar_right != 0.0
-      elsif mar_top != 0.0 || mar_bottom != 0.0
-        reserve_flow_margin(StyleBox.new(mar_top, 0.0, mar_bottom, 0.0))
+      else
+        # CSS parent-first-child top margin collapse (see
+        # `first_margin_top`): with no top padding/border (`mt == 0`
+        # — the inset already folds the top border in), the box's
+        # leading margin is the MAX of its own and the first block
+        # child's — the collapsed margin rides entirely outside the
+        # border box, nothing applies inside (the child Ui's
+        # #margin_absorb below deducts the same value).
+        eff_top = mt == 0.0 ? {mar_top, first_margin_top || 0.0}.max : mar_top
+        if eff_top != 0.0 || mar_bottom != 0.0
+          reserve_flow_margin(StyleBox.new(eff_top, 0.0, mar_bottom, 0.0))
+        end
       end
       apply_flow_gap
       # CSS `position: sticky` (see #sticky_shift): the box keeps its
@@ -2160,10 +2345,13 @@ module Egui
       # to paint OVER later content, like a browser's transformed
       # stacking context (`position: absolute/fixed` boxes have always
       # had their `z` — see #box_positioning). The lift covers the
-      # chrome slots too, so the whole box rides the layer.
+      # chrome slots too, so the whole box rides the layer. The CSS
+      # number shifts by one (n → n + 1): negative z paints BELOW the
+      # ambient content layer (1 in a document — the canvas background
+      # owns layer 0), 0 stays the ambient level.
       lift = z || size_vars.f64?("z").try(&.round.to_i)
       prev_layer = painter.layer
-      painter.layer = lift if lift
+      painter.layer = lift + 1 if lift
       # Outset paints UNDER the fill, inset OVER it (CSS); both stay
       # under the contents — slots reserved before/after the chrome
       # one, back-patched once `outer` exists (the #frame trick).
@@ -2213,7 +2401,7 @@ module Egui
           remaining = @max_rect.right - @cursor.x
           if @wrap_x && @cursor.x > @max_rect.min.x && nat > remaining &&
              nat <= @max_rect.width + style.spacing.item_spacing.x
-            step = @row_h + style.spacing.item_spacing.y
+            step = @row_h + flow_spacing.y
             @cursor = Pos2.new(@max_rect.min.x,
               @cursor.y + (@cross_up ? -step : step))
             @row_h = 0.0
@@ -2232,7 +2420,13 @@ module Egui
         # renders identically — only the wrap bound widens.
         {@max_rect.width - ml - mr - ml_margin, 0.0}.max
       else
-        {@max_rect.right - @cursor.x - ml - mr - ml_margin, 0.0}.max
+        # The CSS containing block for this box's children: the region
+        # minus the box's own chrome (padding/border insets `ml`/`mr`)
+        # and its own flow margins on BOTH sides (`margin.left` shifts
+        # the content origin, `margin.right` narrows the content — CSS
+        # 10.3.3: width auto = containing block − margins)
+        {@max_rect.right - @cursor.x - ml - mr - ml_margin - mar_right,
+         0.0}.max
       end
       # CSS `width`/`height` — definite_w/definite_h are resolved above,
       # before the out-of-flow branch (see there); here a definite
@@ -2304,6 +2498,13 @@ module Egui
             layout: row ? Layout.left_to_right
               : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
         end
+        # CSS parent-first-child margin collapse: with no top padding/
+        # border in the way, the box's own top margin collapses with
+        # the first child's leading margin (see #margin_absorb, and
+        # `first_margin_top` above — the collapse may lift the box's
+        # own margin to the child's)
+        eff_top = mt == 0.0 ? {mar_top, first_margin_top || 0.0}.max : mar_top
+        child.margin_absorb = eff_top if mt == 0.0 && eff_top > 0.0
 
       # A `relative`/`sticky` box is the containing block for its
       # `absolute` descendants (CSS: sticky is a positioned value too).
@@ -2480,7 +2681,7 @@ module Egui
               Rect.new(@cursor, Pos2.new(max_x, {frame_bottom, @cursor.y}.max)))
           end
           @cursor = Pos2.new(
-            {@cursor.x + outer.width + style.spacing.item_spacing.x,
+            {@cursor.x + outer.width + flow_spacing.x,
              @max_rect.right}.min, @cursor.y)
           # CSS `margin` flow tail (see #record_flow_trailing): the
           # trailing `margin.right` feeds the next inline sibling's gap.
@@ -2496,9 +2697,14 @@ module Egui
           # #flex_item_measure — items shrink-to-fit).
           slot = Pos2.new(@cursor.x + rel.x, @cursor.y + rel.y)
           stretch = !definite_w && !@flex_item_measure
+          # The auto-width block fill ends at the region's right minus
+          # this box's own `margin.right` (CSS 10.3.3 — width auto =
+          # containing block − margins; see the child-region width
+          # above, the same contract for the box itself).
+          fill_right = @max_rect.right - (stretch ? mar_right : 0.0)
           outer = Rect.new(
             Pos2.new({outer.min.x, slot.x}.min, {outer.min.y, slot.y}.min),
-            Pos2.new(stretch ? {outer.max.x, @max_rect.right}.max : outer.max.x,
+            Pos2.new(stretch ? {outer.max.x, fill_right}.max : outer.max.x,
               outer.max.y))
           # A CSS `margin.left` shift stays paint-only for the ANCESTORS
           # too: the flow reserves the ORIGINAL slot, so the parent's
@@ -2524,6 +2730,7 @@ module Egui
           # unioning `outer` here let the indeterminate bar's animated
           # margin slide widen the parent's cover — the auto-width
           # track and every ancestor above it grew with the segment.
+          min_rect_before = @min_rect
           min_rect = @min_rect.union(flow_rect)
           # `position: sticky`: the painted rect rides the scroll
           # shift, but the FLOW slot the box reserves is the NATURAL
@@ -2567,7 +2774,39 @@ module Egui
             # for the NEXT sibling's gap correction
             # (#record_flow_trailing), so adjacent margins collapse
             # (CSS `max`), never stack.
-            record_flow_trailing
+            # A SELF-COLLAPSING box (zero outer height — no content,
+            # no padding/border chrome) has adjoining top and bottom
+            # margins: they all collapse into ONE (CSS 8.3.1) — the
+            # leading gap this box consumed at its start rolls back
+            # and the merged margin rides the next sibling's gap, so
+            # `<div class=empty style="margin: 30 0 40">` between
+            # blocks yields one 40px gap, not 70.
+            pend = @flow_pending
+            if !@layout.horizontal? && !@layout.bottom_up? &&
+               flow_rect.height <= 0.0 && pend &&
+               ((pend.top || 0.0) != 0.0 || (pend.bottom || 0.0) != 0.0)
+              @cursor = Pos2.new(@cursor.x, @cursor.y - @flow_gap_applied)
+              @flow_pending = nil
+              merged = {(pend.top || 0.0), (pend.bottom || 0.0),
+                        (@flow_gap_prev || 0.0)}.max
+              @flow_prev_v = merged > 0.0 ? merged : nil
+              @flow_started = true
+              # the zero box leaves no cover either — the parent's
+              # height can't grow over the (rolled back) gap space
+              min_rect = min_rect_before
+            else
+              record_flow_trailing
+            end
+            # The last in-flow child's bottom margin collapses with
+            # this box's own bottom margin (CSS 8.3.1 — adjoining
+            # across a padding-less, border-less, auto-height bottom
+            # edge): merge the child region's leftover trailing margin
+            # into the record the NEXT sibling of this box reads.
+            if mb == 0.0 && !definite_h &&
+               (tail = child.try(&.flow_tail_margin))
+              @flow_prev_v = {(@flow_prev_v || 0.0), tail}.max
+              @flow_started = true
+            end
           end
           @min_rect = min_rect
         end
@@ -2610,8 +2849,10 @@ module Egui
             bl.texture, Color32.new(255, 255, 255, 255),
             tile: tile, repeat: bl.repeat,
             tile_pos: Vec2.new(
-              bl.ox || bl.position.x.clamp(0.0, 1.0) * (base.width - tile.x),
-              bl.oy || bl.position.y.clamp(0.0, 1.0) * (base.height - tile.y)),
+              bl.ox ? bl.ox.not_nil!.resolve(self) || 0.0
+                    : bl.position.x.clamp(0.0, 1.0) * (base.width - tile.x),
+              bl.oy ? bl.oy.not_nil!.resolve(self) || 0.0
+                    : bl.position.y.clamp(0.0, 1.0) * (base.height - tile.y)),
             tile_fixed: bl.fixed))
         end
         # The pseudo-element rects — `::before` (under contents) and
@@ -2928,7 +3169,8 @@ module Egui
     # starts on a fresh full-width line of the parent (its own width
     # is only known after the content runs — the parent's remaining
     # sliver must not cramp it) and the parent's flow continues below.
-    def horizontal(wrap : Bool = true, seed : Float64? = nil, &block : Ui ->) : self
+    def horizontal(wrap : Bool = true, seed : Float64? = nil,
+                   tight : Bool = false, &block : Ui ->) : self
       # Flex interception (see #flex_capture): the row becomes one
       # flex item of the captured Flex.
       if (f = @flex_capture)
@@ -2937,7 +3179,7 @@ module Egui
       end
       row_rect = if @layout.horizontal?
         Pos2.new(@max_rect.min.x,
-          @cursor.y + @row_h + style.spacing.item_spacing.y)
+          @cursor.y + @row_h + flow_spacing.y)
       else
         @cursor
       end
@@ -2957,13 +3199,14 @@ module Egui
         yield row
         @min_rect = @min_rect.union(row.min_rect)
         @cursor = Pos2.new(@max_rect.min.x,
-          row.min_rect.top - style.spacing.item_spacing.y)
+          row.min_rect.top - flow_spacing.y)
         return self
       end
       row = child_ui(
         Rect.new(row_rect, Pos2.new(@max_rect.right, @max_rect.bottom)),
         layout: Layout.left_to_right)
       row.wrap_x = wrap
+      row.tight_flow = tight || tight_flow?
       # Upstream seeds the row at `interact_size.y` ("assume there will
       # be something interactive on the horizontal layout") so short
       # widgets share a common center line before anything tall grows
@@ -2974,7 +3217,7 @@ module Egui
       yield row
       @min_rect = @min_rect.union(row.min_rect)
       @cursor = Pos2.new(@max_rect.min.x,
-        row.min_rect.bottom + style.spacing.item_spacing.y)
+        row.min_rect.bottom + flow_spacing.y)
       # A horizontal parent continues on a fresh line below the row
       # block — its line-height tracker starts over.
       @row_h = 0.0 if @layout.horizontal?
@@ -3083,15 +3326,28 @@ module Egui
     # StyleLength string ("50%", "12rem") resolved against `base`
     # (defaults to this Ui's region — the flow containing block; a
     # flex item cell passes the container-sized base, see
-    # #flex_item_percent_base).
+    # #flex_item_percent_base). `font_size`/`font_family` — the
+    # ELEMENT's computed font (CSS): font-relative units (`1em`/`1ex`)
+    # read it, not the Context default; nil keeps the historical
+    # resolution (callers with no computed-font notion — the XML
+    # vocabulary).
     private def box_extent(v : Float64 | Int32 | String?, axis : Symbol,
-                           base : Rect? = nil) : Float64?
+                           base : Rect? = nil, font_size : Float64? = nil,
+                           font_family : String? = nil) : Float64?
       case e = v
       when Float64 then e
       when Int32   then e.to_f64
       when String
-        (l = StyleLength.parse?(e)) ?
-          l.resolve_in(base || @max_rect, @ctx, axis) : e.to_f64?
+        l = StyleLength.parse?(e) || return e.to_f64?
+        if (l.unit == :em || l.unit == :ex) && font_size
+          # Font-relative extents measure the ELEMENT's computed font
+          # (CSS): `width: 1ex` on a `font: 20px Ahem` div is that
+          # family's x-height, not the Context default's
+          fonts = font_family ? @ctx.fonts_for(font_family) : nil
+          l.resolve_at(font_size, self, fonts)
+        else
+          l.resolve_in(base || @max_rect, @ctx, axis)
+        end
       end
     end
 
@@ -3136,8 +3392,15 @@ module Egui
       # positioned boxes; last frame's measured size only covers the
       # axes the rule leaves auto.
       measured = ctx.memory.layer_sizes[placement.id]?
-      size = Vec2.new(definite_w || measured.try(&.x) || Overlay::ESTIMATE.x,
-        definite_h || measured.try(&.y) || Overlay::ESTIMATE.y)
+      # CSS content-box: a definite extent sizes the CONTENT area, the
+      # chrome insets (the m the caller passed — engine margin + border
+      # widths) ride outside — the same contract the flow path keeps
+      # (`outer = definite_w + ml + mr`). The offset pinning below
+      # positions the OUTER (margin) box, so it reads the padded size.
+      outer_w = definite_w.try { |w| w + 2 * m.x }
+      outer_h = definite_h.try { |h| h + 2 * m.y }
+      size = Vec2.new(outer_w || measured.try(&.x) || Overlay::ESTIMATE.x,
+        outer_h || measured.try(&.y) || Overlay::ESTIMATE.y)
 
       cb = placement.containing
       x, x_edge =
@@ -3169,13 +3432,14 @@ module Egui
       stretch_x = !!(placement.left && placement.right)
       stretch_y = !!(placement.top && placement.bottom)
       content_min = Pos2.new(x + m.x, y + m.y)
-      content_w = definite_w ? {definite_w - 2 * m.x, 1.0}.max
+      content_w = definite_w ? {definite_w, 1.0}.max
                              : {x_edge - m.x - content_min.x, 1.0}.max
-      content_h = definite_h ? {definite_h - 2 * m.y, 1.0}.max
+      content_h = definite_h ? {definite_h, 1.0}.max
                              : (stretch_y ? {y_edge - m.y - content_min.y, 1.0}.max : 1e6)
 
       layer = placement.z ?
-        LayerId.new(@layer.order, placement.id, z: placement.z.not_nil!) : @layer
+        LayerId.new(@layer.order, placement.id,
+          z: placement.z.not_nil! + 1) : @layer
       child = child_ui(Rect.from_min_size(content_min,
         Vec2.new(content_w, content_h)),
         layout: direction == :row ? Layout.left_to_right : nil)
@@ -3197,7 +3461,14 @@ module Egui
       prev_layer = painter.layer
       prev_clip = painter.clip
       painter.layer = layer.z
-      painter.clip = @clip
+      # The out-of-flow box's paint clip: ancestors between the box and
+      # ITS containing block clip it (CSS) — when the containing block
+      # is the initial one (the viewport: no positioned ancestor), an
+      # enclosing scrollport's clip does NOT apply (the ICB sits above
+      # the scroller), so the box paints by the screen; a box inside a
+      # positioned ancestor keeps the chain clip.
+      icb = placement.containing == ctx.visible_screen.rect
+      painter.clip = icb ? placement.containing : @clip
       # CSS box-shadow slots — the same under-fill/over-fill scheme as
       # #box (explicit argument over the class chain).
       size_vars = @ctx.stylesheet.resolve_chain(style_chain_paths(style_class))
@@ -3246,15 +3517,18 @@ module Egui
       if placement.top && placement.bottom
         outer = Rect.new(outer.min, Pos2.new(outer.max.x, y_edge))
       end
-      # A definite extent fixes the painted rect outright (CSS: the
-      # border box is EXACTLY width/height): the content may hug less
-      # (the 13×13 check glyph inside a 22×22 pick badge), the chrome
-      # still spans the full definite box.
+      # A definite extent fixes the painted rect outright — the CONTENT
+      # box is exactly width/height (CSS content-box), the chrome spans
+      # outside it (the same outer the flow path paints: definite +
+      # insets). The content may hug less (the 13×13 check glyph inside
+      # a 22×22 pick badge), the chrome still covers the full box.
       if definite_w
-        outer = Rect.from_min_size(outer.min, Vec2.new(definite_w, outer.height))
+        outer = Rect.from_min_size(outer.min,
+          Vec2.new(definite_w + 2 * m.x, outer.height))
       end
       if definite_h
-        outer = Rect.from_min_size(outer.min, Vec2.new(outer.width, definite_h))
+        outer = Rect.from_min_size(outer.min,
+          Vec2.new(outer.width, definite_h + 2 * m.y))
       end
       if capsule_rounding
         # `border-radius: capsule` against the box's own final rect (see
@@ -3281,8 +3555,10 @@ module Egui
           bl.texture, Color32.new(255, 255, 255, 255),
           tile: tile, repeat: bl.repeat,
           tile_pos: Vec2.new(
-            bl.ox || bl.position.x.clamp(0.0, 1.0) * (base.width - tile.x),
-            bl.oy || bl.position.y.clamp(0.0, 1.0) * (base.height - tile.y)),
+            bl.ox ? bl.ox.not_nil!.resolve(self) || 0.0
+                  : bl.position.x.clamp(0.0, 1.0) * (base.width - tile.x),
+            bl.oy ? bl.oy.not_nil!.resolve(self) || 0.0
+                  : bl.position.y.clamp(0.0, 1.0) * (base.height - tile.y)),
           tile_fixed: bl.fixed))
       end
       if (s = sh)
