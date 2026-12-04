@@ -78,28 +78,41 @@ module Egui
     # scroll_speed (px per notch) stays a mouse-wheel-only knob.
     PRECISE_SCALE = 1.0
 
-    # Свип скроллбара (scroll_sweep.cr): пока свип вооружён, каждый
-    # render регистрирует свой id, а отрисовка полосы (track + thumb)
-    # фиксирует факт — свип на выходе приложения флагует 10px-диапазоны
-    # оффсетов, где полоса не отрисовалась.
-    @@sweep_armed : Bool = false
-    @@sweep_ids : Set(Id) = Set(Id).new
+    # Живой лог пропавшего скроллбара (scroll_sweep.cr): контент
+    # скроллится (max > 0) — полоса обязана быть отрисована в КАЖДОМ
+    # кадре. Не отрисовалась — FLAG-строка пишется в .<app>_scroll
+    # НЕМЕДЛЕННО (append + flush): на macOS закрытие окна убивает
+    # процесс из Obj-C event loop и at_exit не вызывается — писать
+    # «на выходе» нельзя в принципе. Повторные обнаружения того же
+    # 10px-диапазона не дублируются.
+    @@log_path : String? = nil
+    @@log_flagged : Hash(UInt64, Set(Int64)) = Hash(UInt64, Set(Int64)).new
     @@bar_seen : Set(Id) = Set(Id).new
 
-    def self.sweep_arm! : Nil
-      @@sweep_armed = true
+    def self.log_install! : Nil
+      return if ENV["EGUI_SCROLL_LOG"]? == "0"
+      @@log_path = ".#{File.basename(PROGRAM_NAME)}_scroll"
     end
 
-    def self.sweep_ids : Set(Id)
-      @@sweep_ids
+    def self.log_flag!(id : Id, offset : Float64) : Nil
+      path = @@log_path || return
+      range = (offset / 10.0).floor.to_i64
+      flagged = @@log_flagged[id.value] ||= Set(Int64).new
+      return if flagged.includes?(range)
+      flagged << range
+      File.open(path, "a") do |f|
+        f.puts "FLAG o=#{offset.round(1)} (диапазон " \
+               "#{(range * 10).to_f}..#{(range * 10 + 10).to_f}) id=#{id}"
+        f.flush
+      end
     end
 
-    def self.bar_seen : Set(Id)
-      @@bar_seen
+    def self.log_seen!(id : Id) : Nil
+      @@bar_seen << id
     end
 
-    def self.begin_sweep_frame : Nil
-      @@bar_seen.clear
+    def self.log_clear!(id : Id) : Nil
+      @@bar_seen.delete(id)
     end
 
     # Subpixel draw-offset switch (see the draw_offset comment in
@@ -315,7 +328,7 @@ module Egui
       input = ui.ctx.input
       id = @id || ui.next_widget_id
       @resp_id = id
-      @@sweep_ids << id if @@sweep_armed
+      ScrollArea.log_clear!(id)
 
       height = {@max_height || ui.available_height, ui.available_height}.min
       # The scrollbar strips are reserved up front — both flavors — so
@@ -859,6 +872,13 @@ module Egui
           v_kin.grid_s || Float64::NAN)
       end
       memory.data.set_f64(h_kin_id, h_direct ? 0.0 : hk.try(&.velocity) || 0.0) if @hbar
+      # Живой детект пропавшего скроллбара: контент скроллится, а
+      # полоса в ЭТОМ кадре не отрисована — FLAG в .<app>_scroll
+      # немедленно, в моменте обнаружения (см. log_flag!).
+      max_v = {content_size.y - viewport.height, 0.0}.max
+      if max_v > 0.0 && !@@bar_seen.includes?(id)
+        ScrollArea.log_flag!(id, offset.y)
+      end
       ui.min_rect = ui.min_rect.union(covering)
       ui.cursor = ui.cursor + Vec2.new(0.0, height + style.spacing.item_spacing.y)
       viewport
@@ -1023,7 +1043,7 @@ module Egui
       thumb_color ||= visuals.button_weak
       ui.painter.rect(thumb, 3.0, thumb_color, visuals.button_stroke, 1.0)
       ui.painter.clip = saved_clip
-      @@bar_seen << id if @@sweep_armed
+      ScrollArea.log_seen!(id)
       direct
     end
 
@@ -1222,7 +1242,7 @@ module Egui
         Icons.bevel(painter, thumb.call(offset.y),
           strip || visuals.button_fill(thumb_hover, dragging), dragging)
       end
-      @@bar_seen << id if @@sweep_armed
+      ScrollArea.log_seen!(id)
 
       {bar, direct_ctrl}
     end
