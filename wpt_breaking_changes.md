@@ -3,6 +3,80 @@
 Движковые изменения под браузерную совместимость (WPT), которые меняют
 существующее поведение/визуал не-WPT сцен. Новые записи сверху.
 
+## 2026-12-04 — display-разрешение, CSS-таблицы, inherit/наследование, fixed-attachment (`html_doc.cr`, `html.cr`, `ui.cr`, `flex.cr`, `painter.cr`, растеризатор)
+
+- **Блок/инлайн по CSS `display`, не по имени тега** (`html_doc.cr`):
+  эффективный display = свойство `display` поверх UA-дефолта тега.
+  `display: block` на inline-элементе (span→block) строит блок,
+  `inline-block` — атомарный бокс в строке, `display: none` выкидывает
+  поддерево. Раньше словарь блоков был захардкожен по имени тега.
+- **Настоящая CSS-табличная модель** (`html_doc.cr`) вместо
+  div-приближения: `table`/`inline-table`, row-group/header/footer,
+  `table-row`, `table-cell`, colgroup/col, caption; анонимные строки/
+  ячейки (CSS anonymous table model), colspan/rowspan с occupancy-grid,
+  fixed-layout слайс (хинты ширины из `<col>`/ячеек, распределение
+  остатка, авто-ширина таблицы = сумма колонок), фон группы/строки/
+  ячейки красится как в CSS, фон колонки проезжает на её ячейки без
+  своего фона (вместе с background-image), `vertical-align` ячейки
+  bottom/middle → flex-колонка с justify, ряд ячеек — flex без зазоров
+  (не horizontal с item_spacing). Приближения: content-based ширина
+  колонок без хинтов (равные доли), rowspan-высоты не распределяются по
+  простираемым строкам, `border-spacing`/`border-collapse` нет.
+- **`inherit` + вычисляемое наследование `color`** (`html_doc.cr`):
+  цепочка деклараций при обходе дерева; `background: inherit`,
+  `background-color: inherit`, `background-image: inherit` и любые
+  `inherit` подставляют ближайшее родительское значение. `color`
+  наследуется вычисляемо (элемент без своего declaration получает
+  цвет предка) — блочный текст (`ui.p`, `li`, заголовки) красится
+  как в браузере. Тексты не-WPT html-сцен, где предок объявлял `color`,
+  теперь красятся этим цветом (раньше — темой).
+- **`background-attachment: fixed`** (`html.cr`, `ui.cr`, `painter.cr`,
+  `capybara/images.cr`): `ImageCmd` получил `tile_fixed` — сетка тайлов
+  мапится в экранных координатах (вьюпорт = positioning area), бокс
+  только клипит; `BackgroundLayer`/BoxParams несут признак,
+  `background-attachment` парсится в шорткате и как longhand.
+  GPU-бэкенды по-прежнему игнорируют тайлинг.
+- **CSS-размеры `<img>` из inline style** (`html.cr`): `width`/`height`
+  читаются из style (px/%), не только из атрибутов.
+- **Фон `body`→канва**: `Document#canvas_fill` отдаёт фон `<html>`,
+  иначе `<body>` (CSS background propagation); headless-раннер красит
+  им панель. UA-дефолт цвета текста документа — чёрный (не тематический
+  #232323) — в `tools/wpt_runner.cr` (визуал не-WPT приложений не
+  меняется: они не через canvas_fill/чёрный по умолчанию).
+- **Фикс двойной отрисовки вложенного flex** (`ui.cr`, `flex.cr`):
+  тело объявления `#flex` перезапускается на measure/real проходах
+  предка — дети накапливались в одном `Flex` и красились дважды.
+  `Flex#clear` перед декларацией. Затрагивает любой
+  `display:flex` внутри flex-элемента (html/exml пути).
+- **`bg_image` пробрасывается в `Ui#flex` и в перехват flex-итема
+  `#box`** (`ui.cr`): flex-контейнер/итем с фоном-картинкой красили
+  белую пустоту.
+- **CSS border-box: рамка инсетит контент** (`ui.cr` `#box`): дети
+  бокса с рамкой ложатся ВНУТРЬ рамки (origin + ширина инсета), и
+  процентные размеры детей (`img width/height: 100%` в div с
+  `border`) резолвятся от content-box, а не от border-box — раньше
+  картинка перекрывала рамку. Область фона-паттерна (`bg_area`) и
+  child-регион теперь согласованы (padding-box = content-box при
+  отсутствии padding). Все боксы с `stroke`/`sides` по всему движку:
+  контент сдвинулся на ширину рамки (CSS-корректно).
+- **border-варианты `*-color-175`** и `background-color-175`:
+  `background-color-175` зелёный (тест-нога — div с фоном и рамкой),
+  border-варианты — та же border-box фаза.
+
+Известно красным после этого захода (следующие шаги движка):
+- `background-154/182/…/196` (400px) и `background-attachment-009`
+  (225px) — однопиксельный сдвиг базлайна inline-картинки в ячейке и
+  позиция-длина (`1em`) в background;
+- `background-328/329` — background-position ДЛИНАМИ (`px`/`em`) в
+  шорткате не парсится (только ключевые слова/проценты);
+- `background-attachment-applies-to-*` (1248px) — UA-метрики текста
+  (высота строки/маргины `p`) отличаются от браузерных, полоса
+  fixed-тайла надрезается на другой высоте;
+- `background-image-cover-002` — padding/border-box модель (padding
+  сейчас ≈ margin); `cover-004`/`cover-attachment-001` сведены
+  border-box-инсетом (см. выше), остаются на той же фазе;
+- ~~`background-intrinsic-*`~~ — сведены следующим заходом (ниже).
+
 ## 2026-12-04 — intrinsic-сайзинг фона + каскад попутных багов
 
 - **CSS intrinsic dimensions** (`ui.cr` `Ui::BgIntrinsic`, `html.cr`,

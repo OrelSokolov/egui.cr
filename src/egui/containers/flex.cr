@@ -105,6 +105,15 @@ module Egui
       @flex_id = id.is_a?(Id) ? id : Id.from("flex/#{id}")
     end
 
+    # Drop the declared children. The declaration body re-runs for
+    # every ANCESTOR flex pass (a nested flex declares its items
+    # through the capture inside the parent's measure/real pass — see
+    # Ui#flex): without the reset the same item registers twice into
+    # the one Flex object and paints twice.
+    def clear : Nil
+      @children.clear
+    end
+
     # --- child declaration ----------------------------------------------
 
     def child(grow : Float64 = 0.0, shrink : Float64 = 1.0,

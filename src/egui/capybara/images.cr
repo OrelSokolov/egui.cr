@@ -98,11 +98,16 @@ class Egui::Capybara::Raster
     # empty rest, `no-repeat`'s single tile) stay unpainted. The
     # per-pixel mod maps the screen point back into the tile.
     if (tile = cmd.tile) && tile.x > 0.0 && tile.y > 0.0
+      # `background-attachment: fixed`: the tile grid maps in SCREEN
+      # space (the viewport is the pattern's positioning area), the
+      # box only clips — `tile_pos` is already a screen offset.
+      bx = cmd.tile_fixed? ? 0.0 : r.min.x
+      by = cmd.tile_fixed? ? 0.0 : r.min.y
       off = cmd.tile_pos
       (r.top.to_i...r.bottom.to_i).each do |y|
         (r.left.to_i...r.right.to_i).each do |x|
-          dx = x + 0.5 - r.min.x
-          dy = y + 0.5 - r.min.y
+          dx = x + 0.5 - bx
+          dy = y + 0.5 - by
           case cmd.repeat
           when :repeat_x
             # one tile row, anchored at the position offset

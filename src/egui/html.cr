@@ -170,6 +170,13 @@ module Egui
       :repeat if tokens.includes?("repeat")
     end
 
+    # CSS `background-attachment`: true when the `fixed` keyword is
+    # present (the pattern anchors to the viewport; `scroll`/`local`
+    # stay the engine default).
+    def self.background_fixed?(val : String) : Bool
+      val.split.map(&.downcase).includes?("fixed")
+    end
+
     # The `background-position` of a declaration. Keywords and
     # percentages resolve to the CSS fractions of (area - tile) per
     # axis; LENGTH offsets (`48px`, `0.5in`, …) can't be fractions at
@@ -235,6 +242,42 @@ module Egui
     def self.style_len_px(val : String) : Float64?
       t = val.strip.downcase
       t.to_f64? || StyleLength.parse?(t).try(&.absolute_px)
+    end
+
+    # One length token of a border declaration ("3px", "1in", "2",
+    # the `thin`/`medium`/`thick` keywords) → px — CSS absolute units
+    # on the 96px/inch reference pixel; bare numbers read as px, like
+    # the engine's other style spellings. nil when the token is no
+    # length (`solid`, a color…).
+    def self.border_len(tok : String) : Float64?
+      t = tok.strip.downcase
+      {"thin" => 1.0, "medium" => 3.0, "thick" => 5.0}[t]? ||
+        t.to_f64? ||
+        StyleLength.parse?(t).try(&.absolute_px)
+    end
+
+    # The CSS `font` shorthand (`font: 25px/1 Ahem`,
+    # `font: italic bold 100px/1.2 "Fira Sans", sans-serif`) expanded
+    # into the longhands the style consumers already know: returns
+    # {"font-size" => …, "font-family" => …} (+ "line-height" when the
+    # `/height` slot is present). The keywords that carry no size
+    # (`font: caption` system fonts) expand to nothing. The family —
+    # the tail after the size — keeps quotes/comma list as written.
+    def self.font_shorthand(val : String) : Hash(String, String)
+      res = {} of String => String
+      toks = val.split
+      size_i = toks.index { |t| t =~ /^[0-9.]+(px|pt|em|rem|%)?(\/|$)/ }
+      return res unless size_i
+      size_t = toks[size_i]
+      if (slash = size_t.index('/'))
+        lh = size_t[(slash + 1)..]
+        res["line-height"] = lh unless lh.empty? || lh == "normal"
+        size_t = size_t[0...slash]
+      end
+      res["font-size"] = size_t
+      family = toks[(size_i + 1)..].join(" ")
+      res["font-family"] = family unless family.empty?
+      res
     end
 
     # The CSS `background` shorthand → the paintable color: a token
@@ -368,6 +411,9 @@ module Egui
       # fraction axis of `bg_position` applies).
       property bg_ox : Float64? = nil
       property bg_oy : Float64? = nil
+      # CSS `background-attachment: fixed` — the pattern anchors to
+      # the viewport, the box clips (see Ui::BackgroundLayer#fixed).
+      property bg_fixed : Bool = false
 
       def initialize(@fill = nil, @stroke = nil, @rounding = nil,
                      @corners = nil, @margin = nil,
@@ -430,6 +476,7 @@ module Egui
           base.bg_position = frac if frac
           base.bg_ox = ox if ox
           base.bg_oy = oy if oy
+          base.bg_fixed = true if background_fixed?(val)
         when "background-color"
           if (c = color(val))
             base.fill = c
@@ -443,6 +490,8 @@ module Egui
           base.bg_position = frac if frac
           base.bg_ox = ox if ox
           base.bg_oy = oy if oy
+        when "background-attachment"
+          base.bg_fixed = background_fixed?(val)
         when "stroke", "border-color"
           base.stroke = color(val)
         when "border-style"
@@ -790,7 +839,7 @@ module Egui
           if tex != 0
             bg = Ui::BackgroundLayer.new(tex, ui.ctx.image_intrinsic(src),
               params.bg_repeat, params.bg_position,
-              params.bg_ox, params.bg_oy)
+              params.bg_ox, params.bg_oy, params.bg_fixed)
           end
         end
         # CSS per-side borders (`border-left: 3px solid #f00`): a sides
@@ -1232,6 +1281,33 @@ module Egui
       natural = ctx.image_size(src) || Vec2.new(100.0, 100.0)
       w = html_f64(attrs, :width)
       h = html_f64(attrs, :height)
+      # CSS `width`/`height` in the inline style (px, %…): the
+      # attribute-less sizing path of a styled <img>. A `%` resolves
+      # against the containing block's content extent — the SAME base
+      # the `width`/`height` ATTRIBUTES use (#html_img_length), not the
+      # row's spacing-adjusted percent base (a replaced element has no
+      # sibling to share the line with: `img{width:100%}` fills the
+      # block like `width="100%"`).
+      if style = html_str(attrs, :style)
+        Html.declarations(style).each do |key, val|
+          case key
+          when "width"
+            w ||= if (pct = val.strip.rchop("%").to_f64?) &&
+                      val.strip.ends_with?("%")
+                    pct / 100.0 * available_width
+                  else
+                    StyleLength.parse?(val).try(&.resolve(self, :x))
+                  end
+          when "height"
+            h ||= if (pct = val.strip.rchop("%").to_f64?) &&
+                      val.strip.ends_with?("%")
+                    pct / 100.0 * available_height
+                  else
+                    StyleLength.parse?(val).try(&.resolve(self, :y))
+                  end
+          end
+        end
+      end
       size = if w && h
                Vec2.new(w, h)
              elsif w

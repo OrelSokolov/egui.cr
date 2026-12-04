@@ -161,10 +161,16 @@ class WptRunner
     # the texture compositor: ImageCmds composite real pixels (the
     # checker placeholder otherwise)
     Egui::Capybara::Images.install!(ctx)
-    # the document parses BEFORE the frame so the same Document
-    # renders twice (see below)
+    # the document parses BEFORE the frame: the canvas background and
+    # the UA default ink are page facts (the html/body background
+    # propagates to the whole canvas — CSS background propagation;
+    # the canvas text default is black, not the theme's UI ink)
     doc = Egui::Html::Document.new(File.read(path).scrub,
       base_dir: File.dirname(File.expand_path(path)))
+    if (canvas = doc.canvas_fill)
+      ctx.style.visuals.panel_fill = canvas
+    end
+    ctx.style.visuals.text_color = Egui::Color32.rgb(0, 0, 0)
     screen = Egui::Rect.from_min_size(Egui::Pos2.zero,
       Egui::Vec2.new(WIDTH.to_f64, HEIGHT.to_f64))
     ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, 0.016))

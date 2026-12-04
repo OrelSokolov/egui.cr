@@ -716,8 +716,14 @@ module Egui
     getter repeat : Symbol
     # The pattern anchor in points from `rect`'s top-left (CSS
     # `background-position`: keywords/percentages resolve to
-    # fraction*(area-tile) at the box, lengths pass through).
+    # fraction*(area-tile) at the box, lengths pass through). With
+    # `tile_fixed` the anchor is in SCREEN coordinates instead and the
+    # tile grid maps in screen space — CSS
+    # `background-attachment: fixed` (the pattern is viewport-anchored,
+    # clipped to the box; the GPU backends ignore it until they learn
+    # the pattern — the CPU raster, the WPT reference, expands it).
     getter tile_pos : Vec2
+    getter? tile_fixed : Bool
 
     def initialize(@clip : Rect, @rect : Rect, @uv : Rect,
                    @texture_id : UInt64, @tint : Color32,
@@ -726,12 +732,13 @@ module Egui
                    @xform : Affine2? = nil,
                    @blur : Float64 = 0.0,
                    @tile : Vec2? = nil, @repeat : Symbol = :repeat,
-                   @tile_pos : Vec2 = Vec2.zero)
+                   @tile_pos : Vec2 = Vec2.zero,
+                   @tile_fixed : Bool = false)
     end
 
     def with_clip(clip : Rect, clip_corners : CornerRadii?) : self
       ImageCmd.new(clip, @rect, @uv, @texture_id, @tint, nearest?,
-        clip_corners, @xform, @blur, @tile, @repeat, @tile_pos)
+        clip_corners, @xform, @blur, @tile, @repeat, @tile_pos, tile_fixed?)
     end
   end
 
@@ -1081,7 +1088,7 @@ module Egui
         when ImageCmd
           ImageCmd.new(cmd.clip, cmd.rect, cmd.uv, cmd.texture_id,
             fade(cmd.tint), cmd.nearest?, cmd.clip_corners, merged,
-            cmd.blur, cmd.tile, cmd.repeat, cmd.tile_pos)
+            cmd.blur, cmd.tile, cmd.repeat, cmd.tile_pos, cmd.tile_fixed?)
         when VideoCmd
           VideoCmd.new(cmd.clip, cmd.rect, cmd.texture_id, cmd.rot)
         when ShadowCmd
@@ -1140,7 +1147,8 @@ module Egui
           # moves (the same quad, resized).
           ImageCmd.new(cmd.clip, scale_rect(cmd.rect), cmd.uv,
             cmd.texture_id, fade(cmd.tint), cmd.nearest?, cmd.clip_corners,
-            nil, cmd.blur, cmd.tile, cmd.repeat, cmd.tile_pos)
+            nil, cmd.blur, cmd.tile, cmd.repeat, cmd.tile_pos,
+            cmd.tile_fixed?)
         when VideoCmd
           VideoCmd.new(cmd.clip, scale_rect(cmd.rect), cmd.texture_id, cmd.rot)
         when ShadowCmd

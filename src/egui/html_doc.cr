@@ -44,6 +44,21 @@ module Egui
                        "figcaption", "form", "fieldset", "details",
                        "summary", "center", "hgroup"}
 
+      # CSS `display` keywords that make the element participate in
+      # the CSS table model (rendered by the real table layout, not
+      # the div approximation).
+      TABLE_DISPLAYS = Set{"table", "inline-table", "table-row-group",
+                            "table-header-group", "table-footer-group",
+                            "table-row", "table-cell",
+                            "table-column-group", "table-column",
+                            "table-caption"}
+
+      # The table-row participation keywords — groups flatten into
+      # their own paint box (a group background paints behind its
+      # rows, like CSS).
+      ROW_GROUP_DISPLAYS = Set{"table-row-group", "table-header-group",
+                               "table-footer-group"}
+
       # Never rendered, anywhere in the tree.
       SKIP_TAGS = Set{"head", "script", "style", "link", "meta",
                       "title", "base"}
@@ -72,6 +87,11 @@ module Egui
       # (head and body alike) — later rules win, like a browser's
       # author sheet.
       @rules = [] of StyleRule
+
+      # The resolved declarations of the ancestors being walked
+      # (innermost last) — the `inherit` keyword and the
+      # default-inherited properties (`color`) resolve against it.
+      @decl_stack = [] of Hash(String, String)
 
       # `base_dir` resolves relative `img src` paths (the directory
       # of the HTML file being rendered); nil = only absolute srcs.
@@ -170,8 +190,17 @@ module Egui
         if (own = node["style"]?) && !own.strip.empty?
           parts << own.strip
         end
-        return nil if parts.empty?
-        resolve_urls(parts.join("; "))
+        return nil if parts.empty? && inherited("color").nil?
+        style = resolve_inherit(parts.join("; "))
+        # The computed-value inheritance of `color`: an element without
+        # its own declaration takes the enclosing one — block text
+        # (`ui.p`, `li`, headings) reads it off the style string, the
+        # same channel the inline runs use.
+        if (c = inherited("color")) &&
+           !Html.declarations(style).any? { |k, _| k == "color" }
+          style = style.empty? ? "color: #{c}" : "#{style}; color: #{c}"
+        end
+        resolve_urls(style)
       end
 
       # Right-to-left compound walk (the browser's matcher): the last
@@ -258,22 +287,114 @@ module Egui
         root
       end
 
+      # ── the declaration chain (inherit + default inheritance) ──────
+
+      # The element's matched declarations as a map (last per property
+      # wins, inline style included).
+      private def decl_map(node : XML::Node) : Hash(String, String)
+        st = css_style(node) || return {} of String => String
+        map = {} of String => String
+        Html.declarations(st).each do |k, v|
+          if k == "font"
+            # The `font` shorthand expands into the longhands the
+            # inherit chain and run styles read (`font: 50px/1 Ahem`
+            # → size/line-height/family).
+            Html.font_shorthand(v).each { |lk, lv| map[lk] = lv }
+          else
+            map[k] = v
+          end
+        end
+        map
+      end
+
+      private def css_prop(node : XML::Node, prop : String) : String?
+        decl_map(node)[prop]?
+      end
+
+      # Walk children with the element's resolved declarations on the
+      # inherit chain (see #resolve_inherit, #inherited).
+      private def with_decls(node : XML::Node, &) : Nil
+        @decl_stack.push(decl_map(node))
+        yield
+        @decl_stack.pop
+      end
+
+      # `inherit` keyword substitution: the nearest enclosing declared
+      # value on the walk chain (the CSS computed-value chain
+      # approximated on declarations).
+      private def resolve_inherit(style : String) : String
+        return style if @decl_stack.empty?
+        decls = Html.declarations(style)
+        return style unless decls.any? { |_, v| v.strip.downcase == "inherit" }
+        decls.map do |k, v|
+          v.strip.downcase == "inherit" ? {k, inherited(k) || v} : {k, v}
+        end.map { |k, v| "#{k}: #{v}" }.join("; ")
+      end
+
+      # The nearest enclosing declared value for a property.
+      private def inherited(prop : String) : String?
+        @decl_stack.reverse_each do |m|
+          v = m[prop]?
+          return v if v && v.strip.downcase != "inherit"
+        end
+        nil
+      end
+
+      # The effective display: the CSS `display` property over the
+      # tag's UA default — the browser's model, not a tag-name table.
+      private def display_of(node : XML::Node) : String
+        if (d = css_prop(node, "display"))
+          d = d.strip.downcase
+          return d unless d.empty?
+        end
+        BLOCK_TAGS.includes?(node.name.downcase) ? "block" : "inline"
+      end
+
       # Render the document into the given Ui (the browser's
-      # scrollable page area — a central panel in practice).
+      # scrollable page area — a central panel in practice). The
+      # body's declarations open the inherit chain (canvas-level
+      # `color` etc. reach every descendant).
       def show(ui : Ui) : Nil
-        walk_children(ui, body.children)
+        with_decls(body) do
+          walk_children(ui, body.children)
+        end
+      end
+
+      # The page canvas color: the `<html>` background, else the
+      # `<body>` background (the CSS background propagation to the
+      # canvas — the margins around a styled body are canvas too).
+      def canvas_fill : Color32?
+        root = body.parent
+        root = nil unless root && root.element?
+        if root
+          {"background-color", "background"}.each do |prop|
+            if (v = css_prop(root, prop)) && (c = Html.background_fill(v))
+              return c
+            end
+          end
+        end
+        {"background-color", "background"}.each do |prop|
+          if (v = css_prop(body, prop)) && (c = Html.background_fill(v))
+            return c
+          end
+        end
+        nil
       end
 
       # ── block flow ─────────────────────────────────────────────────
 
       # Walk a container's children: block children render into the
       # flow, each run of consecutive inline children is collected
-      # into one wrapping row.
+      # into one wrapping row. Block vs inline is the element's
+      # EFFECTIVE display (CSS `display` over the tag default), not
+      # the tag name; `display: none` drops the subtree.
       private def walk_children(ui : Ui, nodes) : Nil
         run = [] of XML::Node
         nodes.each do |n|
           next if skip_node?(n)
-          if block_node?(n)
+          d = display_of(n)
+          next if d == "none"
+          if d == "block" || TABLE_DISPLAYS.includes?(d)
             flush_inline(ui, run)
             render_block(ui, n)
           else
@@ -285,7 +406,13 @@ module Egui
 
       private def flush_inline(ui : Ui, run : Array(XML::Node)) : Nil
         return if run.empty?
-        ui.horizontal(wrap: true) { |row| render_inline_nodes(row, run) }
+        # The line box hugs its inline boxes (seed 0 — no egui
+        # interact_size strut): a 15px `<img>` alone on the line sits
+        # flush at the block edge, like the browser's replaced-element
+        # line (the text runs carry their own ~1.2em line boxes).
+        ui.horizontal(wrap: true, seed: 0.0) do |row|
+          render_inline_nodes(row, run)
+        end
       end
 
       private def skip_node?(node : XML::Node) : Bool
@@ -293,27 +420,30 @@ module Egui
         node.element? && SKIP_TAGS.includes?(node.name)
       end
 
-      private def block_node?(node : XML::Node) : Bool
-        node.element? && BLOCK_TAGS.includes?(node.name)
-      end
-
       private def render_block(ui : Ui, node : XML::Node) : Nil
         st = css_style(node)
+        d = display_of(node)
+        return render_table(ui, node, st) if d == "table" ||
+                                              d == "inline-table"
         case node.name
         when "p"
           if (text = only_text(node))
             ui.p(text, style: st)
           else
-            p_frame(ui) { walk_children(ui, node.children) }
+            with_decls(node) { p_frame(ui) { walk_children(ui, node.children) } }
           end
         when "div", "article", "section", "aside", "nav", "header",
              "footer", "main", "figure", "center", "hgroup",
              "figcaption", "form"
-          ui.div(style: st) { |d| walk_children(d, node.children) }
+          ui.div(style: st) do |dd|
+            with_decls(node) { walk_children(dd, node.children) }
+          end
         when "address"
-          p_frame(ui) { walk_children(ui, node.children) }
+          with_decls(node) { p_frame(ui) { walk_children(ui, node.children) } }
         when "blockquote"
-          ui.blockquote { |q| walk_children(q, node.children) }
+          ui.blockquote do |q|
+            with_decls(node) { walk_children(q, node.children) }
+          end
         when "pre"
           ui.pre(pre_text(node), style: st)
         when "hr"
@@ -333,10 +463,14 @@ module Egui
           if (text = only_text(node))
             ui.li(text, style: st)
           else
-            ui.li { |li| walk_children(li, node.children) }
+            ui.li do |li|
+              with_decls(node) { walk_children(li, node.children) }
+            end
           end
         when "dl"
-          ui.div { |d| walk_children(d, node.children) }
+          ui.div do |dd|
+            with_decls(node) { walk_children(dd, node.children) }
+          end
         when "dt"
           if (text = only_text(node))
             ui.rich(RichText.new(text).bold)
@@ -347,26 +481,37 @@ module Egui
             end
           end
         when "dd"
-          ui.div { |d| d.allocate_space(Vec2.new(18.0, 0.0))
-            walk_children(d, node.children) }
+          ui.div do |dd|
+            with_decls(node) do
+              dd.allocate_space(Vec2.new(18.0, 0.0))
+              walk_children(dd, node.children)
+            end
+          end
         when "table"
-          render_table(ui, node)
+          render_table(ui, node, st)
         when "tr", "td", "th" # stray outside a table: plain blocks
-          ui.div { |d| walk_children(d, node.children) }
+          ui.div do |dd|
+            with_decls(node) { walk_children(dd, node.children) }
+          end
         when "details"
           summary = node.children.select(&.element?)
             .find(&.name.==("summary")).try { |s| only_text(s) } || ""
           ui.details(summary, open: !node["open"]?.nil?) do |b|
-            walk_children(b, node.children)
+            with_decls(node) { walk_children(b, node.children) }
           end
         when "summary" # rendered by <details> above
         when "fieldset"
           legend = node.children.select(&.element?)
             .find(&.name.==("legend")).try { |s| only_text(s) } || ""
-          ui.fieldset(legend) { |f| walk_children(f, node.children) }
+          ui.fieldset(legend) do |f|
+            with_decls(node) { walk_children(f, node.children) }
+          end
         else
-          # unknown block-ish spelling: transparent container
-          ui.div { |d| walk_children(d, node.children) }
+          # unknown block-ish spelling (or an inline tag promoted to
+          # `display: block`): a styled transparent container
+          ui.div(style: st) do |dd|
+            with_decls(node) { walk_children(dd, node.children) }
+          end
         end
       end
 
@@ -414,32 +559,441 @@ module Egui
         end
       end
 
-      # `<table>` without table layout: each `tr` becomes a row of
-      # cell boxes (approximation — the real table layout is a later
-      # phase; the CONTENT and row structure still render).
-      private def render_table(ui : Ui, node : XML::Node) : Nil
-        ui.div(style: css_style(node)) do |t|
-          node.children.select(&.element?).each do |child|
-            case child.name
-            when "tr", "td", "th" then render_table_row(t, child)
-            when "thead", "tbody", "tfoot", "caption"
-              walk_children(t, child.children)
+      # ── the CSS table model ────────────────────────────────────────
+
+      # One collected cell: its DOM node with the col/row spans.
+      record TableCell, node : XML::Node, colspan : Int32, rowspan : Int32
+      # One collected row: the cells in source order; `node` is the
+      # `tr`/display:table-row element (nil for anonymous rows).
+      record TableRowRec, cells : Array(TableCell), node : XML::Node?
+      # A run of rows under one row-group (nil = direct table level —
+      # the anonymous group the CSS table model wraps stray rows in).
+      record RowSegment, group : XML::Node?, rows : Array(TableRowRec)
+      # One collected column: width hint, declarations, span.
+      record TableCol, width : String?, decls : Hash(String, String),
+        span : Int32
+
+      # `<table>` / `display: table` — the CSS table model (the fixed
+      # layout slice): rows collect through the anonymous table model
+      # (row groups flatten into their own paint box, stray cells wrap
+      # into anonymous rows), columns take width hints from
+      # `<col>`/cells, each row renders as a horizontal of cell boxes.
+      # Group/row/cell paint their own background like CSS; a
+      # column's background rides onto the cells of its span that
+      # declare none of their own; a cell's `vertical-align`
+      # bottom/middle becomes the flex column's justify (content
+      # pushed to the cell's bottom/center). Anonymous-cell content
+      # width/height hints beyond the fixed algorithm are ahead.
+      private def render_table(ui : Ui, node : XML::Node, st : String?) : Nil
+        segments, cols = collect_table(node)
+        rows = segments.flat_map(&.rows)
+        return if rows.empty?
+
+        # captions: block boxes above the grid
+        node.children.each do |c|
+          next unless c.element?
+          next if skip_node?(c)
+          if c.name.downcase == "caption" || display_of(c) == "table-caption"
+            ui.div(style: css_style(c)) do |cc|
+              with_decls(c) { walk_children(cc, c.children) }
+            end
+          end
+        end
+
+        ncols = {rows.map { |r| r.cells.sum(&.colspan) }.max || 1,
+                 cols.sum(&.span)}.max
+
+        # column width hints: `<col>` first, then the first cell
+        # spelling a width for the column (top-down, like the fixed
+        # layout's first-row rule generalized)
+        hints = Array(String?).new(ncols, nil)
+        ci = 0
+        cols.each do |c|
+          if (w = c.width)
+            c.span.times { |k| hints[ci + k] ||= w if ci + k < ncols }
+          end
+          ci += c.span
+        end
+        rows.each do |r|
+          ci = 0
+          r.cells.each do |cell|
+            if (w = css_prop(cell.node, "width") || cell.node["width"]?)
+              hints[ci] ||= w if ci < ncols
+            end
+            ci += cell.colspan
+          end
+        end
+
+        tw_px = (css_prop(node, "width") || node["width"]?)
+          .try { |s| resolve_px(s, ui, :x) }
+        th_px = (css_prop(node, "height") || node["height"]?)
+          .try { |s| resolve_px(s, ui, :y) }
+        colw = hints.map { |h| h.try { |s| resolve_px(s, ui, :x) } }
+        distribute_columns(colw, tw_px, ui.available_width)
+        rowh = rows.map do |r|
+          r.cells.map do |cell|
+            (css_prop(cell.node, "height") || cell.node["height"]?)
+              .try { |s| resolve_px(s, ui, :y) }
+          end.compact.max?
+        end
+        distribute_rows(rowh, th_px)
+
+        # auto-width table: shrink to the column sum (the fixed
+        # layout's shrink-to-fit — hinted columns are the content
+        # width; all-auto columns already fill the available width)
+        if tw_px.nil? && hints.any? { |h| h }
+          style = append_decl(st, "width", px(colw.compact.sum))
+        else
+          style = st
+        end
+
+        # per-column declarations (a colgroup's paint rides onto its
+        # span of columns)
+        coldecls = Array(Hash(String, String)).new(ncols) do
+          {} of String => String
+        end
+        ci = 0
+        cols.each do |c|
+          c.span.times { |k| coldecls[ci + k] = c.decls if ci + k < ncols }
+          ci += c.span
+        end
+
+        # grid placement: first-free-column per row, colspan/rowspan
+        # occupancy
+        placements = Array(Array(Tuple(TableCell, Int32))).new(rows.size) do
+          [] of Tuple(TableCell, Int32)
+        end
+        occupied = Set(Tuple(Int32, Int32)).new
+        rows.each_with_index do |r, ri|
+          ci = 0
+          r.cells.each do |cell|
+            while occupied.includes?({ri, ci})
+              ci += 1
+            end
+            cell.colspan.times do |k|
+              cell.rowspan.times { |r2| occupied << {ri + r2, ci + k} }
+            end
+            placements[ri] << {cell, ci}
+            ci += cell.colspan
+          end
+        end
+
+        ui.div(style: style) do |t|
+          with_decls(node) do
+            render_row_segments(t, segments, placements, rowh, colw,
+              coldecls)
+          end
+        end
+      end
+
+      private def collect_table(table : XML::Node) : {Array(RowSegment), Array(TableCol)}
+        segments = [] of RowSegment
+        cols = [] of TableCol
+        collect_cols(table.children, cols)
+        collect_table_rows(segments, table.children, nil)
+        {segments, cols}
+      end
+
+      private def collect_table_rows(segments : Array(RowSegment), nodes,
+                                     group : XML::Node?) : Nil
+        anon = [] of TableCell
+        nodes.each do |n|
+          next if skip_node?(n)
+          d = display_of(n)
+          next if d == "none"
+          name = n.name.downcase
+          if name == "tr" || d == "table-row"
+            unless anon.empty?
+              push_row(segments, group, TableRowRec.new(anon, nil))
+              anon = [] of TableCell
+            end
+            push_row(segments, group, TableRowRec.new(collect_row(n), n))
+          elsif name == "thead" || name == "tbody" || name == "tfoot" ||
+                ROW_GROUP_DISPLAYS.includes?(d)
+            unless anon.empty?
+              push_row(segments, group, TableRowRec.new(anon, nil))
+              anon = [] of TableCell
+            end
+            collect_table_rows(segments, n.children, n)
+          elsif name == "caption" || d == "table-caption" ||
+                name == "colgroup" || d == "table-column-group" ||
+                name == "col" || d == "table-column"
+            # captions render before the grid; columns are hints
+          elsif name == "td" || name == "th" || d == "table-cell"
+            anon << table_cell(n)
+          else
+            # stray table content: an anonymous cell around it (the
+            # CSS anonymous table model, per node)
+            anon << TableCell.new(n, 1, 1)
+          end
+        end
+        push_row(segments, group, TableRowRec.new(anon, nil)) unless anon.empty?
+      end
+
+      # Rows append to the group's segment; a new group opens a new
+      # segment (row groups are contiguous by construction).
+      private def push_row(segments : Array(RowSegment),
+                           group : XML::Node?, row : TableRowRec) : Nil
+        if (seg = segments.last?) && seg.group == group
+          seg.rows.push(row)
+        else
+          segments << RowSegment.new(group, [row])
+        end
+      end
+
+      private def collect_cols(nodes, cols : Array(TableCol),
+                               group_decls : Hash(String, String)? = nil) : Nil
+        nodes.each do |n|
+          next unless n.element?
+          next if skip_node?(n)
+          name = n.name.downcase
+          d = display_of(n)
+          if name == "colgroup" || d == "table-column-group"
+            kids = n.children.select(&.element?)
+            if kids.any? { |c| c.name.downcase == "col" ||
+                           display_of(c) == "table-column" }
+              collect_cols(kids, cols, decl_map(n))
+            else
+              # a colgroup with only `span`: the group IS the column
+              cols << table_col(n, group_decls)
+            end
+          elsif name == "col" || d == "table-column"
+            cols << table_col(n, group_decls)
+          end
+        end
+      end
+
+      # A column's declarations: its own over the enclosing group's
+      # (a colgroup background paints the columns that spell none of
+      # their own — the CSS paint order).
+      private def table_col(n : XML::Node,
+                            group_decls : Hash(String, String)? = nil) : TableCol
+        span = (n["span"]?.try(&.to_i?) || 1).clamp(1, 1000)
+        decls = decl_map(n)
+        if group_decls
+          merged = group_decls.dup
+          decls.each { |k, v| merged[k] = v }
+          decls = merged
+        end
+        width = css_prop(n, "width") || n["width"]?
+        width ||= group_decls.try { |g| g["width"]? } if decls["width"]?.nil?
+        TableCol.new(width, decls, span)
+      end
+
+      private def table_cell(n : XML::Node) : TableCell
+        cs = (n["colspan"]?.try(&.to_i?) || 1).clamp(1, 1000)
+        rs = (n["rowspan"]?.try(&.to_i?) || 1).clamp(1, 1000)
+        TableCell.new(n, cs, rs)
+      end
+
+      private def collect_row(tr : XML::Node) : Array(TableCell)
+        cells = [] of TableCell
+        tr.children.each do |c|
+          next if skip_node?(c)
+          d = display_of(c)
+          next if d == "none"
+          name = c.name.downcase
+          if name == "td" || name == "th" || d == "table-cell"
+            cells << table_cell(c)
+          elsif name == "caption" || name == "col" || name == "colgroup"
+            # not cells
+          else
+            # stray row content: an anonymous cell around it
+            cells << TableCell.new(c, 1, 1)
+          end
+        end
+        cells
+      end
+
+      private def render_row_segments(t : Ui, segments : Array(RowSegment),
+                                      placements : Array(Array(Tuple(TableCell, Int32))),
+                                      rowh : Array(Float64?),
+                                      colw : Array(Float64?),
+                                      coldecls : Array(Hash(String, String))) : Nil
+        ri = 0
+        segments.each do |seg|
+          idx = (ri...(ri + seg.rows.size)).to_a
+          if (g = seg.group)
+            t.div(style: css_style(g)) do |gui|
+              with_decls(g) do
+                seg.rows.each_with_index do |row, k|
+                  render_table_row(gui, row, placements[idx[k]],
+                    rowh[idx[k]], colw, coldecls)
+                end
+              end
+            end
+          else
+            seg.rows.each_with_index do |row, k|
+              render_table_row(t, row, placements[idx[k]],
+                rowh[idx[k]], colw, coldecls)
+            end
+          end
+          ri += seg.rows.size
+        end
+      end
+
+      private def render_table_row(ui : Ui, row : TableRowRec,
+                                   placed : Array(Tuple(TableCell, Int32)),
+                                   rh : Float64?, colw : Array(Float64?),
+                                   coldecls : Array(Hash(String, String))) : Nil
+        style = row.node ? css_style(row.node.not_nil!) : nil
+        style = append_decl(style, "height", px(rh)) if rh
+        ui.div(style: style) do |rui|
+          if row.node
+            with_decls(row.node.not_nil!) do
+              render_cells(rui, placed, rh, colw, coldecls)
+            end
+          else
+            render_cells(rui, placed, rh, colw, coldecls)
+          end
+        end
+      end
+
+      private def render_cells(ui : Ui,
+                               placed : Array(Tuple(TableCell, Int32)),
+                               rh : Float64?, colw : Array(Float64?),
+                               coldecls : Array(Hash(String, String))) : Nil
+        # a flex row, not a wrapping horizontal: the CSS table has no
+        # inter-column gap (a horizontal row's item_spacing.x would
+        # drive the cells apart)
+        ui.flex(direction: :row, wrap: :nowrap) do
+          placed.each do |cell, ci|
+            w = cell.colspan.times.sum do |k|
+              (ci + k < colw.size ? colw[ci + k] : nil) || 0.0
+            end
+            style = css_style(cell.node)
+            decls = decl_map(cell.node)
+            unless {"background", "background-color",
+                    "background-image"}.any? { |k| decls.has_key?(k) }
+              # a column's background paints the cells of its span
+              # that spell none of their own (the CSS paint order) —
+              # every background declaration rides along
+              cd = ci < coldecls.size ? coldecls[ci] : {} of String => String
+              cd.each do |k, v|
+                style = append_decl(style, k, v) if k.starts_with?("background")
+              end
+            end
+            style = append_decl(style, "width", px(w))
+            # CSS cell content height: the row height minus the
+            # cell's own vertical borders (border-spacing 0)
+            style = append_decl(style, "height",
+              px(rh - cell_border_v(decls))) if rh
+            # vertical-align on a cell: the content pushed to the
+            # bottom/middle of the definite cell height (the flex
+            # column's justify; the CSS vertical-align slice)
+            case decls["vertical-align"]?.try(&.downcase)
+            when "bottom", "middle", "center"
+              va = decls["vertical-align"].not_nil!.downcase
+              style = append_decl(style, "display", "flex")
+              style = append_decl(style, "flex-direction", "column")
+              style = append_decl(style, "justify-content",
+                va == "bottom" ? "flex-end" : "center")
+            end
+            ui.div(style: style) do |c|
+              with_decls(cell.node) do
+                walk_children(c, cell.node.children)
+              end
             end
           end
         end
       end
 
-      private def render_table_row(ui : Ui, tr : XML::Node) : Nil
-        cells = tr.children.select(&.element?)
-          .select { |c| {"td", "th"}.includes?(c.name) }
-        if cells.empty?
-          walk_children(ui, tr.children)
-        else
-          ui.horizontal(wrap: false) do |row|
-            cells.each do |cell|
-              row.div { |c| walk_children(c, cell.children) }
-            end
+      # A whole px number as a declaration value.
+      private def px(v : Float64) : String
+        "#{v.round}px"
+      end
+
+      # One length token of a border declaration ("3px", "1in", "0")
+      # → px; nil when the token is no length.
+      private def border_len(tok : String) : Float64?
+        Html.border_len(tok)
+      end
+
+      # The cell's vertical border extent (top+bottom) from its own
+      # declarations — the CSS cell content height is the row height
+      # minus this (border-spacing 0). Per-side longhand → per-side
+      # shorthand → `border-width` (1-4 values) → `border` shorthand;
+      # a `none`/`hidden` style zeroes the side (CSS initial style).
+      private def cell_border_v(decls : Hash(String, String)) : Float64
+        {"top", "bottom"}.sum do |side|
+          none_style = false
+          w : Float64? = nil
+          if (v = decls["border-#{side}-width"]?)
+            w = border_len(v)
           end
+          if (v = decls["border-#{side}-style"]?)
+            none_style = {"none", "hidden"}.includes?(v.strip.downcase)
+          end
+          if w.nil? && (v = decls["border-width"]?)
+            # 1-4 values: `all`, `tb lr`, `top lr bottom`, `t r b l`
+            toks = v.split
+            idx = {"top" => 0, "bottom" => 2}[side]?
+            vi = toks.size >= 3 ? (idx || 0) : 0
+            w = toks[vi]?.try { |t| border_len(t) }
+          end
+          if (v = decls["border"]?)
+            toks = v.split.map(&.downcase)
+            w ||= toks.map { |t| border_len(t) }.compact.first?
+            none_style ||= toks.includes?("none") ||
+                           toks.includes?("hidden")
+          end
+          none_style ? 0.0 : (w || 0.0)
+        end
+      end
+
+      # Append a declaration (last wins in the joined style string).
+      private def append_decl(style : String?, key : String,
+                              val : String) : String
+        base = style.nil? || style.strip.empty? ? "" : style.rstrip(';') + "; "
+        "#{base}#{key}: #{val}"
+      end
+
+      # A CSS length string → px against the ambient Ui (`%` heights
+      # in unbounded regions resolve to nil).
+      private def resolve_px(s : String, ui : Ui, axis : Symbol) : Float64?
+        sl = StyleLength.parse?(s.strip) || return nil
+        sl.resolve(ui, axis)
+      end
+
+      # The fixed layout slice for columns: hinted columns keep their
+      # width, the rest shares what remains of a definite table width
+      # (or of the available width when the table is auto).
+      private def distribute_columns(colw : Array(Float64?), tw : Float64?,
+                                     avail : Float64) : Nil
+        fixed = colw.compact.sum
+        free_idx = (0...colw.size).select { |i| colw[i].nil? }
+        if free_idx.empty?
+          return unless tw && fixed > 0
+          scale = tw / fixed
+          colw.map! { |w| w ? w * scale : nil }
+        elsif tw
+          budget = tw - fixed
+          if budget >= 0
+            each = budget / free_idx.size
+            free_idx.each { |i| colw[i] = each }
+          else
+            scale = tw / fixed
+            colw.map! { |w| w && w * scale }
+          end
+        else
+          each = (avail - fixed) / free_idx.size
+          each = 0.0 if each < 0.0
+          free_idx.each { |i| colw[i] = each }
+        end
+      end
+
+      # The same for rows against a definite table height (a hinted
+      # row sum stretches to it; overflow keeps the hints).
+      private def distribute_rows(rowh : Array(Float64?), th : Float64?) : Nil
+        hinted = rowh.compact.sum
+        return unless th && hinted < th
+        free = rowh.count(nil)
+        if free.zero?
+          scale = th / hinted
+          rowh.map! { |h| h && h * scale }
+        else
+          each = (th - hinted) / free
+          rowh.each_index { |i| rowh[i] ||= each }
         end
       end
 
@@ -459,6 +1013,7 @@ module Egui
                                       s : RunStyle = RunStyle.new) : Nil
         nodes.each do |n|
           next if skip_node?(n)
+          next if display_of(n) == "none"
           render_inline(ui, n, s)
         end
       end
@@ -468,6 +1023,9 @@ module Egui
         if node.text?
           text = norm(node.content)
           return if text.empty?
+          if s.color.nil? && (c = inherited("color"))
+            s = s.copy_with(color: Html.color(c))
+          end
           ui.add(label_run(text, s, ui.style.font_size))
           return
         end
@@ -475,6 +1033,20 @@ module Egui
         # the element's own matched declarations deepen the run style
         # (color/font-size inherit into the children, like CSS)
         s = html_run_style(ui, node, s)
+
+        case display_of(node)
+        when "inline-block", "block", "table-caption"
+          # the atomic inline (or a block squeezed into an inline run
+          # — invalid-ish HTML, browsers flatten): a box in the run
+          # whose content lays out as its own block flow
+          ui.div(style: css_style(node)) do |d|
+            with_decls(node) { walk_children(d, node.children) }
+          end
+          return
+        when "table", "inline-table"
+          render_table(ui, node, css_style(node))
+          return
+        end
 
         case node.name
         when "b", "strong"     then nested_inline(ui, node, s.copy_with(bold: true))
@@ -521,8 +1093,12 @@ module Egui
       private def nested_inline(ui : Ui, node : XML::Node,
                                 s : RunStyle) : Nil
         # a block child of an inline element (invalid-ish HTML but
-        # browsers flatten it): keep the children inline
+        # browsers flatten it): keep the children inline; the
+        # element's declarations sit on the inherit chain while they
+        # render
+        @decl_stack.push(decl_map(node))
         render_inline_nodes(ui, node.children, s)
+        @decl_stack.pop
       end
 
       # The matched CSS of an inline element, layered onto the run

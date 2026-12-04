@@ -1864,14 +1864,16 @@ module Egui
     # (area - tile) per axis (keywords/percentages; the CSS `%`
     # model). Length offsets ride `ox`/`oy` (px from the area's origin,
     # CSS length semantics — a fraction can't know (area - tile) at
-    # parse time); a nil axis falls back to the fraction. Painted into
-    # a slot reserved BEFORE the contents
+    # parse time); a nil axis falls back to the fraction. `fixed` is
+    # CSS `background-attachment: fixed` — the pattern anchors to the
+    # viewport, the box only clips. Painted into a slot reserved
+    # BEFORE the contents
     # run (under the children, over the color fill — the CSS paint
     # order), expanded into tiles by the backends at draw time
     # (`ImageCmd#tile`).
     record BackgroundLayer, texture : UInt64, intrinsic : BgIntrinsic?,
       repeat : Symbol, position : Vec2 = Vec2.zero,
-      ox : Float64? = nil, oy : Float64? = nil
+      ox : Float64? = nil, oy : Float64? = nil, fixed : Bool = false
 
     # The background positioning area of a box: CSS `background-origin:
     # padding-box` — the border insets it (uniform width, or the
@@ -2056,6 +2058,25 @@ module Egui
         mr = wpad.x
         mt = wpad.y
         mb = wpad.y
+      end
+      # CSS border-box: the border insets the CONTENT area — children
+      # lay out inside the border and a percentage child (`width:100%`
+      # img in a bordered div) resolves against the content box, not
+      # the border box. The painted rect (`outer`) keeps its size: the
+      # insets come back out at the `outer = child ± (ml, mt)/(mr, mb)`
+      # tail, so the background pattern area (`bg_area` — outer shrunk
+      # by the border) and the child region agree, like CSS padding-box
+      # vs content-box.
+      if sides
+        ml += sides.left.width
+        mr += sides.right.width
+        mt += sides.top.width
+        mb += sides.bottom.width
+      elsif painted && stroke
+        ml += eff_width
+        mr += eff_width
+        mt += eff_width
+        mb += eff_width
       end
       # CSS class margins (separate from the historical `margin`
       # ARGUMENT, which behaves as padding — the XML `padding` attr
@@ -2581,15 +2602,19 @@ module Egui
         # The pattern area is the padding box: the border insets it.
         if (bl = bg_image) && bl.texture != 0 && (idx = bgi_index)
           area = bg_area(outer, sides, stroke ? eff_width : 0.0)
-          tile = bl.intrinsic.try(&.tile_for(Vec2.new(area.width, area.height))) ||
+          # `background-attachment: fixed`: the positioning area is the
+          # viewport (screen), the box only clips
+          base = bl.fixed ? @ctx.visible_screen : area
+          tile = bl.intrinsic.try(&.tile_for(Vec2.new(base.width, base.height))) ||
                  Vec2.new(100.0, 100.0)
           painter.set(idx, ImageCmd.new(painter.clip, area,
             Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
             bl.texture, Color32.new(255, 255, 255, 255),
             tile: tile, repeat: bl.repeat,
             tile_pos: Vec2.new(
-              bl.ox || bl.position.x.clamp(0.0, 1.0) * (area.width - tile.x),
-              bl.oy || bl.position.y.clamp(0.0, 1.0) * (area.height - tile.y))))
+              bl.ox || bl.position.x.clamp(0.0, 1.0) * (base.width - tile.x),
+              bl.oy || bl.position.y.clamp(0.0, 1.0) * (base.height - tile.y)),
+            tile_fixed: bl.fixed))
         end
         # The pseudo-element rects — `::before` (under contents) and
         # `::after` (over) — resolved against `outer` as the containing
@@ -2905,11 +2930,11 @@ module Egui
     # starts on a fresh full-width line of the parent (its own width
     # is only known after the content runs — the parent's remaining
     # sliver must not cramp it) and the parent's flow continues below.
-    def horizontal(wrap : Bool = true, &block : Ui ->) : self
+    def horizontal(wrap : Bool = true, seed : Float64? = nil, &block : Ui ->) : self
       # Flex interception (see #flex_capture): the row becomes one
       # flex item of the captured Flex.
       if (f = @flex_capture)
-        f.child { |cell| cell.horizontal(wrap: wrap, &block) }
+        f.child { |cell| cell.horizontal(wrap: wrap, seed: seed, &block) }
         return self
       end
       row_rect = if @layout.horizontal?
@@ -2929,7 +2954,7 @@ module Egui
           layout: Layout.left_to_right)
         row.wrap_x = wrap
         row.cross_up = true
-        row.seed_row_height(style.spacing.interact_size.y)
+        row.seed_row_height(seed || style.spacing.interact_size.y)
         row.cursor = Pos2.new(@cursor.x, @cursor.y)
         yield row
         @min_rect = @min_rect.union(row.min_rect)
@@ -2944,8 +2969,10 @@ module Egui
       # Upstream seeds the row at `interact_size.y` ("assume there will
       # be something interactive on the horizontal layout") so short
       # widgets share a common center line before anything tall grows
-      # the row — and a row of short widgets keeps a sane height.
-      row.seed_row_height(style.spacing.interact_size.y)
+      # the row — and a row of short widgets keeps a sane height. An
+      # explicit `seed:` overrides (the HTML line box passes 0 — the
+      # line hugs its inline boxes).
+      row.seed_row_height(seed || style.spacing.interact_size.y)
       yield row
       @min_rect = @min_rect.union(row.min_rect)
       @cursor = Pos2.new(@max_rect.min.x,
@@ -2995,6 +3022,7 @@ module Egui
              z : Int32? = nil,
              width : Float64 | Int32 | String? = nil,
              height : Float64 | Int32 | String? = nil,
+             bg_image : BackgroundLayer? = nil,
              &block : Flex ->) : Rect
       vars = @ctx.stylesheet.resolve_chain(style_chain_paths(style_class))
       f = Flex.new(id || next_widget_id)
@@ -3018,14 +3046,18 @@ module Egui
         style_class: style_class, stroke_sides: stroke_sides,
         corners: corners, appear: appear, appear_delay: appear_delay,
         position: position, top: top, right: right, bottom: bottom,
-        left: left, z: z, width: width, height: height) do |inner|
+        left: left, z: z, width: width, height: height,
+        bg_image: bg_image) do |inner|
         # Flex interception (see #flex_capture): while the declaration
         # block runs, widgets and containers added through THIS Ui
         # become flex items — the Html `div(style: "display:flex")`
         # path, where children are plain `ui.*` calls. The capture is
         # set after the container's own box was entered (no routing of
         # the flex itself) and cleared before #render (its cells are
-        # clean, no recursion).
+        # clean, no recursion). A NESTED flex re-runs this body for
+        # every ancestor pass — the previous pass's children are stale
+        # duplicates (Flex#clear).
+        f.clear
         prev_capture = @flex_capture
         @flex_capture = f
         begin
@@ -3243,15 +3275,19 @@ module Egui
       # The pattern area is the padding box: the border insets it.
       if (bl = bg_image) && bl.texture != 0 && (idx = bgi_index)
         area = bg_area(outer, sides, stroke ? stroke_width.as?(Float64) || 1.0 : 0.0)
-        tile = bl.intrinsic.try(&.tile_for(Vec2.new(area.width, area.height))) ||
+        # `background-attachment: fixed`: the positioning area is the
+        # viewport (screen), the box only clips
+        base = bl.fixed ? @ctx.visible_screen : area
+        tile = bl.intrinsic.try(&.tile_for(Vec2.new(base.width, base.height))) ||
                Vec2.new(100.0, 100.0)
         painter.set(idx, ImageCmd.new(painter.clip, area,
           Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
           bl.texture, Color32.new(255, 255, 255, 255),
           tile: tile, repeat: bl.repeat,
           tile_pos: Vec2.new(
-            bl.ox || bl.position.x.clamp(0.0, 1.0) * (area.width - tile.x),
-            bl.oy || bl.position.y.clamp(0.0, 1.0) * (area.height - tile.y))))
+            bl.ox || bl.position.x.clamp(0.0, 1.0) * (base.width - tile.x),
+            bl.oy || bl.position.y.clamp(0.0, 1.0) * (base.height - tile.y)),
+          tile_fixed: bl.fixed))
       end
       if (s = sh)
         slot = s.inset? ? sh_over : sh_under
