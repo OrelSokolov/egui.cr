@@ -423,6 +423,10 @@ lib LibEguiCr
                                       count : Int32)
   fun sdf_batch = egui_cr_sdf_batch(view : UInt32, clip : Float32*,
                                     instances : Float32*, count : Int32)
+  # Whether the shim's backend can run the instanced SDF batch shader
+  # at all (GLSL-only: GLCore/GLES3; Metal/Vulkan report 0 — see
+  # #sdf_live?): a compile-time answer, safe to call from any thread.
+  fun sdf_supported = egui_cr_sdf_supported : Int32
 
   # Rounded content clip (border-radius): open/close a stencil mask
   # bracket around a run of commands sharing one rounded clip shape.
@@ -851,11 +855,33 @@ module Egui
         @@sdf
       end
 
+      # @@sdf AND a backend that can actually run the batches: the
+      # instanced SDF shader is GLSL-only (see sh_sdf_ensure in the
+      # shim), and on Metal/Vulkan sh_draw_sdf drops every batch at
+      # draw time (g_sdf_state -1) — the EGUI_SDF=1 blank frame (see
+      # tmp/sdftest). A non-GL build keeps the tessellated path for the
+      # whole frame, byte-identical to EGUI_SDF=0 — what the sdftest
+      # parity legs compare. Cached: the answer never changes at
+      # runtime.
+      @@sdf_live : Bool? = nil
+
+      def self.sdf_live? : Bool
+        @@sdf_live ||= @@sdf && LibEguiCr.sdf_supported != 0
+      end
+
       # PAUSE=1: детерминированные скриншоты — время кадра заморожено
       # (on_frame_inner), так что mesh-дрейф, визуализатор и appear-
       # анимации стоят; любые два запуска (напр. EGUI_SDF=1 vs
       # EGUI_SDF=0) рисуют попиксельно один и тот же кадр.
       @@pause : Bool = ENV["PAUSE"]? ? ENV["PAUSE"] != "0" : false
+
+      # Reader for app/example-owned live meters: PAUSE=1 means
+      # deterministic screenshots (see above) — anything run-to-run
+      # variance would move (GC counters, heap bytes) must freeze too,
+      # or two legs of a pixel-identity test (tmp/sdftest) never match.
+      def self.paused? : Bool
+        @@pause
+      end
       # SDF batch accumulation: instance buffer (40 floats × 2048, the
       # shim's per-batch cap — see SH_SDF_INST_FLOATS for the layout).
       # The CLIP and the atlas UV ride each instance, so batches merge
@@ -4706,7 +4732,7 @@ module Egui
         # egui_cr_clip_mask). Reset per frame — a dangling group from a
         # dropped frame must not bleed its mask into this one.
         @@clip_shape = nil
-        if @@sdf
+        if sdf_live?
           # SDF path: runs of plain filled RectCmds accumulate into
           # instanced batches (grouped by clip); everything else — and
           # every RectCmd the shader cannot express — paints as before,
@@ -5857,7 +5883,7 @@ module Egui
         # so text no longer breaks sgl runs, switches pipelines or
         # touches the scissor. Same-batch rects don't sample the atlas
         # (kind 0/1), one texture binding serves the whole batch.
-        if @@sdf
+        if sdf_live?
           view = fonts.atlas_view_id
           return if view.zero?
           ppp = @@pixels_per_point

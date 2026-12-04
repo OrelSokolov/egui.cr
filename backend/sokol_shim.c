@@ -8311,6 +8311,21 @@ void egui_cr_image_quad(uint32_t view_id, float x0, float y0, float x1,
 }
 #endif
 
+// Whether this build's backend can run the instanced SDF batch shader
+// at all: it is GLSL-only (see sh_sdf_ensure — GLCore/GLES3 compile
+// runtime GLSL, Metal/Vulkan/D3D11/WGPU only get the rounded-clip MASK
+// subset). The Crystal emit path keys #sdf_live? on this: without it
+// EGUI_SDF=1 on Metal/Vulkan fed batches sh_draw_sdf drops at draw
+// time (g_sdf_state -1) — the whole frame rendered blank. Compile-time
+// answer, no GL context touched, safe from any thread.
+int egui_cr_sdf_supported(void) {
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 // In-memory image decode, the C side of the Egui::ImageCodec seam
 // (the caller — the Crystal core — owns file/network IO and sniffs
 // magic bytes; only the decoding itself lives here). These are the

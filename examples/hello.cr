@@ -83,14 +83,21 @@ class HelloApp < Egui::App
           ctx.request_repaint
           ui.label("FPS: #{"%.1f" % ctx.fps}  (frame #{(ctx.input.dt * 1000).round(1)} ms)")
 
-          st = GC.stats
-          alloc = st.total_bytes - @gc_prev.total_bytes
-          @gc_collections += 1 if st.bytes_since_gc < @gc_prev.bytes_since_gc
-          ui.label(
-            "GC: #{@gc_collections} collections, #{"%.1f" % (alloc / 1024.0)} KiB/frame, " \
-            "heap #{"%.1f" % (st.heap_size / 1024.0 / 1024.0)} MiB (#{"%.0f" % (st.free_bytes / 1024.0)} KiB free)"
-          )
-          @gc_prev = st
+          if Egui::Driver::Sokol.paused?
+            # PAUSE=1 (deterministic screenshots, tmp/sdftest): live
+            # counters differ run to run — show the frozen form so two
+            # legs draw the identical frame.
+            ui.label("GC: telemetry paused")
+          else
+            st = GC.stats
+            alloc = st.total_bytes - @gc_prev.total_bytes
+            @gc_collections += 1 if st.bytes_since_gc < @gc_prev.bytes_since_gc
+            ui.label(
+              "GC: #{@gc_collections} collections, #{"%.1f" % (alloc / 1024.0)} KiB/frame, " \
+              "heap #{"%.1f" % (st.heap_size / 1024.0 / 1024.0)} MiB (#{"%.0f" % (st.free_bytes / 1024.0)} KiB free)"
+            )
+            @gc_prev = st
+          end
         end
       end
     end
