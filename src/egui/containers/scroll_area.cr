@@ -78,6 +78,30 @@ module Egui
     # scroll_speed (px per notch) stays a mouse-wheel-only knob.
     PRECISE_SCALE = 1.0
 
+    # Свип скроллбара (scroll_sweep.cr): пока свип вооружён, каждый
+    # render регистрирует свой id, а отрисовка полосы (track + thumb)
+    # фиксирует факт — свип на выходе приложения флагует 10px-диапазоны
+    # оффсетов, где полоса не отрисовалась.
+    @@sweep_armed : Bool = false
+    @@sweep_ids : Set(Id) = Set(Id).new
+    @@bar_seen : Set(Id) = Set(Id).new
+
+    def self.sweep_arm! : Nil
+      @@sweep_armed = true
+    end
+
+    def self.sweep_ids : Set(Id)
+      @@sweep_ids
+    end
+
+    def self.bar_seen : Set(Id)
+      @@bar_seen
+    end
+
+    def self.begin_sweep_frame : Nil
+      @@bar_seen.clear
+    end
+
     # Subpixel draw-offset switch (see the draw_offset comment in
     # #render): false = whole-pixel snap (default, text-friendly);
     # true = fractional offset (browser-style motion, debug A/B).
@@ -291,6 +315,7 @@ module Egui
       input = ui.ctx.input
       id = @id || ui.next_widget_id
       @resp_id = id
+      @@sweep_ids << id if @@sweep_armed
 
       height = {@max_height || ui.available_height, ui.available_height}.min
       # The scrollbar strips are reserved up front — both flavors — so
@@ -998,6 +1023,7 @@ module Egui
       thumb_color ||= visuals.button_weak
       ui.painter.rect(thumb, 3.0, thumb_color, visuals.button_stroke, 1.0)
       ui.painter.clip = saved_clip
+      @@bar_seen << id if @@sweep_armed
       direct
     end
 
@@ -1196,6 +1222,7 @@ module Egui
         Icons.bevel(painter, thumb.call(offset.y),
           strip || visuals.button_fill(thumb_hover, dragging), dragging)
       end
+      @@bar_seen << id if @@sweep_armed
 
       {bar, direct_ctrl}
     end

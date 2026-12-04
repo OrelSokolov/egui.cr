@@ -2104,6 +2104,10 @@ module Egui
                  (env_lf.is_a?(String) && env_lf != "1" ? env_lf : nil)
           FrameBench.logfps_enable(path)
         end
+        # EGUI_SCROLL_SWEEP=1 (шаг EGUI_SCROLL_SWEEP_STEP=<px>, 10):
+        # на выходе — свип скроллбара по оффсетам с отчётом
+        # .<program>_scroll (см. scroll_sweep.cr).
+        ScrollSweep.install(app)
         # --style-inspector / --page-inspector: force the corresponding
         # inspector panel open at launch, overriding the app's
         # run(inspector:) choice (a `inspector: :hidden` app launches
