@@ -717,6 +717,91 @@ EXAMPLES.each do |name|
   end
 end
 
+# --- SDF pixel-identity tests (EGUI_SDF=0 vs EGUI_SDF=1) ---
+#
+# Every example is captured twice (--screenshot, PAUSE=1 freezes frame
+# time so both runs paint the same frame) and the two PNGs are compared
+# with the twinshot gem: the SDF instanced path (sdf1 = EGUI_SDF=1) must
+# match the tessellated path (sdf0 = EGUI_SDF=0, the shipped default)
+# within a small pixel-diff ratio. Layout per app (paths in twinshot.yml
+# resolve
+# against the yml's own folder):
+#
+#   tmp/sdftest/<app>/twinshot.yml   sdf0/ sdf1/  twinshot-report/default/
+#
+#   rake sdftest:hello        one app (bin/ binary must exist)
+#   rake sdftest:all          every build:dev example, sequential
+#   rake sdftest              alias of sdftest:all — prints the failing
+#                             apps and fails the task if any
+SDFTEST_DIR = "tmp/sdftest"
+
+# The twinshot CLI runs under a ruby that has the gem + deps (vips,
+# colorize, nokogiri). Prefer the Homebrew ruby (where the gem is
+# installed here), fall back to the rake ruby.
+def twinshot_cli
+  @twinshot_cli ||= begin
+    ruby = ["/opt/homebrew/bin/ruby", RbConfig.ruby].uniq.find do |r|
+      system(r, "-e", "require \"twinshot\"", out: File::NULL, err: File::NULL)
+    end
+    raise "twinshot gem not found (gem install twinshot)" unless ruby
+    [ruby, "-e", "require \"twinshot\"; exit Twinshot::CLI.new(ARGV).call"]
+  end
+end
+
+# One app: capture both legs from the existing bin/ binary, twinshot-
+# compare. True = within max_diff_ratio (0.5%). No building — the binaries are
+# expected on disk (rake build:dev beforehand).
+def sdftest_one(name)
+  dir = File.join(SDFTEST_DIR, name)
+  bin = "bin/#{BIN_DIR.fetch(name)}/#{name}"
+  raise "sdftest #{name}: no binary at #{bin} (rake build:dev[#{name}] first)" unless File.executable?(bin)
+  %w[sdf0 sdf1].each do |leg|
+    shot = File.join(dir, leg, "#{name}.png")
+    FileUtils.mkdir_p(File.dirname(shot))
+    FileUtils.rm_f(shot)
+    env = { "EGUI_SDF" => (leg == "sdf0" ? "0" : "1"), "PAUSE" => "1" }
+    puts "--- sdftest #{name}: #{leg} (#{env["EGUI_SDF"]})"
+    unless system(env, bin, "--screenshot", shot)
+      puts "sdftest #{name}: FAILED to run with EGUI_SDF=#{env["EGUI_SDF"]}"
+      return false
+    end
+  end
+  File.write(File.join(dir, "twinshot.yml"), <<~YML)
+    oracle:
+      path: sdf0
+    current:
+      path: sdf1
+    png:
+      max_diff_ratio: 0.005
+  YML
+  ok = system(*twinshot_cli, "compare", "--no-open", "-c",
+              File.join(dir, "twinshot.yml"))
+  puts ok ? "sdftest #{name}: OK" : "sdftest #{name}: DIFF (see #{dir}/twinshot-report/default/)"
+  ok
+end
+
+desc "SDF pixel-identity test of every already-built example (tmp/sdftest/)"
+task "sdftest:all" do
+  failed = EXAMPLES.reject { |name| sdftest_one(name) }
+  if failed.empty?
+    puts "sdftest: all #{EXAMPLES.size} examples are pixel-identical"
+  else
+    puts "sdftest: FAILED #{failed.size}/#{EXAMPLES.size}:"
+    failed.each { |name| puts "  - #{name}" }
+    raise "sdftest failed: #{failed.sort.join(', ')}"
+  end
+end
+
+desc "SDF pixel-identity test of every example — alias of sdftest:all"
+task "sdftest" => "sdftest:all"
+
+EXAMPLES.each do |name|
+  desc "SDF pixel-identity test of #{name} (EGUI_SDF 0 vs 1, twinshot)"
+  task "sdftest:#{name}" do
+    sdftest_one(name) or raise "sdftest:#{name} failed"
+  end
+end
+
 # --- Mobile run: examples with dedicated iOS/Android pipelines ---
 #
 # The mobile builds live outside the desktop toolchain: Android
