@@ -1325,11 +1325,24 @@ module Egui
           end
           ci += c.span
         end
+        # the `cellpadding` presentation attribute → the cells' default
+        # padding (author CSS wins, the UA 1px loses to it)
+        cellpad = node["cellpadding"]?.try(&.to_f64?)
         rows.each do |r|
           ci = 0
           r.cells.each do |cell|
-            if (w = css_prop(cell.node, "width") || cell.node["width"]?)
-              hints[ci] ||= w if ci < ncols
+            if (w = css_prop(cell.node, "width") || cell.node["width"]?) &&
+               ci < ncols && hints[ci].nil?
+              # a cell's specified width is its CONTENT box (CSS
+              # 17.5.2 — the browser's auto-layout model under the
+              # default `box-sizing`): the column extent adds the
+              # hinting cell's horizontal padding and borders. (`<col>`
+              # width spells the column extent — the border-box.)
+              decls = decl_map(cell.node)
+              chrome = cell_pad_h(decls, cell.node, cellpad) +
+                       cell_border_h(decls)
+              wpx = resolve_px(w, ui, :x)
+              hints[ci] = chrome > 0.0 && wpx ? px(wpx + chrome) : w
             end
             ci += cell.colspan
           end
@@ -1344,9 +1357,6 @@ module Egui
         # padding (the spacing edges belong to the table box, the
         # grid inside keeps the cells' margins)
         spacing = table_spacing(node)
-        # the `cellpadding` presentation attribute → the cells' default
-        # padding (author CSS wins, the UA 1px loses to it)
-        cellpad = node["cellpadding"]?.try(&.to_f64?)
         colw = hints.map { |h| h.try { |s| resolve_px(s, ui, :x) } }
         distribute_columns(colw, tw_px, ui.available_width, spacing)
         # empty-table shrink-wrap: cells with no content give the CSS
