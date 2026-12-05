@@ -237,14 +237,20 @@ module Egui
           return {Vec2.new(0.0, 0.5), v.as(StyleLength), nil}
         end
         f = v.as(Float64)
-        return {Vec2.new(f, 0.5), nil, nil} \
-          if {"left", "right", "center"}.includes?(t)
-        return {Vec2.new(0.5, f), nil, nil}
+        # one value: the X axis, unless the token is a vertical keyword
+        # (percentages/lengths are horizontal; CSS one-value form)
+        return {Vec2.new(0.5, f), nil, nil} \
+          if {"top", "bottom"}.includes?(t)
+        return {Vec2.new(f, 0.5), nil, nil}
       end
-      # two values: X first, unless the first is a vertical keyword
+      # two values: X first, unless the first is a vertical keyword —
+      # or an ambiguous `center` facing a horizontal keyword (`center
+      # left`: center takes the axis left does not — the CSS keyword
+      # pairing rule)
       a, b = tokens[0], tokens[1]
-      a, b = b, a if {"top", "bottom"}.includes?(a) &&
-                     !{"top", "bottom"}.includes?(b)
+      a, b = b, a if ({"top", "bottom"}.includes?(a) &&
+                      !{"top", "bottom"}.includes?(b)) ||
+                     (a == "center" && {"left", "right"}.includes?(b))
       ka, va = pos.call(a).not_nil!
       kb, vb = pos.call(b).not_nil!
       fx = ka == :len ? nil : va.as(Float64)

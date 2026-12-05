@@ -89,7 +89,9 @@ module Egui
              "env(safe-area-inset-left)" => :safe_left}
 
     def self.parse?(s : String) : StyleLength?
-      return new(0.0, :px) if s == "0"
+      # signed unitless zero: `+0` / `-0` are numbers (the CSS grammar)
+      # and zero carries no unit — a valid length everywhere
+      return new(0.0, :px) if s == "0" || s == "+0" || s == "-0"
       UNITS.each do |suffix, unit|
         next unless s.ends_with?(suffix)
         num_s = s[0...s.size - suffix.size]

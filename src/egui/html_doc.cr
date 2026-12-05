@@ -1339,17 +1339,31 @@ module Egui
           .try { |s| resolve_px(s, ui, :x) }
         th_px = (css_prop(node, "height") || node["height"]?)
           .try { |s| resolve_px(s, ui, :y) }
+        # the cell spacing (CSS separate-borders model): the table's
+        # border-spacing — the engine hosts it as the table box's
+        # padding (the spacing edges belong to the table box, the
+        # grid inside keeps the cells' margins)
+        spacing = table_spacing(node)
+        # the `cellpadding` presentation attribute → the cells' default
+        # padding (author CSS wins, the UA 1px loses to it)
+        cellpad = node["cellpadding"]?.try(&.to_f64?)
         colw = hints.map { |h| h.try { |s| resolve_px(s, ui, :x) } }
-        distribute_columns(colw, tw_px, ui.available_width)
+        distribute_columns(colw, tw_px, ui.available_width, spacing)
         # empty-table shrink-wrap: cells with no content give the CSS
         # table no min width — an all-auto table (width auto, no
-        # column hints) shrinks around its borders instead of filling
-        # the available width (the browser's shrink-to-fit; the WPT
-        # apply-to squares hang on the border-box being the whole
-        # visible box)
+        # column hints) shrinks around its BORDER-BOXES instead of
+        # filling the available width (the browser's shrink-to-fit;
+        # the WPT apply-to squares hang on the border-box being the
+        # whole visible box). A column's floor is the widest cell
+        # border-box in it — a `border-right: 60px` on one cell gives
+        # its column the 60px the browser gives (the WPT apply-to b
+        # corpus: the red square must land under the green cell).
         shrink = tw_px.nil? && hints.all?(&.nil?) &&
                  rows.all? { |r| r.cells.all? { |c| cell_empty?(c.node) } }
-        colw.fill(0.0) if shrink
+        if shrink
+          mins = column_mins(rows, ncols, cellpad)
+          ncols.times { |i| colw[i] = mins[i] }
+        end
         rowh = rows.map do |r|
           r.cells.map do |cell|
             (css_prop(cell.node, "height") || cell.node["height"]?)
@@ -1360,13 +1374,25 @@ module Egui
 
         # auto-width table: shrink to the column sum (the fixed
         # layout's shrink-to-fit — hinted columns are the content
-        # width; all-auto columns already fill the available width)
+        # width; all-auto columns already fill the available width).
+        # The cell spacing rides as the table box's padding: the
+        # declared content width is the grid plus the INNER spacing,
+        # the edges live in the padding (the CSS content box includes
+        # them — the engine box sums to the same border box). A
+        # definite table width already carries the spacing in CSS —
+        # the engine content gives the edges up.
+        inner = spacing * (ncols - 1)
         if shrink
-          style = append_decl(st, "width", "0")
+          style = append_decl(st, "width", px(colw.compact.sum + inner))
         elsif tw_px.nil? && hints.any? { |h| h }
-          style = append_decl(st, "width", px(colw.compact.sum))
+          style = append_decl(st, "width", px(colw.compact.sum + inner))
+        elsif tw_px && spacing > 0.0
+          style = append_decl(st, "width", px(tw_px - 2 * spacing))
         else
           style = st
+        end
+        if spacing > 0.0
+          style = append_decl(style, "padding", px(spacing))
         end
 
         # per-column declarations (a colgroup's paint rides onto its
@@ -1413,6 +1439,68 @@ module Egui
           end
         end
 
+        # a column/column-group background paints ONCE over the span
+        # box (the CSS column box spans the whole grid height), not per
+        # cell — an absolute overlay div under the grid when every row
+        # height is definite (the overlay's geometry resolves against
+        # the table box). Without definite heights the per-cell
+        # distribution stays.
+        rowh_def = rowh.all? { |h| h }
+        # border-only rows' natural heights are computable (the max
+        # cell border-box extent) — the overlay can span them too
+        # (the WPT apply-to element tables: empty cells, border boxes
+        # only)
+        eff = rowh.map_with_index do |h, i|
+          h || row_border_height(rows[i], cellpad)
+        end
+        rowh_def = eff.all? { |h| h } if !rowh_def
+        colx = Array(Float64).new(ncols + 1, 0.0)
+        ncols.times { |i| colx[i + 1] = colx[i] + (colw[i] || 0.0) }
+        overlay_cols = Set(Int32).new
+        col_overlays = [] of Tuple(Float64, Float64, Hash(String, String))
+        if rowh_def
+          # CSS: the abs anchor is the containing block's PADDING box —
+          # the table's own border insets the overlays, the spacing's
+          # leading edge + the cells' own margins shift the columns
+          tdecls = decl_map(node)
+          ins_x = col_side_border(tdecls, :left).try(&.[0]) || 0.0
+          ci = 0
+          while ci < cols.size
+            c = cols[ci]
+            if c.lead && (g = c.group)
+              # the group's span: the lead member through the last
+              j = ci
+              span = 0
+              while j < cols.size && cols[j].group == g
+                span += cols[j].span
+                j += 1
+              end
+              gd = decl_map(g)
+              if col_bg_image?(gd)
+                x1 = {ci + span, ncols}.min
+                col_overlays << {span_x0(ci, x1, colx, ncols, spacing, ins_x),
+                                 span_w(ci, x1, colx, ncols, spacing), gd}
+                (ci...x1).each { |i| overlay_cols << i }
+              end
+              ci = j
+            elsif col_bg_image?(c.own || c.decls)
+              d = c.own || c.decls
+              x1 = {ci + c.span, ncols}.min
+              col_overlays << {span_x0(ci, x1, colx, ncols, spacing, ins_x),
+                               span_w(ci, x1, colx, ncols, spacing), d}
+              (ci...x1).each { |i| overlay_cols << i }
+              ci += 1
+            else
+              ci += 1
+            end
+          end
+        end
+        if col_overlays.any?
+          # the overlays anchor to the table box — it becomes the
+          # containing block
+          style = append_decl(style, "position", "relative")
+        end
+
         ui.div(style: style) do |t|
           # captions: block boxes above the grid, inside the table box
           # (a caption's width follows the table's — under #shrink the
@@ -1426,9 +1514,27 @@ module Egui
               end
             end
           end
+          # a column/column-group's background overlay: under the grid
+          # (its slots were allocated before the rows'), over the table
+          # fill — the CSS paint order (cells above their column box).
+          # The vertical spacing rides below the overlay's top edge
+          # (the rows' margin-top) — the box spans the grid plus it.
+          tdecls = decl_map(node)
+          ins_y = col_side_border(tdecls, :top).try(&.[0]) || 0.0
+          vspan = spacing * (rows.size - 1)
+          col_overlays.each do |x0, w, gd|
+            ostyle = "position: absolute; left: #{px(x0)}; " \
+                     "top: #{px(ins_y + spacing)}; " \
+                     "width: #{px(w)}; height: #{px(eff.compact.sum + vspan)}"
+            gd.each do |k, v|
+              ostyle = append_decl(ostyle, k, v) if k.starts_with?("background")
+            end
+            t.div(style: ostyle) { }
+          end
           with_decls(node) do
             render_row_segments(t, segments, placements, rowh, colw,
-              coldecls, col_starts, collapse, table_hidden)
+              coldecls, col_starts, collapse, table_hidden, overlay_cols,
+              spacing, cellpad)
           end
           render_column_borders(t, cols, colw, rowh) if collapse
         end
@@ -1717,7 +1823,10 @@ module Egui
                                       coldecls : Array(Hash(String, String)),
                                       col_starts : Set(Int32),
                                       collapse : Bool,
-                                      table_hidden : Bool) : Nil
+                                      table_hidden : Bool,
+                                      overlay_cols : Set(Int32),
+                                      spacing : Float64 = 0.0,
+                                      cellpad : Float64? = nil) : Nil
         ri = 0
         segments.each do |seg|
           idx = (ri...(ri + seg.rows.size)).to_a
@@ -1731,7 +1840,7 @@ module Egui
                 seg.rows.each_with_index do |row, k|
                   render_table_row(gui, row, placements[idx[k]],
                     rowh[idx[k]], colw, coldecls, col_starts, collapse,
-                    hidden, ri + k == 0)
+                    hidden, ri + k == 0, overlay_cols, spacing, cellpad)
                 end
               end
             end
@@ -1739,7 +1848,7 @@ module Egui
             seg.rows.each_with_index do |row, k|
               render_table_row(t, row, placements[idx[k]],
                 rowh[idx[k]], colw, coldecls, col_starts, collapse,
-                hidden, ri + k == 0)
+                hidden, ri + k == 0, overlay_cols, spacing, cellpad)
             end
           end
           ri += seg.rows.size
@@ -1752,19 +1861,27 @@ module Egui
                                    coldecls : Array(Hash(String, String)),
                                    col_starts : Set(Int32),
                                    collapse : Bool, hidden : Bool,
-                                   first_row : Bool = false) : Nil
+                                   first_row : Bool = false,
+                                   overlay_cols : Set(Int32) = Set(Int32).new,
+                                   spacing : Float64 = 0.0,
+                                   cellpad : Float64? = nil) : Nil
         style = row.node ? sans_overflow(css_style(row.node.not_nil!)) : nil
         style = append_decl(style, "height", px(rh)) if rh
+        # the row spacing (CSS `border-spacing`'s vertical axis): the
+        # table box's top padding covers the first row's edge
+        if spacing > 0.0 && !first_row
+          style = append_decl(style, "margin-top", px(spacing))
+        end
         hidden ||= collapse && row.node ? border_hidden?(row.node.not_nil!) : false
         ui.div(style: style) do |rui|
           if row.node
             with_decls(row.node.not_nil!) do
               render_cells(rui, placed, rh, colw, coldecls, col_starts,
-                collapse, hidden, first_row)
+                collapse, hidden, first_row, overlay_cols, spacing, cellpad)
             end
           else
             render_cells(rui, placed, rh, colw, coldecls, col_starts,
-              collapse, hidden, first_row)
+              collapse, hidden, first_row, overlay_cols, spacing, cellpad)
           end
         end
       end
@@ -1775,25 +1892,59 @@ module Egui
                                coldecls : Array(Hash(String, String)),
                                col_starts : Set(Int32),
                                collapse : Bool, hidden : Bool,
-                               first_row : Bool = false) : Nil
+                               first_row : Bool = false,
+                               overlay_cols : Set(Int32) = Set(Int32).new,
+                               spacing : Float64 = 0.0,
+                               cellpad : Float64? = nil) : Nil
         # a flex row, not a wrapping horizontal: the CSS table has no
         # inter-column gap (a horizontal row's item_spacing.x would
         # drive the cells apart)
         ui.flex(direction: :row, wrap: :nowrap) do
+          first_cell = true
           placed.each do |cell, ci|
             w = cell.colspan.times.sum do |k|
               (ci + k < colw.size ? colw[ci + k] : nil) || 0.0
             end
             style = css_style(cell.node)
             decls = decl_map(cell.node)
+            # the assigned column width is the cell's BORDER-BOX in the
+            # separate-borders model: the cell's own horizontal borders
+            # and padding ride inside it (CSS content-box cell — the
+            # browser's column width model). The collapsed-borders
+            # model paints the shared edges as bands over the grid —
+            # the column width stays the cell's content box (the
+            # engine's collapse geometry, tuned by the WPT collapse
+            # corpus)
+            unless collapse
+              # the flex cell's declared width hosts its PADDING (the
+              # padding insets the content inside the declared width);
+              # its own horizontal BORDERS ride outside the declaration
+              # — the column width is the border-box (the browser's
+              # column width model). Collapse keeps the legacy
+              # content-box math: the collapsed edges paint as bands
+              # over the grid (tuned by the WPT collapse corpus)
+              w = (w - cell_border_h(decls)).clamp(0.0, w)
+              # the UA sheet's `td, th {padding: 1px}` — a TAG rule (a
+              # display:table-cell div gets none), the `cellpadding`
+              # attribute rides over it; an author padding declaration
+              # (shorthand or longhand) wins over both
+              unless decls.keys.any?(&.starts_with?("padding")) ||
+                     !{"td", "th"}.includes?(cell.node.name.downcase)
+                style = append_decl(style, "padding", px(cellpad || 1.0))
+              end
+            end
             unless {"background", "background-color",
                     "background-image"}.any? { |k| decls.has_key?(k) }
               # a column's background paints the cells of its span
               # that spell none of their own (the CSS paint order) —
-              # every background declaration rides along
+              # every background declaration rides along; a column
+              # whose span box carries the overlay skips it (the image
+              # paints once over the whole span, not per cell)
               cd = ci < coldecls.size ? coldecls[ci] : {} of String => String
               cd.each do |k, v|
-                style = append_decl(style, k, v) if k.starts_with?("background")
+                if k.starts_with?("background") && !overlay_cols.includes?(ci)
+                  style = append_decl(style, k, v)
+                end
               end
             end
             unless !collapse || hidden || decls.has_key?("border-left")
@@ -1830,6 +1981,12 @@ module Egui
                 .map { |k, v| "#{k}: #{v}" }.join("; ")
               style = nil if style.empty?
             end
+            # the cell spacing (CSS `border-spacing`'s horizontal
+            # axis): a margin on every cell but the row's first (the
+            # table box's left padding covers the leading edge)
+            if spacing > 0.0 && !first_cell
+              style = append_decl(style, "margin-left", px(spacing))
+            end
             style = append_decl(style, "width", px(w))
             # CSS cell content height: the row height minus the
             # cell's own vertical borders (border-spacing 0) — for the
@@ -1838,8 +1995,9 @@ module Egui
             # the row grows around it (a 96px cell with 4px borders is
             # 96 content + 8 chrome = 104 tall, not 88+8).
             if rh && decls["height"]?.nil?
+              pad_v = collapse ? 0.0 : cell_pad_v(decls, cell.node, cellpad)
               style = append_decl(style, "height",
-                px(rh - cell_border_v(decls)))
+                px(rh - cell_border_v(decls) - pad_v))
             end
             # vertical-align on a cell: the content pushed to the
             # bottom/middle of the definite cell height (the flex
@@ -1857,6 +2015,7 @@ module Egui
                 walk_children(c, cell.node.children)
               end
             end
+            first_cell = false
           end
         end
       end
@@ -2156,6 +2315,175 @@ module Egui
         end
       end
 
+      # The per-column floor widths (px): the widest cell border-box
+      # extent in the column — the CSS min-content column width for
+      # content-free cells (their borders are the only extent). A
+      # colspan spreads its border extent evenly over the span.
+      private def column_mins(rows : Array(TableRowRec),
+                              ncols : Int32,
+                              cellpad : Float64? = nil) : Array(Float64)
+        mins = Array(Float64).new(ncols, 0.0)
+        rows.each do |r|
+          r.cells.each do |cell|
+            d = decl_map(cell.node)
+            ext = cell_border_h(d) + cell_pad_h(d, cell.node, cellpad)
+            next if ext <= 0.0
+            cs = cell.colspan.clamp(1, ncols)
+            share = ext / cs
+            cs.times do |k|
+              col = cell_start(r, cell) + k
+              # the widest border-box in the column is its floor
+              mins[col] = {mins[col], share}.max if col < ncols
+            end
+          end
+        end
+        mins
+      end
+
+      # A cell's first column index in its row's placement order
+      # (colspans before it consume columns left-to-right).
+      private def cell_start(row : TableRowRec, cell : TableCell) : Int32
+        idx = 0
+        row.cells.each do |c|
+          return idx if c == cell
+          idx += c.colspan
+        end
+        idx
+      end
+
+      # The cell's horizontal border extent (left+right) — see
+      # #cell_border_v for the declaration grammar.
+      private def cell_border_h(decls : Hash(String, String)) : Float64
+        {"left", "right"}.sum do |side|
+          none_style = false
+          w : Float64? = nil
+          if (v = decls["border-#{side}-width"]?)
+            w = border_len(v)
+          end
+          if (v = decls["border-#{side}-style"]?)
+            none_style = {"none", "hidden"}.includes?(v.strip.downcase)
+          end
+          if w.nil? && (v = decls["border-#{side}"]?)
+            # the per-side shorthand (`border-right: green solid 60px`)
+            toks = v.split.map(&.downcase)
+            w = toks.map { |t| border_len(t) }.compact.first?
+            none_style ||= toks.includes?("none") || toks.includes?("hidden")
+          end
+          if w.nil? && (v = decls["border-width"]?)
+            # 1-4 values: `all`, `tb lr`, `top lr bottom`, `t r b l`
+            toks = v.split
+            idx = {"left" => 1, "right" => 3}[side]?
+            vi = toks.size >= 2 ? (idx || 0) : 0
+            vi = 0 if toks.size == 2 && side == "right" # `tb lr` → lr
+            w = toks[vi]?.try { |t| border_len(t) }
+          end
+          if (v = decls["border"]?)
+            toks = v.split.map(&.downcase)
+            w ||= toks.map { |t| border_len(t) }.compact.first?
+            none_style ||= toks.includes?("none") ||
+                           toks.includes?("hidden")
+          end
+          none_style ? 0.0 : (w || 0.0)
+        end
+      end
+
+      # The UA-default cell padding: the browser's UA sheet spells
+      # `td, th {padding: 1px}` — a TAG rule, so `display: table-cell`
+      # divs get none. The `cellpadding` presentation attribute rides
+      # over the UA default; an author padding declaration (shorthand
+      # or longhand) wins over both.
+      private def cell_pad_h(decls : Hash(String, String),
+                             node : XML::Node,
+                             cellpad : Float64? = nil) : Float64
+        pad_side(decls, "left", node, cellpad) +
+          pad_side(decls, "right", node, cellpad)
+      end
+
+      private def cell_pad_v(decls : Hash(String, String),
+                             node : XML::Node,
+                             cellpad : Float64? = nil) : Float64
+        pad_side(decls, "top", node, cellpad) +
+          pad_side(decls, "bottom", node, cellpad)
+      end
+
+      private def pad_side(decls : Hash(String, String), side : String,
+                           node : XML::Node, cellpad : Float64? = nil) : Float64
+        if (v = decls["padding-#{side}"]?)
+          return border_len(v) || 0.0
+        end
+        if (v = decls["padding"]?)
+          # 1-4 values: `all`, `tb lr`, `top lr bottom`, `t r b l`
+          toks = v.split
+          idx = {"top" => 0, "right" => 1, "bottom" => 2, "left" => 3}[side]?
+          vi = toks.size >= 3 ? (idx || 0) : (toks.size == 2 ? (idx || 0) & 1 : 0)
+          return toks[vi]?.try { |t| border_len(t) } || 0.0
+        end
+        {"td", "th"}.includes?(node.name.downcase) ? (cellpad || 1.0) : 0.0
+      end
+
+      # CSS `border-spacing` (the separate-borders model): the last
+      # VALID author declaration's single length (the horizontal of a
+      # pair) — an invalid declaration is dropped at parse time (an
+      # earlier `border-spacing: 0px` survives a later `20%`); else the
+      # `cellspacing` presentation attribute; else the UA sheet's
+      # `table {border-spacing: 2px}`, again a TAG rule (a `display:
+      # table` div's initial spacing is 0). Collapsed tables have no
+      # cell spacing.
+      private def table_spacing(node : XML::Node) : Float64
+        return 0.0 if border_collapse?(node)
+        val : String? = nil
+        Html.declarations(css_style(node) || "").each do |k, v|
+          if k == "border-spacing" && (t = v.split.first?) && border_len(t)
+            val = t
+          end
+        end
+        return border_len(val) || 0.0 if val
+        if (attr = node["cellspacing"]?.try(&.to_f64?))
+          return attr
+        end
+        node.name.downcase == "table" ? 2.0 : 0.0
+      end
+
+      # A background IMAGE in the declarations (the `background`
+      # shorthand's url token over the `background-image` longhand) —
+      # the column-box overlay only exists for image layers.
+      private def col_bg_image?(decls : Hash(String, String)) : Bool
+        return true if decls["background-image"]?.try(&.includes?("url("))
+        (decls["background"]? || "").includes?("url(")
+      end
+
+      # A content-free row's natural height (px): the tallest cell
+      # border-box — computable without layout, so the column-box
+      # overlay can span border-only grids. nil when any cell carries
+      # content (the natural height needs the flow).
+      private def row_border_height(row : TableRowRec,
+                                    cellpad : Float64? = nil) : Float64?
+        return nil unless row.cells.all? { |c| cell_empty?(c.node) }
+        row.cells.map do |c|
+          d = decl_map(c.node)
+          cell_border_v(d) + cell_pad_v(d, c.node, cellpad)
+        end.max
+      end
+
+      # A column span's overlay left edge (px from the abs anchor): the
+      # spacing's leading edge, the span's preceding cells' own spacing
+      # margins, then the column offsets.
+      private def span_x0(a : Int32, x1 : Int32, colx : Array(Float64),
+                          ncols : Int32, spacing : Float64,
+                          ins_x : Float64) : Float64
+        ins_x + spacing * (a + 1) + colx[a]
+      end
+
+      # A column span's overlay width: through the span's cells (their
+      # spacing margins included) — the box ends at the last cell's
+      # right edge (the trailing spacing stays outside the column box,
+      # the browser's tbody/columns union geometry).
+      private def span_w(a : Int32, x1 : Int32, colx : Array(Float64),
+                         ncols : Int32, spacing : Float64) : Float64
+        right = spacing * x1 + colx[x1]
+        right - (spacing * (a + 1) + colx[a])
+      end
+
       # The cell's vertical border extent (top+bottom) from its own
       # declarations — the CSS cell content height is the row height
       # minus this (border-spacing 0). Per-side longhand → per-side
@@ -2170,6 +2498,12 @@ module Egui
           end
           if (v = decls["border-#{side}-style"]?)
             none_style = {"none", "hidden"}.includes?(v.strip.downcase)
+          end
+          if w.nil? && (v = decls["border-#{side}"]?)
+            # the per-side shorthand (`border-bottom: green solid 60px`)
+            toks = v.split.map(&.downcase)
+            w = toks.map { |t| border_len(t) }.compact.first?
+            none_style ||= toks.includes?("none") || toks.includes?("hidden")
           end
           if w.nil? && (v = decls["border-width"]?)
             # 1-4 values: `all`, `tb lr`, `top lr bottom`, `t r b l`
@@ -2204,9 +2538,12 @@ module Egui
 
       # The fixed layout slice for columns: hinted columns keep their
       # width, the rest shares what remains of a definite table width
-      # (or of the available width when the table is auto).
+      # (or of the available width when the table is auto) — the cell
+      # spacing's full run (edges included) comes off the budget first
+      # (the CSS table content box hosts the spacing).
       private def distribute_columns(colw : Array(Float64?), tw : Float64?,
-                                     avail : Float64) : Nil
+                                     avail : Float64,
+                                     spacing : Float64 = 0.0) : Nil
         fixed = colw.compact.sum
         free_idx = (0...colw.size).select { |i| colw[i].nil? }
         if free_idx.empty?
@@ -2214,7 +2551,7 @@ module Egui
           scale = tw / fixed
           colw.map! { |w| w ? w * scale : nil }
         elsif tw
-          budget = tw - fixed
+          budget = tw - fixed - spacing * (colw.size + 1)
           if budget >= 0
             each = budget / free_idx.size
             free_idx.each { |i| colw[i] = each }
