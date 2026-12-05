@@ -1233,7 +1233,9 @@ module Egui
            (side = fl.strip.downcase) && {"left", "right"}.includes?(side)
           # the float slice (CSS §9.5.1): the box leaves the flow and
           # pins to its side of the containing block, stacked against
-          # earlier floats it would overlap
+          # earlier floats it would overlap (a replaced element has no
+          # children for #render_float to walk — the img body floats)
+          return render_img(ui, node) if node.name.downcase == "img"
           return render_float(ui, node, st, side == "left" ? :left : :right)
         end
         case node.name
@@ -1977,10 +1979,18 @@ module Egui
       private def collapse_edge_bands(cols : Array(TableCol)) : {Float64, Float64, Float64, Float64}
         return {0.0, 0.0, 0.0, 0.0} if cols.empty?
         # a group's declarations ride every member's merged `decls` —
-        # the group's edge border IS the member column's edge border
-        bl = col_side_border(cols.first.decls, :left).try(&.[0]) || 0.0
+        # the group's edge border IS the member column's edge border.
+        # A LITERAL border-left/top rides the leading/first-row cells
+        # instead (#render_table_row) — those paint INSIDE the grid,
+        # the box hosts no band and no padding for them.
+        fl = cols.first.decls
+        bl = fl.keys.any?(&.starts_with?("border-left")) ? 0.0 :
+          col_side_border(fl, :left).try(&.[0]) || 0.0
         br = col_side_border(cols.last.decls, :right).try(&.[0]) || 0.0
-        bt = cols.max_of { |c| col_side_border(c.decls, :top).try(&.[0]) || 0.0 }
+        bt = cols.max_of do |c|
+          c.decls.keys.any?(&.starts_with?("border-top")) ? 0.0 :
+            (col_side_border(c.decls, :top).try(&.[0]) || 0.0)
+        end
         bb = cols.max_of { |c| col_side_border(c.decls, :bottom).try(&.[0]) || 0.0 }
         {bl, br, bt, bb}
       end
@@ -3511,6 +3521,64 @@ module Egui
       # render a placeholder box (the image pipeline phase comes
       # with the CSS phase — both reftest legs get the same shape,
       # so comparisons stay honest).
+      # A floated replaced element: #render_float's geometry (the
+      # side pinning, the band stack) with the img body — #render_float
+      # itself walks children, a replaced element has none. The line
+      # box loses the slot: the float renders as a placed box, the
+      # run adds nothing.
+      private def render_img_float(ui : Ui, node : XML::Node,
+                                   side : Symbol) : Nil
+        decls = decl_map(node)
+        ui.flush_flow_gap
+        top = ui.cursor.y
+        mt = decls["margin-top"]? ||
+             margin_shorthand_side(decls["margin"]?, 0)
+        top += mt.try { |v| font_len_px(v, ui) } || 0.0
+        w = html_img_length(node["width"]?, ui.available_width) ||
+            html_img_length(css_prop(node, "width"), ui.available_width) ||
+            0.0
+        h = html_img_length(node["height"]?, ui.available_height) ||
+            html_img_length(css_prop(node, "height"), ui.available_height) ||
+            0.0
+        ml = decls["margin-left"]?.try { |v| font_len_px(v, ui) } || 0.0
+        mr = decls["margin-right"]?.try { |v| font_len_px(v, ui) } || 0.0
+        fleft = 0.0
+        if side == :right
+          outer_right = ui.max_rect.right
+          @float_bands.each do |band|
+            next unless band.side == :left || band.side == :right
+            if top < band.bottom && (top + h) > band.top
+              outer_right = {outer_right, band.left}.min
+            end
+          end
+          fleft = outer_right - w - ml
+        else
+          outer_left = ui.max_rect.left
+          @float_bands.each do |band|
+            next unless band.side == :left
+            if top < band.bottom && (top + h) > band.top
+              outer_left = {outer_left, band.right}.max
+            end
+          end
+          fleft = outer_left
+        end
+        border_left = fleft + ml
+        @float_bands << FloatBand.new(fleft, fleft + w + ml + mr, top,
+          top + h, side)
+        style = Html.declarations(css_lengths_px(css_style(node), ui) || "")
+          .reject { |k, _| k == "float" }
+          .map { |k, v| "#{k}: #{v}" }.join("; ")
+        style = append_decl(style, "position", "absolute")
+        style = append_decl(style, "left", px(border_left))
+        style = append_decl(style, "top", px(top))
+        style = append_decl(style, "z-index", DOC_BASE_Z.to_s)
+        ui.div(style: style) do |d|
+          with_decls(node) do
+            render_img_inline(d, node, inline_margins: false)
+          end
+        end
+      end
+
       private def render_img(ui : Ui, node : XML::Node) : Nil
         # CSS `position: absolute/fixed` on the replaced element: the
         # img leaves the line — a placed box carries it (#placed_box
@@ -3523,6 +3591,14 @@ module Egui
           ui.div(style: css_lengths_px(css_style(node), ui)) do |d|
             with_decls(node) { render_img_inline(d, node) }
           end
+          return
+        end
+        # CSS 9.7: a float blockifies the element — the replaced box
+        # pins to its side of the containing block, the line box loses
+        # its slot (#render_float's band model, the img body)
+        if (fl = decl_map(node)["float"]?.try(&.strip.downcase)) &&
+           {"left", "right"}.includes?(fl)
+          render_img_float(ui, node, fl == "left" ? :left : :right)
           return
         end
         # The BLOCK-level replaced element (CSS `display: block`): a
