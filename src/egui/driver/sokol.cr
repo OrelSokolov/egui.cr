@@ -888,8 +888,21 @@ module Egui
       # freely across clip groups; only a TEXTURE change or a fallback
       # to the sgl path flushes.
       SDF_MAX_INSTANCES = 2048
-      SDF_INST_FLOATS   =   40
+      SDF_INST_FLOATS   =   48
       @@sdf_buf = Slice(Float32).new(SDF_INST_FLOATS * SDF_MAX_INSTANCES)
+      # Gradient ramp registry (GRADIENT_SHADERS.md): one RGBA8 texture,
+      # 256 texels along the t axis per row, a row per unique gradient.
+      # Row 0 stays white — plain fills ride the same view so fill
+      # batches never flap atlas↔ramp views. Cache key is the gradient's
+      # canonical spelling (Gradient#to_s); 64 rows in, the registry
+      # epoch-resets like the glyph atlas (cache clear, lazy re-bake).
+      SDF_RAMP_W    = 256
+      SDF_RAMP_ROWS =  64
+      @@ramp_pixels = Slice(UInt8).new(SDF_RAMP_W * SDF_RAMP_ROWS * 4, 255_u8)
+      @@ramp_rows   = 1 # row 0 = white, reserved
+      @@ramp_cache  = {} of String => Int32
+      @@ramp_view   : UInt32? = nil
+      @@ramp_dirty  = false
       # Glyph-quad staging for #paint_text's one-FFI-per-run batches
       # (12 floats per glyph: corners, uv, rgba — see sh_text_run).
       TEXT_BUF_GLYPHS = 8192
@@ -4705,6 +4718,21 @@ module Egui
         end
         FrameBench.span("paint.fonts", tb) if touch_fonts
 
+        # Gradient ramps (GRADIENT_SHADERS.md): every RectCmd gradient
+        # this frame gets its ramp row staged and the texture uploaded
+        # BEFORE the pass — the emission below only reads row v coords.
+        # Idle replay frames skip this: the texture persists.
+        if sdf_live?
+          Egui::Phase.set "paint.ramps"
+          tb = Time.instant
+          commands.each do |cmd|
+            next unless cmd.is_a?(Egui::RectCmd)
+            ramp_row_for(cmd.gradient.not_nil!) if cmd.gradient
+          end
+          ramp_flush
+          FrameBench.span("paint.ramps", tb)
+        end
+
         Egui::Phase.set "paint.pass"
         tb = Time.instant
         LibEguiCr.begin_pass(fb_w, fb_h)
@@ -4982,12 +5010,59 @@ module Egui
 
       # A plain-fill slot (rect/shadow/circle): closes an open GLYPH
       # batch first — same homogeneity rule as above, from the other
-      # side of the transition.
+      # side of the transition. Fill instances ride the ramp texture's
+      # view (row 0 is white — the FS fill branch never samples when the
+      # gradient kind is 0), so a run of plain and gradient fills merges
+      # into one batch instead of flapping views per rect.
       private def self.sdf_fill_slot(
         clip : Tuple(Float64, Float64, Float64, Float64),
       )
-        sdf_flush if @@sdf_view
-        sdf_slot(clip)
+        sdf_slot_tex(clip, @@ramp_view || 0_u32)
+      end
+
+      # The ramp row (as the instance's v coordinate) baking `grad`'s
+      # stop colors — Gradient#eval per texel, the same sRGB piecewise
+      # lerp the tessellated path uses. Pixels are staged in
+      # @@ramp_pixels; the actual upload happens in #ramp_flush BEFORE
+      # begin_pass (sg_update_image is illegal inside a pass).
+      private def self.ramp_row_for(grad : Egui::Gradient) : Float32
+        key = grad.to_s
+        if (row = @@ramp_cache[key]?)
+          return ((row + 0.5) / SDF_RAMP_ROWS).to_f32
+        end
+        if @@ramp_rows >= SDF_RAMP_ROWS
+          # Epoch reset: row 0 (white) survives, everything re-bakes
+          # lazily on the next frame's prepare scan.
+          @@ramp_cache.clear
+          @@ramp_rows = 1
+        end
+        row = @@ramp_rows
+        base = row * SDF_RAMP_W * 4
+        SDF_RAMP_W.times do |x|
+          c = grad.eval(x.to_f64 / (SDF_RAMP_W - 1))
+          i = base + x * 4
+          @@ramp_pixels[i] = c.r
+          @@ramp_pixels[i + 1] = c.g
+          @@ramp_pixels[i + 2] = c.b
+          @@ramp_pixels[i + 3] = c.a
+        end
+        @@ramp_rows += 1
+        @@ramp_cache[key] = row
+        @@ramp_dirty = true
+        ((row + 0.5) / SDF_RAMP_ROWS).to_f32
+      end
+
+      # Upload staged ramp rows (create the texture on first use). Runs
+      # in paint_frame before begin_pass — every emission this frame
+      # only reads row v coordinates assigned here.
+      private def self.ramp_flush : Nil
+        return unless @@ramp_dirty
+        @@ramp_view ||= LibEguiCr.make_stream_texture(SDF_RAMP_W, SDF_RAMP_ROWS)
+        if (v = @@ramp_view) && v != 0
+          LibEguiCr.update_texture(v, SDF_RAMP_W, SDF_RAMP_ROWS,
+            @@ramp_pixels)
+        end
+        @@ramp_dirty = false
       end
 
       # Straight-alpha 0..1 rgba write into the instance at `at`.
@@ -5005,13 +5080,16 @@ module Egui
 
       def self.sdf_try_rect(cmd : Egui::RectCmd) : Bool
         return false if cmd.replace?
-        # A full CSS Gradient (radial-gradient of the np cards, mesh
-        # blobs) needs the CPU-tessellated gradient_fill path — the
-        # instance carries only the flat fill/fill2 pair and would
-        # silently drop the gradient. EGUI_NOGRADIENTS=1 skips the
-        # fill2 pair here too, so the tessellated path above can drop
-        # it (the "what do gradients cost?" A/B leg).
-        return false if cmd.gradient
+        # A full CSS Gradient rides the SDF batch as an analytic
+        # gradient (GRADIENT_SHADERS.md): kind + precomputed axis params
+        # in the instance's spare slots, stop colors via the shared ramp
+        # texture — one texelFetch in the FS, no CPU tessellation.
+        # EGUI_NOGRADIENTS=1 keeps the old A/B leg: the gradient drops
+        # and the rect falls through to the tessellated path.
+        if cmd.gradient
+          return false if Egui.no_gradients?
+          return sdf_try_gradient(cmd, cmd.gradient.not_nil!)
+        end
         return false if Egui.no_gradients? && cmd.fill2
         # The SDF shader evaluates in screen space — it cannot express
         # a rotated/skewed rect (the xform stamp), which falls through
@@ -5076,6 +5154,86 @@ module Egui
         d[23] = 0.0f32
         d[25] = @@pixels_per_point.to_f32
         d[26] = cmd.diag? ? 1.0f32 : 0.0f32
+        d[36] = 0.0f32 # gradient kind 0 — the buffer slots are reused
+        @@sdf_n += 1
+        true
+      end
+
+      # A full CSS Gradient (linear/radial, any stops) as ONE instance:
+      # the FS computes t analytically from the pixel position and
+      # fetches the stop colors from the ramp row — no tessellation.
+      # Params (GRADIENT_SHADERS.md), all in the FS's v_p space
+      # (center-relative points): d[36] kind, d[37] ramp row v,
+      # linear d[38..40] = kx, ky, off (t = dot(p, k) + off, off is the
+      # CSS +0.5 — t_raw's (x − center) projection IS v_p),
+      # radial d[38..41] = cx, cy (relative), 1/rx, 1/ry.
+      def self.sdf_try_gradient(cmd : Egui::RectCmd, grad : Egui::Gradient) : Bool
+        r = cmd.rect
+        return false if r.width <= 0.0 || r.height <= 0.0
+
+        ramp_v = ramp_row_for(grad)
+        d = sdf_slot_tex(scissor_rect(cmd.clip), @@ramp_view || 0_u32)
+        hw = r.width / 2.0
+        hh = r.height / 2.0
+        d[0] = ((r.min.x + r.max.x) / 2.0).to_f32
+        d[1] = ((r.min.y + r.max.y) / 2.0).to_f32
+        margin = 1.5 / @@pixels_per_point
+        d[2] = (hw + margin).to_f32
+        d[3] = (hh + margin).to_f32
+        clamp = ->(v : Float64) { {v.clamp(0.0, {hw, hh}.min), 0.0}.max.to_f32 }
+        if corners = cmd.corners
+          d[4] = clamp.call(corners.top_left)
+          d[5] = clamp.call(corners.top_right)
+          d[6] = clamp.call(corners.bottom_right)
+          d[7] = clamp.call(corners.bottom_left)
+        else
+          rad = clamp.call(cmd.rounding)
+          d[4] = d[5] = d[6] = d[7] = rad
+        end
+        # fill/fill2 are unused by the gradient branch; first stop rides
+        # d[8..11] so a stroke-less debug path still shows something.
+        sdf_rgba8(d, grad.stops.first.color, 8)
+        sdf_rgba8(d, grad.stops.last.color, 12)
+        d[16] = d[17] = d[18] = d[19] = 0.0f32
+        d[20] = hw.to_f32
+        d[21] = hh.to_f32
+        d[22] = 0.0f32
+        d[23] = 0.0f32
+        d[24] = 0.0f32
+        d[25] = @@pixels_per_point.to_f32
+        d[26] = 0.0f32
+        if grad.kind == :radial
+          px = r.left + grad.cx * r.width
+          py = r.top + grad.cy * r.height
+          rx, ry = grad.radial_radii(r)
+          return false if rx <= 0.0 || ry <= 0.0
+          d[36] = 2.0f32
+          d[37] = ramp_v
+          # v_p in the FS is CENTER-RELATIVE (±half, points) — the radial
+          # center rides in the same space.
+          d[38] = (px - r.center.x).to_f32
+          d[39] = (py - r.center.y).to_f32
+          d[40] = (1.0 / rx).to_f32
+          d[41] = (1.0 / ry).to_f32
+        else
+          radian = grad.angle_deg * Math::PI / 180.0
+          dx = Math.sin(radian)
+          dy = -Math.cos(radian)
+          len = r.width * dx.abs + r.height * dy.abs
+          d[36] = 1.0f32
+          d[37] = ramp_v
+          if len > 0.0
+            k = 1.0 / len
+            d[38] = (dx * k).to_f32
+            d[39] = (dy * k).to_f32
+          else
+            d[38] = 0.0f32
+            d[39] = 0.0f32
+          end
+          # v_p is rect-center-relative — exactly t_raw's (x − center)
+          # projection, so the offset is the CSS +0.5 by itself.
+          d[40] = 0.5f32
+        end
         @@sdf_n += 1
         true
       end
@@ -5120,6 +5278,7 @@ module Egui
         d[24] = 0.0f32
         d[25] = @@pixels_per_point.to_f32
         d[26] = 0.0f32
+        d[36] = 0.0f32 # gradient kind 0 — the buffer slots are reused
         @@sdf_n += 1
         true
       end
@@ -5161,6 +5320,7 @@ module Egui
         d[23] = 0.0f32
         d[25] = @@pixels_per_point.to_f32
         d[26] = 0.0f32
+        d[36] = 0.0f32 # gradient kind 0 — the buffer slots are reused
         @@sdf_n += 1
         true
       end

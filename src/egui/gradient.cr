@@ -433,5 +433,19 @@ module Egui
         nil
       end
     end
+
+    # The radial radii (px) the extent keyword / explicit `<ellipse-size>`
+    # resolve to against `rect` — public for backends that evaluate the
+    # gradient analytically (the sokol SDF batch's fragment shader).
+    def radial_radii(rect : Rect) : {Float64, Float64}
+      if (rxp = @rx) && (ryp = @ry)
+        {rxp, ryp}
+      else
+        px = rect.left + cx * rect.width
+        py = rect.top + cy * rect.height
+        r = radial_radius(rect, px, py)
+        {r, r}
+      end
+    end
   end
 end

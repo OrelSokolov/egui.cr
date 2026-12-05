@@ -4269,12 +4269,15 @@ static void sh_draw_mesh3d(const float* mvp, int blend, int prim,
 // ~1 px AA band stays one physical pixel at any dpi scale.
 
 #define SH_SDF_MAX_INST 2048
-// 40 floats: the original 28 (see the layout comment above) plus
+// 48 floats: the original 28 (see the layout comment above) plus
 // [28..31] clip x0,y0(bottom-up),x1,y1 in FRAMEBUFFER pixels (the
 // per-instance scissor — what lets batches merge across clip groups)
-// and [32..35] the atlas uv rect (kind 2 glyph quads), [36..39] spare.
-#define SH_SDF_INST_BYTES (40 * 4)
-#define SH_SDF_INST_FLOATS 40
+// and [32..35] the atlas uv rect (kind 2 glyph quads), [36..43] the
+// analytic gradient (GRADIENT_SHADERS.md: [36] kind 0/1/2, [37] the
+// ramp-texture row v, [38..40] linear kx/ky/off or [38..41] radial
+// cx/cy/inv_rx/inv_ry), [44..47] spare.
+#define SH_SDF_INST_BYTES (48 * 4)
+#define SH_SDF_INST_FLOATS 48
 // Initial size of the instance-append ring: sg_append_buffer allows
 // MANY writes into one buffer per frame, so batches share ring slots
 // and the ring only grows when a frame's instance data genuinely
@@ -4443,6 +4446,8 @@ static const char SH_SDF_VS_MTL[] =
     "    float4 i_ext [[attribute(7)]];\n"
     "    float4 i_clip [[attribute(8)]];\n"
     "    float4 i_uv [[attribute(9)]];\n"
+    "    float4 i_grad0 [[attribute(10)]];\n"
+    "    float4 i_grad1 [[attribute(11)]];\n"
     "};\n"
     "struct vs_out {\n"
     "    float4 pos [[position]];\n"
@@ -4457,6 +4462,8 @@ static const char SH_SDF_VS_MTL[] =
     "    float4 v_ext [[flat]];\n"
     "    float4 v_clip [[flat]];\n"
     "    float4 v_uv [[flat]];\n"
+    "    float4 v_grad0 [[flat]];\n"
+    "    float4 v_grad1 [[flat]];\n"
     "};\n"
     "vertex vs_out _main(vs_in in [[stage_in]],\n"
     "                    constant sdf_vs_t& u [[buffer(0)]]) {\n"
@@ -4472,6 +4479,8 @@ static const char SH_SDF_VS_MTL[] =
     "    o.v_ext = in.i_ext;\n"
     "    o.v_clip = in.i_clip;\n"
     "    o.v_uv = in.i_uv;\n"
+    "    o.v_grad0 = in.i_grad0;\n"
+    "    o.v_grad1 = in.i_grad1;\n"
     "    o.pos = u.mvp * float4(in.i_rect.xy + o.v_p, 0.0, 1.0);\n"
     "    return o;\n"
     "}\n";
@@ -4503,7 +4512,9 @@ static const char SH_SDF_FS_MTL[] =
     "               float4 v_params [[flat]];\n"
     "               float4 v_ext [[flat]];\n"
     "               float4 v_clip [[flat]];\n"
-    "               float4 v_uv [[flat]]; };\n"
+    "               float4 v_uv [[flat]];\n"
+    "               float4 v_grad0 [[flat]];\n"
+    "               float4 v_grad1 [[flat]]; };\n"
     "static float sd_round_box(float2 p, float2 half_size, float4 radii) {\n"
     "    float r = p.x < 0.0 ? (p.y < 0.0 ? radii.x : radii.w)\n"
     "                        : (p.y < 0.0 ? radii.y : radii.z);\n"
@@ -4554,7 +4565,17 @@ static const char SH_SDF_FS_MTL[] =
     "                       + p_i.y / max(2.0 * in.v_half.y, 1e-4) + 1.0) * 0.5,\n"
     "                       0.0, 1.0)\n"
     "                : clamp(p_i.y / max(2.0 * in.v_half.y, 1e-4) + 0.5, 0.0, 1.0);\n"
-    "            float4 fill = mix(in.v_fill, in.v_fill2, t);\n"
+    // Analytic gradient (GRADIENT_SHADERS.md): t from the per-sample
+    // position, the stop colors ride the shared ramp texture (one
+    // fetch). kind 1 linear t = dot(p, (kx,ky)) + off; kind 2 radial
+    // t = length((p - c) * (1/rx, 1/ry)).
+    "            float4 fill = in.v_grad0.x > 0.5\n"
+    "                ? atlas_tex.sample(atlas_smp, float2(\n"
+    "                      in.v_grad0.x < 1.5\n"
+    "                          ? clamp(p_i.x * in.v_grad0.z + p_i.y * in.v_grad0.w + in.v_grad1.x, 0.0, 1.0)\n"
+    "                          : clamp(length((p_i - in.v_grad0.zw) * in.v_grad1.xy), 0.0, 1.0),\n"
+    "                      in.v_grad0.y))\n"
+    "                : mix(in.v_fill, in.v_fill2, t);\n"
     "            col = has_stroke > 0.5\n"
     "                ? mix(in.v_stroke, fill, (d + sw) > 0.0 ? 0.0 : 1.0)\n"
     "                : fill;\n"
@@ -4583,6 +4604,8 @@ static const char SH_SDF_VS[] =
     "layout(location = 7) in vec4 i_ext;\n"
     "layout(location = 8) in vec4 i_clip;\n"
     "layout(location = 9) in vec4 i_uv;\n"
+    "layout(location = 10) in vec4 i_grad0;\n"
+    "layout(location = 11) in vec4 i_grad1;\n"
     "uniform mat4 u_mvp;\n"
     "out vec2 v_p;\n"
     "out vec2 v_uv01;\n"
@@ -4595,6 +4618,8 @@ static const char SH_SDF_VS[] =
     "flat out vec4 v_ext;\n"
     "flat out vec4 v_clip;\n"
     "flat out vec4 v_uv;\n"
+    "flat out vec4 v_grad0;\n"
+    "flat out vec4 v_grad1;\n"
     "void main() {\n"
     "    v_p = corner * i_rect.zw;\n"
     "    v_uv01 = corner * 0.5 + 0.5;\n"
@@ -4607,6 +4632,8 @@ static const char SH_SDF_VS[] =
     "    v_ext = i_ext;\n"
     "    v_clip = i_clip;\n"
     "    v_uv = i_uv;\n"
+    "    v_grad0 = i_grad0;\n"
+    "    v_grad1 = i_grad1;\n"
     "    gl_Position = u_mvp * vec4(i_rect.xy + v_p, 0.0, 1.0);\n"
     "}\n";
 // Non-instanced twin for the rounded-clip mask/unmask draws: the shape
@@ -4633,12 +4660,16 @@ static const char SH_SDF_MASK_VS[] =
     "flat out vec4 v_ext;\n"
     "flat out vec4 v_clip;\n"
     "flat out vec4 v_uv;\n"
+    "flat out vec4 v_grad0;\n"
+    "flat out vec4 v_grad1;\n"
     "out vec2 v_uv01;\n"
     "void main() {\n"
     "    v_p = corner * u_rect.zw;\n"
     "    v_uv01 = corner * 0.5 + 0.5;\n"
     "    v_clip = vec4(-1e9, -1e9, 1e9, 1e9);\n"
     "    v_uv = vec4(0.0);\n"
+    "    v_grad0 = vec4(0.0);\n"
+    "    v_grad1 = vec4(0.0);\n"
     "    v_half = u_mparam.xy;\n"
     "    v_radii = u_radii;\n"
     "    v_fill = vec4(1.0);\n"
@@ -4660,6 +4691,8 @@ static const char SH_SDF_FS[] =
     "flat in vec4 v_ext;\n"
     "flat in vec4 v_clip;\n"
     "flat in vec4 v_uv;\n"
+    "flat in vec4 v_grad0;\n"
+    "flat in vec4 v_grad1;\n"
     "in vec2 v_uv01;\n"
     "uniform sampler2D atlas_smp;\n"
     "out vec4 frag_color;\n"
@@ -4770,12 +4803,23 @@ static const char SH_SDF_FS[] =
     "    return;\n"
     "#endif\n"
     "    if (cov <= 0.0) discard;\n"
-    "    float t = v_ext.z > 0.5\n"
-    "        ? clamp((v_p.x / max(2.0 * v_half.x, 1e-4)\n"
-    "                + v_p.y / max(2.0 * v_half.y, 1e-4) + 1.0) * 0.5,\n"
-    "               0.0, 1.0)\n"
-    "        : clamp(v_p.y / max(2.0 * v_half.y, 1e-4) + 0.5, 0.0, 1.0);\n"
-    "    vec4 fill = mix(v_fill, v_fill2, t);\n"
+    // Fill color: analytic gradient (GRADIENT_SHADERS.md) or the
+    // fill/fill2 Gouraud pair. kind 1 linear: t = dot(p, (kx,ky)) + off
+    // (the CPU precomputed axis projection); kind 2 radial:
+    // t = length((p - c) * (1/rx, 1/ry)). The stop colors ride the
+    // shared ramp texture — one fetch, v_grad0.y is the row v.
+    "    vec4 fill = v_grad0.x > 0.5\n"
+    "        ? texture(atlas_smp, vec2(\n"
+    "              v_grad0.x < 1.5\n"
+    "                  ? clamp(v_p.x * v_grad0.z + v_p.y * v_grad0.w + v_grad1.x, 0.0, 1.0)\n"
+    "                  : clamp(length((v_p - v_grad0.zw) * v_grad1.xy), 0.0, 1.0),\n"
+    "              v_grad0.y))\n"
+    "        : mix(v_fill, v_fill2,\n"
+    "              v_ext.z > 0.5\n"
+    "                  ? clamp((v_p.x / max(2.0 * v_half.x, 1e-4)\n"
+    "                          + v_p.y / max(2.0 * v_half.y, 1e-4) + 1.0) * 0.5,\n"
+    "                         0.0, 1.0)\n"
+    "                  : clamp(v_p.y / max(2.0 * v_half.y, 1e-4) + 0.5, 0.0, 1.0));\n"
     "    vec4 color = fill;\n"
     "    if (v_stroke.a > 0.0 && v_ext.x > 0.0) {\n"
     "        float sw = v_ext.x * ppp;\n"
@@ -4803,6 +4847,8 @@ static const char SH_SDF_VS[] =
     "layout(location = 7) in vec4 i_ext;\n"
     "layout(location = 8) in vec4 i_clip;\n"
     "layout(location = 9) in vec4 i_uv;\n"
+    "layout(location = 10) in vec4 i_grad0;\n"
+    "layout(location = 11) in vec4 i_grad1;\n"
     "uniform mat4 u_mvp;\n"
     "out vec2 v_p;\n"
     "out vec2 v_uv01;\n"
@@ -4815,6 +4861,8 @@ static const char SH_SDF_VS[] =
     "flat out vec4 v_ext;\n"
     "flat out vec4 v_clip;\n"
     "flat out vec4 v_uv;\n"
+    "flat out vec4 v_grad0;\n"
+    "flat out vec4 v_grad1;\n"
     "void main() {\n"
     "    v_p = corner * i_rect.zw;\n"
     "    v_uv01 = corner * 0.5 + 0.5;\n"
@@ -4827,6 +4875,8 @@ static const char SH_SDF_VS[] =
     "    v_ext = i_ext;\n"
     "    v_clip = i_clip;\n"
     "    v_uv = i_uv;\n"
+    "    v_grad0 = i_grad0;\n"
+    "    v_grad1 = i_grad1;\n"
     "    gl_Position = u_mvp * vec4(i_rect.xy + v_p, 0.0, 1.0);\n"
     "}\n";
 // Non-instanced mask/unmask twin — see the GLCORE comment above.
@@ -4847,12 +4897,16 @@ static const char SH_SDF_MASK_VS[] =
     "flat out vec4 v_ext;\n"
     "flat out vec4 v_clip;\n"
     "flat out vec4 v_uv;\n"
+    "flat out vec4 v_grad0;\n"
+    "flat out vec4 v_grad1;\n"
     "out vec2 v_uv01;\n"
     "void main() {\n"
     "    v_p = corner * u_rect.zw;\n"
     "    v_uv01 = corner * 0.5 + 0.5;\n"
     "    v_clip = vec4(-1e9, -1e9, 1e9, 1e9);\n"
     "    v_uv = vec4(0.0);\n"
+    "    v_grad0 = vec4(0.0);\n"
+    "    v_grad1 = vec4(0.0);\n"
     "    v_half = u_mparam.xy;\n"
     "    v_radii = u_radii;\n"
     "    v_fill = vec4(1.0);\n"
@@ -4875,6 +4929,8 @@ static const char SH_SDF_FS[] =
     "flat in vec4 v_ext;\n"
     "flat in vec4 v_clip;\n"
     "flat in vec4 v_uv;\n"
+    "flat in vec4 v_grad0;\n"
+    "flat in vec4 v_grad1;\n"
     "in vec2 v_uv01;\n"
     "uniform sampler2D atlas_smp;\n"
     "out vec4 frag_color;\n"
@@ -4985,12 +5041,23 @@ static const char SH_SDF_FS[] =
     "    return;\n"
     "#endif\n"
     "    if (cov <= 0.0) discard;\n"
-    "    float t = v_ext.z > 0.5\n"
-    "        ? clamp((v_p.x / max(2.0 * v_half.x, 1e-4)\n"
-    "                + v_p.y / max(2.0 * v_half.y, 1e-4) + 1.0) * 0.5,\n"
-    "               0.0, 1.0)\n"
-    "        : clamp(v_p.y / max(2.0 * v_half.y, 1e-4) + 0.5, 0.0, 1.0);\n"
-    "    vec4 fill = mix(v_fill, v_fill2, t);\n"
+    // Fill color: analytic gradient (GRADIENT_SHADERS.md) or the
+    // fill/fill2 Gouraud pair. kind 1 linear: t = dot(p, (kx,ky)) + off
+    // (the CPU precomputed axis projection); kind 2 radial:
+    // t = length((p - c) * (1/rx, 1/ry)). The stop colors ride the
+    // shared ramp texture — one fetch, v_grad0.y is the row v.
+    "    vec4 fill = v_grad0.x > 0.5\n"
+    "        ? texture(atlas_smp, vec2(\n"
+    "              v_grad0.x < 1.5\n"
+    "                  ? clamp(v_p.x * v_grad0.z + v_p.y * v_grad0.w + v_grad1.x, 0.0, 1.0)\n"
+    "                  : clamp(length((v_p - v_grad0.zw) * v_grad1.xy), 0.0, 1.0),\n"
+    "              v_grad0.y))\n"
+    "        : mix(v_fill, v_fill2,\n"
+    "              v_ext.z > 0.5\n"
+    "                  ? clamp((v_p.x / max(2.0 * v_half.x, 1e-4)\n"
+    "                          + v_p.y / max(2.0 * v_half.y, 1e-4) + 1.0) * 0.5,\n"
+    "                         0.0, 1.0)\n"
+    "                  : clamp(v_p.y / max(2.0 * v_half.y, 1e-4) + 0.5, 0.0, 1.0));\n"
     "    vec4 color = fill;\n"
     "    if (v_stroke.a > 0.0 && v_ext.x > 0.0) {\n"
     "        float sw = v_ext.x * ppp;\n"
@@ -5145,9 +5212,9 @@ static void sh_sdf_ensure(void) {
     };
     pd.layout.buffers[0].stride = 8; // static quad: 2 floats
     pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
-    pd.layout.buffers[1].stride = SH_SDF_INST_BYTES; // PER_INSTANCE vec4×10
+    pd.layout.buffers[1].stride = SH_SDF_INST_BYTES; // PER_INSTANCE vec4×11
     pd.layout.buffers[1].step_func = SG_VERTEXSTEP_PER_INSTANCE;
-    for (int i = 0; i < 10; i++)
+    for (int i = 0; i < 11; i++)
         pd.layout.attrs[1 + i] = (sg_vertex_attr_state){
             .buffer_index = 1, .offset = (uint16_t)(i * 16),
             .format = SG_VERTEXFORMAT_FLOAT4,
@@ -5176,7 +5243,7 @@ static void sh_sdf_ensure(void) {
     pd.shader = g_sdf_mask_shd;
     pd.layout.buffers[1].stride = 0;
     pd.layout.buffers[1].step_func = SG_VERTEXSTEP_PER_VERTEX;
-    for (int i = 0; i < 10; i++)
+    for (int i = 0; i < 11; i++)
         pd.layout.attrs[1 + i] = (sg_vertex_attr_state){0};
     pd.colors[0].write_mask = SG_COLORMASK_NONE;
     pd.colors[0].blend.enabled = false;
@@ -5338,9 +5405,9 @@ static void sh_sdf_ensure(void) {
         };
         pd.layout.buffers[0].stride = 8; // static quad: 2 floats
         pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
-        pd.layout.buffers[1].stride = SH_SDF_INST_BYTES; // PER_INSTANCE vec4×10
+        pd.layout.buffers[1].stride = SH_SDF_INST_BYTES; // PER_INSTANCE vec4×11
         pd.layout.buffers[1].step_func = SG_VERTEXSTEP_PER_INSTANCE;
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < 11; i++)
             pd.layout.attrs[1 + i] = (sg_vertex_attr_state){
                 .buffer_index = 1, .offset = (uint16_t)(i * 16),
                 .format = SG_VERTEXFORMAT_FLOAT4,
