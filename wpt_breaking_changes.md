@@ -3,6 +3,187 @@
 Движковые изменения под браузерную совместимость (WPT), которые меняют
 существующее поведение/визуал не-WPT сцен. Новые записи сверху.
 
+## 2026-12-05 — word-spacing-семейство: `white-space: pre`, документальные пробелы, ws в wrap-мере, `text-align: justify` (`html_doc.cr`, `fonts.cr`, `galley.cr`, `painter.cr`, `widgets/label.cr`)
+
+Кластер `word-spacing-*` доведён до 69/69 (было 16 красных в
+`-007/008/019…101` + 4: remove-space-004/006, characters-001,
+justify-001).
+
+- **Документальные пробелы = ASCII пять** (`#norm`): таб/LF/FF/CR/
+  space сворачиваются, NBSP (U+00A0) и идеографический пробел
+  (U+3000) — НЕ сворачиваются и на краях рана не отрезаются (браузер
+  рендерит их как есть). `word-spacing` сидит ровно на сепараторах
+  U+0020/U+00A0 (css-text-3), U+3000 — просто глиф с обычным
+  advance (remove-space-006: сепараторы дают +ws, идеографический —
+  нет).
+- **`white-space: pre/pre-wrap/break-spaces`** (`#preserved_whitespace?`
+  в ране инлайна): фаза-1 свёртки не проходит — текстовый узел идёт
+  verbatim (пробельные серии, табы, переводы строк; одиночный \n
+  сразу после стартового тега срезается, как у `<pre>`).
+  whitespace-only текстовые узлы перестают пропускаться
+  (`#render_inline_nodes`, `#skip_node?` гвардятся) — одиночный
+  пробел МЕЖДУ двумя инлайн-элементами в pre отдаёт ширину
+  (characters-001). Переводы строк в pre-тексте = жёсткие разрывы
+  строк (токенизатор :break).
+- **ws/letter-spacing в wrap-мере резолвнутых стеков**
+  (`Fonts::WrapState#measure_token`): раны с `font-family` измеряются
+  через ЧУЖОЙ стек (Ahem), у которого глобальные spacing нулевые —
+  wrap считался уже, чем краска (TextCmd тянет per-run ws), строки
+  рвались без учёта ws. Теперь внешний tracking/word gap
+  подмешиваются к резолвнутому стеку на время меры.
+- **`text-align: justify`** (`Label#align == :justify`,
+  `Painter#paint_galley(justify_width:)`): строки, закрытые ПЕРЕНОСОМ
+  (флаг `Galley::Row#wrap_break?` — не последняя и не после \n),
+  растягиваются до ширины строки боксa на краске — свободная ширина
+  делится по межсловным зазорам через добавку к красимому
+  word_spacing (крайний невидимый хвостовой пробел gaining не виден).
+  `text-align: center/right/justify` доезжают до инлайн-ранов html
+  напрямую (`#render_inline`, class_vars на этом пути пустые).
+- **Спеки переведены на новый контракт** (старое поведение движка
+  было не-браузерным): `core_spec` «hard-breaks a word…» →
+  «keeps a word… unbroken (CSS overflow-wrap: normal)»;
+  `panel_overflow_spec` — unbreakable run шире остатка строки
+  марширует за край региона полной шириной (continuation), нулевой
+  виджет садится на курс продолжения.
+
+## 2026-12-04 — line-height-семейство linebox: em-офсеты abspos, коллапс отрицательных margin, NBSP-контент, computed line-height (`html_doc.cr`, `ui.cr`)
+
+Группа `linebox/line-height-*` (79 тестов: 8 → 75 зелёных; полный
+корпус: 3053 → 2931 красных).
+
+- **`top/right/bottom/left` резолвятся от font-size элемента**
+  (`html_doc#css_lengths_px`): офсетные ключи добавлены к
+  box-model-набору, чьи `em`/`ex` считаются через `#font_len_px` от
+  computed размера цепочки — движковый `Ui#box_positioning` не знает
+  per-element стиля и читал `em` от контекстного дефолта 16px
+  (`left: 1.1em` при `font: 20px Ahem` = 17.6px вместо 22px). Тот же
+  резолв включён в abspos-путях inline-блока и `<img>` (div-путь уже
+  прогонял стили через `css_lengths_px`).
+- **Попарный коллапс вертикальных margin по CSS 8.3.1**
+  (`ui.cr#margin_collapse_pair`, точки: `#apply_flow_gap`,
+  `#flush_flow_gap`, `#static_position_dy`): два маржина одного знака
+  схлопываются в max, разных — в СУММУ (max положительных + min
+  отрицательных). Старый чистый `max` глотал `margin-top: -10px`
+  рядом с положительным хвостом соседа. Плюс `eff_top` в `Ui#box`
+  больше не максит собственный margin-top бокса с неявным нулём при
+  отсутствии block-первенца — отрицательный ведущий margin любого
+  блока доехал до flow-гэпа (до этого молча клампился в 0).
+- **NBSP — это контент** (`html_doc#norm`, `#skip_node?`,
+  `#render_inline_nodes`, `#cell_empty?`, `#trailing_space?`):
+  свёртка и edge-strip пробельных текстов переведены на явный
+  ASCII-класс `[ \t\r\n\f\v]` — PCRE `\s` в Crystal юникодный и
+  съедал U+00A0: ячейка/строка с одиноким `&nbsp;` схлопывалась в
+  ноль (пустая таблица на div'ах, применительно к
+  `line-height-applies-to`). Не-WPT сцены с `&nbsp;`-заполнителями
+  получат реально рисуемый неразрывный пробел.
+- **Наследование computed line-height** (`html_doc#declared_line_height`):
+  px/em/% значения резолвятся на элементе-деклараторе (его computed
+  font-size, ближайшее объявление в цепи) и наследуются абсолютными
+  px; безразмерное число наследуется множителем и пере-резолвится на
+  каждом элементе (CSS computed-value модель). Раньше `em` каждый раз
+  считался от размера наследника (`line-height: 1em` при 10px
+  деклараторе и 50px наследнике давал 50px вместо 10px).
+- **`position: relative` на inline `<img>`** (`html_doc`, ветка "img" в
+  `#render_inline`): replaced-элемент сдвигается целиком
+  (`#inline_rel_bracket`, paint-only) — сдвиг вида
+  `img + img { left: 2px }` в ref-парах больше не игнорируется.
+- **`ex` в line-height** (`html_doc#css_line_height`): единица
+  измеряет x-height собственного семейства элемента (как в
+  `#font_len_px`), раньше молча давала дефолт.
+- Убран отладочный `puts` из текстового прогона `#render_inline`
+  (шумел на каждый пробельный текстовый узел).
+
+Остаток группы (4 красных, вне исходного списка): `line-height-125`
+(фон inline-span не рисуется на run-пути — «PASS» белый на зелёном не
+закрывает «FAIL»), `line-height-127/129` (line box с img:
+`vertical-align: top/bottom` + отрицательные margin у replaced в
+строке не схлопывают строку в ноль), `line-height-bleed-001`
+(baseline при `line-height: 0` на крупном серифном шрифте — глиф на
+10px ниже браузера).
+
+## 2026-12-04 — CSS paint-order: плоская модель слоёв, `z-index`, `float: left` (`html.cr`, `html_doc.cr`, `ui.cr`, `painter.cr`, `layer.cr`)
+
+Группа `zindex/*` + `stacking-context/zindex-affects-block-in-inline`
+(30 тестов, все красные → зелёные).
+
+- **Домен слоёв расширен до Int32** (`layer.cr`, `painter.cr`):
+  `LayerId`/`Painter#layer=` больше не клампят z в `[0, 100]` — CSS
+  `z-index` (от `-2147483648` до `2147483647`) живёт на той же оси.
+  Быстрый counting sort остался для плотного окна `[0, MAX_LAYER_Z]`
+  (app-словарь панелей/попапов не сместился), значения вне окна —
+  order-stable comparison sort (смещение — только скорость для
+  документов с экстримальным z).
+- **Плоская CSS paint-order модель** (`html_doc#z_overlays`/`#z_style`,
+  база `Html::DOC_BASE_Z = 1e9`): фон canvas — слой 1 (над app-панелью),
+  блоки потока — ambient `DOC_BASE_Z`, float'ы — +1 (полоса float'ов),
+  inline-контент — +2 брекетом `#flush_inline` (CSS Appendix E: inline
+  поверх float'ов ВНЕ ЗАВИСИМОСТИ от tree order), positioned —
+  `auto`/`0` → +3 (полоса positioned, tree order внутри), `n > 0` →
+  `+3+n`, `n < 0` — интерполяция порядка-сохраняющая в зазоре
+  (canvas, ambient). `z-index` применяется только к positioned и
+  float'ам; невалидное значение (`2.5`) роняет объявление; `+5`,
+  `2147483648`, `inherit` — по CSS. Не-WPT html-сцены с
+  перекрытиями текст/float/abspos перекрасятся в браузерный порядок.
+- **Статическая позиция out-of-flow** (`ui.cr#static_position_dy`):
+  abspos с auto-офсетами садится на гипотетическое место потока —
+  pending zазор предыдущего сиблинга (его `margin-bottom`) учитывается
+  (`z-index-015..017`: квадрат уезжал на 16px выше).
+- **`float: left` — out-of-flow** (`render_float` получил `side`):
+  раньше left-float оставался в потоке обычным блоком; теперь — как
+  right: выходит из потока, прижимается к левому content-краю,
+  стекуется против ранних left-float'ов (`FloatBand` несёт сторону),
+  собственный отрицательный `margin-top` поднимает его над
+  гипотетической позицией (stack-floats трюк), `em`-размеры
+  резолвятся против computed шрифта цепочки. Документы с left-float
+  выкладкой перестанут резервировать под float слот потока.
+- **`z-index: inherit`** резолвится по inherit-цепочке деклараций
+  (как остальные свойства — `z-index-014`).
+
+## 2026-12-04 — soft wrap opportunities, overflow-продолжение строки, клип по padding-box (`fonts.cr`, `ui.cr`, `html_doc.cr`)
+
+Группа `ui/overflow-applies-to-*` (13 тестов, все красные → зелёные).
+
+- **Слова не ломаются посимвольно** (`fonts.cr#WrapState#add_word`):
+  убран hard-break слова длиннее всей строки — CSS `overflow-wrap:
+  normal` (initial): длинное слово ПЕРЕПОЛНЯЕТ строку бокса. Не-WPT
+  сцены с длинными безпробельными строками (URL в узких колонках)
+  теперь текут за край вместо вертикального столбика букв; разрыв
+  внутри слова появится только с `overflow-wrap`/`word-break`.
+- **Inline-glue: нет soft wrap на границе элементов** (`ui.cr
+  @glue_next`/`no_line_break_before`, `html_doc.cr` `@inline_glue`):
+  смежные inline-раны без whitespace между ними — одна неразрывная
+  последовательность; перенос строки между `<span>a</span><span>b</span>`
+  больше не происходит (раньше элементная граница была точкой переноса).
+  Glue сбрасывается whitespace-узлом/хвостом, атомарным inline
+  (inline-block/img/br/…), abspos и каждой новой строкой (#flush_inline).
+- **Overflow-продолжение строки** (`ui.cr#allocate_space`, `overflow_x`):
+  виджет wrap-строки, оставшийся на линии (неразрывный ран шире строки
+  или glued-ран за полным строком), сохраняет полную ширину и ведёт
+  курсор за дальний край региона (CSS: line box переполняет containing
+  block, следующие inline-боксы продолжаются за ним). Edge-pin курсора
+  остался только no-wrap строкам (тулбары) — там продолжение означало
+  марши виджетов за край панели.
+- **`overflow: hidden` клипует по padding-box** (`ui.cr#box`): CSS
+  11.1.1 — клип = border-box минус собственные рамки бокса (раньше
+  клип был по border-box, у рамочного бокса свисала border-широкая
+  полоска контента). Скруглённый движковый клип (без явного overflow)
+  остался по border-box — это край рисуемой кривой.
+- **`overflow` не применяется к структурным таблицным боксам**
+  (`html_doc.cr#sans_overflow`): row-group/header-group/footer-group и
+  table-row не клипуют (CSS: overflow только у block containers);
+  table/table-cell/caption по-прежнему клипуют (`ui/overflow-applies-to-007`
+  — «applies to table-cell»).
+- **Клип-брекеты painter'а не отпускают document z-lifts** (`painter.cr`,
+  `layer.cr` `DOC_PAINT_BASE_Z`): правило popup-побега
+  (`z > layer && z < POPUP_LAYER_Z`) при document-слоях (`DOC_BASE_Z` =
+  1e9+) пропускало ВСЁ, что выше метки скобки, — контент с z-index
+  (и любая надбандовая живопись) выходил из-под `overflow: hidden`
+  предка. Теперь из скобки убегает только app-popup окно; document
+  z-lifts (≥ `DOC_PAINT_BASE_Z`, литерал дублирует `Html::DOC_BASE_Z` —
+  painter компилируется standalone) остаются клипнутыми, как в CSS.
+  (Правка чинит ногу, сломанную параллельным заходом слоёв; попапы
+  поверх карточек ведут себя как раньше.)
+
 ## 2026-12-04 — боксы html/body, content-box у placed_box, CB = padding-box, blockification inline, inline-padding (`html_doc.cr`, `ui.cr`, `wpt_runner.cr`)
 
 - **`<html>`/`<body>` — настоящие CSS-боксы** (`html_doc#document`,

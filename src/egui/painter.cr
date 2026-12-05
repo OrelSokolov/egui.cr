@@ -574,6 +574,9 @@ module Egui
     # same value (`Fonts#with_letter_spacing`) or centered/right-
     # aligned text drifts off its slot.
     getter letter_spacing : Float64?
+    # Per-text word gap (CSS `word-spacing`, px after each space):
+    # same nil/override contract as `letter_spacing`.
+    getter word_spacing : Float64?
     getter clip_corners : CornerRadii?
     getter xform : Affine2?
 
@@ -581,13 +584,14 @@ module Egui
                    @size : Float64, @color : Color32, @family : String? = nil,
                    @bold : Bool = false, @italic : Bool = false,
                    @letter_spacing : Float64? = nil,
+                   @word_spacing : Float64? = nil,
                    @clip_corners : CornerRadii? = nil,
                    @xform : Affine2? = nil)
     end
 
     def with_clip(clip : Rect, clip_corners : CornerRadii?) : self
       TextCmd.new(clip, @pos, @text, @size, @color, @family, bold?,
-        italic?, @letter_spacing, clip_corners, @xform)
+        italic?, @letter_spacing, @word_spacing, clip_corners, @xform)
     end
   end
 
@@ -1070,7 +1074,8 @@ module Egui
         when TextCmd
           TextCmd.new(cmd.clip, cmd.pos, cmd.text, cmd.size,
             fade(cmd.color), cmd.family, cmd.bold?, cmd.italic?,
-            cmd.letter_spacing, cmd.clip_corners, merged)
+            cmd.letter_spacing, cmd.word_spacing, cmd.clip_corners,
+            merged)
         when CircleCmd
           CircleCmd.new(cmd.clip, cmd.center, cmd.radius,
             fade_opt(cmd.fill), fade_opt(cmd.stroke), cmd.stroke_width,
@@ -1127,7 +1132,7 @@ module Egui
         when TextCmd
           TextCmd.new(cmd.clip, pt(cmd.pos), cmd.text, cmd.size * k,
             fade(cmd.color), cmd.family, cmd.bold?, cmd.italic?,
-            cmd.letter_spacing, cmd.clip_corners)
+            cmd.letter_spacing, cmd.word_spacing, cmd.clip_corners)
         when CircleCmd
           CircleCmd.new(cmd.clip, pt(cmd.center), cmd.radius * k,
             fade_opt(cmd.fill), fade_opt(cmd.stroke), cmd.stroke_width * k,
@@ -1164,6 +1169,9 @@ module Egui
     end
 
     getter commands : Array(PaintCmd)
+    # The per-command layer tags (parallel to #commands) — paint-order
+    # debugging and the backend replay path.
+    getter layers : Array(Int32)
     # Damage tracking (FPS_OPTIMIZATION.md §2): union of the rects
     # whose paint-cache keys CHANGED this frame. Reset every #clear;
     # exact for a fully cache-keyed tree, a lower bound otherwise —
@@ -1229,7 +1237,10 @@ module Egui
     end
 
     def layer=(z : Int32)
-      @layer = z.clamp(0, MAX_LAYER_Z)
+      # the z stays raw — the full Int32 domain is the layer axis
+      # (CSS z-index in documents; the counting sort's dense window
+      # is only an optimization, see #commands_in_layer_order)
+      @layer = z
     end
 
     def clip=(rect : Rect)
@@ -1332,7 +1343,8 @@ module Egui
         # — z-index does not escape `overflow: hidden` in CSS — while
         # popups/tooltips (POPUP_LAYER_Z and above) deliberately escape
         # (a menu opened inside a rounded card must not be cut by it).
-        next unless z == layer || (z > layer && z < POPUP_LAYER_Z)
+        next unless z == layer || (z > layer && z < POPUP_LAYER_Z) ||
+                    (z > layer && z >= DOC_PAINT_BASE_Z)
         cmd = @commands[i]
         next if cmd.is_a?(NoopCmd)
         next if cmd.is_a?(ShadowCmd) && !cmd.inset? && !cuts_shadows
@@ -1363,7 +1375,8 @@ module Egui
       start, layer = mark
       (start...@commands.size).each do |i|
         z = @layers[i]
-        next unless z == layer || (z > layer && z < POPUP_LAYER_Z)
+        next unless z == layer || (z > layer && z < POPUP_LAYER_Z) ||
+                    (z > layer && z >= DOC_PAINT_BASE_Z)
         cmd = @commands[i]
         next if cmd.is_a?(NoopCmd)
         clip = cmd_clip(cmd)
@@ -1796,6 +1809,7 @@ module Egui
              family : String? = nil, bold : Bool = false,
              italic : Bool = false,
              letter_spacing : Float64? = nil,
+             word_spacing : Float64? = nil,
              anchor : Symbol = :left,
              max_width : Float64? = nil) : Nil
       return if text.empty? # nothing to rasterize (Fonts#fit gave up)
@@ -1822,7 +1836,7 @@ module Egui
         pos = Pos2.new(pos.x - (anchor == :center ? w / 2.0 : w), pos.y)
       end
       add(TextCmd.new(@clip, pos, text, size, color, family, bold, italic,
-        letter_spacing))
+        letter_spacing, word_spacing))
     end
 
     # Paint a laid-out Galley with `pos` as its top-left corner
@@ -1843,14 +1857,17 @@ module Egui
     # `letter_spacing` (CSS `letter-spacing`, px) forwards to every
     # run's TextCmd AND the chip/underline width measurements, so the
     # painted advance matches the galley that was laid out under
-    # `Fonts#with_letter_spacing`.
+    # `Fonts#with_letter_spacing`. `word_spacing` (CSS `word-spacing`,
+    # px after each space) rides the same contract.
     def paint_galley(pos : Pos2, galley : Galley, fonts : Fonts,
                      default_color : Color32, family : String? = nil,
                      resolve : ((String?, Bool, Bool) -> Fonts)? = nil,
                      selection : Array(Tuple(Int32, Float64, Float64))? = nil,
                      selection_color : Color32? = nil,
                      row_align : Symbol? = nil,
-                     letter_spacing : Float64? = nil) : Nil
+                     letter_spacing : Float64? = nil,
+                     word_spacing : Float64? = nil,
+                     justify_width : Float64? = nil) : Nil
       # Cull rows outside the clip rect: a scrolled textarea with a
       # multi-megabyte galley must not tessellate (and rasterize) every
       # row of the buffer each frame — only the visible window. Rows
@@ -1869,6 +1886,42 @@ module Egui
              when :right  then {galley.size.x - row.width, 0.0}.max
              else              0.0
              end
+        # `text-align: justify` (CSS Text §10.2): a WRAP-broken line
+        # (never the last line, never one a '\n' closed) stretches to
+        # the line box — the free width splits evenly over the line's
+        # word gaps. The stretch rides the PAINTED word spacing: each
+        # run draws as one TextCmd whose glyphs re-shape with
+        # `word_spacing`, so a per-space bump moves every gap exactly
+        # (the trailing line-end space gains too — nothing follows it,
+        # so it stays invisible, like the browser's trimmed edge
+        # space). `delta` targets the LAST non-space glyph's edge at
+        # the line box's far edge.
+        row_ws = word_spacing
+        if row_align == :justify && row.wrap_break? &&
+           ri < galley.rows.size - 1 && (jw = justify_width)
+          stripped = row.text.rstrip(" ")
+          gaps = stripped.count(' ')
+          if gaps > 0 && row.width < jw
+            cut = stripped.size # chars up to the last non-space glyph
+            base = 0.0
+            acc = 0
+            row.runs.each do |run|
+              run_fonts_j = resolve ? resolve.not_nil!.call(run.family,
+                run.bold?, run.italic?) : fonts
+              w = run_fonts_j.with_word_spacing(word_spacing || 0.0) do
+                run_fonts_j.with_letter_spacing(letter_spacing || 0.0) do
+                  run_fonts_j.measure(
+                    acc + run.text.size <= cut ? run.text
+                      : (acc < cut ? run.text[0, cut - acc] : ""), run.size).x
+                end
+              end
+              base += w if acc < cut
+              acc += run.text.size
+            end
+            row_ws = (word_spacing || 0.0) + (jw - base) / gaps
+            dx = 0.0
+          end
+        end
         # The row's SHARED baseline (see Galley::Row#ascent): every run
         # aligns on it, whatever stack it draws through. Each run's
         # TextCmd still anchors the em-box CENTER (`#text` semantics the
@@ -1918,7 +1971,7 @@ module Egui
           color = run.color || default_color
           run_family = run.family || family
           text(run_pos, run.text, run.size, color, run_family,
-            run.bold?, run.italic?, letter_spacing)
+            run.bold?, run.italic?, letter_spacing, row_ws)
           if run.underline?
             w = run_fonts.with_letter_spacing(letter_spacing || 0.0) do
               run_fonts.measure(run.text, run.size).x
@@ -2027,23 +2080,42 @@ module Egui
     # flushing after an overlay was painted) falls through to a real
     # counting sort and a fresh array.
     def commands_in_layer_order : Array(PaintCmd)
-      # Counting sort over the clamped z range: count per z, prefix
+      # Counting sort over the dense app window: count per z, prefix
       # the start offsets, then one stable placement pass — O(n + z),
       # the returned array the only allocation (the old scan was
-      # O(layers × commands), see FPS_OPTIMIZATION.md §7).
+      # O(layers × commands), see FPS_OPTIMIZATION.md §7). Layers
+      # outside [0, MAX_LAYER_Z] (a document's CSS z-index spanning
+      # the Int32 domain) take the comparison fallback — order-stable
+      # sort by z, insertion order breaking ties.
       n = @commands.size
       return Array(PaintCmd).new(0) if n.zero?
       sorted = true
       prev = -1
+      dense = true
+      zmin = Int32::MAX
+      zmax = Int32::MIN
       @layers.each do |z|
         if z < prev
           sorted = false
-          break
         end
         prev = z
+        if z < 0 || z > MAX_LAYER_Z
+          dense = false
+        end
+        zmin = z if z < zmin
+        zmax = z if z > zmax
       end
       Egui::Bench.count(sorted ? "layers.sorted" : "layers.unsorted")
       return @commands if sorted
+      unless dense
+        order = (0...n).to_a
+        order.sort! do |a, b|
+          r = @layers[a] <=> @layers[b]
+          r.zero? ? a <=> b : r
+        end
+        commands = @commands.to_unsafe
+        return order.map { |i| commands[i] }
+      end
       @z_counts.fill(0)
       counts = @z_counts.to_unsafe
       cursors = @z_cursors.to_unsafe

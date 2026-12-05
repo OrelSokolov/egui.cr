@@ -81,6 +81,19 @@ module Egui
     # nil = none yet, `absolute` then falls back to the viewport
     # (`fixed` always uses the viewport, CSS semantics).
     property pos_context : Rect?
+    # The paint slot of the nearest positioned ancestor's unit (see
+    # #box's z lift and #placed_box): the layer a z-auto/0 positioned
+    # child of that unit nests past. Inherited by child Ui's like
+    # `pos_context` — the walk-moment `painter.layer` is NOT the same
+    # thing (an inline-band flush lifts it temporarily; a blockified
+    # `position:absolute` inline placed inside must still base on the
+    # unit slot, not the inline band — absolute-replaced-height-007).
+    property unit_slot : Int32 = DOC_PAINT_BASE_Z
+    # Whether `unit_slot` came from an EXPLICIT z-index (a REAL
+    # stacking context, CSS-wise): z-auto descendants of such a unit
+    # map document-absolutely (they join that context's bands), they
+    # do not nest past it.
+    property unit_explicit : Bool = false
     # CSS scroll viewport context for `position: sticky` (see
     # Ui#sticky_shift): the nearest enclosing ScrollArea's visible port
     # plus the scroll offset this frame's layout is translated by.
@@ -127,6 +140,21 @@ module Egui
     # `Ui#flex` / `Egui::Flex`, SPEC.md §8; this is the cursor-flow
     # wrap the default layout uses.)
     property wrap_x : Bool = false
+    # One-shot inline glue (CSS soft wrap opportunities, the document
+    # renderer): when set, the NEXT allocation in a wrap-capable row
+    # does not line-break — adjacent inline runs with no whitespace
+    # between them form one unbreakable sequence, so a run continues
+    # on the line even past the row's far edge (`<span>a</span><span>b</span>`
+    # overflows instead of wrapping at the element boundary). Consumed
+    # by the next #allocate_space.
+    @glue_next : Bool = false
+
+    # Mark the next allocation as glued to the previous inline run —
+    # no soft wrap opportunity before it (see @glue_next).
+    def no_line_break_before : Nil
+      @glue_next = true
+    end
+
     # Tight flow (the CSS layout model, the document renderer): the
     # flow advances by content sizes ALONE — no engine item spacing
     # between siblings, between wrapped lines or across a `<br>` hard
@@ -353,7 +381,9 @@ module Egui
 
     def allocate_space(size : Vec2) : Rect
       Egui.finite_guard("Ui#allocate_space: non-finite widget size", size)
-      if @layout.horizontal? && @wrap_x
+      glued = @glue_next
+      @glue_next = false
+      if @layout.horizontal? && @wrap_x && !glued
         # Line wrap (see #wrap_x): break to a fresh line when the
         # widget cannot fit the remainder but fits a full line. A
         # widget wider than the WHOLE row stays put (the max-size
@@ -377,7 +407,18 @@ module Egui
       # widget's `margin.left` lands on the fresh line, not the old
       # one's end.
       apply_flow_gap
-      max_x = { {@cursor.x + size.x, @max_rect.right}.min, @cursor.x }.max
+      # Inline overflow continuation (wrap-capable rows): a widget
+      # that stayed put — an unbreakable run wider than the row, or a
+      # glued run past a full line — keeps its FULL width and marches
+      # the cursor past the far edge. CSS: the line box overflows the
+      # containing block, the following inline boxes continue after
+      # it, and an `overflow: hidden` ancestor clips. The edge pin
+      # below stays for no-wrap rows, where continuation meant widgets
+      # marching one item spacing further out into the panel padding.
+      overflow_x = @layout.horizontal? && @wrap_x &&
+                   size.x > @max_rect.right - @cursor.x
+      max_x = overflow_x ? @cursor.x + size.x
+                         : { {@cursor.x + size.x, @max_rect.right}.min, @cursor.x }.max
       if @layout.horizontal?
         # Cross-axis centering (see #@row_h): center the widget within
         # the current row height, clamped to this region's far edge by
@@ -452,7 +493,7 @@ module Egui
       # region march down on purpose and the painter's row culling
       # hides them, so pinning them at the fold would stack them
       # visibly on the last fitting row.
-      if @layout.horizontal?
+      if @layout.horizontal? && !overflow_x
         @cursor = Pos2.new({@cursor.x, @max_rect.right}.min, @cursor.y)
       end
       # CSS `margin`: the trailing sides feed the NEXT sibling's gap
@@ -513,7 +554,7 @@ module Egui
         prev = @flow_prev_v
         cur = pend.try(&.top)
         if prev || cur
-          desired = {prev || 0.0, cur || 0.0}.max
+          desired = margin_collapse_pair(prev || 0.0, cur || 0.0)
           # Parent-first-child collapse (see #margin_absorb): the
           # enclosing box's top margin sits outside the region — the
           # first item's leading margin collapses with it, only the
@@ -547,7 +588,7 @@ module Egui
       @flow_pending = nil
       cur = pend.try(&.top)
       if @layout.vertical? && !@layout.bottom_up? && (cur || @flow_prev_v)
-        desired = {cur || 0.0, @flow_prev_v || 0.0}.max
+        desired = margin_collapse_pair(cur || 0.0, @flow_prev_v || 0.0)
         # Parent-first-child collapse (see #apply_flow_gap) — the
         # first item only (`!@flow_started`), same sibling rule.
         if !@flow_started && cur && @flow_prev_v.nil? && @margin_absorb > 0
@@ -568,6 +609,35 @@ module Egui
       # same trailing margin a second time (#flush_inline).
       @flow_prev_v = nil
       @flow_prev_h = nil
+    end
+
+    # The vertical offset of an out-of-flow box's CSS static position
+    # (the auto `top`): where its flow slot WOULD be — the previous
+    # sibling's trailing margin and the box's own leading margin
+    # collapse in (the same max the flow gap applies; #apply_flow_gap
+    # never runs for an out-of-flow box, so #placed_box reads this
+    # instead). `own_top` is the box's resolved margin-top; 0 when no
+    # pending gap and no own margin — the bare cursor, today's
+    # behavior unchanged.
+    private def static_position_dy(own_top : Float64) : Float64
+      prev = @flow_prev_v
+      return 0.0 if prev.nil? && own_top.zero?
+      desired = margin_collapse_pair(prev || 0.0, own_top)
+      base = @flow_started ? flow_spacing.y : 0.0
+      desired - base
+    end
+
+    # One pairwise vertical margin collapse (CSS 8.3.1): two margins
+    # of the same sign collapse to the max, opposite signs to the SUM
+    # (the max positive + min negative rule, pairwise). The plain max
+    # swallowed a negative margin against a positive neighbor (the
+    # `margin-top: -10px` lift following a `p`'s trailing `1em`).
+    private def margin_collapse_pair(a : Float64, b : Float64) : Float64
+      if (a < 0.0) == (b < 0.0)
+        {a, b}.max
+      else
+        a + b
+      end
     end
 
     # Record the current item's trailing margins for the NEXT sibling's
@@ -670,6 +740,8 @@ module Egui
       child.set_style_scope(@style_scope)
       child.scope_hover_ids = @scope_hover_ids
       child.pos_context = @pos_context
+      child.unit_slot = @unit_slot
+      child.unit_explicit = @unit_explicit
       child.scroll_port = @scroll_port
       child.flex_capture = @flex_capture
       child
@@ -2301,7 +2373,13 @@ module Egui
           Vec2.new({ml, mr}.max, {mt, mb}.max),
           eff_width, shadow, stroke_style: stroke_style,
           definite_w: definite_w, definite_h: definite_h,
-          capsule_rounding: capsule_rounding, bg_image: bg_image, &block)
+          capsule_rounding: capsule_rounding, bg_image: bg_image,
+          # CSS static position (the auto offsets): the box sits where
+          # its flow slot WOULD be — the previous sibling's trailing
+          # margin still applies (the pending gap the flow branch
+          # consumes via #apply_flow_gap; an out-of-flow box skips
+          # that, so the offset rides along explicitly)
+          static_dy: static_position_dy(mar_top), &block)
       end
       # CSS `margin` flow participation (see #reserve_flow_margin): the
       # leading side reserves the gap (collapsed with the previous
@@ -2317,11 +2395,15 @@ module Egui
         # CSS parent-first-child top margin collapse (see
         # `first_margin_top`): with no top padding/border (`mt == 0`
         # — the inset already folds the top border in), the box's
-        # leading margin is the MAX of its own and the first block
-        # child's — the collapsed margin rides entirely outside the
-        # border box, nothing applies inside (the child Ui's
-        # #margin_absorb below deducts the same value).
-        eff_top = mt == 0.0 ? {mar_top, first_margin_top || 0.0}.max : mar_top
+        # own margin-top collapses with the first block child's —
+        # the collapsed margin rides entirely outside the border
+        # box, nothing applies inside (the child Ui's
+        # #margin_absorb below deducts the same value). No
+        # collapsible first child → the box's own margin stands
+        # alone (a NEGATIVE one must survive the old `.max` with
+        # the implicit 0 — `margin-top: -10px` lifted the box up).
+        eff_top = mt == 0.0 && first_margin_top ?
+                    margin_collapse_pair(mar_top, first_margin_top) : mar_top
         if eff_top != 0.0 || mar_bottom != 0.0
           reserve_flow_margin(StyleBox.new(eff_top, 0.0, mar_bottom, 0.0))
         end
@@ -2364,7 +2446,36 @@ module Egui
       # owns layer 0), 0 stays the ambient level.
       lift = z || size_vars.f64?("z").try(&.round.to_i)
       prev_layer = painter.layer
-      painter.layer = lift + 1 if lift
+      lifted_base : Int64? = nil
+      if lift
+        # The z-index:auto/0 band (`DOC_BASE_Z + 2` — the html layer's
+        # marker) nests past the enclosing positioned unit's slot by
+        # THREE bands: a positioned child must paint above the unit's
+        # own float (+1) and inline (+2) interior bands — CSS App E
+        # paints the unit's static/float/inline interior at the unit's
+        # slot, positioned children one slot past all of it
+        # (abspos-overflow-011: the absolute sibling's white bg over
+        # the static sibling's scrolled inline text). Positioned
+        # SIBLINGS share one slot — tree order decides between them
+        # (background-intrinsic-001: the red test tile, then the green
+        # control over it). The base is the enclosing unit's slot
+        # (`unit_slot`), NOT the walk-moment painter layer — an
+        # inline-band flush lifts the latter temporarily, and a
+        # blockified absolute placed inside it must not inherit the
+        # band (absolute-replaced-height-007). Inside an EXPLICIT-z
+        # unit (a real stacking context) and for explicit values
+        # generally, the document-absolute mapping stands (CSS:
+        # relative to the nearest REAL stacking context; the zindex/*
+        # corpus hangs on it).
+        base =
+          if lift == DOC_PAINT_BASE_Z + 2 && !@unit_explicit
+            {lift.to_i64 + 1, @unit_slot.to_i64 + 3}.max
+          else
+            lift.to_i64 + 1
+          end
+        painter.layer = base.clamp(Int32::MIN, Int32::MAX).to_i32
+        lifted_base = base
+      end
       # Outset paints UNDER the fill, inset OVER it (CSS); both stay
       # under the contents — slots reserved before/after the chrome
       # one, back-patched once `outer` exists (the #frame trick).
@@ -2510,6 +2621,14 @@ module Egui
             id: inline_id,
             layout: row ? Layout.left_to_right
               : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
+        end
+        # The lifted slot is this box's unit for its descendants (see
+        # the lift above): explicit z opens a REAL stacking context,
+        # the z-auto band does not.
+        if (lb = lifted_base)
+          child.unit_slot = lb.clamp(Int32::MIN, Int32::MAX).to_i32
+          child.unit_explicit = !lift.nil? &&
+                                lift.not_nil! > DOC_PAINT_BASE_Z + 2
         end
         # CSS parent-first-child margin collapse: with no top padding/
         # border in the way, the box's own top margin collapses with
@@ -2942,16 +3061,35 @@ module Egui
       # engine default is not a CSS radius — an unpainted box carrying
       # only it keeps the plain rect clip below.
       rounding_explicit = size_vars.has_key?("rounding") || rounding != 6.0
+      # CSS 11.1.1: an explicit `overflow: hidden` clips at the PADDING
+      # box — the border box minus the box's own border widths (the
+      # WPT ui/overflow-applies-to corpus: `XXXXX` at the exact padding
+      # edge must clip flush, not keep a border-wide sliver visible).
+      # The rounded-corner engine bracket (no explicit overflow) keeps
+      # the border box — that is the painted curve's own edge.
+      bw_l = sides ? sides.left.width : (stroke ? eff_width : 0.0)
+      bw_r = sides ? sides.right.width : (stroke ? eff_width : 0.0)
+      bw_t = sides ? sides.top.width : (stroke ? eff_width : 0.0)
+      bw_b = sides ? sides.bottom.width : (stroke ? eff_width : 0.0)
+      clip_rect = ovf == :hidden ? Rect.new(
+        Pos2.new(outer_rect.not_nil!.min.x + bw_l,
+          outer_rect.not_nil!.min.y + bw_t),
+        Pos2.new(outer_rect.not_nil!.max.x - bw_r,
+          outer_rect.not_nil!.max.y - bw_b)) : outer_rect.not_nil!
       own_clip = radii.max > 0.0 &&
                  (painted ? (ovf == :hidden ? true : tf.nil? && ovf != :visible)
                           : ovf == :hidden && rounding_explicit)
       if own_clip
-        painter.clip_apply(clip_from, outer_rect.not_nil!, radii,
+        painter.clip_apply(clip_from, clip_rect, radii,
           cuts_shadows: ovf == :hidden)
       elsif ovf == :hidden
-        painter.clip_apply_rect(clip_from, outer_rect.not_nil!)
+        painter.clip_apply_rect(clip_from, clip_rect)
       end
       painter.layer = prev_layer if lift
+      # The subtree's slot top raises this unit's floor (see the same
+      # ratchet in #placed_box — #box propagates it up through static
+      # ancestors the same way).
+      @unit_slot = {@unit_slot, child.unit_slot}.max
       outer_rect.not_nil!
     end
 
@@ -3397,6 +3535,7 @@ module Egui
                            definite_h : Float64? = nil,
                            capsule_rounding : Bool = false,
                            bg_image : BackgroundLayer? = nil,
+                           static_dy : Float64 = 0.0,
                            &block : Ui ->) : Rect
       ctx = @ctx
       ctx.memory.use_id(placement.id)
@@ -3434,7 +3573,9 @@ module Egui
         elsif (b = placement.bottom)
           {cb.max.y - b - size.y, cb.max.y - b}
         else
-          {@cursor.y, cb.max.y}
+          # the static position: the would-be flow slot (see
+          # #static_position_dy — the pending sibling gap rides in)
+          {@cursor.y + static_dy, cb.max.y}
         end
       # The pinned point is the OUTER rect's top-left; the content
       # region insets by the chrome margin exactly like the normal box
@@ -3452,11 +3593,35 @@ module Egui
 
       layer = placement.z ?
         LayerId.new(@layer.order, placement.id,
-          z: placement.z.not_nil! + 1) : @layer
+          # the CSS z shifts one off the ambient — in the Int64 domain
+          # then clamped: a parsed CSS extreme (`2147483647`) must not
+          # overflow the Int32 layer ids. A z-auto/0 absolute (the html
+          # layer's `DOC_BASE_Z + 2` marker) nests past the enclosing
+          # positioned unit's slot by three bands — above the unit's
+          # float/inline interior (the absolute sibling's white bg must
+          # cover the static sibling's scrolled inline text:
+          # abspos-overflow-011); the base is the unit slot (`unit_slot`
+          # — the containing block's paint slot, not the walk-moment
+          # painter layer: a blockified absolute placed inside an
+          # inline-band flush must not inherit the band,
+          # absolute-replaced-height-007). Inside an EXPLICIT-z unit
+          # and for explicit values the document-absolute mapping
+          # stands.
+          z: (placement.z == DOC_PAINT_BASE_Z + 2 && !@unit_explicit ?
+              [(placement.z.not_nil!.to_i64 + 1),
+               (@unit_slot.to_i64 + 3)].max :
+              placement.z.not_nil!.to_i64 + 1)
+            .clamp(Int32::MIN.to_i64, Int32::MAX.to_i64).to_i32) :
+        @layer
       child = child_ui(Rect.from_min_size(content_min,
         Vec2.new(content_w, content_h)),
         layout: direction == :row ? Layout.left_to_right : nil)
       child.layer = layer
+      # This box's slot is the unit for its own descendants.
+      if (lz = layer) && placement.z
+        child.unit_slot = lz.z
+        child.unit_explicit = placement.z.not_nil! > DOC_PAINT_BASE_Z + 2
+      end
       # The positioned box is the containing block for ITS absolute
       # descendants. The final rect exists only after the content
       # runs, so the block rides the same settle scheme as the
@@ -3519,6 +3684,12 @@ module Egui
         painter.layer = prev_layer
         painter.clip = prev_clip
       end
+      # The subtree's slot top raises this unit's floor: a LATER
+      # positioned sibling nests past the earlier subtree's whole
+      # chain, like its tree-order slot in the shared band
+      # (position-absolute-percentage-inherit-001: the green overlay
+      # over the red child two positioned units deep).
+      @unit_slot = {@unit_slot, child.unit_slot}.max
 
       outer = Rect.new(child.min_rect.min - m, child.min_rect.max + m)
       # Both offsets on an axis STRETCH the box to span them (CSS
@@ -3600,6 +3771,9 @@ module Egui
         painter.clip_apply_rect(clip_from, outer)
       end
       ctx.memory.layer_sizes[placement.id] = outer.size
+      # The subtree's slot top raises this unit's floor — the same
+      # ratchet #box applies (see there).
+      @unit_slot = {@unit_slot, child.unit_slot}.max
       outer
     end
 

@@ -1044,8 +1044,10 @@ def wpt_run(args)
 end
 
 desc "Run WPT reftests through the native HTML renderer — one line" \
-  " per test, green or red (exit 1 on any red). The red list" \
-  " (fails+crashes) is saved to #{WPT_FAILS} for wpt:lastfails," \
+  " per test, green or red (exit 1 on any red). Every test is" \
+  " capped at 10s: a still-rendering test is killed → TIMEOUT" \
+  " (red). The red list (fails+crashes+timeouts) is saved to" \
+  " #{WPT_FAILS} for wpt:lastfails," \
   " test/ref PNGs of every fail to tmp/wpt_shots — debugging a" \
   " red never re-runs the suite. Runner args via WPT_ARGS:" \
   " WPT_ARGS='--filter bidi --limit 20'" \

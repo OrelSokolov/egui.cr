@@ -109,10 +109,16 @@ module Egui
       # row (blank-line preservation and byte-offset mapping in
       # TextArea — wrap-broken rows are not preceded by a newline).
       getter? newline_before : Bool
+      # True when the row was closed by a WRAP flush (the next word
+      # didn't fit) rather than a '\n' or the end of the text —
+      # `text-align: justify` stretches exactly these rows at paint
+      # time (see Painter#paint_galley).
+      getter? wrap_break : Bool
 
       def initialize(@runs : Array(RowRun), @width : Float64,
                      @height : Float64, @y : Float64, @ascent : Float64,
-                     @newline_before : Bool = false)
+                     @newline_before : Bool = false,
+                     @wrap_break : Bool = false)
       end
 
       # Joined row text, computed once — callers ask for it several

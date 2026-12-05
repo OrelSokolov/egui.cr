@@ -1509,7 +1509,7 @@ describe "rich text & wrapping (phase 4)" do
       .should contain(text)            # opt-out keeps the single line
   end
 
-  it "hard-breaks a word longer than the whole width character by character" do
+  it "keeps a word longer than the whole width unbroken (CSS overflow-wrap: normal)" do
     ctx = Egui::Context.new
     text = "a" * 100 # single word, no spaces: ~960pt of text
 
@@ -1518,7 +1518,9 @@ describe "rich text & wrapping (phase 4)" do
     ctx.end_frame
 
     line_h = ctx.fonts.measure("x", ctx.style.font_size).y
-    rect.height.should be > 3 * line_h # ~31 monospace chars per 300pt row
+    # `overflow-wrap: normal` (the initial value): no break inside the
+    # word — it stays ONE row and overflows the line box
+    rect.height.should be < 2 * line_h
     rect.width.should be <= 300.0
     ctx.painter.commands.select(Egui::TextCmd).map(&.text).join
       .should eq(text)

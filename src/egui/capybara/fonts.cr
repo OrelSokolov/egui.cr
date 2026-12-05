@@ -124,12 +124,21 @@ class Egui::Capybara::Raster
 
     # Same anchoring as the sokol backend (paint_text) at 1×: pos is the
     # left-center of the text box, baseline via ascender/descender,
-    # rounded pen + baseline (egui pixel snapping).
+    # rounded pen + baseline (egui pixel snapping). The per-text
+    # tracking/word gap (TextCmd) replaces the stacks' globals for this
+    # run — measurement folded the same values (`Fonts#layout` under
+    # `with_letter_spacing`/`with_word_spacing`), so the painted
+    # advance matches the laid-out galley.
     asc, desc = af.metrics_at(cmd.size)
     baseline = (cmd.pos.y + (asc + desc) / 2.0).round
     atlas = af.atlas
     x_origin = cmd.pos.x
-    af.walk(cmd.text, cmd.size) do |pen, g|
+    saved_spacing = af.letter_spacing
+    af.letter_spacing = cmd.letter_spacing || saved_spacing
+    saved_word = af.word_spacing
+    af.word_spacing = cmd.word_spacing || saved_word
+    begin
+      af.walk(cmd.text, cmd.size) do |pen, g|
       next if g.w == 0 || g.h == 0
       x0 = (x_origin + pen + g.xoff).round.to_i
       y0 = (baseline - g.ytop).round.to_i
@@ -194,6 +203,10 @@ class Egui::Capybara::Raster
           blend_px(x, y, cmd.color, a, cmd.clip, corners: cmd.clip_corners)
         end
       end
+      end
+    ensure
+      af.letter_spacing = saved_spacing
+      af.word_spacing = saved_word
     end
   end
 end

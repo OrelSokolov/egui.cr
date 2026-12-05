@@ -66,7 +66,7 @@ describe "panel overflow (CSS overflow-y: auto by default)" do
     scrolled.should_not contain("row 0")
   end
 
-  it "truncates a button label squeezed below its natural width (panel edge)" do
+  it "keeps a squeezed button label at full width (CSS line box overflow)" do
     ctx = Egui::Context.new
     panel_frame(ctx) do |c|
       c.side_panel(:left, "p", width: 150.0, resizable: false) do |ui|
@@ -76,16 +76,16 @@ describe "panel overflow (CSS overflow-y: auto by default)" do
         end
       end
     end
-    # the max-size rule clamps the last button's rect to the panel
+    # CSS: the line box overflows the containing block — an
+    # unbreakable run wider than the row keeps its FULL width and
+    # marches past the panel edge (no clamp, no ellipsis on the flow
+    # box; `overflow: hidden` is the container's call, not the
+    # widget's)
     rect = ctx.memory.widget_rects[Egui::Id.from("agent")].not_nil!
-    rect.right.should be <= 140.0
-    # …and the label is truncated with an ellipsis that fits the rect
-    cmd = ctx.painter.commands.select(Egui::TextCmd)
-      .find { |t| t.text.ends_with?("…") &&
-                 t.pos.x >= rect.left - 0.5 && t.pos.x <= rect.right }
-      .not_nil!
-    ctx.fonts.measure(cmd.text, ctx.style.font_size).x
-      .should be <= rect.width
+    rect.right.should be > 140.0
+    # …and the label paints whole, never ellipsis-cut
+    ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+      .should contain("➕ VeryLongAgentName")
   end
 
   it "keeps a fitting button label untouched" do
@@ -132,14 +132,16 @@ describe "panel overflow (CSS overflow-y: auto by default)" do
     edge = 140.0 - Egui::ScrollArea::BAR_W
     second = ctx.memory.widget_rects[Egui::Id.from("second")].not_nil!
     third = ctx.memory.widget_rects[Egui::Id.from("third")].not_nil!
-    second.right.should be <= edge
-    # the zero-fit widget pins AT the edge (a zero-width rect there),
-    # not one item_spacing past it out into the panel padding
-    third.left.should be_close(edge, 0.01)
-    third.width.should be_close(0.0, 0.01)
-    # and nothing paints past the panel at all
-    ctx.painter.commands.select(Egui::TextCmd)
-      .each { |t| t.pos.x.should be < edge }
+    # CSS: the unbreakable second button keeps its FULL width and
+    # marches past the region edge (the line box overflows the
+    # containing block); the zero-fit third pins at the continuation
+    # cursor — right after the overflowed run, zero width there
+    second.right.should be > edge
+    third.left.should be_close(second.right + 8.0, 0.01)
+    # and the overflowed label paints WHOLE (no ellipsis) — the clip
+    # is the container's call (`overflow: hidden`), not the widget's
+    ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+      .should contain("second button that overflows")
   end
 
   it "Fonts#fit gives up entirely when not even the ellipsis fits" do

@@ -132,12 +132,13 @@ module Egui
       # bookkeeping on every hit).
       MEASURE_CACHE_TEXT_MAX = 64
       MEASURE_CACHE_MAX      = 8192
-      @measure_cache = {} of {String, Int32, Int32} => Float64
+      @measure_cache = {} of {String, Int32, Int32, Int32} => Float64
 
       def measure_cached(text : String, size : Float64) : Egui::Vec2
         return Egui::Vec2.zero if text.empty? || !loaded?
         asc, desc = metrics_at(size)
-        key = {text, size_key(size * @scale), size_key(@letter_spacing)}
+        key = {text, size_key(size * @scale), size_key(@letter_spacing),
+               size_key(@word_spacing)}
         if (width = @measure_cache[key]?)
           Egui::Bench.count("fonts.measure_cached.hit")
           return Egui::Vec2.new(width, asc - desc)
@@ -200,7 +201,7 @@ module Egui
 
       SHAPE_CACHE_TEXT_MAX = 256
       SHAPE_CACHE_MAX      = 4096
-      @shape_cache = {} of {String, Int32, Int32} => ShapeRun
+      @shape_cache = {} of {String, Int32, Int32, Int32} => ShapeRun
 
       # Codepoints already reported missing from this stack (see
       # #warn_missing_glyph): a label re-measured every frame must
@@ -209,7 +210,8 @@ module Egui
       @warned_missing = Set(Int32).new
 
       private def shape_run(text : String, size : Float64) : ShapeRun
-        key = {text, size_key(size), size_key(@letter_spacing)}
+        key = {text, size_key(size), size_key(@letter_spacing),
+               size_key(@word_spacing)}
         if (run = @shape_cache[key]?)
           if run.baked && @atlas_epoch == @atlas.epoch
             return run # every glyph baked, UVs valid — nothing to do
@@ -237,6 +239,11 @@ module Egui
           run.ids << gid
           run.pens << pen
           pen += g.advance
+          # CSS `word-spacing`: the extra advance rides AFTER each word
+          # separator (U+0020 and U+00A0 — CSS Text's word-separator
+          # characters), shifting the following words right.
+          pen += @word_spacing if @word_spacing != 0.0 &&
+                                 (ch == ' ' || ch == '\u{00A0}')
           prev = gid
         end
         run.width = pen

@@ -6074,6 +6074,8 @@ module Egui
           x_origin = cmd.pos.x * ppp
           saved_spacing = fonts.letter_spacing
           fonts.letter_spacing = (cmd.letter_spacing || saved_spacing) * ppp
+          saved_word = fonts.word_spacing
+          fonts.word_spacing = (cmd.word_spacing || saved_word) * ppp
           clip = scissor_rect(cmd.clip)
           fonts.walk(cmd.text, draw_size) do |pen, g|
             next if g.w == 0 || g.h == 0
@@ -6105,6 +6107,7 @@ module Egui
             @@sdf_n += 1
           end
           fonts.letter_spacing = saved_spacing
+          fonts.word_spacing = saved_word
           return
         end
 
@@ -6154,6 +6157,8 @@ module Egui
         # (TextCmd) replaces the stack's global for this run.
         saved_spacing = fonts.letter_spacing
         fonts.letter_spacing = (cmd.letter_spacing || saved_spacing) * ppp
+        saved_word = fonts.word_spacing
+        fonts.word_spacing = (cmd.word_spacing || saved_word) * ppp
         # The glyph quads ride ONE float slice and cross the FFI once
         # per RUN (egui_cr_text_quads → sh_text_run draws them as one
         # sgl bracket) — the per-vertex path spent ~5 wrapper calls per
@@ -6188,6 +6193,7 @@ module Egui
         end
         LibEguiCr.text_quads(view, buf.to_unsafe, n) if n > 0
         fonts.letter_spacing = saved_spacing
+        fonts.word_spacing = saved_word
       end
 
       # ── quad-fan staging (egui_cr_quad_fan) ─────────────────────────

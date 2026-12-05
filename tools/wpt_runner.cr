@@ -43,7 +43,16 @@
 # shrink the master list it overwrites.
 #
 # Exit code: 0 = every test green, 130 = interrupted, 1 = any red
-# (fail or crash).
+# (fail, crash or TIMEOUT).
+#
+# Timeout: every test renders in a persistent worker child process
+# (a second copy of this binary, --child-job/--child-status) with a
+# 10 s limit. A test still rendering after that: the child is
+# killed, a fresh one spawns for the next test, and the test is
+# reported TIMEOUT — a red: it lands in the red list and the JSON
+# report's crashes, the exit code is 1. A hard engine death
+# (segfault, OOM) kills only the child — recorded CRASH, the run
+# continues.
 #
 # Inline styles and simple-selector `<style>` rules (tag/.class/#id,
 # compounds, comma groups) are applied by the document renderer as if
@@ -274,9 +283,9 @@ class WptRunner
          a[i + 2] != b[i + 2] || a[i + 3] != b[i + 3]
         diffs += 1
         max_channel = {max_channel,
-          (a[i].to_i16 - b[i].to_i16).abs,
-          (a[i + 1].to_i16 - b[i + 1].to_i16).abs,
-          (a[i + 2].to_i16 - b[i + 2].to_i16).abs}.max
+                       (a[i].to_i16 - b[i].to_i16).abs,
+                       (a[i + 1].to_i16 - b[i + 1].to_i16).abs,
+                       (a[i + 2].to_i16 - b[i + 2].to_i16).abs}.max
       end
       i += 4
     end
@@ -364,7 +373,7 @@ class WptRunner
     links = links.first(limit) if limit
     total = links.size
     origin = @from_file ? " (from #{@from_file}" \
-      "#{@offset > 0 ? ", offset #{@offset}" : ""})" : ""
+                          "#{@offset > 0 ? ", offset #{@offset}" : ""})" : ""
     skipnote = skipped > 0 ? ", #{skipped} skipped (wpt-ignore)" : ""
     wnote = @workers > 0 ? ", worker #{@worker_i + 1}/#{@workers}" : ""
     # Parallel run: tag every line with the part number — stdout is
@@ -393,36 +402,9 @@ class WptRunner
       break if @interrupted
       name = l.test.sub("#{@root}/", "")
       at = "#{idx + 1} of #{total}"
-      begin
-        test_r = render(l.test)
-        ref_r = render(l.ref)
-        if (diff = compare(test_r, ref_r))
-          @fails << {name, diff}
-          puts "#{tag}#{Stat::RED}FAIL#{Stat::RESET}  #{at}  #{name} — #{diff}"
-        else
-          @passes << name
-          if inked?(test_r)
-            @inked_passes << name
-            puts "#{tag}#{Stat::GREEN}PASS#{Stat::RESET}  #{at}  #{name}"
-          else
-            # blank page on both legs — the payload lived in (ignored)
-            # CSS; matching whites prove nothing about the HTML leg
-            puts "#{tag}#{Stat::DIM}pass#{Stat::RESET}  #{at}  #{name} " \
-                 "(blank — CSS-only payload)"
-          end
-        end
-        if (dir = @shots)
-          dump_shots(dir, name, test_r, ref_r)
-        elsif diff
-          dump_shots(FAIL_SHOTS, name, test_r, ref_r)
-        end
-      rescue ex : Exception
-        @crashes << {name, "#{ex.class}: #{ex.message}"}
-        puts "#{tag}#{Stat::RED}CRASH#{Stat::RESET} #{at}  #{name} — " \
-             "#{ex.class}: #{ex.message}"
-        ex.backtrace.try &.first(6).each { |bt| puts "#{tag}      #{bt}" }
-      end
+      run_one(l, name, at, tag, idx)
     end
+    stop_child
 
     puts
     verdict = @fails.empty? && @crashes.empty? ? Stat::GREEN : Stat::RED
@@ -489,6 +471,221 @@ class WptRunner
     end
   end
 
+  # Per-test limit: a test whose render exceeds this many seconds is
+  # killed and reported TIMEOUT — a red, same bucket as crashes (it
+  # lands in the red list and the exit code is 1).
+  TIMEOUT = 10.0
+
+  # Worker child (`--child-job/--child-status` twin of this binary):
+  # one persistent render process — the render is pure CPU in a
+  # single fiber, there is no I/O point inside the engine to
+  # interrupt it from within the runner process, so a hung page would
+  # hang the whole suite. The parent feeds one test at a time through
+  # a job file and reads the verdict from a status file; on a
+  # TIMEOUT kill or a hard death (engine segfault) the child is
+  # re-spawned for the next test and the test goes into the red
+  # list. The parent owns every printed line and every counter.
+  @child : Process? = nil
+  @child_death : Channel(Process::Status)? = nil
+  @child_job : String = ""
+  @child_status : String = ""
+
+  private def ensure_child : Nil
+    return if @child
+    @child_job = "tmp/wpt_job.#{Process.pid}.json"
+    @child_status = "tmp/wpt_status.#{Process.pid}"
+    child = Process.new(PROGRAM_NAME,
+      ["--child-job", @child_job, "--child-status", @child_status])
+    # The reaper fiber: wait(2) blocks, so it lives on its own fiber —
+    # it reaps the child whenever it exits (normally, killed, or
+    # segfaulted) and delivers the status through the channel. The
+    # channel is buffered so a death nobody selects on (run's end)
+    # can't strand the fiber.
+    death = Channel(Process::Status).new(1)
+    spawn do
+      death.send(child.wait)
+    end
+    @child = child
+    @child_death = death
+  end
+
+  private def stop_child : Nil
+    if (child = @child)
+      child.terminate
+      @child = nil
+      @child_death = nil
+    end
+    File.delete(@child_job) if !@child_job.empty? && File.file?(@child_job)
+    # status files are removed as they are read; sweep the stragglers
+    # anyway (a garbled one, a race with a killed child)
+    Dir.glob("#{@child_status}.*.json").each { |f| File.delete(f) }
+  end
+
+  # One test: hand it to the worker child, wait TIMEOUT seconds for
+  # the verdict — a verdict, a dead child or the deadline wins,
+  # whichever comes first.
+  def run_one(l : MatchLink, name : String, at : String, tag : String,
+              idx : Int32) : Nil
+    ensure_child
+    status_file = "#{@child_status}.#{idx}.json"
+    File.delete(status_file) if File.file?(status_file)
+    write_job(l, name, idx)
+    child = @child.not_nil!
+    death = @child_death.not_nil!
+    deadline = Time.instant + TIMEOUT.seconds
+    died = false
+    loop do
+      break if File.file?(status_file)
+      select
+      when death.receive
+        died = true
+      when timeout(50.milliseconds)
+      end
+      break if died || Time.instant >= deadline
+    end
+    result = nil
+    if File.file?(status_file)
+      begin
+        result = JSON.parse(File.read(status_file))
+      rescue
+        result = nil
+      end
+      File.delete(status_file)
+    end
+    if result
+      apply_verdict(result, name, at, tag)
+    elsif died
+      # the reaper reaped it, no verdict — engine segfault/OOM; the
+      # run continues on a fresh child
+      @child = nil
+      @child_death = nil
+      @crashes << {name, "child died hard (no result)"}
+      puts "#{tag}#{Stat::RED}CRASH#{Stat::RESET} #{at}  #{name} — " \
+           "child died hard (no result)"
+    else
+      child.terminate(graceful: false)
+      @child = nil
+      @child_death = nil
+      @crashes << {name, "TIMEOUT: exceeded #{TIMEOUT.to_i}s, killed"}
+      puts "#{tag}#{Stat::RED}TIMEOUT#{Stat::RESET} #{at}  #{name} — " \
+           "exceeded #{TIMEOUT.to_i}s, killed"
+    end
+  end
+
+  # Verdict JSON → counters + the printed line. Written by the child
+  # in its `ensure` (a crash must still be reported).
+  private def apply_verdict(result : JSON::Any, name : String,
+                            at : String, tag : String) : Nil
+    case result["status"].as_s
+    when "pass"
+      @passes << name
+      if result["inked"].as_bool
+        @inked_passes << name
+        puts "#{tag}#{Stat::GREEN}PASS#{Stat::RESET}  #{at}  #{name}"
+      else
+        # blank page on both legs — the payload lived in (ignored)
+        # CSS; matching whites prove nothing about the HTML leg
+        puts "#{tag}#{Stat::DIM}pass#{Stat::RESET}  #{at}  #{name} " \
+             "(blank — CSS-only payload)"
+      end
+    when "fail"
+      diff = result["diff"].as_s
+      @fails << {name, diff}
+      puts "#{tag}#{Stat::RED}FAIL#{Stat::RESET}  #{at}  #{name} — #{diff}"
+    else
+      error = result["error"].as_s
+      @crashes << {name, error}
+      puts "#{tag}#{Stat::RED}CRASH#{Stat::RESET} #{at}  #{name} — #{error}"
+      result["trace"].as_a.each { |bt| puts "#{tag}      #{bt.as_s}" }
+    end
+  end
+
+  # The job file: one test for the worker child. Written to a temp
+  # name and renamed — the child polls for the file, it must never
+  # see a half-written JSON.
+  private def write_job(l : MatchLink, name : String, idx : Int32) : Nil
+    tmp = "#{@child_job}.part"
+    File.write(tmp, JSON.build do |json|
+      json.object do
+        json.field "i", idx
+        json.field "name", name
+        json.field "test", l.test
+        json.field "ref", l.ref
+      end
+    end)
+    File.rename(tmp, @child_job)
+  end
+
+  # The worker child body (--child-job/--child-status): poll for a
+  # job file, render one test per job, write the verdict JSON, wait
+  # for the next job. Runs until killed — the parent owns the
+  # lifecycle (timeout → SIGKILL → respawn) and every printed line.
+  def child_loop(job_path : String, status_base : String) : Nil
+    Signal::INT.trap { exit 130 }
+    loop do
+      if File.file?(job_path)
+        job = nil
+        begin
+          job = JSON.parse(File.read(job_path))
+        rescue
+          job = nil
+        end
+        if job
+          File.delete(job_path)
+          one_child(job["test"].as_s, job["ref"].as_s, job["name"].as_s,
+            "#{status_base}.#{job["i"].as_i}.json")
+        end
+      end
+      sleep 10.milliseconds
+    end
+  end
+
+  # One job of the worker child: render test+ref, compare, dump shots
+  # (--shots dir for every test, FAIL_SHOTS for a fail) and write the
+  # verdict JSON. The verdict file is the only channel back, so it is
+  # written in `ensure` (a crash must still be reported) and via
+  # temp+rename (the parent must never see a half-written JSON).
+  private def one_child(test : String, ref : String, name : String,
+                        status_file : String) : Nil
+    status = "crash"
+    diff = ""
+    error = "unknown"
+    trace = [] of String
+    inked = false
+    begin
+      test_r = render(test)
+      ref_r = render(ref)
+      if (d = compare(test_r, ref_r))
+        status = "fail"
+        diff = d
+      else
+        status = "pass"
+        inked = inked?(test_r)
+      end
+      if (dir = @shots)
+        dump_shots(dir, name, test_r, ref_r)
+      elsif d
+        dump_shots(FAIL_SHOTS, name, test_r, ref_r)
+      end
+    rescue ex : Exception
+      status = "crash"
+      error = "#{ex.class}: #{ex.message}"
+      trace = ex.backtrace.try(&.first(6)) || [] of String
+    ensure
+      tmp = "#{status_file}.part"
+      File.write(tmp, JSON.build do |json|
+        json.object do
+          json.field "status", status
+          json.field "diff", diff
+          json.field "error", error
+          json.field "inked", inked
+          json.field "trace", trace
+        end
+      end)
+      File.rename(tmp, status_file)
+    end
+  end
+
   # Test/ref PNG pair for one test — `--shots DIR` dumps every run,
   # failures without --shots land in FAIL_SHOTS automatically.
   private def dump_shots(dir : String, name : String, test_r, ref_r) : Nil
@@ -508,28 +705,34 @@ end
 root = "wpt/css/CSS2"
 filter = nil
 limit = nil
+child_job = nil
 runner = WptRunner.new(root)
 argv = ARGV.dup
 while (arg = argv.shift?)
   case arg
-  when "--root"        then runner = WptRunner.new(argv.shift.not_nil!)
-  when "--filter"      then filter = argv.shift
-  when "--limit"       then limit = argv.shift.not_nil!.to_i
-  when "--shots"       then runner.shots = argv.shift.not_nil!
-  when "--fuzzy"       then runner.fuzzy = argv.shift.not_nil!.to_f64
-  when "--save-fails"  then runner.save_fails = argv.shift.not_nil!
-  when "--from-file"   then runner.from_file = argv.shift.not_nil!
-  when "--offset"      then runner.offset = argv.shift.not_nil!.to_i
-  when "--workers"     then runner.workers = argv.shift.not_nil!.to_i
-  when "--worker"      then runner.worker_i = argv.shift.not_nil!.to_i
-  when "--json"        then runner.json_output = argv.shift.not_nil!
-  when "--ignore"      then runner.ignore_file = argv.shift.not_nil!
-  when "--no-ignore"   then runner.no_ignore
+  when "--root"       then runner = WptRunner.new(argv.shift.not_nil!)
+  when "--filter"     then filter = argv.shift
+  when "--limit"      then limit = argv.shift.not_nil!.to_i
+  when "--shots"      then runner.shots = argv.shift.not_nil!
+  when "--fuzzy"      then runner.fuzzy = argv.shift.not_nil!.to_f64
+  when "--save-fails" then runner.save_fails = argv.shift.not_nil!
+  when "--from-file"  then runner.from_file = argv.shift.not_nil!
+  when "--offset"     then runner.offset = argv.shift.not_nil!.to_i
+  when "--workers"    then runner.workers = argv.shift.not_nil!.to_i
+  when "--worker"     then runner.worker_i = argv.shift.not_nil!.to_i
+  when "--json"       then runner.json_output = argv.shift.not_nil!
+  when "--ignore"     then runner.ignore_file = argv.shift.not_nil!
+  when "--no-ignore"  then runner.no_ignore
+  when "--child-job"  then child_job = argv.shift.not_nil!
+    # internal: the per-test worker child spawned by the parent runner
+  when "--child-status" then child_status = argv.shift.not_nil!
   when "--help", "-h"
     puts "usage: wpt_runner [--root DIR] [--filter SUBSTR] " \
          "[--limit N] [--offset N] [--workers N --worker I] " \
          "[--shots DIR] [--fuzzy PCT] " \
          "[--save-fails FILE] [--from-file FILE] [--json FILE]"
+    puts "  every test is capped at #{WptRunner::TIMEOUT.to_i}s — a test still" \
+         " rendering after that is killed and reported TIMEOUT (red)"
     puts "  --workers N --worker I  run slice I of N of the selected list " \
          "(rake wpt:par spawns the processes)"
     puts "  --json FILE       structured run report (worker, totals, " \
@@ -545,6 +748,10 @@ while (arg = argv.shift?)
     STDERR.puts "unknown arg #{arg} (see --help)"
     exit 2
   end
+end
+if child_job
+  runner.child_loop(child_job, child_status.not_nil!)
+  exit 0
 end
 runner.run(filter, limit)
 exit 130 if runner.interrupted

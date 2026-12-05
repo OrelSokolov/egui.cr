@@ -281,6 +281,10 @@
 - text/text-transform-bicameral-020.xht
 - text/text-transform-bicameral-021.xht
 - text/text-transform-bicameral-022.xht
+# letter-spacing-080: рефтест самонесогласован — реф `margin-left: 96px` фикс, тест `letter-spacing: +6em` при `font: 20px` = 120px; спек-корректный рендер (em от собственного font-size) реф не совпадает никогда. До 2026-12-05 «pass» был ложным: обе лапки рисовались без трекинга вовсе.
+- text/letter-spacing-080.xht
+# letter-spacing-102: JS (flags: dom, onload выставляет letterSpacing) — вне скоупа рендерера.
+- text/letter-spacing-102.xht
 - visudet/line-height-204.html
 - visufx/clip-001.xht
 - visufx/visibility-descendants-003.html

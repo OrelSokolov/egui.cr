@@ -382,18 +382,49 @@ module Egui
     end
 
     # One CSS margin length: the absolute units plus `auto` (0 in the
-    # block flow — auto margins center only in the flex layer). nil
-    # for `%`/junk — the declaration is dropped.
-    def self.css_margin_len(val : String) : Float64?
+    # block flow — auto margins center only in the flex layer). The
+    # font-relative units (`1em`, `1ex`) resolve against the element's
+    # computed font when the caller has one (`ui` + `font_size`, the
+    # family stack `fonts` for `ex` — see #box_style); the ui-less
+    # spellings keep the px-only historical parse. nil for `%`/junk —
+    # the declaration is dropped.
+    def self.css_margin_len(val : String, ui : Ui? = nil,
+                            font_size : Float64? = nil,
+                            fonts : Fonts? = nil) : Float64?
       t = val.strip.downcase
       return 0.0 if t == "auto"
-      style_len_px(t)
+      n = style_len_px(t)
+      if n.nil? && ui && font_size &&
+         (sl = StyleLength.parse?(t)) && {:em, :ex}.includes?(sl.unit)
+        n = sl.resolve_at(font_size, ui, fonts)
+      end
+      n
+    end
+
+    # One CSS padding length — the margin vocabulary minus the
+    # shortcuts (`auto` is no padding value) and the negatives
+    # (CSS §box: padding values are never negative, a negative length
+    # is an invalid declaration — nil, the declaration drops).
+    def self.css_padding_len(val : String, ui : Ui? = nil,
+                             font_size : Float64? = nil,
+                             fonts : Fonts? = nil) : Float64?
+      t = val.strip.downcase
+      n = style_len_px(t)
+      if n.nil? && ui && font_size &&
+         (sl = StyleLength.parse?(t)) && {:em, :ex}.includes?(sl.unit)
+        n = sl.resolve_at(font_size, ui, fonts)
+      end
+      n && n >= 0 ? n : nil
     end
 
     # The CSS margin shorthand (1-4 lengths, the TRBL expansion —
-    # `margin: 8px`, `margin: 0 auto`, `margin: 1px 2px 3px`).
-    def self.margin_box(val : String) : StyleBox?
-      vals = val.split.map { |s| css_margin_len(s) }
+    # `margin: 8px`, `margin: 0 auto`, `margin: 1px 2px 3px`). The
+    # font-relative tokens resolve against the element's computed
+    # font when the caller has one (see #css_margin_len).
+    def self.margin_box(val : String, ui : Ui? = nil,
+                        font_size : Float64? = nil,
+                        fonts : Fonts? = nil) : StyleBox?
+      vals = val.split.map { |s| css_margin_len(s, ui, font_size, fonts) }
       return nil if vals.empty? || vals.any?(&.nil?)
       v = vals.compact
       case v.size
@@ -499,6 +530,15 @@ module Egui
       # slice lives in the html layer (`Html::Document#render_float`);
       # the raw keyword rides here.
       property float : String?
+      # CSS `z-index`, ALREADY MAPPED to the engine `z:` argument
+      # (`Html::Document#z_overlays` resolves the CSS paint-order
+      # semantics — negative escapes to the root stacking context,
+      # `auto` positioned lifts into the positioned band — and appends
+      # the mapped value; `box_style` parses it 1:1). An invalid value
+      # (`2.5` — CSS takes integers only) drops the declaration: nil.
+      # Applies to positioned elements only — `div` gates on the
+      # resolved `position`.
+      property z_index : Int32?
       property position : String?
       property top : String?
       property right : String?
@@ -873,15 +913,26 @@ module Egui
             base.rounding = val.to_f64?
           end
         when "padding"
-          # CSS §box: padding values are never negative — a negative
-          # length is an invalid declaration (dropped, like a length
-          # with a bad unit)
-          if (n = style_len_px(val)) && n >= 0
-            base.margin = Vec2.new(n, n)
-            base.css_padding = StyleBox.new(n, n, n, n)
-          end
+          # CSS §box: the 1-4 value TRBL expansion (`padding: 10px 0`,
+          # `padding: 2em`), font-relative tokens against the element's
+          # computed font. Padding values are never negative — any
+          # invalid token drops the whole declaration (the margin
+          # shorthand's validate-first contract).
+          toks = val.split
+          lens = toks.map { |t| css_padding_len(t, ui, font_size, fonts) }
+          next unless !lens.empty? && lens.all?
+          v = lens.compact
+          base.css_padding = case v.size
+            when 1 then StyleBox.new(v[0], v[0], v[0], v[0])
+            when 2 then StyleBox.new(v[0], v[1], v[0], v[1])
+            when 3 then StyleBox.new(v[0], v[1], v[2], v[1])
+            else        StyleBox.new(v[0], v[1], v[2], v[3])
+            end
+          # the legacy uniform Vec2 rides too (the flex container path
+          # forwards only it — asymmetric sides degrade to the pair)
+          base.margin = Vec2.new(v[1]? || v[0], v[0])
         when "padding-x", "padding-left", "padding-right"
-          if (n = style_len_px(val)) && n >= 0
+          if (n = css_padding_len(val, ui, font_size, fonts))
             m = base.margin || Vec2.zero
             base.margin = Vec2.new(n, m.y)
             p = base.css_padding || StyleBox.new(0.0, 0.0, 0.0, 0.0)
@@ -903,11 +954,11 @@ module Egui
               end
           end
         when "margin"
-          if (b = margin_box(val))
+          if (b = margin_box(val, ui, font_size, fonts))
             base.css_margin = b
           end
         when "margin-top", "margin-right", "margin-bottom", "margin-left"
-          if (n = css_margin_len(val))
+          if (n = css_margin_len(val, ui, font_size, fonts))
             b = base.css_margin || StyleBox.new
             base.css_margin = case key
               when "margin-top"    then StyleBox.new(n, b.right, b.bottom, b.left)
@@ -918,6 +969,21 @@ module Egui
           end
         when "position"
           base.position = val
+        when "z-index"
+          # CSS §z-index: an optional sign followed by digits — an
+          # integer. Anything else (`auto`, `2.5`, junk) is not a
+          # number here: `auto`/`inherit` were already resolved (or
+          # mapped) by the document walk, and an invalid value drops
+          # the declaration (z_index stays nil). The mapped value
+          # clamps to the Int32 range the engine layers use — CSS
+          # extremes (`2147483648`, `-2147483649`) clamp like a
+          # browser's computed-value clamp, order preserved.
+          v = val.strip.downcase
+          if v =~ /^[+-]?\d+$/
+            n = v.to_i64
+            base.z_index = n.clamp(Int32::MIN.to_i64 + 1,
+              Int32::MAX.to_i64 - 3).to_i32
+          end
         when "float"
           base.float = val.strip.downcase
         when "top"
@@ -1222,6 +1288,10 @@ module Egui
             width: params.width, height: params.height,
             bg_image: bg) { |_f| block.call(ui) }
         else
+          # CSS `z-index` rides only on POSITIONED elements (the
+          # static box ignores it — the document walk appends the
+          # mapped value; the position gate is here)
+          z_arg = Html.position_sym(params.position) ? params.z_index : nil
           ui.box(
             style_class: html_class_path(attrs),
             fill: params.fill, stroke: border_color,
@@ -1241,6 +1311,7 @@ module Egui
             position: Html.position_sym(params.position),
             top: params.top, right: params.right,
             bottom: params.bottom, left: params.left,
+            z: z_arg,
             width: params.width, height: params.height,
             bg_image: bg,
             # The element's computed font: `1em`/`1ex` extents resolve

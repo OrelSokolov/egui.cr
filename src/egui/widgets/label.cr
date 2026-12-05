@@ -64,6 +64,14 @@ module Egui
     # sibling label while the glyphs sit below/above the line's
     # baseline.
     property baseline_shift : Float64 = 0.0
+    # CSS `word-spacing` (px after each inter-word space) set by the
+    # HTML engine's run path (the class-chain `word_spacing` style key
+    # is the other channel — see #ui). nil = unset.
+    property word_spacing : Float64? = nil
+    # CSS `letter-spacing` (px between glyphs) — the same two channels
+    # as `word_spacing` (the class-chain `letter_spacing` key is read
+    # first, see #ui). nil = unset.
+    property letter_spacing : Float64? = nil
 
     def initialize(text : String, size : Float64? = nil, wrap : Bool? = nil,
                    userselect : Bool? = nil, id : String? = nil,
@@ -121,6 +129,7 @@ module Egui
       when "center" then :center
       when "right"  then :right
       when "left"   then :left
+      when "justify" then :justify
       else               nil
       end
     end
@@ -208,7 +217,8 @@ module Egui
       if width_terms
         ({"label", @rich.text, @rich.size, @rich.color, @rich.bold?,
          @rich.italic?, @rich.underline?, @rich.strikethrough?,
-         @wrap, @align, selectable, @line_height, sel,
+         @wrap, @align, selectable, @line_height, @word_spacing,
+         @letter_spacing, sel,
          ui.layout.vertical?, ui.wrap_x, ui.max_rect.width,
          ui.available_width, base.object_id, stated.object_id,
          ui.style.object_id, @style_override.try(&.hash),
@@ -216,7 +226,8 @@ module Egui
       else
         ({"label", @rich.text, @rich.size, @rich.color, @rich.bold?,
          @rich.italic?, @rich.underline?, @rich.strikethrough?,
-         @wrap, @align, selectable, @line_height, sel,
+         @wrap, @align, selectable, @line_height, @word_spacing,
+         @letter_spacing, sel,
          ui.layout.vertical?, ui.wrap_x, base.object_id,
          stated.object_id, ui.style.object_id,
          @style_override.try(&.hash), family}).hash
@@ -261,8 +272,12 @@ module Egui
       # CSS `letter-spacing` (px, may be negative): tracking between
       # glyphs. Measurement and rasterization must agree — layout and
       # the ellipsis fit run under `Fonts#with_letter_spacing`, the
-      # painted galley carries the value on every run's TextCmd.
-      tracking = class_vars.f64?("letter_spacing")
+      # painted galley carries the value on every run's TextCmd. The
+      # class-chain key wins over the HTML run path's property.
+      tracking = class_vars.f64?("letter_spacing") || @letter_spacing
+      # CSS `word-spacing` (px after each space): the class-chain key
+      # over the HTML run path's direct property (#word_spacing).
+      word_gap = class_vars.f64?("word_spacing") || @word_spacing
       # CSS `text-overflow: ellipsis` + nowrap: truncate with "…"
       # against the room the label owns (single-run labels — rich
       # text clips, like before).
@@ -343,7 +358,7 @@ module Egui
           wrap = true
         elsif ui.wrap_x
           natural = layout_with_tracking(fonts, runs, nil, resolve,
-            tracking).size.x
+            tracking, word_gap).size.x
           wrap = natural + pad.horizontal > ui.max_rect.width
         else
           wrap = false
@@ -370,8 +385,10 @@ module Egui
       # (rich text keeps the old clip behavior).
       if ellipsis && !wrap && room > 0.0 && runs.size == 1 &&
          (run = runs.first)
-        fitted = tracking ? fonts.with_letter_spacing(tracking) do
-          fonts.fit(run.text, run.size, room)
+        fitted = tracking || word_gap ? fonts.with_word_spacing(word_gap || 0.0) do
+          fonts.with_letter_spacing(tracking || 0.0) do
+            fonts.fit(run.text, run.size, room)
+          end
         end : fonts.fit(run.text, run.size, room)
         unless fitted == run.text
           runs = [TextRun.new(fitted, run.size, run.color, run.underline?,
@@ -380,15 +397,17 @@ module Egui
         end
       end
       galley = layout_with_tracking(fonts, runs, max_width, resolve,
-        tracking)
+        tracking, word_gap, justify: align == :justify)
 
       size = galley.size + Vec2.new(pad.horizontal, pad.vertical)
-      # A :center/:right label is BLOCK-LEVEL in a vertical layout
-      # (CSS `text-align` semantics): it stretches to the available
-      # width so the alignment has room to act — hugging its content
-      # there would make center/right a silent no-op. Horizontal rows
-      # keep the hugging size (the row cell already sizes it).
-      if (align == :center || align == :right) && ui.layout.vertical?
+      # A :center/:right/:justify label is BLOCK-LEVEL in a vertical
+      # layout (CSS `text-align` semantics): it stretches to the
+      # available width so the alignment has room to act — hugging its
+      # content there would make center/right/justify a silent no-op
+      # (justify needs the full line box for the stretched rows).
+      # Horizontal rows keep the hugging size (the row cell sizes it).
+      if (align == :center || align == :right || align == :justify) &&
+         ui.layout.vertical?
         size = Vec2.new({size.x, available}.max, size.y)
       end
       # Responsive size keys are the last word on each axis (width
@@ -449,11 +468,13 @@ module Egui
           text_top), galley.size)
       if selectable
         paint_selectable(ui, response, id, content, galley, fonts,
-          face_family, style, align, tracking, text_color)
+          face_family, style, align, tracking, text_color, word_gap,
+          align == :justify ? max_width : nil)
       else
         ui.painter.paint_galley(content.min, galley, fonts,
           text_color, face_family, resolve, nil, nil,
-          align, tracking)
+          align, tracking, word_gap,
+          align == :justify ? max_width : nil)
       end
 
       response
@@ -468,20 +489,26 @@ module Egui
       style_vars(ui, cache_id(ui)).box?("margin")
     end
 
-    # `Fonts#layout` under the CSS `letter-spacing` (nil/0 = the plain
-    # call): the stack's tracking folds into measurement, and the
-    # layout cache keys on it (Fonts#layout), so spaced and unspaced
-    # galleys never alias.
+    # `Fonts#layout` under the CSS `letter-spacing`/`word-spacing`
+    # (nil/0 = the plain call): the stack's tracking/word gap fold
+    # into measurement, and the layout cache keys on them
+    # (Fonts#layout), so spaced and unspaced galleys never alias.
+    # `justify` threads CSS `text-align: justify` into the wrap
+    # (non-final rows stretch to `max_width` — see WrapState).
     private def layout_with_tracking(fonts : Fonts, runs : Array(TextRun),
                                      max_width : Float64?,
                                      resolve : ((String?, Bool, Bool) -> Fonts)?,
-                                     tracking : Float64?) : Galley
-      if tracking && tracking != 0.0
-        fonts.with_letter_spacing(tracking) do
-          fonts.layout(runs, max_width, resolve, @line_height)
+                                     tracking : Float64?,
+                                     word_gap : Float64? = nil,
+                                     justify : Bool = false) : Galley
+      if (tracking && tracking != 0.0) || (word_gap && word_gap != 0.0)
+        fonts.with_word_spacing(word_gap || 0.0) do
+          fonts.with_letter_spacing(tracking || 0.0) do
+            fonts.layout(runs, max_width, resolve, @line_height, justify)
+          end
         end
       else
-        fonts.layout(runs, max_width, resolve, @line_height)
+        fonts.layout(runs, max_width, resolve, @line_height, justify)
       end
     end
 
@@ -540,7 +567,9 @@ module Egui
                                  style : Style,
                                  align : Symbol? = nil,
                                  tracking : Float64? = nil,
-                                 text_color : Color32? = nil) : Nil
+                                 text_color : Color32? = nil,
+                                 word_gap : Float64? = nil,
+                                 justify_width : Float64? = nil) : Nil
       ctx = ui.ctx
       # Run stacks for caret/selection geometry: x_at must measure
       # each run's slice through ITS stack (code blocks draw mono
@@ -570,9 +599,11 @@ module Egui
         sel_min, sel_max = range
         segs = [] of Tuple(Int32, Float64, Float64)
         measure = ->(row_i : Int32, col : Int32) do
-          if tracking && tracking != 0.0
-            fonts.with_letter_spacing(tracking) do
-              galley.x_at(row_i, col, fonts, resolve)
+          if (tracking && tracking != 0.0) || (word_gap && word_gap != 0.0)
+            fonts.with_word_spacing(word_gap || 0.0) do
+              fonts.with_letter_spacing(tracking || 0.0) do
+                galley.x_at(row_i, col, fonts, resolve)
+              end
             end
           else
             galley.x_at(row_i, col, fonts, resolve)
@@ -614,7 +645,8 @@ module Egui
       visuals = style.visuals
       ui.painter.paint_galley(rect.min, galley, fonts,
         text_color || visuals.text_color,
-        face_family, resolve, segs, visuals.text_selection, align, tracking)
+        face_family, resolve, segs, visuals.text_selection, align, tracking,
+        word_gap, justify_width)
     end
   end
 end

@@ -64,6 +64,25 @@ module Egui
       end
     end
 
+    # Extra advance after each inter-word space (px) — CSS
+    # `word-spacing`. Folds into measure/walk exactly like
+    # `letter_spacing` (added AFTER a space glyph, so the following
+    # words shift right); headless estimate stacks ignore it.
+    property word_spacing : Float64 = 0.0
+
+    # Run `block` with the stack's word gap temporarily set to `ws`
+    # (px) — measure a spaced run exactly as the painted `TextCmd`
+    # will rasterize it. Restores the previous value afterwards.
+    def with_word_spacing(ws : Float64, &)
+      saved = @word_spacing
+      @word_spacing = ws
+      begin
+        yield
+      ensure
+        @word_spacing = saved
+      end
+    end
+
     # {ascender, descender} in px at a size (descender negative) — the
     # baseline geometry `#layout` bakes into each row. The estimate here
     # (em = 1.3×size) matches MonospaceFonts#measure's height; real
@@ -167,10 +186,15 @@ module Egui
       getter? italic : Bool
       getter line_height : Float64?
       getter letter_spacing : Float64
+      getter word_spacing : Float64
+      # `text-align: justify`: stretched rows differ from the natural
+      # ones — the flag must ride the key like the spacing values.
+      getter justify : Bool
 
       def initialize(@text, @size, @max_width, @color, @underline,
                      @strikethrough, @family, @bold, @italic, @line_height,
-                     @letter_spacing = 0.0)
+                     @letter_spacing = 0.0, @word_spacing = 0.0,
+                     @justify = false)
       end
     end
 
@@ -194,9 +218,12 @@ module Egui
       getter max_width : Float64?
       getter line_height : Float64?
       getter letter_spacing : Float64
+      getter word_spacing : Float64
+      getter justify : Bool
 
       def initialize(@runs_hash, @max_width, @line_height,
-                     @letter_spacing = 0.0)
+                     @letter_spacing = 0.0, @word_spacing = 0.0,
+                     @justify = false)
       end
     end
 
@@ -246,19 +273,22 @@ module Egui
     def layout(runs : Array(TextRun),
                max_width : Float64? = nil,
                resolve : ((String?, Bool, Bool) -> Fonts)? = nil,
-               line_height : Float64? = nil) : Galley
+               line_height : Float64? = nil,
+               justify : Bool = false) : Galley
       if runs.size == 1
         run = runs.first
         key = LayoutKey.new(run.text, run.size, max_width, run.color,
           run.underline?, run.strikethrough?, run.family, run.bold?,
-          run.italic?, line_height, @letter_spacing)
+          run.italic?, line_height, @letter_spacing, @word_spacing, justify)
         if (entry = @layout_cache[key]?)
           entry.last_used = @layout_gen
           Egui::Bench.count("fonts.layout.hit")
           return entry.galley
         end
         Egui::Bench.count("fonts.layout.miss")
-        galley = Egui::Bench.span("Fonts#layout(miss)") { build_galley(runs, max_width, resolve, line_height) }
+        galley = Egui::Bench.span("Fonts#layout(miss)") do
+          build_galley(runs, max_width, resolve, line_height, justify)
+        end
         {% if env("EGUI_LAYOUT_DEBUG") %}
           STDERR.puts "layout MISS bytes=#{run.text.bytesize} size=#{run.size} mw=#{max_width} " \
                       "entries=#{@layout_cache.size} cache=#{@layout_bytes}"
@@ -269,16 +299,18 @@ module Egui
         purge_layout_cache
         galley
       elsif runs.empty?
-        build_galley(runs, max_width, resolve, line_height)
+        build_galley(runs, max_width, resolve, line_height, justify)
       else
-        key = multi_run_key(runs, max_width, line_height, resolve)
+        key = multi_run_key(runs, max_width, line_height, resolve, justify)
         if (entry = @multi_layout_cache[key]?)
           entry.last_used = @layout_gen
           Egui::Bench.count("fonts.layout.multi.hit")
           return entry.galley
         end
         Egui::Bench.count("fonts.layout.multi.miss")
-        galley = Egui::Bench.span("Fonts#layout_multi(miss)") { build_galley(runs, max_width, resolve, line_height) }
+        galley = Egui::Bench.span("Fonts#layout_multi(miss)") do
+          build_galley(runs, max_width, resolve, line_height, justify)
+        end
         bytes = galley_bytes(galley)
         @multi_layout_cache[key] = LayoutCacheEntry.new(galley, bytes, @layout_gen)
         @layout_bytes += bytes
@@ -296,7 +328,8 @@ module Egui
     # spaced layout from an unspaced one.
     private def multi_run_key(runs : Array(TextRun), max_width : Float64?,
                               line_height : Float64?,
-                              resolve : ((String?, Bool, Bool) -> Fonts)?) : MultiLayoutKey
+                              resolve : ((String?, Bool, Bool) -> Fonts)?,
+                              justify : Bool = false) : MultiLayoutKey
       h = 0xcbf29ce484222325_u64
       runs.each do |r|
         stack = resolve ? resolve.call(r.family, r.bold?, r.italic?) : self
@@ -305,7 +338,8 @@ module Egui
               stack.object_id}.hash
         h = (h ^ rh) &* 0x100000001b3
       end
-      MultiLayoutKey.new(h, max_width, line_height, @letter_spacing)
+      MultiLayoutKey.new(h, max_width, line_height, @letter_spacing,
+        @word_spacing, justify)
     end
 
     # Estimated heap cost of a cached galley (Boehm, 16-byte blocks):
@@ -376,8 +410,10 @@ module Egui
     protected def build_galley(runs : Array(TextRun),
                                max_width : Float64?,
                                resolve : ((String?, Bool, Bool) -> Fonts)?,
-                               line_height : Float64?) : Galley
-      state = WrapState.new(self, max_width, resolve, line_height)
+                               line_height : Float64?,
+                               justify : Bool = false) : Galley
+      state = WrapState.new(self, max_width, resolve, line_height, justify,
+        @letter_spacing, @word_spacing)
 
       # Chip padding boundaries: entering a backgrounded-run streak
       # reserves its left pad (sized by the chip run), leaving reserves
@@ -430,10 +466,22 @@ module Egui
       # Whether the row to be emitted sits right after a '\n' break
       # (blank lines emit empty rows so byte offsets stay mappable).
       property newline_before = false
+      # CSS `text-align: justify`: non-final lines (the ones closed by
+      # a WRAP flush, not by '\n' or the end of the text) stretch to
+      # `max_width` — the free space distributes over the line's word
+      # gaps, line-end spaces trim first (see #emit_row).
+      property? justify : Bool = false
+      # Whether the row being buffered was closed by a wrap flush (the
+      # add_word overflow) — the justify trigger. Explicit newlines and
+      # the final flush leave it false (CSS: the line before a forced
+      # break and the last line stay start-aligned).
+      property wrap_flush = false
 
       def initialize(@fonts : Fonts, @max_width : Float64?,
                      @resolve : ((String?, Bool, Bool) -> Fonts)?,
-                     @line_height : Float64?)
+                     @line_height : Float64?, justify : Bool = false,
+                     @tracking : Float64 = 0.0, @word_gap : Float64 = 0.0)
+        @justify = justify
       end
 
       # The stack a token measures through: the run's family + variant
@@ -451,6 +499,28 @@ module Egui
         end
       end
 
+      # A token measurement through its stack. `self` already carries
+      # the outer `with_letter_spacing`/`with_word_spacing` (Label#ui
+      # wraps the whole layout); a RESOLVED stack (another family or a
+      # variant face — Ahem via `font:` on the run) is a different
+      # object with zero spacing of its own — the outer values must
+      # ride it or the wrap measures narrower than the paint (the
+      # painted TextCmd carries the values per-run, glyphs shifted
+      # past the galley's own row width — a wrap test wrapping too
+      # early/late).
+      private def measure_token(stack : Fonts, text : String,
+                                size : Float64) : Float64
+        if stack.same?(@fonts)
+          stack.measure(text, size).x
+        else
+          stack.with_word_spacing(@word_gap) do
+            stack.with_letter_spacing(@tracking) do
+              stack.measure(text, size).x
+            end
+          end
+        end
+      end
+
       def flush : Nil
         # A trailing '\n' still owes an empty final row; a wrap flush
         # with nothing buffered owes nothing.
@@ -465,6 +535,12 @@ module Egui
       end
 
       private def emit_row : Nil
+        # The wrap-break flag rides the row: `text-align: justify`
+        # stretches exactly these rows, at PAINT time (the painted run
+        # re-shapes its merged text through the stack's spacing — a
+        # layout-time stretch would be clobbered by that re-shape).
+        wrap_break = @wrap_flush
+        @wrap_flush = false
         height = (@height > 0 ? @height : 16.0) *
                  (@line_height || LINE_H_FACTOR)
         # Shared baseline of the row, from the union em-box (max ascent
@@ -480,7 +556,8 @@ module Egui
         # way mixed rows (inline code) align on ONE baseline instead of
         # per-font centers.
         ascent = (height + @asc + @desc) / 2.0
-        @rows << build_row(@tokens, @y, height, ascent, @newline_before)
+        @rows << build_row(@tokens, @y, height, ascent, @newline_before,
+          wrap_break)
         @y += height
         @tokens = [] of Token
         @width = 0.0
@@ -492,7 +569,7 @@ module Egui
 
       def add_space(text : String, run : TextRun) : Nil
         stack = stack_for(run.family, run.bold?, run.italic?)
-        w = stack.measure(text, run.size).x
+        w = measure_token(stack, text, run.size)
         @tokens << {text, run, w}
         @width += w
         @height = {@height, run.size}.max
@@ -515,8 +592,9 @@ module Egui
 
       def add_word(word : String, run : TextRun) : Nil
         stack = stack_for(run.family, run.bold?, run.italic?)
-        w = stack.measure(word, run.size).x
+        w = measure_token(stack, word, run.size)
         if (mw = @max_width) && !@tokens.empty? && @width + w > mw
+          @wrap_flush = true
           flush
         end
         # Metrics land AFTER the wrap-flush: emit_row zeroed the union
@@ -529,25 +607,19 @@ module Egui
         asc, desc = stack.metrics_at(run.size)
         @asc = {@asc, asc}.max
         @desc = {@desc, desc}.min
-        if (mw = @max_width) && w > mw
-          # hard-break a word longer than the whole width
-          word.each_char do |ch|
-            cw = stack.measure(ch.to_s, run.size).x
-            if @width + cw > mw && !@tokens.empty?
-              flush
-            end
-            @tokens << {ch.to_s, run, cw}
-            @width += cw
-          end
-        else
-          @tokens << {word, run, w}
-          @width += w
-        end
+        # CSS `overflow-wrap: normal` (the initial value): a word longer
+        # than the whole line is NOT broken — it overflows the line box
+        # (a break inside a word needs `overflow-wrap`/`word-break`,
+        # which the engine doesn't implement). The WPT ui/overflow-
+        # applies-to corpus hangs on this: `XXXXX` at 20px Ahem in a
+        # 90px cell must stay one 100px unbreakable unit.
+        @tokens << {word, run, w}
+        @width += w
       end
 
       private def build_row(tokens : Array(Token), y : Float64,
                             height : Float64, ascent : Float64,
-                            newline : Bool) : Galley::Row
+                            newline : Bool, wrap_break : Bool = false) : Galley::Row
         runs = [] of Galley::RowRun
         x = 0.0
         tokens.each do |text, run, width|
@@ -575,7 +647,7 @@ module Egui
           end
           x += width
         end
-        Galley::Row.new(runs, x, height, y, ascent, newline)
+        Galley::Row.new(runs, x, height, y, ascent, newline, wrap_break)
       end
     end
 
@@ -681,7 +753,8 @@ module Egui
     protected def build_galley(runs : Array(TextRun),
                                max_width : Float64?,
                                resolve : ((String?, Bool, Bool) -> Fonts)?,
-                               line_height : Float64?) : Galley
+                               line_height : Float64?,
+                               justify : Bool = false) : Galley
       first = runs.first?
       text = first ? (runs.size == 1 ? first.text : runs.map(&.text).join) : ""
       size = first.try(&.size) || 16.0

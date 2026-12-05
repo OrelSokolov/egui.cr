@@ -103,7 +103,12 @@ class Egui::Capybara::Raster
       # box only clips — `tile_pos` is already a screen offset.
       bx = cmd.tile_fixed? ? 0.0 : r.min.x
       by = cmd.tile_fixed? ? 0.0 : r.min.y
-      off = cmd.tile_pos
+      # the pattern anchor snaps to the device-pixel grid like the
+      # paint rect above: a fractional anchor (`bottom right` against
+      # a fractional root-box height) would bilinear-blend every tile
+      # edge into a half-transparent halo an integer-aligned drawing
+      # never shows
+      off = Vec2.new(cmd.tile_pos.x.round, cmd.tile_pos.y.round)
       (r.top.to_i...r.bottom.to_i).each do |y|
         (r.left.to_i...r.right.to_i).each do |x|
           dx = x + 0.5 - bx

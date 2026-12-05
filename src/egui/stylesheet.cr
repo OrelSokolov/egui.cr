@@ -344,6 +344,10 @@ module Egui
        # between glyphs — measurement and rasterization both fold it
        # (`Fonts#letter_spacing` / `TextCmd`).
        StyleProp.new("letter_spacing", :number),
+       # CSS `word-spacing` (px, may be negative): extra advance after
+       # each inter-word space — the same fold contract as
+       # letter_spacing (`Fonts#word_spacing` / `TextCmd`).
+       StyleProp.new("word_spacing", :number),
        # CSS `text-transform` (`uppercase`/`lowercase`/`capitalize`,
        # default `none`): the text is recased before layout.
        StyleProp.new("text_transform", :string),
@@ -1010,8 +1014,8 @@ module Egui
     # contract); only the widget cascade — the chain form — applies
     # the inheritance rule.
     INHERITED_KEYS = %w[font_size font_weight font_family font_style
-                        text_color letter_spacing line_height text_align
-                        text_transform text_overflow cursor]
+                        text_color letter_spacing word_spacing line_height
+                        text_align text_transform text_overflow cursor]
 
     private def resolve_scoped(path : String) : StyleVars
       parts = path.split('.')

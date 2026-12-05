@@ -32,6 +32,15 @@ require "xml"
 
 module Egui
   module Html
+    # The document paint-order base (the flat CSS paint model, see
+    # Html::Document#z_overlays): the document's content ambient rides
+    # at DOC_BASE_Z — well above the app's panel fill (layer 0) the
+    # page renders over — with the float band one above it and the
+    # positioned band two above. Negative CSS z-index interpolates
+    # into the gap between the canvas background (layer 1) and the
+    # content ambient, order preserved.
+    DOC_BASE_Z = 1_000_000_000
+
     class Document
       # Elements that start their own block in the flow; everything
       # else (known or unknown — the HTML default for unknown tags)
@@ -100,12 +109,40 @@ module Egui
       # default-inherited properties (`color`) resolve against it.
       @decl_stack = [] of Hash(String, String)
 
-      # The placed right-floats' outer boxes of the current frame —
-      # {outer_left, top, bottom} in canvas coordinates. A later right
-      # float vertically overlapping one caps its right edge at the
-      # earlier float's outer left edge (CSS §9.5.1: floats may not
-      # overlap). Reset at the start of every frame (#show).
-      @float_bands = [] of {Float64, Float64, Float64}
+      # CSS soft wrap opportunities across inline runs (see
+      # #render_inline): true while the inline run on the current line
+      # ended WITHOUT a whitespace boundary, so the next run glues to
+      # it — no line break between `<span>a</span><span>b</span>`.
+      # Reset when a run ends in whitespace, at a whitespace-only text
+      # node, at every atomic inline, and at every fresh inline row
+      # (#flush_inline).
+      @inline_glue = false
+
+      # CSS `text-indent`: the block container whose FIRST line box is
+      # being opened (see #flush_inline — the slot is consumed by that
+      # first flush; wrapped lines and sibling blocks' lines never see
+      # it). Set by #render_block / the inline-block branch.
+      @text_indent_node : XML::Node? = nil
+
+      # One placed float's outer box — {left, right, top, bottom, side}
+      # in canvas coordinates. A later float vertically overlapping a
+      # band caps its own edge at the band's facing edge (CSS §9.5.1:
+      # floats may not overlap). Reset at the start of every frame
+      # (#show).
+      private record FloatBand,
+        left : Float64, right : Float64, top : Float64,
+        bottom : Float64, side : Symbol
+
+      @float_bands = [] of FloatBand
+
+      # The paint layer z of the enclosing STACKING CONTEXTS (the
+      # root document context first, value 1 — the content ambient;
+      # innermost last). Each positioned element with a non-auto
+      # z-index opens one at its paint layer: a descendant's negative
+      # z-index is held just above that context's background instead
+      # of escaping below the flow (CSS2.1 Appendix E). Reset at the
+      # start of every frame (#show).
+      @z_ctx = [1]
 
       # `base_dir` resolves relative `img src` paths (the directory
       # of the HTML file being rendered); nil = only absolute srcs.
@@ -451,6 +488,60 @@ module Egui
         nil
       end
 
+      # Whether the text node's content ends with a collapsible space
+      # run AND an inline element follows on the same line — the one
+      # run-edge space the browser keeps rendering (see the CSS Text
+      # note in #render_inline). The scan follows the siblings of the
+      # text node and, when it is the last child, of each enclosing
+      # INLINE ancestor (`<span>x </span><span>x</span>` — the space
+      # lives at the span's inner edge, its next content is the
+      # sibling span).
+      # Whether the inherit chain declares a whitespace-PRESERVING
+      # `white-space` value (`pre`/`pre-wrap`/`break-spaces` — CSS
+      # Text's phase-1 collapsing skips these).
+      private def preserved_whitespace?(ui : Ui) : Bool
+        case inherited("white-space").try(&.strip.downcase)
+        when "pre", "pre-wrap", "break-spaces" then true
+        else false
+        end
+      end
+
+      private def trailing_space?(node : XML::Node) : Bool
+        return false unless node.content =~ /[ \t\r\n\f\v]\z/
+        cur = node
+        while cur
+          sib = cur.next_sibling
+          while sib
+            if sib.element?
+              return false if SKIP_TAGS.includes?(sib.name)
+              d = display_of(sib)
+              return false if d == "none" || d == "block" ||
+                              TABLE_DISPLAYS.includes?(d)
+              return true
+            end
+            sib = sib.next_sibling
+          end
+          # Ascend only through INLINE parents: a block parent's line
+          # has ended — the browser trims the run-edge space there.
+          parent = cur.parent
+          return false unless parent && parent.element? &&
+                              (d = display_of(parent)) && d != "block" &&
+                              !TABLE_DISPLAYS.includes?(d)
+          cur = parent
+        end
+        false
+      end
+
+      # A CSS spacing length (`word-spacing`: <length> | normal) → px:
+      # `normal` is 0, units resolve through #font_len_px (px/pt/pc/
+      # cm/mm/in absolute, em/ex font-relative — the element's own
+      # computed font-size off the walk chain). nil for junk.
+      private def css_spacing_px(v : String, ui : Ui) : Float64?
+        s = v.strip.downcase
+        return 0.0 if s == "normal"
+        font_len_px(s, ui)
+      end
+
       # The effective display: the CSS `display` property over the
       # tag's UA default — the browser's model, not a tag-name table.
       private def display_of(node : XML::Node) : String
@@ -469,6 +560,7 @@ module Egui
       # family is usable THIS frame), remote urls through WebFonts.
       def show(ui : Ui) : Nil
         @float_bands.clear
+        @z_ctx = [1]
         @font_faces.each do |face|
           ctx = ui.ctx
           if ctx.font_families.has_key?(face.family) ||
@@ -493,23 +585,25 @@ module Egui
         saved_tight = ui.tight_flow?
         ui.tight_flow = true
         # The document's layers: the canvas background (propagated
-        # html/body image, below everything) owns layer 0, the content
-        # ambient is layer 1 — CSS `z-index` shifts +1 off it (negative
-        # z lands between the canvas and the flow). Restored after, so
-        # panel siblings keep the app vocabulary's layering.
+        # html/body image) paints just above the app panel fill and
+        # beneath EVERYTHING else the document can produce — CSS
+        # negative `z-index` boxes interpolate above it (CSS2.1
+        # Appendix E step 2, see #z_overlays); the content ambient is
+        # DOC_BASE_Z. Restored after, so panel siblings keep the app
+        # vocabulary's layering.
         prev_layer = ui.painter.layer
-        canvas_background_image(ui)
         ui.painter.layer = 1
+        canvas_slot = canvas_background_image(ui)
+        ui.painter.layer = DOC_BASE_Z
         # The Ui's own layer id must match the paint ambient: an
         # out-of-flow box (`position: absolute/fixed`) derives its paint
-        # layer from `Ui#layer`'s z (#placed_box) — left at the default
-        # background z (0), every absolute box in the document painted
-        # UNDER the flow (z 1), the reverse of the CSS paint order
-        # (positioned elements paint after their siblings). z 1 here =
-        # the content ambient; CSS `z-index` still shifts off it.
+        # layer from `Ui#layer`'s z (#placed_box) — the ambient is the
+        # content band; CSS `z-index` still maps off it (#z_overlays).
         prev_layer_id = ui.layer
-        ui.layer = LayerId.new(Order::Background, Id.from("html_doc"), z: 1)
+        ui.layer = LayerId.new(Order::Background, Id.from("html_doc"),
+          z: DOC_BASE_Z)
         root = body.parent
+        root_rect : Rect? = nil
         if root && root.element?
           with_decls(root) do
             # The root element's BOX: the CSS root box lays out like
@@ -520,7 +614,7 @@ module Egui
             # strips it — a box painting it again would double-draw
             # over the propagated pattern). The body walk runs inside
             # the root box.
-            ui.div(style: canvas_box_style(ui, root)) do |rui|
+            root_rect = ui.div(style: canvas_box_style(ui, root)) do |rui|
               with_decls(body) do
                 walk_body(rui, body)
               end
@@ -534,6 +628,30 @@ module Egui
         ui.tight_flow = saved_tight
         ui.painter.layer = prev_layer
         ui.layer = prev_layer_id
+        # CSS: a ROOT-sourced scroll canvas pattern positions against
+        # the root element's box (the browser's model — `bottom right`
+        # on a short page lands at the root box's corner, "the end of
+        # the line", not the viewport corner); `fixed` stays
+        # viewport-anchored. The root box exists only after the walk —
+        # the slot patches here; the provisional viewport-anchored tile
+        # drawn at slot time covers the frame's first paint.
+        if (slot = canvas_slot) && (rr = root_rect)
+          area_pos = Vec2.new(rr.min.x, rr.min.y) + slot.anchor
+          area_size = Vec2.new(rr.width, rr.height) - slot.anchor
+          ox, oy = slot.ox, slot.oy
+          tile_pos = Vec2.new(
+            ox ? slot.ex.call(ox)
+               : slot.fr.x.clamp(0.0, 1.0) * (area_size.x - slot.tile.x),
+            oy ? slot.ex.call(oy)
+               : slot.fr.y.clamp(0.0, 1.0) * (area_size.y - slot.tile.y)
+          ) + area_pos
+          ui.painter.set(slot.index, ImageCmd.new(
+            slot.clip, slot.paint_area,
+            Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
+            slot.texture, Color32.new(255, 255, 255, 255),
+            tile: slot.tile, repeat: slot.repeat, tile_pos: tile_pos,
+            tile_fixed: slot.tile_fixed))
+        end
       end
 
       # The body's box: the body element lays out like any block too —
@@ -572,13 +690,26 @@ module Egui
         s.empty? ? nil : s
       end
 
+      # The canvas pattern slot: everything the ROOT-sourced scroll
+      # patch needs once the root box's rect exists (see the patch in
+      # #show — `bottom right` resolves against the root box, the
+      # provisional command at slot time was viewport-anchored).
+      private record CanvasPattern, index : Int32, texture : UInt64,
+        tile : Vec2, repeat : Symbol, tile_fixed : Bool, clip : Rect,
+        paint_area : Rect, fr : Vec2, ox : StyleLength?, oy : StyleLength?,
+        ex : Proc(StyleLength, Float64), anchor : Vec2
+
       # The CSS background propagation, the IMAGE leg (#canvas_fill is
       # the color leg): the root element's background paints the
       # canvas; with none there, the body's does. The pattern covers
       # the whole canvas, under everything — the command is the first
       # push of the document frame. Length positions resolve against
       # the source element's computed font-size (`ex` reads its font).
-      private def canvas_background_image(ui : Ui) : Nil
+      # Returns the patch slot for the root-sourced scroll case (nil —
+      # nothing to patch: a body-sourced pattern positions against the
+      # canvas itself, a `fixed` one against the viewport, both final
+      # at slot time).
+      private def canvas_background_image(ui : Ui) : CanvasPattern?
         root = body.parent
         src : XML::Node? = nil
         {root, body}.each do |el|
@@ -627,18 +758,26 @@ module Egui
         # box origin — its own margin shifts the pattern (`html
         # {margin: 1in}` pushes the repeat-x band down/right), and a
         # body-sourced pattern rides on the root box's margin too
-        tile_pos += propagation_anchor(el)
+        tile_pos += propagation_anchor(el, ui, fs, fonts)
         # CSS: the canvas pattern covers the whole viewport — its clip
         # is the screen, not the hosting panel's (the propagated
         # background bleeds over the body's margin frame edge to
         # edge, like a browser's canvas).
         screen_clip = Rect.from_min_size(Pos2.new(0.0, 0.0), area)
-        ui.painter.add(ImageCmd.new(
-          screen_clip, Rect.from_min_size(Pos2.new(0.0, 0.0), area),
+        paint_area = Rect.from_min_size(Pos2.new(0.0, 0.0), area)
+        tile_fixed = Html.background_fixed?(decls)
+        index = ui.painter.add(ImageCmd.new(
+          screen_clip, paint_area,
           Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(1.0, 1.0)),
           texture, Color32.new(255, 255, 255, 255),
           tile: tile, repeat: repeat, tile_pos: tile_pos,
-          tile_fixed: Html.background_fixed?(decls)))
+          tile_fixed: tile_fixed))
+        # The root-sourced scroll pattern re-anchors to the root box
+        # after the walk (see #show); the other cases are final here.
+        return nil if tile_fixed || el != root || !root || !root.element?
+        CanvasPattern.new(index, texture, tile, repeat, tile_fixed,
+          screen_clip, paint_area, fr, ox, oy, ex,
+          propagation_anchor(el, ui, fs, fonts))
       end
 
       # The canvas pattern's anchor offset: the ROOT element's own
@@ -649,11 +788,14 @@ module Egui
       # (`background-position: 12.5ex 0` lands at 12.5ex from the
       # canvas edge, the body's 8px UA frame shifts the flow, not the
       # canvas pattern).
-      private def propagation_anchor(el : XML::Node) : Vec2
+      private def propagation_anchor(el : XML::Node, ui : Ui? = nil,
+                                     font_size : Float64? = nil,
+                                     fonts : Fonts? = nil) : Vec2
         anchor = Vec2.zero
         cur : XML::Node? = el
         while cur && cur.element? && cur != body
-          if (m = css_prop(cur, "margin")) && (b = Html.margin_box(m))
+          if (m = css_prop(cur, "margin")) &&
+             (b = Html.margin_box(m, ui, font_size, fonts))
             anchor += Vec2.new(b.left, b.top)
           end
           cur = cur.parent
@@ -785,24 +927,29 @@ module Egui
       private def split_block_in_inline(ui : Ui, node : XML::Node,
                                         s : RunStyle) : Nil
         with_decls(node) do
-          s = html_run_style(ui, node, s)
-          paint = inline_split_paint(node)
-          run = [] of XML::Node
-          node.children.each do |c|
-            next if skip_node?(c)
-            d = display_of(c)
-            next if d == "none"
-            if d == "block" || TABLE_DISPLAYS.includes?(d)
-              flush_inline(ui, run, s, paint)
-              render_block(ui, c)
-            elsif d == "inline" && block_in_inline?(c)
-              flush_inline(ui, run, s, paint)
-              split_block_in_inline(ui, c, s)
-            else
-              run << c
+          # a relative inline with a block descendant shifts/lifts its
+          # WHOLE subtree — the fragments and the broken blocks alike
+          # (#inline_rel_bracket)
+          inline_rel_bracket(ui, node) do
+            s = html_run_style(ui, node, s)
+            paint = inline_split_paint(node)
+            run = [] of XML::Node
+            node.children.each do |c|
+              next if skip_node?(c)
+              d = display_of(c)
+              next if d == "none"
+              if d == "block" || TABLE_DISPLAYS.includes?(d)
+                flush_inline(ui, run, s, paint)
+                render_block(ui, c)
+              elsif d == "inline" && block_in_inline?(c)
+                flush_inline(ui, run, s, paint)
+                split_block_in_inline(ui, c, s)
+              else
+                run << c
+              end
             end
+            flush_inline(ui, run, s, paint)
           end
-          flush_inline(ui, run, s, paint)
         end
       end
 
@@ -831,6 +978,24 @@ module Egui
         # case: "text <div>" painted its inline part twice).
         nodes = run.dup
         run.clear
+        # A fresh line box: no glue carries across rows (CSS — a soft
+        # wrap opportunity resets at the break; the next run starts its
+        # own line boundary bookkeeping).
+        @inline_glue = false
+        # CSS `text-indent` (16.1): the block container's FIRST line
+        # box opens with the indent — this is that first flush. The
+        # slot is consumed here, so wrapped lines and later runs of
+        # the same block stay flush-left; the value reads off the walk
+        # chain (the block's own declaration over the inherited one —
+        # CSS inheritance) with the block's font resolving em/ex.
+        # The indent allocates INSIDE the line box's row Ui below —
+        # the row cursor starts at its own origin, an allocation on
+        # the outer block Ui would land behind it.
+        text_indent = if @text_indent_node &&
+                           (v = inherited("text-indent"))
+          font_len_px(v, ui)
+        end
+        @text_indent_node = nil
         # The line box hugs its inline boxes (seed 0 — no egui
         # interact_size strut): a 15px `<img>` alone on the line sits
         # flush at the block edge, like the browser's replaced-element
@@ -846,34 +1011,49 @@ module Egui
         # lays out on the row's child Ui — flush it as direct space,
         # or the paragraph's top margin silently vanishes.
         ui.flush_flow_gap
+        # CSS paint order (Appendix E): inline content paints ABOVE
+        # the floats band regardless of tree order — the run's
+        # commands ride two layers above the ambient paint layer
+        # (blocks DOC_BASE, floats DOC_BASE+1, inline DOC_BASE+2).
+        prev_layer = ui.painter.layer
+        ui.painter.layer = prev_layer + 2
         if paint
           # the broken inline's background behind this fragment's rows
           # (see #inline_split_paint)
           ui.div(style: paint) do |w|
             w.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
               row.seed_row_height(strut) if strut
+              row.allocate_space(Vec2.new(text_indent || 0.0, 0.0))
               render_inline_nodes(w, nodes, s)
             end
           end
         else
           ui.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
             row.seed_row_height(strut) if strut
+            row.allocate_space(Vec2.new(text_indent || 0.0, 0.0))
             render_inline_nodes(row, nodes, s)
           end
         end
+        ui.painter.layer = prev_layer
       end
 
       # The declared line-height of the walk chain as a px strut (see
       # #flush_inline). nil when no line-height is in play — the text
       # runs' own line boxes pitch the line as before.
       private def inline_strut(ui : Ui) : Float64?
-        lh = inherited("line-height") || return nil
-        size = computed_font_size(ui, nil)
-        (css_line_height(lh, size) || return nil) * size
+        lh = declared_line_height(ui) || return nil
+        if lh[:unitless]
+          lh[:value] * computed_font_size(ui, nil)
+        else
+          lh[:value]
+        end
       end
 
       private def skip_node?(node : XML::Node) : Bool
-        return true if node.text? && node.content.strip.empty?
+        # ASCII whitespace only: a lone U+00A0 is real content (the
+        # browser renders it — see #norm's non-collapsible NBSP).
+        return true if node.text? &&
+                       node.content.gsub(/[ \t\r\n\f\v]/, "").empty?
         node.element? && SKIP_TAGS.includes?(node.name)
       end
 
@@ -891,18 +1071,26 @@ module Egui
       end
 
       private def render_block(ui : Ui, node : XML::Node) : Nil
+        # CSS `text-indent`: this block's first line box inherits the
+        # indent slot (see #flush_inline) — nested blocks overwrite it
+        # on entry and the pre-block value returns on exit.
+        saved_ti = @text_indent_node
+        @text_indent_node = node
+        render_block_inner(ui, node)
+        @text_indent_node = saved_ti
+      end
+
+      private def render_block_inner(ui : Ui, node : XML::Node) : Nil
         st = css_style(node)
         d = display_of(node)
         return render_table(ui, node, st) if d == "table" ||
                                               d == "inline-table"
         if d == "block" && (fl = decl_map(node)["float"]?) &&
-           fl.strip.downcase == "right"
-          # the minimal right-float slice (CSS §9.5.1): the box leaves
-          # the flow and pins to the containing block's right content
-          # edge, stacked against earlier right floats it would
-          # overlap (`left` stays unsupported — out of the reftest
-          # corpus for now)
-          return render_float(ui, node, st)
+           (side = fl.strip.downcase) && {"left", "right"}.includes?(side)
+          # the float slice (CSS §9.5.1): the box leaves the flow and
+          # pins to its side of the containing block, stacked against
+          # earlier floats it would overlap
+          return render_float(ui, node, st, side == "left" ? :left : :right)
         end
         case node.name
         when "p"
@@ -917,26 +1105,34 @@ module Egui
           # (the CSS p is a block box like any other).
           if p_box_styled?(node)
             with_decls(node) do
-              p_frame(ui) do
-                ui.div(style: st) do |d|
-                  walk_children(d, node.children)
+              p_frame(ui, node) do
+                z_style(node, css_lengths_px(css_105_height(st), ui)) do |zst|
+                  ui.div(style: zst) do |d|
+                    walk_children(d, node.children)
+                  end
                 end
               end
             end
           else
-            with_decls(node) { p_frame(ui) { walk_children(ui, node.children) } }
+            with_decls(node) do
+              p_frame(ui, node) { walk_children(ui, node.children) }
+            end
           end
         when "div", "article", "section", "aside", "nav", "header",
              "footer", "main", "figure", "center", "hgroup",
              "figcaption", "form"
           with_decls(node) do
-            ui.div(style: css_lengths_px(st, ui),
-              first_margin_top: first_child_margin_top(node, ui)) do |dd|
-              walk_children(dd, node.children)
+            z_style(node, css_lengths_px(css_105_height(st), ui)) do |zst|
+              ui.div(style: zst,
+                first_margin_top: first_child_margin_top(node, ui)) do |dd|
+                walk_children(dd, node.children)
+              end
             end
           end
         when "address"
-          with_decls(node) { p_frame(ui) { walk_children(ui, node.children) } }
+          with_decls(node) do
+            p_frame(ui, node) { walk_children(ui, node.children) }
+          end
         when "blockquote"
           ui.blockquote do |q|
             with_decls(node) { walk_children(q, node.children) }
@@ -1011,7 +1207,7 @@ module Egui
         else
           # unknown block-ish spelling (or an inline tag promoted to
           # `display: block`): a styled transparent container
-          ui.div(style: st) do |dd|
+          ui.div(style: css_105_height(st)) do |dd|
             with_decls(node) { walk_children(dd, node.children) }
           end
         end
@@ -1050,11 +1246,24 @@ module Egui
       # opens with a wrapping row), the trailing side records into the
       # prev channel so a following box's own margin reserve can't
       # clobber it (`p + div {margin-top: 76px}` reads 76).
-      private def p_frame(ui : Ui, &block : Ui ->) : Nil
+      private def p_frame(ui : Ui, node : XML::Node? = nil,
+                          &block : Ui ->) : Nil
         fs = ui.style.font_size
-        ui.reserve_flow_margin(StyleBox.new(fs, 0.0, 0.0, 0.0))
+        # The UA `1em` paragraph margins are defaults — the element's
+        # own margin declarations replace them per side (the CSS
+        # cascade: an author `margin: 0` beats the UA sheet, and the
+        # `margin` shorthand resets all four longhands). The declared
+        # sides ride the box's own css_margin below; only the
+        # undeclared sides keep the UA reserve.
+        md = node ? decl_map(node) : Hash(String, String).new
+        top_ua = md.has_key?("margin") || md.has_key?("margin-top") ?
+                 0.0 : fs
+        bottom_ua = md.has_key?("margin") || md.has_key?("margin-bottom") ?
+                    0.0 : fs
+        ui.reserve_flow_margin(StyleBox.new(top_ua, 0.0, bottom_ua, 0.0)) \
+          if top_ua != 0.0 || bottom_ua != 0.0
         block.call(ui)
-        ui.record_flow_trailing_margin(fs)
+        ui.record_flow_trailing_margin(bottom_ua) if bottom_ua != 0.0
       end
 
       # `<ol>`/`<ul>` children: only `li` elements are rows (stray
@@ -1230,7 +1439,10 @@ module Egui
       # takes no min width from it.
       private def cell_empty?(node : XML::Node) : Bool
         node.children.all? do |c|
-          !c.element? && c.content.strip.empty?
+          # ASCII whitespace only — a lone U+00A0 is content (the
+          # browser gives the cell its line box for it)
+          !c.element? &&
+            c.content.gsub(/[ \t\r\n\f\v]/, "").empty?
         end
       end
 
@@ -1514,7 +1726,7 @@ module Egui
           hidden = table_hidden ||
                    (collapse && seg.group ? border_hidden?(seg.group) : false)
           if (g = seg.group)
-            t.div(style: css_style(g)) do |gui|
+            t.div(style: sans_overflow(css_style(g))) do |gui|
               with_decls(g) do
                 seg.rows.each_with_index do |row, k|
                   render_table_row(gui, row, placements[idx[k]],
@@ -1541,7 +1753,7 @@ module Egui
                                    col_starts : Set(Int32),
                                    collapse : Bool, hidden : Bool,
                                    first_row : Bool = false) : Nil
-        style = row.node ? css_style(row.node.not_nil!) : nil
+        style = row.node ? sans_overflow(css_style(row.node.not_nil!)) : nil
         style = append_decl(style, "height", px(rh)) if rh
         hidden ||= collapse && row.node ? border_hidden?(row.node.not_nil!) : false
         ui.div(style: style) do |rui|
@@ -1654,6 +1866,19 @@ module Egui
         "#{v.round}px"
       end
 
+      # CSS: `overflow` applies to block containers only — a table row
+      # group / row box never clips its content (the WPT ui/overflow-
+      # applies-to corpus: `overflow: hidden` declared on the
+      # structural boxes must be a no-op while the table box itself
+      # still clips).
+      private def sans_overflow(style : String?) : String?
+        return style if style.nil?
+        filtered = Html.declarations(style)
+          .reject { |k, _| k == "overflow" }
+          .map { |k, v| "#{k}: #{v}" }.join("; ")
+        filtered.empty? ? nil : filtered
+      end
+
       # One length token of a border declaration ("3px", "1in", "0")
       # → px; nil when the token is no length.
       private def border_len(tok : String) : Float64?
@@ -1733,7 +1958,8 @@ module Egui
                         (Html.css_margin_len(v) || 0.0)
           end
           if (v = decls["margin"]?)
-            box = Html.margin_box(v)
+            box = ui ? Html.margin_box(v, ui, computed_font_size(ui, nil)) :
+                       Html.margin_box(v)
             return box.try(&.top) ||
                    (ui && (tok = v.split[0]?) ? (font_len_px(tok, ui) || 0.0) : 0.0)
           end
@@ -1751,31 +1977,181 @@ module Egui
       # as an out-of-flow box at absolute canvas coordinates (the
       # containing block's Ui region — the content box — provides the
       # edges; `left` floats stay unsupported).
-      private def render_float(ui : Ui, node : XML::Node, st : String?) : Nil
+      # ── CSS z-index / paint order (the flat-layer approximation) ───
+
+      # The CSS paint steps flatten onto the integer layer axis above
+      # `DOC_BASE_Z` (the app's panel fill sits at 0, the document
+      # canvas at 1): in-flow block content owns the ambient band
+      # (DOC_BASE_Z), floats one band above (the `z-index: DOC_BASE_Z`
+      # the float path appends — Appendix E paints floats after the
+      # flow's block backgrounds), inline content two above
+      # (#flush_inline's +2 bracket — inline paints above floats
+      # REGARDLESS of tree order), and positioned elements above
+      # both: `auto` lifts into the positioned band (`zarg`
+      # DOC_BASE_Z+2 → layer DOC_BASE_Z+3), an explicit `0` shares it
+      # (tree order decides, CSS step 6), a positive n paints at
+      # DOC_BASE_Z+3+n (above floats/inline/auto/0 — step 7), and a
+      # negative n interpolates into the gap between the canvas (1)
+      # and the ambient (DOC_BASE_Z), order preserved (step 2) UNLESS
+      # a stacking context holds it: then it paints just above that
+      # context's background (its layer — tree order puts it after
+      # the context's own paint).
+
+      # The element's engine `z:` argument and the layer its own
+      # stacking context paints at: {zarg, ctx_layer} — ctx_layer nil
+      # when the element opens none. `force_positioned` covers the
+      # float path (out-of-flow by construction, its declarations
+      # never spell `position`). An invalid z-index value (`2.5`)
+      # drops the declaration (CSS parsing rules) — reads as auto.
+      private def z_overlays(node : XML::Node,
+                             force_positioned : Bool = false) : {Int32?, Int32?}
+        d = decl_map(node)
+        zv = d["z-index"]?
+        pos = d["position"]?.try(&.strip.downcase)
+        positioned = force_positioned ||
+                     {"relative", "absolute", "fixed"}.includes?(pos)
+        return {nil, nil} unless positioned
+        raw : Int32? = nil
+        if zv
+          v = zv.strip.downcase
+          if v =~ /^[+-]?\d+$/
+            raw = v.to_i64.clamp(Int32::MIN.to_i64 + 1,
+              Int32::MAX.to_i64 - 3).to_i32
+          end
+        end
+        if raw.nil?
+          # `auto`: every positioned element lifts into the positioned
+          # band — CSS step 8 paints the z-auto/0 positioned descendants
+          # as ONE tree-ordered group above floats/inline, so a later
+          # `relative` sibling covers an earlier `absolute` one and
+          # neither sinks under the flow's inline content
+          # (background-intrinsic-001: `.control` absolute, then `.test`
+          # relative — the test's bg image paints over the control). The
+          # lift stays element-scoped (#box scopes it to the chrome).
+          return {DOC_BASE_Z + 2, nil}
+        end
+        if raw >= 0
+          # Int64 math: DOC_BASE_Z + a large raw z overflows Int32
+          # before any clamp could run
+          layer = raw.zero? ? DOC_BASE_Z + 3 : (DOC_BASE_Z.to_i64 + 3 + raw)
+            .clamp(Int32::MIN.to_i64, Int32::MAX.to_i64 - 1).to_i32
+          return {layer - 1, layer}
+        end
+        ctx = @z_ctx.last
+        return {neg_z_layer(raw) - 1, nil} if ctx == 1
+        {ctx - 1, nil}
+      end
+
+      # The paint layer of a ROOT-context negative z-index: linear
+      # interpolation of the raw CSS value's Int32 span into the gap
+      # (canvas 1, ambient DOC_BASE_Z) — order preserved, distinct
+      # values stay distinct (Int64 math, the product fits: the
+      # numerator ≤ 2^31 × DOC_BASE_Z < 2^61).
+      private def neg_z_layer(raw : Int32) : Int32
+        t = raw.to_i64 + Int32::MAX.to_i64
+        span = DOC_BASE_Z - 4
+        (2 + t * span // (Int32::MAX.to_i64 - 1)).to_i32
+      end
+
+      # The element's z handling around a subtree render: appends the
+      # mapped `z-index` to the style string (the box parse reads it
+      # 1:1) and opens the element's stacking context for the walk
+      # (yield receives the finished style).
+      private def z_style(node : XML::Node, st : String?,
+                          force_positioned : Bool = false, &) : Nil
+        zarg, ctx = z_overlays(node, force_positioned)
+        st = append_decl(st, "z-index", zarg.to_s) if zarg
+        @z_ctx.push(ctx) if ctx
+        yield st
+        @z_ctx.pop if ctx
+      end
+
+      # The Nth side of a CSS `margin` shorthand value (0=top, 1=right,
+      # 2=bottom, 3=left; 1-4 tokens — the missing sides mirror per
+      # CSS §8.3: 3 tokens → right = left, 4 spell all sides). nil
+      # when the value is absent.
+      private def margin_shorthand_side(val : String?, idx : Int32) : String?
+        return nil unless val
+        toks = val.split
+        case toks.size
+        when 1 then toks[0]
+        when 2 then idx.odd? ? toks[1] : toks[0]
+        when 3 then idx == 1 ? toks[1] : (idx == 3 ? toks[1] : toks[idx % 2])
+        else        toks[idx]?
+        end
+      end
+
+      private def render_float(ui : Ui, node : XML::Node, st : String?,
+                               side : Symbol = :right) : Nil
         decls = decl_map(node)
         ui.flush_flow_gap
         top = ui.cursor.y
-        w = resolve_px(css_prop(node, "width") || "", ui, :x) || 0.0
-        h = resolve_px(css_prop(node, "height") || "", ui, :y) || 0.0
-        ml = decls["margin-left"]?.try { |v| Html.css_margin_len(v) } || 0.0
-        outer_right = ui.max_rect.right
-        @float_bands.each do |(left, ftop, fbottom)|
-          if top < fbottom && (top + h) > ftop
-            outer_right = {outer_right, left}.min
+        # the float's own leading margin rides its static position
+        # (CSS §9.5.1: a negative margin-top lifts the border box
+        # above the would-be flow slot — the stack-floats trick). The
+        # `margin` shorthand (1-4 tokens, top/right/bottom/left) and
+        # the longhand both feed it.
+        mt = decls["margin-top"]? ||
+             margin_shorthand_side(decls["margin"]?, 0)
+        top += mt.try { |v| font_len_px(v, ui) } || 0.0
+        # the float's own extents resolve against the element's
+        # COMPUTED font (the walk chain — `5em` inside a `font: 20px
+        # Ahem` container is 100px, not the root default)
+        w = font_len_px(css_prop(node, "width") || "", ui) || 0.0
+        h = font_len_px(css_prop(node, "height") || "", ui) || 0.0
+        ml = decls["margin-left"]?.try { |v| font_len_px(v, ui) } || 0.0
+        mr = decls["margin-right"]?.try { |v| font_len_px(v, ui) } || 0.0
+        # the float's outer box pins to its side of the containing
+        # block (CSS §9.5.1), stacked against earlier SAME-side floats
+        # it would overlap (floats may not overlap each other)
+        fleft = 0.0
+        fright = 0.0
+        if side == :right
+          outer_right = ui.max_rect.right
+          @float_bands.each do |band|
+            next unless band.side == :left || band.side == :right
+            if top < band.bottom && (top + h) > band.top
+              outer_right = {outer_right, band.left}.min
+            end
           end
+          fleft = outer_right - w - ml
+        else
+          outer_left = ui.max_rect.left
+          @float_bands.each do |band|
+            next unless band.side == :left
+            if top < band.bottom && (top + h) > band.top
+              outer_left = {outer_left, band.right}.max
+            end
+          end
+          fleft = outer_left
         end
-        outer_left = outer_right - w - ml
-        border_left = outer_left + ml
-        @float_bands << {outer_left, top, top + h}
-        style = Html.declarations(st || "")
+        border_left = fleft + ml
+        @float_bands << FloatBand.new(fleft, fleft + w + ml + mr, top,
+          top + h, side)
+        style = Html.declarations(css_lengths_px(st, ui) || "")
           .reject { |k, _| k == "float" }
           .map { |k, v| "#{k}: #{v}" }.join("; ")
         style = append_decl(style, "position", "absolute")
         style = append_decl(style, "left", px(border_left))
         style = append_decl(style, "top", px(top))
         with_decls(node) do
-          ui.div(style: style) do |f|
-            walk_children(f, node.children)
+          if decls.has_key?("z-index")
+            # an explicit z-index maps through the positioned path
+            # (a positive value lifts past the positioned band, a
+            # negative one sinks per its stacking context)
+            z_style(node, style, force_positioned: true) do |zst|
+              ui.div(style: zst) do |f|
+                walk_children(f, node.children)
+              end
+            end
+          else
+            # the float band: one above the flow's block backgrounds,
+            # under the positioned band and the inline bracket (CSS
+            # paint order, Appendix E)
+            style = append_decl(style, "z-index", DOC_BASE_Z.to_s)
+            ui.div(style: style) do |f|
+              walk_children(f, node.children)
+            end
           end
         end
       end
@@ -1884,7 +2260,25 @@ module Egui
       private def render_inline_nodes(ui : Ui, nodes,
                                       s : RunStyle = RunStyle.new) : Nil
         nodes.each do |n|
-          next if skip_node?(n)
+          if n.text? && n.content.gsub(/[ \t\r\n\f\v]/, "").empty?
+            # An ASCII-whitespace-only text node collapses to one
+            # breakable space (CSS white-space processing): the next
+            # run starts after a soft wrap opportunity. A lone U+00A0
+            # is NOT whitespace (strip/\s are Unicode-aware and would
+            # eat it — skip_node? keeps the node, so does this gate).
+            # Under a whitespace-PRESERVING `white-space` the node is
+            # real content (spaces, tabs, line breaks) — it renders.
+            unless preserved_whitespace?(ui)
+              @inline_glue = false
+              next
+            end
+          end
+          # skip_node? drops whitespace-only text nodes (they collapse
+          # to nothing under the default `white-space`) — under a
+          # preserving value they are content (the lone space between
+          # two inline elements in `pre`).
+          next if skip_node?(n) &&
+                  !(n.text? && preserved_whitespace?(ui))
           next if display_of(n) == "none"
           render_inline(ui, n, s)
         end
@@ -1893,7 +2287,15 @@ module Egui
       private def render_inline(ui : Ui, node : XML::Node,
                                 s : RunStyle) : Nil
         if node.text?
-          text = norm(node.content)
+          raw = node.content
+          pre = preserved_whitespace?(ui)
+          # CSS `white-space: pre/pre-wrap`: phase-1 whitespace
+          # processing doesn't run — document white space renders
+          # verbatim (runs of spaces, tabs, newlines; the newline
+          # right after a start tag is dropped, the `<pre>` tag's own
+          # rule — the same cut #pre_text makes). Everything else
+          # collapses (#norm).
+          text = pre ? raw.sub(/\A\n/, "") : norm(raw)
           return if text.empty?
           if s.color.nil? && (c = inherited("color"))
             s = s.copy_with(color: Html.color(c))
@@ -1906,10 +2308,54 @@ module Egui
           if s.size.nil?
             s = s.copy_with(size: computed_font_size(ui, s.family))
           end
-          if s.line_height.nil? && (lh = inherited("line-height"))
-            s = s.copy_with(line_height: css_line_height(lh, s.size))
+          if s.line_height.nil? && (lh = declared_line_height(ui))
+            # px/em/% inherit absolute (the declaring element's size
+            # already folded in); a unitless number rides as-is and
+            # re-resolves at each run's own size (CSS inheritance)
+            base = s.size || ui.style.font_size
+            s = s.copy_with(line_height: lh[:unitless] ? lh[:value]
+                                                       : lh[:value] / base)
           end
-          ui.add(label_run(text, s, ui.style.font_size))
+          # CSS Text: a collapsible space at a text-node edge still
+          # renders while inline content follows on the line — only
+          # line-END spaces trim. #norm's edge strip drops it (the
+          # engine's word gap stands in for the BETWEEN-tags spaces),
+          # so `<span>x </span><span>x</span>` would lose the inter-
+          # word space: re-attach one space when an inline element
+          # sibling follows. Under `pre` the run keeps its real edge
+          # spaces — nothing to re-attach.
+          text += " " if !pre && trailing_space?(node)
+          label = label_run(text, s, ui.style.font_size)
+          # CSS `letter-spacing`/`word-spacing` inherit down the chain
+          # like the other text properties (`normal` = 0).
+          if (ls = inherited("letter-spacing")) &&
+             (px = css_spacing_px(ls, ui))
+            label.letter_spacing = px
+          end
+          if (ws = inherited("word-spacing")) &&
+             (px = css_spacing_px(ws, ui))
+            label.word_spacing = px
+          end
+          # CSS `text-align`: the html run path's labels don't see the
+          # style chain (the class_vars bag is empty on this path) —
+          # the block's declaration rides the run directly, like the
+          # spacing properties above.
+          case inherited("text-align").try(&.strip.downcase)
+          when "justify" then label.align = :justify
+          when "center"  then label.align = :center
+          when "right"   then label.align = :right
+          end
+          # CSS soft wrap opportunities: adjacent inline runs with no
+          # whitespace between them form one unbreakable sequence —
+          # no line break before this run (the WPT overflow-applies-to
+          # corpus: `<span>XXXXX</span><span>XXXXX</span>` overflows
+          # the line as one run instead of wrapping at the element
+          # boundary).
+          ui.no_line_break_before if @inline_glue
+          ui.add(label)
+          # the run's trailing whitespace opens the next soft wrap
+          # opportunity (a whitespace boundary between the runs)
+          @inline_glue = raw.rstrip.size == raw.size
           return
         end
 
@@ -1928,6 +2374,7 @@ module Egui
           # (Ui#cross_align, the replaced-element hook). With text
           # inside, the last line box's baseline rules and the box
           # keeps the band's default placement.
+          @inline_glue = false
           inline_content = node.children.any? do |c|
             next true if c.text? && !norm(c.content).empty?
             next false unless c.element?
@@ -1935,11 +2382,19 @@ module Egui
             d != "none" && d != "block" && !TABLE_DISPLAYS.includes?(d)
           end
           ui.cross_align(:bottom) unless inline_content
-          ui.div(style: css_style(node)) do |d|
-            with_decls(node) { walk_children(d, node.children) }
+          z_style(node, css_style(node)) do |zst|
+            ui.div(style: zst) do |d|
+              # An inline-block is its own block container: its first
+              # line box opens the text-indent slot (see #flush_inline).
+              saved_ti = @text_indent_node
+              @text_indent_node = node
+              with_decls(node) { walk_children(d, node.children) }
+              @text_indent_node = saved_ti
+            end
           end
           return
         when "table", "inline-table"
+          @inline_glue = false
           render_table(ui, node, css_style(node))
           return
         end
@@ -1961,21 +2416,30 @@ module Egui
           return unless text
           ui.add(Label.new(label_rich(text, s, ui.style.font_size)
             .color(ui.ctx.style.visuals.text_selection)))
+          @inline_glue = false
         when "a"
           href = node["href"]? || ""
           text = only_text(node) || href
           ui.add(Hyperlink.new(text, href))
+          @inline_glue = false
         when "img"
-          render_img(ui, node)
+          # CSS `position: relative` on the replaced element shifts it
+          # bodily (paint-only — the flow slot stays; the ref pairs'
+          # `img + img {left: 2px}` fine-shift lives here)
+          inline_rel_bracket(ui, node) { render_img(ui, node) }
+          @inline_glue = false
         when "br"
           ui.br
+          @inline_glue = false
         when "button"
           ui.add(Egui::Button.new(only_text(node) || ""))
+          @inline_glue = false
         when "input"
           value = node["value"]? || ""
           unless node["type"]? == "hidden"
             ui.input(value, placeholder: node["placeholder"]?) { }
           end
+          @inline_glue = false
         when "span", "abbr", "bdo", "label", "ruby", "rt", "rp",
              "q", "time", "data", "ins", "nobr"
           nested_inline(ui, node, s)
@@ -1983,6 +2447,43 @@ module Egui
           # unknown inline spelling (HTML's default for unknown
           # tags): transparent, children inline
           nested_inline(ui, node, s)
+        end
+      end
+
+      # CSS `position: relative` on an INLINE element (the WPT
+      # stacking-context group): the fragments shift bodily —
+      # paint-only, the flow slot stays — and a declared z-index lifts
+      # the subtree into its paint band above the surrounding content.
+      # The bracket wraps the subtree render; the offset is
+      # {left - right, top - bottom} (CSS §relative). A no-op bracket
+      # when the element declares no relative positioning.
+      private def inline_rel_bracket(ui : Ui, node : XML::Node, &) : Nil
+        with_decls(node) do
+          d = decl_map(node)
+          pos = d["position"]?.try(&.strip.downcase)
+          unless pos == "relative"
+            next yield
+          end
+          dx = (resolve_px(d["left"]? || "", ui, :x) || 0.0) -
+               (resolve_px(d["right"]? || "", ui, :x) || 0.0)
+          dy = (resolve_px(d["top"]? || "", ui, :y) || 0.0) -
+               (resolve_px(d["bottom"]? || "", ui, :y) || 0.0)
+          zarg, ctx = z_overlays(node)
+          painter = ui.painter
+          prev_layer = painter.layer
+          painter.layer = (zarg.not_nil!.to_i64 + 1)
+            .clamp(Int32::MIN, Int32::MAX).to_i32 if zarg
+          @z_ctx.push(ctx) if ctx
+          if dx != 0.0 || dy != 0.0
+            painter.push_affine(Pos2.zero,
+              Affine2.new(1.0, 0.0, 0.0, 1.0, dx, dy))
+            yield
+            painter.pop_transform
+          else
+            yield
+          end
+          @z_ctx.pop if ctx
+          painter.layer = prev_layer if zarg
         end
       end
 
@@ -1996,8 +2497,11 @@ module Egui
         # the next line draws at its own `padding-left`).
         if {"absolute", "fixed"}.includes?(
              css_prop(node, "position").try(&.strip.downcase))
-          ui.div(style: css_style(node)) do |d|
-            with_decls(node) { walk_children(d, node.children) }
+          @inline_glue = false
+          z_style(node, css_lengths_px(css_style(node), ui)) do |zst|
+            ui.div(style: zst) do |d|
+              with_decls(node) { walk_children(d, node.children) }
+            end
           end
           return
         end
@@ -2013,11 +2517,26 @@ module Egui
         if pad_l && (n = font_len_px(pad_l, ui)) && n > 0
           ui.allocate_space(Vec2.new(n, 0.0))
         end
+        # CSS inline margin: the same two-sided line reservation as
+        # padding (CSS 8.3 — horizontal margins apply to inline non-
+        # replaced elements; `margin-left: 96px` on a span indents the
+        # run along the line, `margin-right` reserves the trailing gap).
+        mar_l = css_prop(node, "margin-left")
+        if mar_l && (n = font_len_px(mar_l, ui)) && n > 0
+          ui.allocate_space(Vec2.new(n, 0.0))
+        end
         # a block child of an inline element (invalid-ish HTML but
         # browsers flatten it): keep the children inline; the
         # element's declarations sit on the inherit chain while they
-        # render
-        render_inline_nodes(ui, node.children, s)
+        # render. A relative span shifts/lifts bodily around its
+        # content (#inline_rel_bracket).
+        inline_rel_bracket(ui, node) do
+          render_inline_nodes(ui, node.children, s)
+        end
+        mar_r = css_prop(node, "margin-right")
+        if mar_r && (n = font_len_px(mar_r, ui)) && n > 0
+          ui.allocate_space(Vec2.new(n, 0.0))
+        end
         pad_r = css_prop(node, "padding-right")
         if pad_r && (n = font_len_px(pad_r, ui)) && n > 0
           ui.allocate_space(Vec2.new(n, 0.0))
@@ -2042,7 +2561,13 @@ module Egui
       # A CSS line-height value → the Label multiplier (relative to
       # font size): a bare number is the multiplier itself, `em`/`%`
       # read against the run size, a px length divides out.
-      private def css_line_height(v : String, size : Float64?) : Float64?
+      # A CSS line-height value → the Label multiplier (relative to
+      # font size): a bare number is the multiplier itself, `em`
+      # reads against the run size, `%` divides out, a px length
+      # divides out, `ex` measures the element's font x-height (the
+      # multiplier is x-height/size — the strut multiplies back).
+      private def css_line_height(v : String, size : Float64?,
+                                  ui : Ui? = nil) : Float64?
         s = v.strip.downcase
         if (n = s.to_f64?)
           n
@@ -2050,6 +2575,16 @@ module Egui
           s.rchop("em").to_f64?
         elsif s.ends_with?("%")
           s.rchop("%").to_f64?.try { |p| p / 100.0 }
+        elsif (exn = s.rchop("ex").to_f64?) && ui && size && size > 0
+          # the element's OWN family's x-height (CSS), the same walk
+          # #font_len_px's ex branch uses
+          family : String? = nil
+          @decl_stack.each do |m|
+            next if family
+            family = css_family(m["font-family"]) if m["font-family"]?
+          end
+          fonts = family ? ui.ctx.fonts_for(family) : ui.fonts
+          exn * fonts.x_height_at(size) / size
         elsif (px = Html.border_len(s)) && size && size > 0
           px / size
         end
@@ -2070,23 +2605,73 @@ module Egui
             end
           end
           next unless (v = m["font-size"]?)
-          s = v.strip.downcase
-          if s.ends_with?("px") && (n = s.rchop("px").to_f64?)
-            cur = n
-          elsif s.ends_with?("pt") && (n = s.rchop("pt").to_f64?)
-            cur = n * 96.0 / 72.0
-          elsif s.ends_with?("rem") && (n = s.rchop("rem").to_f64?)
-            cur = n * ui.style.font_size
-          elsif s.ends_with?("em") && (n = s.rchop("em").to_f64?)
-            cur = n * cur
-          elsif s.ends_with?("ex") && (n = s.rchop("ex").to_f64?)
-            use_fam = family || fam
-            fonts = use_fam ? ui.ctx.fonts_for(use_fam, false, false)
-                             : ui.fonts
-            cur = n * fonts.x_height_at(cur)
-          end
+          cur = computed_size_step(v, cur, family || fam, ui)
         end
         cur
+      end
+
+      # One CSS font-size value against the enclosing computed size
+      # (the step #computed_font_size walks its chain with).
+      private def computed_size_step(v : String, cur : Float64,
+                                     fam : String?, ui : Ui) : Float64
+        s = v.strip.downcase
+        if s.ends_with?("px") && (n = s.rchop("px").to_f64?)
+          n
+        elsif s.ends_with?("pt") && (n = s.rchop("pt").to_f64?)
+          n * 96.0 / 72.0
+        elsif s.ends_with?("rem") && (n = s.rchop("rem").to_f64?)
+          n * ui.style.font_size
+        elsif s.ends_with?("em") && (n = s.rchop("em").to_f64?)
+          n * cur
+        elsif s.ends_with?("ex") && (n = s.rchop("ex").to_f64?)
+          fonts = fam ? ui.ctx.fonts_for(fam, false, false) : ui.fonts
+          n * fonts.x_height_at(cur)
+        else
+          cur
+        end
+      end
+
+      # The computed line-height of the walk chain (CSS inheritance:
+      # px/em/% values resolve at the DECLARING element's own computed
+      # font-size and inherit as absolute px; a unitless number
+      # inherits the multiplier itself — every element re-resolves it
+      # against its own size). The NEAREST declaration wins (the
+      # computed-value chain). {value, unitless}; nil = none in play.
+      private def declared_line_height(ui : Ui) : NamedTuple(value: Float64, unitless: Bool)?
+        # per-level computed sizes, outermost → innermost (the size
+        # an element's own line-height resolves against)
+        sizes = [ui.style.font_size]
+        family : String? = nil
+        @decl_stack.each do |m|
+          unless family
+            if (f = m["font-family"]?)
+              family = css_family(f)
+            end
+          end
+          step = m["font-size"]?
+          if step
+            sizes << computed_size_step(step, sizes.last, family, ui)
+          else
+            sizes << sizes.last
+          end
+        end
+        # nearest declaration first (innermost map = last of the stack;
+        # its own font-size applies BEFORE its line-height resolves —
+        # sizes[i+1] is map i's computed size)
+        n = sizes.size - 1
+        n.times do |k|
+          i = n - 1 - k
+          m = @decl_stack[i]
+          next unless (lh = m["line-height"]?)
+          size = sizes[i + 1]
+          s = lh.strip.downcase
+          if (mult = s.to_f64?)
+            return {value: mult, unitless: true}
+          end
+          px = (css_line_height(s, size, ui) || return nil) * size
+          return {value: px, unitless: false}
+        end
+        nil
       end
 
       # A CSS font-size value ("50px", "1.5em" → the em reads against
@@ -2135,16 +2720,60 @@ module Egui
         end
       end
 
+      # CSS 10.5 percentage-height gate: a percentage 'height' on an
+      # in-flow element computes to 'auto' when the containing block's
+      # height depends on content. Definiteness walks the @decl_stack
+      # from the parent up (the element's own map sits on top): a
+      # length is definite (the chain stops there), a percentage
+      # recurses to the ancestor above, an auto/missing height is
+      # indefinite — percentages below it resolve to nothing. Past the
+      # walk root the initial containing block (the viewport) bounds a
+      # percentage chain, so an all-percentage chain stays definite.
+      private def percent_height_definite? : Bool
+        (@decl_stack.size - 2).downto(0) do |i|
+          h = @decl_stack[i]["height"]?
+          return false if h.nil? || h.strip.downcase == "auto"
+          next if h.strip.ends_with?("%")
+          return true
+        end
+        true
+      end
+
+      # The style string with the percentage 'height' declarations
+      # dropped under an indefinite chain (the box hugs its content,
+      # a replaced element falls back to its intrinsic size + ratio —
+      # CSS 10.5 «computed to 'auto'»). Definite chains and styles
+      # without a percentage height pass untouched.
+      private def css_105_height(st : String?) : String?
+        return st if st.nil? || percent_height_definite?
+        # `position: absolute/fixed` takes the box out of the flow: the
+        # percentage resolves against the CONTAINING BLOCK (the
+        # positioned ancestor, else the initial containing block —
+        # CSS 10.5), not the static chain — keep the declaration.
+        own = @decl_stack.last?
+        return st if own && {"absolute", "fixed"}.includes?(
+          own["position"]?.try(&.strip.downcase))
+        decls = Html.declarations(st).reject do |k, v|
+          k == "height" && v.strip.ends_with?("%")
+        end
+        decls.empty? ? nil : decls.map { |k, v| "#{k}: #{v}" }.join("; ")
+      end
+
       # The box-model declarations of a style string with
       # font-relative lengths resolved to px (see #font_len_px):
       # `width: 11.6em` under `font-size: 10px` is 116px, not the
-      # ambient-size misread. Other keys pass through untouched.
+      # ambient-size misread. The `position` offset keys ride along —
+      # the engine's `Ui#box_positioning` has no per-element style and
+      # would read `em` against the Context default (CSS: the offsets
+      # resolve against the element's OWN computed font-size). Other
+      # keys pass through untouched.
       private def css_lengths_px(st : String?, ui : Ui) : String?
         return st if st.nil? || st.strip.empty?
         box = Set{"width", "height", "margin", "margin-top",
                   "margin-right", "margin-bottom", "margin-left",
                   "padding", "padding-top", "padding-right",
-                  "padding-bottom", "padding-left"}
+                  "padding-bottom", "padding-left",
+                  "top", "right", "bottom", "left"}
         Html.declarations(st).map do |k, v|
           if box.includes?(k)
             toks = v.split.map { |t|
@@ -2207,8 +2836,26 @@ module Egui
         # after, the engine's out-of-flow contract).
         case css_prop(node, "position").try(&.strip.downcase)
         when "absolute", "fixed"
-          ui.div(style: css_style(node)) do |d|
+          ui.div(style: css_lengths_px(css_style(node), ui)) do |d|
             with_decls(node) { render_img_inline(d, node) }
+          end
+          return
+        end
+        # The BLOCK-level replaced element (CSS `display: block`): a
+        # block box's margins are flow facts (CSS 10.3.2 — the box
+        # shifts by `margin-left`, the vertical sides ride the flow
+        # reserve), not line-box allocations — the wrapper div's
+        # css_margin vocabulary carries them, the line allocations
+        # inside skip the margins.
+        if display_of(node) == "block"
+          md = decl_map(node)
+          style = {"margin", "margin-left", "margin-right", "margin-top",
+                   "margin-bottom"}.select { |k| md[k]? }
+            .map { |k| "#{k}: #{md[k]}" }.join("; ")
+          ui.div(style: style.empty? ? nil : style) do |d|
+            with_decls(node) do
+              render_img_inline(d, node, inline_margins: false)
+            end
           end
           return
         end
@@ -2216,8 +2863,11 @@ module Egui
       end
 
       # The inline replaced-element render (the line-box img) — the
-      # body of #render_img for the in-flow spellings.
-      private def render_img_inline(ui : Ui, node : XML::Node) : Nil
+      # body of #render_img for the in-flow spellings. `inline_margins`
+      # gates the line's margin allocations (false on the block path —
+      # the wrapper div carries the margins as css_margin flow facts).
+      private def render_img_inline(ui : Ui, node : XML::Node,
+                                    inline_margins : Bool = true) : Nil
         src = node["src"]?
         path = src.try { |s| resolve_src(s) }
         w = html_img_length(node["width"]?, ui.available_width)
@@ -2226,8 +2876,12 @@ module Egui
         # CSS margins on the inline replaced element: the line box
         # grows by them, same as the padding sides (CSS 10.3.1 —
         # horizontal margins apply to inline replaced elements)
-        mar_l_px = md["margin-left"]?.try { |v| font_len_px(v, ui) } ||
-                   md["margin"]?.try { |v| Html.margin_box(v).try(&.left) }
+        mar_l_px = inline_margins ?
+                   (md["margin-left"]?.try { |v| font_len_px(v, ui) } ||
+                     md["margin"]?.try do |v|
+                       Html.margin_box(v, ui, computed_font_size(ui, nil))
+                         .try(&.left)
+                     end) : nil
         if mar_l_px && mar_l_px > 0
           ui.allocate_space(Vec2.new(mar_l_px, 0.0))
         end
@@ -2248,7 +2902,7 @@ module Egui
         end
         if path && File.file?(path)
           ui.img(path, width: w, height: h, alt: node["alt"]?,
-            style: css_style(node))
+            style: css_105_height(css_style(node)))
         else
           # a missing/remote src still occupies its box (the alt text
           # would go here in the image pipeline phase)
@@ -2258,8 +2912,12 @@ module Egui
         if pad_r && (n = font_len_px(pad_r, ui)) && n > 0
           ui.allocate_space(Vec2.new(n, 0.0))
         end
-        mar_r_px = md["margin-right"]?.try { |v| font_len_px(v, ui) } ||
-                   md["margin"]?.try { |v| Html.margin_box(v).try(&.right) }
+        mar_r_px = inline_margins ?
+                   (md["margin-right"]?.try { |v| font_len_px(v, ui) } ||
+                     md["margin"]?.try do |v|
+                       Html.margin_box(v, ui, computed_font_size(ui, nil))
+                         .try(&.right)
+                     end) : nil
         if mar_r_px && mar_r_px > 0
           ui.allocate_space(Vec2.new(mar_r_px, 0.0))
         end
@@ -2294,7 +2952,12 @@ module Egui
       # one space; run-edge spaces are dropped (the layout's word
       # gap stands in for inter-word spaces).
       private def norm(s : String) : String
-        s.gsub(/\s+/, " ").strip
+        # ASCII whitespace only: both the collapse class and the edge
+        # strip — PCRE's `\s` is Unicode-aware and would eat U+00A0,
+        # and `String#strip` would too. A lone `&nbsp;` is real
+        # content (the CSS white-space model keeps it — the cell/line
+        # it anchors must not collapse to zero).
+        s.gsub(/[ \t\r\n\f\v]+/, " ").strip(" \t\r\n\f\v")
       end
 
       # The whole subtree's text, whitespace-collapsed — for elements

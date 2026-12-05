@@ -355,7 +355,7 @@ module Egui
           ax - (cos_t * ax - sin_t * ay), ay - (sin_t * ax + cos_t * ay))
         painter.add(TextCmd.new(painter.clip, Pos2.new(ax, ay), ch.to_s,
           @font_size * size_k, @color, @family, false, false,
-          nil, nil, xform))
+          nil, nil, nil, xform))
       end
     end
   end
