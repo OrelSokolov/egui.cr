@@ -1504,6 +1504,17 @@ module Egui
         # padding (the spacing edges belong to the table box, the
         # grid inside keeps the cells' margins)
         spacing = table_spacing(node)
+        # CSS 17.6.2 collapsed borders: the winner border at each
+        # outer edge insets the grid by its HALF (the declared table
+        # width spans the grid line centers — the border-applies-to
+        # squares), while a col/colgroup-declared edge band paints
+        # fully OUTSIDE the grid and expands the box (the padding
+        # hosts it — see #render_column_borders)
+        collapse = border_collapse?(node)
+        half_l = collapse ? collapse_edge_width(cols, rows, :left) / 2 : 0.0
+        half_r = collapse ? collapse_edge_width(cols, rows, :right) / 2 : 0.0
+        band_l, band_r, band_t, band_b =
+          collapse ? collapse_edge_bands(cols) : {0.0, 0.0, 0.0, 0.0}
         colw = hints.map { |h| h.try { |s| resolve_px(s, ui, :x) } }
         distribute_columns(colw, tw_px, ui.available_width, spacing)
         # empty-table shrink-wrap: cells with no content give the CSS
@@ -1520,6 +1531,57 @@ module Egui
         if shrink
           mins = column_mins(rows, ncols, cellpad)
           ncols.times { |i| colw[i] = mins[i] }
+        end
+        # CSS 17.6.2 grid insets: each column's content insets by HALF
+        # of the collapsed border at each of its edges; the halves open
+        # a gap on shared edges — the collapsed band paints there and
+        # the flex row skips it with a margin (see #render_table_row).
+        # edge[i] = the band at the grid edge left of grid column i
+        # (the table's outer edges carry the #collapse_edge_width
+        # winners; an interior edge carries the wider of the two
+        # neighbouring columns' own borders — a GROUP's border bands
+        # only at its span's outer edges, not every member boundary).
+        edge = Array.new(ncols + 1, 0.0)
+        edge[0] = half_l * 2
+        edge[ncols] = half_r * 2
+        ci = 0
+        cols.each do |c|
+          start = ci
+          fin = start + c.span - 1
+          if start < ncols
+            edge[start] = {edge[start],
+              col_side_border(c.own || c.decls, :left).try(&.[0]) || 0.0}.max
+          end
+          if fin + 1 <= ncols && fin >= start
+            edge[fin + 1] = {edge[fin + 1],
+              col_side_border(c.own || c.decls, :right).try(&.[0]) || 0.0}.max
+          end
+          if c.lead && (g = c.group)
+            gd = decl_map(g)
+            j = ci
+            gfin = start
+            while j < cols.size && cols[j].group.same?(g)
+              gfin += cols[j].span
+              j += 1
+            end
+            gfin -= 1
+            if start < ncols
+              edge[start] = {edge[start],
+                col_side_border(gd, :left).try(&.[0]) || 0.0}.max
+            end
+            if gfin + 1 <= ncols
+              edge[gfin + 1] = {edge[gfin + 1],
+                col_side_border(gd, :right).try(&.[0]) || 0.0}.max
+            end
+          end
+          ci += c.span
+        end
+        gaps_sum = (1...ncols).sum { |i| edge[i] }
+        unless shrink
+          ncols.times do |i|
+            w = (colw[i] || 0.0) - edge[i] / 2 - edge[i + 1] / 2
+            colw[i] = w > 0.0 ? w : 0.0
+          end
         end
         rowh = rows.map do |r|
           r.cells.map do |cell|
@@ -1539,7 +1601,18 @@ module Egui
         # definite table width already carries the spacing in CSS —
         # the engine content gives the edges up.
         inner = spacing * (ncols - 1)
-        if shrink
+        if collapse
+          # the collapsed box: the halved grid plus the interior gaps
+          # and the edge bands — the padding hosts them (CSS 17.6.2:
+          # the grid line centers live half a border inside the box
+          # edges, the full bands hang outside the grid)
+          style = append_decl(st, "width",
+            px(colw.compact.sum + inner + gaps_sum + band_l + band_r))
+          if band_l + band_r + band_t + band_b > 0.0
+            style = append_decl(style, "padding",
+              "#{px(band_t)} #{px(band_r)} #{px(band_b)} #{px(band_l)}")
+          end
+        elsif shrink
           style = append_decl(st, "width", px(colw.compact.sum + inner))
         elsif tw_px.nil? && hints.any? { |h| h }
           style = append_decl(st, "width", px(colw.compact.sum + inner))
@@ -1573,7 +1646,6 @@ module Egui
         # `hidden` border-style on a table box beats every other
         # border it touches — cells under a hidden table paint none.
         # The conflict model exists only under border-collapse.
-        collapse = border_collapse?(node)
         table_hidden = collapse && border_hidden?(node)
 
         # grid placement: first-free-column per row, colspan/rowspan
@@ -1691,9 +1763,9 @@ module Egui
           with_decls(node) do
             render_row_segments(t, segments, placements, rowh, colw,
               coldecls, col_starts, collapse, table_hidden, overlay_cols,
-              spacing, cellpad)
+              spacing, cellpad, edge)
           end
-          render_column_borders(t, cols, colw, rowh) if collapse
+          render_column_borders(t, cols, colw, rowh, edge) if collapse
         end
       end
 
@@ -1719,13 +1791,15 @@ module Egui
       # patterned styles' banding is ahead.
       private def render_column_borders(t : Ui, cols : Array(TableCol),
                                         colw : Array(Float64?),
-                                        rowh : Array(Float64?)) : Nil
+                                        rowh : Array(Float64?),
+                                        edge : Array(Float64)) : Nil
         h = rowh.all?(&.nil?) ? 0.0 : rowh.compact.sum
         # the bands paint straight onto the painter at the table's
-        # content origin (the region's top-left): an out-of-flow div
-        # here loses its paint (the shrink-wrapped table box carries
-        # no region to place it in), while the collapsed border model
-        # wants the bands OVER the grid anyway
+        # content origin (the region's top-left — the padding chrome
+        # included): an out-of-flow div here loses its paint (the
+        # shrink-wrapped table box carries no region to place it in),
+        # while the collapsed border model wants the bands OVER the
+        # grid anyway
         origin = t.max_rect.min
         band = ->(bx : Float64, by : Float64, bw : Float64,
                   bh : Float64, c : Color32) do
@@ -1745,10 +1819,15 @@ module Egui
           cw = c.span.times.sum do |k|
             (ci + k < colw.size ? colw[ci + k] : nil) || 0.0
           end
+          x += cw
+          # the span's trailing edge gap (the collapsed band the two
+          # sides' halves opened) — the band paints at the span's
+          # content end, the next column starts past it
+          if ci + c.span < edge.size - 1
+            x += edge[ci + c.span]
+          end
+          x1 = x
           ci += c.span
-          own_r = col_side_border(c.own || c.decls, :right)
-          x1 = x0 + cw + (own_r.try(&.[0]) || 0.0)
-          x = x1
           {x0, cw, x1}
         end
         cols.each_with_index do |c, i|
@@ -1756,27 +1835,58 @@ module Egui
           if (b = col_side_border(c.own || c.decls, :right))
             band.call(x1 - b[0], 0.0, b[0], h, b[1])
           end
-          if (b = col_side_border(c.own || c.decls, :top))
-            band.call(x0, 0.0, x1 - x0, b[0], b[1])
+          od = c.own || c.decls
+          ol = col_side_border(od, :left).try(&.[0]) || 0.0
+          # the column's own left band hangs leftward OUTSIDE its box;
+          # a literal border-left rides the lead cell instead (see
+          # #render_table_row) — the band would double it
+          unless od.keys.any?(&.starts_with?("border-left"))
+            if (b = col_side_border(od, :left))
+              band.call(x0 - b[0], 0.0, b[0], h, b[1])
+            end
           end
-          if h > 0 && (b = col_side_border(c.own || c.decls, :bottom))
-            band.call(x0, h - b[0], x1 - x0, b[0], b[1])
+          # top/bottom bands ride the grid's outer edges: a top band
+          # spans UP from the grid (the box padding hosts it), a
+          # bottom band DOWN from the rows' end — even over a
+          # 0-height grid (the empty-cell corpus paints the line at
+          # the table's top edge). The band's span crosses the box's
+          # own side bands (the ref squares' corners); a literal
+          # border-top rides the first row's cells — no band then.
+          top_rides = od.keys.any?(&.starts_with?("border-top"))
+          if !top_rides && (b = col_side_border(od, :top))
+            band.call(x0 - ol, -b[0], x1 - x0 + ol, b[0], b[1])
+          end
+          if (b = col_side_border(od, :bottom))
+            band.call(x0 - ol, h, x1 - x0 + ol, b[0], b[1])
           end
           # the group's borders paint at the SPAN's edges (its decls
-          # ride every member — paint once, on the lead member); the
-          # right border extends the span's box rightward, the
-          # top/bottom bands cross the span's border-box width
+          # ride every member — paint once, on the lead member): the
+          # right/left bands hang outside the span's edge, the top/
+          # bottom bands cross the span plus its side bands
           next unless c.lead && (g = c.group)
           gd = decl_map(g)
+          j = i
+          while j < cols.size && cols[j].group.same?(g)
+            j += 1
+          end
+          gx1 = boxes[j - 1][2]
+          gbl = col_side_border(gd, :left).try(&.[0]) || 0.0
+          gbr = col_side_border(gd, :right).try(&.[0]) || 0.0
           if (b = col_side_border(gd, :right))
-            band.call(x0 + cw, 0.0, b[0], h, b[1])
+            band.call(gx1, 0.0, b[0], h, b[1])
           end
-          gbw = col_side_border(gd, :right).try(&.[0]) || 0.0
-          if (b = col_side_border(gd, :top))
-            band.call(x0, 0.0, cw + gbw, b[0], b[1])
+          unless c.decls.keys.any?(&.starts_with?("border-left"))
+            if (b = col_side_border(gd, :left))
+              band.call(x0 - b[0], 0.0, b[0], h, b[1])
+            end
           end
-          if h > 0 && (b = col_side_border(gd, :bottom))
-            band.call(x0, h - b[0], cw + gbw, b[0], b[1])
+          unless c.decls.keys.any?(&.starts_with?("border-top"))
+            if (b = col_side_border(gd, :top))
+              band.call(x0 - gbl, -b[0], gx1 - x0 + gbl + gbr, b[0], b[1])
+            end
+          end
+          if (b = col_side_border(gd, :bottom))
+            band.call(x0 - gbl, h, gx1 - x0 + gbl + gbr, b[0], b[1])
           end
         end
       end
@@ -1834,6 +1944,45 @@ module Egui
         return nil unless style == "solid"
         ink = decls["color"]?.try { |v| Html.color(v) || Html.rgba_color?(v) }
         {width || 3.0, color || ink || Color32.rgb(0, 0, 0)}
+      end
+
+      # The collapsed winner width at the table's LEFT/RIGHT outer
+      # edge (CSS 17.6.2 conflict resolution — the widest solid wins):
+      # the edge column/colgroup's border against the edge cell's own.
+      # Half of the winner insets the grid — the declared table width
+      # spans the grid line centers (the border-applies-to squares).
+      # The table's own border is no contender: it paints as the box
+      # border outside the grid.
+      private def collapse_edge_width(cols : Array(TableCol),
+                                      rows : Array(TableRowRec),
+                                      side : Symbol) : Float64
+        w = 0.0
+        c = side == :left ? cols.first? : cols.last?
+        if c
+          w = {w, col_side_border(c.decls, side).try(&.[0]) || 0.0}.max
+        end
+        row = rows.first?
+        cell = side == :left ? row.try(&.cells.first?) : row.try(&.cells.last?)
+        if cell
+          w = {w, col_side_border(decl_map(cell.node), side).try(&.[0]) || 0.0}.max
+        end
+        w
+      end
+
+      # The col/colgroup-declared band widths at the table's outer
+      # edges {left, right, top, bottom} — the collapsed box's padding
+      # chrome (the bands paint fully outside the grid, see
+      # #render_column_borders). A border owned by a cell bands not:
+      # the cell paints it itself.
+      private def collapse_edge_bands(cols : Array(TableCol)) : {Float64, Float64, Float64, Float64}
+        return {0.0, 0.0, 0.0, 0.0} if cols.empty?
+        # a group's declarations ride every member's merged `decls` —
+        # the group's edge border IS the member column's edge border
+        bl = col_side_border(cols.first.decls, :left).try(&.[0]) || 0.0
+        br = col_side_border(cols.last.decls, :right).try(&.[0]) || 0.0
+        bt = cols.max_of { |c| col_side_border(c.decls, :top).try(&.[0]) || 0.0 }
+        bb = cols.max_of { |c| col_side_border(c.decls, :bottom).try(&.[0]) || 0.0 }
+        {bl, br, bt, bb}
       end
 
       private def collect_table(table : XML::Node) : {Array(RowSegment), Array(TableCol)}
@@ -1983,7 +2132,8 @@ module Egui
                                       table_hidden : Bool,
                                       overlay_cols : Set(Int32),
                                       spacing : Float64 = 0.0,
-                                      cellpad : Float64? = nil) : Nil
+                                      cellpad : Float64? = nil,
+                                      edge : Array(Float64) = Array(Float64).new(1, 0.0)) : Nil
         ri = 0
         segments.each do |seg|
           idx = (ri...(ri + seg.rows.size)).to_a
@@ -1997,7 +2147,8 @@ module Egui
                 seg.rows.each_with_index do |row, k|
                   render_table_row(gui, row, placements[idx[k]],
                     rowh[idx[k]], colw, coldecls, col_starts, collapse,
-                    hidden, ri + k == 0, overlay_cols, spacing, cellpad)
+                    hidden, ri + k == 0, overlay_cols, spacing, cellpad,
+                    edge)
                 end
               end
             end
@@ -2005,7 +2156,8 @@ module Egui
             seg.rows.each_with_index do |row, k|
               render_table_row(t, row, placements[idx[k]],
                 rowh[idx[k]], colw, coldecls, col_starts, collapse,
-                hidden, ri + k == 0, overlay_cols, spacing, cellpad)
+                hidden, ri + k == 0, overlay_cols, spacing, cellpad,
+                edge)
             end
           end
           ri += seg.rows.size
@@ -2021,7 +2173,8 @@ module Egui
                                    first_row : Bool = false,
                                    overlay_cols : Set(Int32) = Set(Int32).new,
                                    spacing : Float64 = 0.0,
-                                   cellpad : Float64? = nil) : Nil
+                                   cellpad : Float64? = nil,
+                                   edge : Array(Float64) = Array(Float64).new(1, 0.0)) : Nil
         style = row.node ? sans_overflow(css_style(row.node.not_nil!)) : nil
         style = append_decl(style, "height", px(rh)) if rh
         # the row spacing (CSS `border-spacing`'s vertical axis): the
@@ -2034,11 +2187,13 @@ module Egui
           if row.node
             with_decls(row.node.not_nil!) do
               render_cells(rui, placed, rh, colw, coldecls, col_starts,
-                collapse, hidden, first_row, overlay_cols, spacing, cellpad)
+                collapse, hidden, first_row, overlay_cols, spacing, cellpad,
+                edge)
             end
           else
             render_cells(rui, placed, rh, colw, coldecls, col_starts,
-              collapse, hidden, first_row, overlay_cols, spacing, cellpad)
+              collapse, hidden, first_row, overlay_cols, spacing, cellpad,
+              edge)
           end
         end
       end
@@ -2052,7 +2207,8 @@ module Egui
                                first_row : Bool = false,
                                overlay_cols : Set(Int32) = Set(Int32).new,
                                spacing : Float64 = 0.0,
-                               cellpad : Float64? = nil) : Nil
+                               cellpad : Float64? = nil,
+                               edge : Array(Float64) = Array(Float64).new(1, 0.0)) : Nil
         # a flex row, not a wrapping horizontal: the CSS table has no
         # inter-column gap (a horizontal row's item_spacing.x would
         # drive the cells apart)
@@ -2143,6 +2299,12 @@ module Egui
             # table box's left padding covers the leading edge)
             if spacing > 0.0 && !first_cell
               style = append_decl(style, "margin-left", px(spacing))
+            end
+            # a collapsed interior band opens a gap between the cells
+            # (each side insets half the border) — the flex row skips
+            # it so the band paints into empty space, not over a cell
+            if collapse && ci > 0 && ci < edge.size && edge[ci] > 0.0
+              style = append_decl(style, "margin-left", px(edge[ci]))
             end
             style = append_decl(style, "width", px(w))
             # CSS cell content height: the row height minus the
