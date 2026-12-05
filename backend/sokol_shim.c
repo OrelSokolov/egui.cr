@@ -3055,7 +3055,35 @@ void egui_cr_sapp_run(cr_init_cb init, cr_frame_cb frame, cr_event_cb event,
 // tick sampler's overflow warning). Past the cap sokol_gl silently
 // drops geometry — the "elements disappear" bug on tessellation-heavy
 // frames (see sh_rt_frame_cb's overflow warning).
-#define SH_SGL_VERTEX_CAP (1 << 18)
+//
+// The default is 4M vertices (~96 MB of vertex buffer): a
+// very_long_scroll startup tick alone tessellates 2.1M verts, so the
+// old 256k default dropped whole tiles — the cap now covers the heavy
+// frames instead of losing their geometry. Crossing the old default
+// (SH_SGL_VERTEX_CAP_STD, below) is still reported — as a heavy-frame
+// note, not a drop warning.
+//
+// EGUI_SGL_VERTEX_CAP overrides the cap at init time (the sgl vertex
+// buffer is one sg_buffer of cap*24 bytes, immutably sized at
+// sgl_setup — sokol_gl cannot grow it mid-run). Clamped to [64k, 4M]:
+// below 64k is sokol_gl's own default territory, above 4M frames that
+// need it are a tessellation problem, not a cap problem.
+#define SH_SGL_VERTEX_CAP_STD (1 << 18)
+#define SH_SGL_VERTEX_CAP (1 << 22)
+static int g_sgl_vertex_cap = SH_SGL_VERTEX_CAP;
+
+static int sh_vertex_cap_resolve(void) {
+    const char* env = getenv("EGUI_SGL_VERTEX_CAP");
+    if (env && *env) {
+        char* end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v >= (1 << 16)) {
+            if (v > (1 << 22)) v = 1 << 22;
+            return (int)v;
+        }
+    }
+    return SH_SGL_VERTEX_CAP;
+}
 
 void egui_cr_gfx_init(void) {
 #if defined(__ANDROID__)
@@ -3086,16 +3114,15 @@ void egui_cr_gfx_init(void) {
         .logger.func = slog_func,
     });
     sgl_setup(&(sgl_desc_t){
-        // A full lucide catalog frame (hundreds of icons × dozens of
-        // stroke quads each) needs well beyond sokol_gl's 64k-vertex
-        // default; past the cap geometry is silently dropped
-        // (_sgl_next_vertex error path). ~6 MB of vertex memory for
-        // 256k vertices. SH_SGL_VERTEX_CAP (above) mirrors this — the
-        // tick sampler counts replayed vertices against it and warns
-        // when a frame's tessellation crossed the cap (very_long_scroll:
-        // the tessellated path loses whole tiles this way; the SDF
-        // instanced path never comes close).
-        .max_vertices = SH_SGL_VERTEX_CAP,
+        // Past sokol_gl's 64k-vertex default, geometry is silently
+        // dropped (_sgl_next_vertex error path). The working cap is
+        // 4M verts (~96 MB) so tessellation-heavy frames (very_long_scroll:
+        // a 2.1M-vert startup tick) render whole instead of losing
+        // tiles; crossing the old 256k default is reported by the tick
+        // sampler as a heavy-frame note. The SDF instanced path never
+        // comes close. EGUI_SGL_VERTEX_CAP overrides the cap (see
+        // sh_vertex_cap_resolve above).
+        .max_vertices = g_sgl_vertex_cap = sh_vertex_cap_resolve(),
         .max_commands = 1 << 16,
         // Must match the swapchain sample count requested in
         // egui_cr_sapp_run, or sokol_gfx validation fails.
@@ -12347,9 +12374,11 @@ static int sh_b_verts[SH_BN];
 static int sh_b_n, sh_b_head;
 static double sh_b_last_entry, sh_b_tex_acc, sh_b_rep_acc, sh_b_gpu_acc;
 static int sh_b_verts_acc;
-// Rising-edge latch for the vertex-cap overflow warning (see
-// sh_rt_frame_cb): one stderr line per overflow episode.
+// Rising-edge latches for the vertex-cap watch (see sh_rt_frame_cb):
+// one stderr line per episode — DROPPED (past the working cap) and
+// heavy-frame (past the old 256k default, nothing dropped).
 static int sh_b_ovf_warned;
+static int sh_b_heavy_warned;
 
 // --logfps's SILENT sampling (FrameBench.logfps_enable →
 // egui_cr_bench_sample): the tick sampler above only runs on the
@@ -12756,7 +12785,7 @@ static void sh_bench_overlay(sh_packet_t* p) {
                   1.0f, 60, 220, 235, 255);
     // sgl vertex-cap warning on the newest tick (>75% of the cap).
     if (sh_b_verts[(sh_b_head + SH_BN - 1) % SH_BN] >
-        SH_SGL_VERTEX_CAP / 4 * 3)
+        g_sgl_vertex_cap / 4 * 3)
         sh_bench_quad(x0 - 4.0f, y0 - 4.0f, graph_w + 8.0f, 2.0f,
                       255, 60, 255, 255);
     sgl_pop_pipeline();
@@ -13752,22 +13781,43 @@ static void sh_rt_frame_cb(void) {
                             // this tick presents the moved content
     sh_packet_t* pl_before = g_pkt_last;
     sh_rt_frame();
-    // sgl vertex-cap overflow watch (the "elements disappear" bug):
+    // sgl vertex-cap watch, two levels (the "elements disappear" bug):
     // the replay just counted every emitted vertex into sh_b_verts_acc.
-    // Past SH_SGL_VERTEX_CAP sokol_gl has silently dropped the tail of
-    // the geometry — warn on the rising edge (once per overflow
-    // episode, not per tick) and reset for the next tick.
-    if (sh_b_verts_acc > SH_SGL_VERTEX_CAP) {
+    //   > g_sgl_vertex_cap      — sokol_gl dropped the tail of the
+    //                             geometry: DROPPED warning (a real bug,
+    //                             missing elements are this, not layout);
+    //   > SH_SGL_VERTEX_CAP_STD — nothing dropped (the working cap is
+    //                             4M verts), but the frame is a heavy
+    //                             tessellation: heavy-frame note.
+    // Both fire on the rising edge (once per episode, not per tick).
+    if (sh_b_verts_acc > g_sgl_vertex_cap) {
         if (!sh_b_ovf_warned) {
             fprintf(stderr,
                     "[sgl] vertex cap exceeded: %d verts this tick, "
                     "geometry past %d was DROPPED (tessellation too "
-                    "heavy — missing elements are this, not layout)\n",
-                    sh_b_verts_acc, SH_SGL_VERTEX_CAP);
+                    "heavy — missing elements are this, not layout; "
+                    "EGUI_SGL_VERTEX_CAP raises the cap)\n",
+                    sh_b_verts_acc, g_sgl_vertex_cap);
             sh_b_ovf_warned = 1;
         }
+        sh_b_heavy_warned = 0;
+    } else if (sh_b_verts_acc > SH_SGL_VERTEX_CAP_STD) {
+        if (!sh_b_heavy_warned) {
+            fprintf(stderr,
+                    "[sgl] heavy frame: %d verts this tick (past the "
+                    "%d-vert default cap — nothing dropped, the "
+                    "tessellation is just heavy)\n",
+                    sh_b_verts_acc, SH_SGL_VERTEX_CAP_STD);
+            sh_b_heavy_warned = 1;
+        }
+        sh_b_ovf_warned = 0;
     } else {
         sh_b_ovf_warned = 0;
+        // Hysteresis: only a genuinely light tick (< half the std cap)
+        // re-arms the heavy note — scrolling ticks alternate above and
+        // below 256k, without it the note flaps once per tick.
+        if (sh_b_verts_acc < SH_SGL_VERTEX_CAP_STD / 2)
+            sh_b_heavy_warned = 0;
     }
     sh_b_verts_acc = 0;
     sh_present_log_tick(pl_before);
