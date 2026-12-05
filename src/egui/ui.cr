@@ -2196,6 +2196,13 @@ module Egui
             # declarations (browsers resolve it before positioning
             # the box too); nil = no collapsible first child.
             first_margin_top : Float64? = nil,
+            # CSS 8.3.1: margins of the ROOT element's box do not
+            # collapse with anything — the root's own margin-top must
+            # not absorb the first child's leading margin (the html
+            # layer passes false for the html box; `body {margin: 8px}`
+            # then collapses with the p's UA `1em` alone). Default
+            # true — every other box collapses as CSS says.
+            absorb_child_margin : Bool = true,
             # CSS per-side `padding` (the html layer's inside insets):
             # wins over the uniform `margin` argument
             css_padding : StyleBox? = nil,
@@ -2693,7 +2700,8 @@ module Egui
         # `first_margin_top` above — the collapse may lift the box's
         # own margin to the child's)
         eff_top = mt == 0.0 ? {mar_top, first_margin_top || 0.0}.max : mar_top
-        child.margin_absorb = eff_top if mt == 0.0 && eff_top > 0.0
+        child.margin_absorb = eff_top if absorb_child_margin &&
+                                         mt == 0.0 && eff_top > 0.0
 
       # A `relative`/`sticky` box is the containing block for its
       # `absolute` descendants (CSS: sticky is a positioned value too).
@@ -2745,6 +2753,14 @@ module Egui
         ovf = :hidden if v == "hidden"
       end
       painter.push_affine(nil, Affine2.identity) if tf
+      # CSS visible overflow on a DEFINITE-height box (10.6.7): the
+      # extent is the declared height, but the CONTENT still lays out
+      # at its natural height and paints below the box — the children
+      # region must not clamp to the definite `h` (a clamped label
+      # rect centers its galley on a zero-height cell and reads half a
+      # line too high; background-root-023). `overflow: hidden` keeps
+      # the clamp + clip bracket.
+      child.v_overflow = true if definite_h && ovf != :hidden
       # Appear transition (plans/NATIVE_HTML_DEMO.md §3.2): the whole
       # subtree — children and the back-patched chrome — paints through
       # a painter transform while the run plays. The box's rect (the
@@ -2991,10 +3007,24 @@ module Egui
             # across a padding-less, border-less, auto-height bottom
             # edge): merge the child region's leftover trailing margin
             # into the record the NEXT sibling of this box reads.
-            if mb == 0.0 && !definite_h &&
-               (tail = child.try(&.flow_tail_margin))
-              @flow_prev_v = {(@flow_prev_v || 0.0), tail}.max
-              @flow_started = true
+            # With bottom chrome (padding or border) the bottom edge is
+            # NOT adjoining, so nothing collapses: the child's margin
+            # stands INSIDE the box and an auto-height box grows by it
+            # (the border box encloses the child's margin box), and the
+            # flow continues below the grown box.
+            if (tail = child.try(&.flow_tail_margin)) && !definite_h &&
+               !@layout.horizontal?
+              if mb == 0.0
+                @flow_prev_v = {(@flow_prev_v || 0.0), tail}.max
+                @flow_started = true
+              elsif tail > 0.0
+                outer = Rect.new(outer.min,
+                  Pos2.new(outer.max.x, outer.max.y + tail))
+                flow_rect = Rect.new(flow_rect.min,
+                  Pos2.new(flow_rect.max.x, flow_rect.max.y + tail))
+                min_rect = min_rect.union(flow_rect)
+                @cursor = @layout.advance(@cursor, Vec2.new(0.0, tail), Vec2.zero)
+              end
             end
           end
           @min_rect = min_rect

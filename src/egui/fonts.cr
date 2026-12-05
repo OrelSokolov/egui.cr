@@ -552,6 +552,22 @@ module Egui
         # layout-time stretch would be clobbered by that re-shape).
         wrap_break = @wrap_flush
         @wrap_flush = false
+        # CSS text processing: a line-END space is removed from the
+        # line box. A wrap flush leaves the boundary space token on
+        # the row (the row text — caret/selection byte offsets — stays
+        # intact), but its advance must not count toward the row
+        # width, or the galley — and with it every block box that
+        # hugs its wrapped content — inflates by the space's width
+        # (the background-root-010 corpus: the body box grew ~4px past
+        # its containing block).
+        if wrap_break
+          trim = 0.0
+          @tokens.reverse_each do |text, _, w|
+            break unless !text.empty? && text.each_char.all? &.==(' ')
+            trim += w
+          end
+          @width -= trim if trim > 0.0
+        end
         height = (@height > 0 ? @height : 16.0) *
                  (@line_height || LINE_H_FACTOR)
         # Shared baseline of the row, from the union em-box (max ascent
@@ -568,7 +584,7 @@ module Egui
         # per-font centers.
         ascent = (height + @asc + @desc) / 2.0
         @rows << build_row(@tokens, @y, height, ascent, @newline_before,
-          wrap_break)
+          wrap_break, row_width: @width)
         @y += height
         @tokens = [] of Token
         @width = 0.0
@@ -631,7 +647,8 @@ module Egui
 
       private def build_row(tokens : Array(Token), y : Float64,
                             height : Float64, ascent : Float64,
-                            newline : Bool, wrap_break : Bool = false) : Galley::Row
+                            newline : Bool, wrap_break : Bool = false,
+                            row_width : Float64? = nil) : Galley::Row
         runs = [] of Galley::RowRun
         x = 0.0
         tokens.each do |text, run, width|
@@ -659,7 +676,10 @@ module Egui
           end
           x += width
         end
-        Galley::Row.new(runs, x, height, y, ascent, newline, wrap_break)
+        # The trimmed row width (line-end spaces excluded — see
+        # #emit_row); nil keeps the token-sum for every other caller.
+        Galley::Row.new(runs, row_width || x, height, y, ascent, newline,
+          wrap_break)
       end
     end
 

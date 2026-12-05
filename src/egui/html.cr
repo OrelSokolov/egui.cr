@@ -370,10 +370,21 @@ module Egui
     # `/height` slot is present). The keywords that carry no size
     # (`font: caption` system fonts) expand to nothing. The family —
     # the tail after the size — keeps quotes/comma list as written.
+    # The CSS `font` shorthand slots: `<system>` spellings aside, the
+    # size token is `<absolute-size> | <relative-size> | <length-
+    # percentage>` — a UNIT-BEARING number or a keyword. A bare number
+    # (`900`, the weight slot) is never the size: matching it would
+    # eat the weight and drop the whole shorthand.
+    FONT_SIZE_WORDS = {"xx-small", "x-small", "small", "medium", "large",
+                       "x-large", "xx-large", "larger", "smaller"}
+
     def self.font_shorthand(val : String) : Hash(String, String)
       res = {} of String => String
       toks = val.split
-      size_i = toks.index { |t| t =~ /^[0-9.]+(px|pt|em|rem|%)?(\/|$)/ }
+      size_i = toks.index do |t|
+        t =~ %r{^[0-9.]+(px|pt|pc|in|cm|mm|em|rem|ex|%)(/|$)}i ||
+          FONT_SIZE_WORDS.includes?(t.downcase)
+      end
       return res unless size_i
       size_t = toks[size_i]
       if (slash = size_t.index('/'))
@@ -391,9 +402,12 @@ module Egui
     # block flow — auto margins center only in the flex layer). The
     # font-relative units (`1em`, `1ex`) resolve against the element's
     # computed font when the caller has one (`ui` + `font_size`, the
-    # family stack `fonts` for `ex` — see #box_style); the ui-less
-    # spellings keep the px-only historical parse. nil for `%`/junk —
-    # the declaration is dropped.
+    # family stack `fonts` for `ex` — see #box_style); a `%` resolves
+    # against the CONTAINING BLOCK's width — every side, including
+    # top/bottom (CSS 8.3: percentage margins refer to the width) —
+    # read off the resolving Ui's region. The ui-less spellings keep
+    # the px-only historical parse. nil for junk — the declaration is
+    # dropped.
     def self.css_margin_len(val : String, ui : Ui? = nil,
                             font_size : Float64? = nil,
                             fonts : Fonts? = nil) : Float64?
@@ -403,6 +417,9 @@ module Egui
       if n.nil? && ui && font_size &&
          (sl = StyleLength.parse?(t)) && {:em, :ex}.includes?(sl.unit)
         n = sl.resolve_at(font_size, ui, fonts)
+      elsif n.nil? && ui &&
+            (sl = StyleLength.parse?(t)) && sl.unit == :percent
+        n = sl.resolve(ui, :x)
       end
       n
     end
@@ -1216,7 +1233,9 @@ module Egui
     # positioning — `position: fixed; top: 10; left: 10` (CSS §position,
     # `absolute`/`fixed` take the box out of the flow, `relative`
     # shifts it; offsets take units: `10`, `"10%"`, `"2vw"`).
-    def div(first_margin_top : Float64? = nil, **attrs, &block : Ui ->) : Rect?
+    def div(first_margin_top : Float64? = nil,
+            absorb_child_margin : Bool = true, **attrs,
+            &block : Ui ->) : Rect?
       return html_skip(attrs) if html_hidden?(attrs)
       params = Html::BoxParams.new
       if (style = html_str(attrs, :style))
@@ -1328,6 +1347,9 @@ module Egui
             # (the document walker) knows the first in-flow block
             # child's declared margin
             first_margin_top: first_margin_top,
+            # CSS 8.3.1 root no-collapse (see #box): false for the html
+            # box — its own margin must not absorb the body's
+            absorb_child_margin: absorb_child_margin,
             # CSS `margin` — the outside flow box (the div's
             # declaration vocabulary), reserves/collapses through the
             # flow-gap mechanism

@@ -1021,12 +1021,27 @@ WPT_FAILS = "tmp/wpt_fails.txt"
 # yet rake would otherwise keep it forever.
 WPT_BUILD_STAMP = "bin/.wpt_runner_release"
 
+def wpt_compile
+  sh "crystal build --release tools/wpt_runner.cr -o bin/wpt_runner"
+  File.write(WPT_BUILD_STAMP, Time.now.utc.to_s)
+end
+
 task "wpt:build" do
+  # The runner links the whole engine — any src/egui/**/*.cr (or
+  # shard.lock) newer than the stamp means a stale binary, same as an
+  # edited tools/wpt_runner.cr (a src/-only edit used to slip through).
+  newest_src = Dir["src/**/*.cr"].push("shard.lock")
+    .map { |f| File.mtime(f) }.max || Time.unix(0)
   if !File.exist?("bin/wpt_runner") || !File.exist?(WPT_BUILD_STAMP) ||
-     File.mtime("tools/wpt_runner.cr") > File.mtime(WPT_BUILD_STAMP)
-    sh "crystal build --release tools/wpt_runner.cr -o bin/wpt_runner"
-    File.write(WPT_BUILD_STAMP, Time.now.utc.to_s)
+     File.mtime("tools/wpt_runner.cr") > File.mtime(WPT_BUILD_STAMP) ||
+     newest_src > File.mtime(WPT_BUILD_STAMP)
+    wpt_compile
   end
+end
+
+desc "Rebuild bin/wpt_runner unconditionally (release, refreshes the stamp)"
+task "wpt:forcebuild" do
+  wpt_compile
 end
 
 # The runner reports its own verdict (summary line, exit code): red
@@ -1052,18 +1067,19 @@ desc "Run WPT reftests through the native HTML renderer — one line" \
   " red never re-runs the suite. Runner args via WPT_ARGS:" \
   " WPT_ARGS='--filter bidi --limit 20'" \
   " rake wpt:verify (also --shots tmp/wpt, --fuzzy 0.5). Slicing" \
-  " for parallel workers, 100 tests per group: rake 'wpt:verify[100]'" \
-  " runs tests 100..199, [200] → 200..299 … Ctrl+C" \
+  " for parallel workers: rake 'wpt:verify[100]' runs tests" \
+  " 100..199 (limit 100), the second arg widens the window —" \
+  " rake 'wpt:verify[0,300]' covers 0..299 in one run … Ctrl+C" \
   " prints the partial percent summary and exits 130 (saving no" \
   " red list). Release build: the suite is thousands of CPU" \
   " rasters, debug is ~10x slower"
-task "wpt:verify", [:slice] => ["wpt:clone", "wpt:build"] do |_, args|
+task "wpt:verify", [:slice, :limit] => ["wpt:clone", "wpt:build"] do |_, args|
   argv = (ENV["WPT_ARGS"] || "").split
   unless argv.include?("--save-fails")
     argv.concat(["--save-fails", WPT_FAILS])
   end
   if slice = args[:slice]
-    argv.concat(["--offset", slice, "--limit", "100"])
+    argv.concat(["--offset", slice, "--limit", args[:limit] || "100"])
   end
   wpt_run(argv)
 end

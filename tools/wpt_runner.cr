@@ -230,6 +230,12 @@ class WptRunner
     if (canvas = doc.canvas_fill)
       ctx.style.visuals.panel_fill = canvas
     end
+    # The viewport has no panel chrome: the theme's 1px frame stroke
+    # would survive as a ring wherever the document doesn't paint over
+    # it (a body background paints its box, so the ring shows only on a
+    # bare canvas). Match the fill — the harness already zeroes the
+    # window padding for the same reason.
+    ctx.style.visuals.window_stroke = ctx.style.visuals.panel_fill
     ctx.style.visuals.text_color = Egui::Color32.rgb(0, 0, 0)
     screen = Egui::Rect.from_min_size(Egui::Pos2.zero,
       Egui::Vec2.new(WIDTH.to_f64, HEIGHT.to_f64))

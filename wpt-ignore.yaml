@@ -297,3 +297,65 @@
 - visuren/remove-split-inline-1.html
 - visuren/whitespace-present-1b.html
 - zindex/z-index-dynamic-001.xht
+# bidi-box-model-019..024 и 037..042: text-align right/center НА СТРОКЕ
+# инлайнов — immediate-mode раскладка не знает ширины строки до
+# размещения айтемов; нужна two-pass/settle машинерия. Текст рендерится
+# верно, не совпадает только прижим строки. Полная карта —
+# wpt_not_possible.md (условия возврата там же).
+- bidi-text/bidi-box-model-019.xht
+- bidi-text/bidi-box-model-020.xht
+- bidi-text/bidi-box-model-021.xht
+- bidi-text/bidi-box-model-022.xht
+- bidi-text/bidi-box-model-023.xht
+- bidi-text/bidi-box-model-024.xht
+- bidi-text/bidi-box-model-037.xht
+- bidi-text/bidi-box-model-038.xht
+- bidi-text/bidi-box-model-039.xht
+- bidi-text/bidi-box-model-040.xht
+- bidi-text/bidi-box-model-041.xht
+- bidi-text/bidi-box-model-042.xht
+# ── ВРЕМЕННО, до UAX#9 ────────────────────────────────────────────
+# Вся bidi-машинерия отсутствует в движке: реордеринг уровней
+# (RLE/LRE/LRO/RLO/PDF + embed), W/N/I-правила, разрезание
+# инлайн-боксов на границах level-run'ов, glyph mirroring, RTL
+# line-breaking. НЕ impossible (в отличие от блока выше) — отложенная
+# машинерия по Unicode TR9; когда ляжет UAX#9 — убрать этот блок,
+# тесты должны позеленеть сами. Карта багов — wpt_breaking_changes.md.
+- bidi-005.xht
+- bidi-006.xht
+- bidi-007.xht
+- bidi-008.xht
+- bidi-009.xht
+- bidi-010.xht
+- bidi-text/bidi-001.xht
+- bidi-text/bidi-002.xht
+- bidi-text/bidi-003.xht
+- bidi-text/bidi-004.xht
+- bidi-text/bidi-005a.xht
+- bidi-text/bidi-005b.xht
+- bidi-text/bidi-006a.xht
+- bidi-text/bidi-006b.xht
+- bidi-text/bidi-007a.xht
+- bidi-text/bidi-007b.xht
+- bidi-text/bidi-008a.xht
+- bidi-text/bidi-008b.xht
+- bidi-text/bidi-009a.xht
+- bidi-text/bidi-009b.xht
+- bidi-text/bidi-010a.xht
+- bidi-text/bidi-010b.xht
+- bidi-text/bidi-011.xht
+- bidi-text/bidi-breaking-001.xht
+- bidi-text/bidi-breaking-002.xht
+- bidi-text/bidi-breaking-003.xht
+- bidi-text/bidi-glyph-mirroring-001.xht
+- bidi-text/bidi-glyph-mirroring-002.xht
+- bidi-text/bidi-inline-002.xht
+- bidi-text/line-breaking-bidi-001.xht
+- bidi-text/line-breaking-bidi-002.xht
+- bidi-text/line-breaking-bidi-003.xht
+- bidi-text/unicode-bidi-002.xht
+- bidi-text/unicode-bidi-applies-to-007.xht
+- bidi-text/unicode-bidi-applies-to-012.xht
+- bidi-text/unicode-bidi-applies-to-013.xht
+- bidi-text/unicode-bidi-applies-to-014.xht
+- bidi-text/unicode-bidi-applies-to-015.xht

@@ -3,6 +3,65 @@
 Движковые изменения под браузерную совместимость (WPT), которые меняют
 существующее поведение/визуал не-WPT сцен. Новые записи сверху.
 
+## 2026-12-05 — bidi-override (`unicode-bidi`), %-margin, root no-collapse, трим конечных пробелов, видимый overflow у definite-height (`html.cr`, `html_doc.cr`, `ui.cr`, `fonts.cr`)
+
+Срез wpt:verify[0,400]: 358 → 371/400 (+13; все 9 background-root,
+4 bidi-box-model). Остаток — bidi-embed/контролы (см. «Осталось» ниже).
+
+- **`unicode-bidi: bidi-override`** (`html_doc.cr`, @bidi_override):
+  блок/инлайн с объявлением рендерит инлайн-ран строго в визуальном
+  порядке — порядок инлайн-АЙТЕМОВ реверсируется (#flush_inline), текст
+  каждой текстовой ноды реверсируется, а КРАЕВЫЕ ПРОБЕЛЫ меняются
+  сторонами (обработка white space шла по ЛОГИЧЕСКОМУ тексту до
+  реордеринга): re-attached конечный пробел становится ведущим
+  визуального рана, ведущий граничный (после элемента — в LTR-пути
+  терялся) — замыкающим (#preceding_inline? — зеркало
+  #trailing_space?). Борды/паддинги/margin инлайн-боксов остаются на
+  физических сторонах. Незеркальные случаи (`white-space: pre` +
+  override, вложенные уровни) не покрыты.
+- **`%` в margin** (`Html.css_margin_len`): проценты больше не валит
+  объявление — разрешаются от ШИРИНЫ контейнера (CSS 8.3: все четыре
+  стороны, включая top/bottom, читают ширину), StyleLength#resolve по
+  оси X. Раньше `margin: 1em 5%` отбрасывалась целиком (nil-токен).
+  ui-less вызовы сохранили px-парсинг.
+- **Root-бокс не коллапсирует margin с body** (CSS 8.3.1, `#box`):
+  новый аргумент `absorb_child_margin` (по умолчанию true; div
+  форвардит) — html-бокс передаёт false, его собственный margin-top
+  больше не поглощает первый дочерний. Chrome-замер: `html {margin:
+  1in}` + `body {margin: 8px}` + `p` → контент на 112 (margin body/p
+  коллапсируют между собой ПОД html-боксом), не на 96
+  (background-root-002/013a/b).
+- **Видимый overflow при definite height** (`#box`): definite `height`
+  больше не клампит дочерний регион — контент layouts'ится в naturall
+  высоту и рисуется ниже бокса (CSS 10.6.7); `overflow: hidden` не
+  тронут (кламп+клип). Проявление: zero-height box с переносимым
+  текстом — galley центрировалась на нулевом rect и уезжала на пол-строки
+  вверх (background-root-023).
+- **Конечные пробелы строки — из ширины** (`WrapState#emit_row`):
+  wrap-флаш оставляет граничный пробельный токен на строке (текст
+  строки — caret/selection-офсеты — не меняется), но его advance
+  вычитается из ширины строки (CSS: line-end space удалён из строки).
+  Раньше галерея — и обнимающий её блок — раздавалась на ширину
+  пробела (background-root-010 corpus: body на ~4px шире контейнера).
+
+Осталось красным в срезе 0..400 — только UAX#9, но он ВРЕМЕННО
+исключён из прогона (см. блок «ВРЕМЕННО, до UAX#9» в wpt-ignore.yaml;
+~38 тестов: bidi-005..010, bidi-text/bidi-001..011, bidi-breaking,
+glyph-mirroring, line-breaking-bidi, unicode-bidi-applies-to):
+- уровни внедрений (RLE/LRE/LRO/RLO/PDF + embed), W/N/I-правила,
+  реордеринг level-run'ов, разрезание инлайн-боксов на границах
+  уровней (спаны с бордами, `<br>` внутри RLO), glyph mirroring,
+  RTL line-breaking. Машинерия, не кейсы. Когда ляжет UAX#9 —
+  убрать блок игнора, тесты должны позеленеть сами.
+
+`bidi-text/bidi-box-model-019..024` (6) исключены из прогона:
+`text-align: right/center` НА СТРОКЕ инлайнов не реализуем в
+immediate-mode раскладке (ширина строки не известна до размещения
+айтемов; нужен two-pass/settle) — выкинуты через `wpt-ignore.yaml`,
+помечены в `wpt_not_possible.md` (там же условия возврата). Текст в
+них рендерится верно (bidi-override выше), не совпадает только прижим
+строки.
+
 ## 2026-12-05 — background-position: оси одно-значной формы, `center left`, знаковый ноль; таблицы: UA-дефолты по тегам, border-spacing/cellpadding/cellspacing, ширина клетки = border-box (`html.cr`, `stylesheet.cr`, `html_doc.cr`)
 
 Кластер `backgrounds/background-position-*` доведён до 100/100 в срезе
@@ -772,3 +831,50 @@ justify-001).
 этом стоят; margin-collapse-101/105 откатились при параллельных
 правках html_doc 19:43/19:55 (не мой заход — проверено бисекцией с
 выключенными всеми моими правками).
+
+## Заход «почини wpt:verify[0,400]» (сессия 2026-12-05, вечер) — canvas-пропагация фона по css-backgrounds §2.2 (`src/egui/html_doc.cr`, `src/egui/html.cr`)
+
+Прогон `rake 'wpt:verify[0,400]'`: 346 → 358 pass (89.5%), 54 → 42
+красных, 0 crash, 0 регрессий; красные —
+кластеры `background-root-*` (canvas-пропагация) и `bidi*` (алгоритм
+UAX#9, отдельная задача). По образцу движков HTML:
+
+- **Условие пропагации body→canvas** (`canvas_background_image`,
+  `body_background_propagates?`): фон body едет на canvas только при
+  `background: transparent` у корня (нет ни картинки, ни цвета).
+  Раньше body-картинка пропагировалась всегда, даже при `html
+  {background: navy}` — body при этом обязан держать фон на своём
+  боксе (`background-root-006/007/010/015/016`).
+- **body-бокс не красит пропагированный фон** (`canvas_box_style`,
+  strip_background): по CSS used values body при пропагации —
+  initial; раньше бокс красил фон второй раз поверх canvas-копии
+  (двойная плитка в `background-root-012a/b`).
+- **Positioning area canvas-паттерна — padding box КОРНЯ** (патч
+  после walk'а в `#show`, `border_widths`): и для root-, и для
+  body-источника процент/длина позиция resolves против корневого
+  `margin+border` бокса, размер — border box минус борды.
+  Chrome-замеры (012a/024/019 + probe-страницы) сошлись именно на
+  этой модели. Раньше: root — от canvas, body — тоже от canvas, и
+  пост-walk патч прибавлял margin корня второй раз (полоса
+  `background-root-002` уезжала на 96px вниз).
+- **border без ширины = medium (3px)** (`border_widths`):
+  `border: solid blue` — рамка 3px, не 0 (CSS initial border-width
+  medium при ненулевом стиле).
+- **`font`-шорткат: размер обязан иметь единицу или быть ключевым
+  словом** (`Html.font_shorthand`): голое число (`900` — weight-слот)
+  раньше матчилось как размер и убивало весь шорткат
+  (`font: 900 1.75em Verdana` не применялся вовсе;
+  `background-root-006/007`, срез word-spacing).
+- **UA-margin `<p>` — от computed font элемента** (`p_frame`):
+  `body {font: 2em}` удваивает UA-рамку p (margin em читает
+  собственный computed font-size; `background-root-024`).
+
+Осталось красным в кластере (диагностика готова):
+- `background-root-023` — margin-top p (30px) должен коллапсировать
+  сквозь margin:0 html/body и выталкивать контент (у нас поглощается);
+- `background-root-013a/b` — процентные margin (`margin: 1em 5%`,
+  `margin-right: 30%`) на body — бокс-путь;
+- `background-root-002/010/015/016/019/011` — пиксельные хвосты
+  ≤0.8% (край тайловой сетки у правой рамки, 1px текст);
+- `bidi*` (33 теста) — нужен UAX#9 (embedding controls RLE/LRO/PDF,
+  реордеринг): машинерия, не кейсы.

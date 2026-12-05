@@ -118,6 +118,17 @@ module Egui
       # (#flush_inline).
       @inline_glue = false
 
+      # CSS `unicode-bidi: bidi-override` (UAX#9 X1): the inline run
+      # renders in strict visual order — the character sequence (and
+      # with it the inline ITEM sequence) reverses, borders/padding/
+      # margins stay on their physical sides. Set on the block
+      # container whose content reverses (#render_block) and on an
+      # inline element declaring it (#render_inline); #flush_inline
+      # reverses the collected item order and #render_inline mirrors
+      # each text node (edge spaces swap sides — white space
+      # processing runs on the LOGICAL text, before the reordering).
+      @bidi_override = false
+
       # CSS `text-indent`: the block container whose FIRST line box is
       # being opened (see #flush_inline — the slot is consumed by that
       # first flush; wrapped lines and sibling blocks' lines never see
@@ -532,6 +543,38 @@ module Egui
         false
       end
 
+      # Whether an inline ITEM renders before this node on the line
+      # (the mirror of #trailing_space? for the `bidi-override` path):
+      # a preceding element sibling, or a preceding text node with
+      # visible content, scanning back through inline ancestors —
+      # a block parent means the line started here (no item before).
+      private def preceding_inline?(node : XML::Node) : Bool
+        cur = node
+        while cur
+          sib = cur.previous_sibling
+          while sib
+            if sib.text?
+              return true unless sib.content.gsub(/[ \t\r\n\f\v]/, "").empty?
+            elsif sib.element?
+              return false if SKIP_TAGS.includes?(sib.name)
+              d = display_of(sib)
+              return false if d == "none" || d == "block" ||
+                              TABLE_DISPLAYS.includes?(d)
+              return true
+            end
+            sib = sib.previous_sibling
+          end
+          # Ascend only through INLINE parents (see #trailing_space?):
+          # a block parent's line began with this node.
+          parent = cur.parent
+          return false unless parent && parent.element? &&
+                              (d = display_of(parent)) && d != "block" &&
+                              !TABLE_DISPLAYS.includes?(d)
+          cur = parent
+        end
+        false
+      end
+
       # A CSS spacing length (`word-spacing`: <length> | normal) → px:
       # `normal` is 0, units resolve through #font_len_px (px/pt/pc/
       # cm/mm/in absolute, em/ex font-relative — the element's own
@@ -614,7 +657,8 @@ module Egui
             # strips it — a box painting it again would double-draw
             # over the propagated pattern). The body walk runs inside
             # the root box.
-            root_rect = ui.div(style: canvas_box_style(ui, root)) do |rui|
+            root_rect = ui.div(style: canvas_box_style(ui, root),
+              absorb_child_margin: false) do |rui|
               with_decls(body) do
                 walk_body(rui, body)
               end
@@ -628,16 +672,24 @@ module Egui
         ui.tight_flow = saved_tight
         ui.painter.layer = prev_layer
         ui.layer = prev_layer_id
-        # CSS: a ROOT-sourced scroll canvas pattern positions against
-        # the root element's box (the browser's model — `bottom right`
-        # on a short page lands at the root box's corner, "the end of
-        # the line", not the viewport corner); `fixed` stays
+        # CSS: the canvas pattern's positioning area is the ROOT
+        # element's padding box — for the body propagation too (the
+        # body's used values ride to the root "as if specified on the
+        # root element", css-backgrounds §2.2: Chrome-measured — the
+        # 012a/024/019 corpus hangs on this). `bottom right` on a
+        # short page lands at the root box's corner, "the end of the
+        # line", not the viewport corner; `fixed` stays
         # viewport-anchored. The root box exists only after the walk —
         # the slot patches here; the provisional viewport-anchored tile
         # drawn at slot time covers the frame's first paint.
-        if (slot = canvas_slot) && (rr = root_rect)
-          area_pos = Vec2.new(rr.min.x, rr.min.y) + slot.anchor
-          area_size = Vec2.new(rr.width, rr.height) - slot.anchor
+        if (slot = canvas_slot) && root_rect &&
+           root_rect.is_a?(Rect) && root && root.element?
+          rr = root_rect
+          inset = border_widths(root, ui)
+          area_pos = Vec2.new(rr.min.x + inset[0], rr.min.y + inset[3])
+          area_size = Vec2.new(
+            rr.width - inset[3] - inset[1],
+            rr.height - inset[0] - inset[2])
           ox, oy = slot.ox, slot.oy
           tile_pos = Vec2.new(
             ox ? slot.ex.call(ox)
@@ -658,7 +710,8 @@ module Egui
       # its declared chrome (`position: absolute` body, borders, the
       # margin spellings) rides the same box vocabulary as the root's.
       private def walk_body(ui : Ui, body : XML::Node) : Nil
-        ui.div(style: canvas_box_style(ui, body, ua_margin: true),
+        ui.div(style: canvas_box_style(ui, body, ua_margin: true,
+          strip_background: body_background_propagates?),
           # CSS parent-first-child margin collapse: the body's own top
           # margin collapses with its first block child's (`<p>`'s UA
           # `1em` — the MAX rides outside, the body border box moves
@@ -670,20 +723,26 @@ module Egui
       end
 
       # The box style of the html/body elements: the element's resolved
-      # declarations minus the background group — the canvas propagation
-      # owns those (#canvas_fill, #canvas_background_image): the root's
-      # background paints the canvas (the body's rides when the root
-      # spells none), a box painting it again would double-draw over the
-      # propagated pattern. `ua_margin` seeds the UA `body {margin: 8px}`
-      # default BEFORE the element's own declarations — the author's
-      # margin spellings (later in the joined cascade) win over it.
+      # declarations minus the background group — for the ROOT, which
+      # is a propagation source (the root's background paints the
+      # canvas, #canvas_fill/#canvas_background_image, a box painting
+      # it again would double-draw over the propagated pattern), and
+      # for the BODY when its background propagates (`strip_background`
+      # — CSS css-backgrounds §2.2: the body's used background values
+      # are the initial ones, only the canvas copy paints). `ua_margin`
+      # seeds the UA `body {margin: 8px}` default BEFORE the element's
+      # own declarations — the author's margin spellings (later in the
+      # joined cascade) win over it.
       private def canvas_box_style(ui : Ui, el : XML::Node,
-                                   ua_margin : Bool = false) : String?
+                                   ua_margin : Bool = false,
+                                   strip_background : Bool = false) : String?
         parts = [] of String
         parts << "margin: 8px" if ua_margin
         if (st = css_style(el)) && !st.empty?
+          root = el == body.parent && el.element?
           kept = Html.declarations(st).reject { |k, _|
-            k == "background" || k.starts_with?("background-") }
+            (root || strip_background) &&
+              (k == "background" || k.starts_with?("background-")) }
           parts << kept.map { |k, v| "#{k}: #{v}" }.join("; ") unless kept.empty?
         end
         s = parts.reject(&.empty?).join("; ")
@@ -697,29 +756,33 @@ module Egui
       private record CanvasPattern, index : Int32, texture : UInt64,
         tile : Vec2, repeat : Symbol, tile_fixed : Bool, clip : Rect,
         paint_area : Rect, fr : Vec2, ox : StyleLength?, oy : StyleLength?,
-        ex : Proc(StyleLength, Float64), anchor : Vec2
+        ex : Proc(StyleLength, Float64)
 
       # The CSS background propagation, the IMAGE leg (#canvas_fill is
       # the color leg): the root element's background paints the
-      # canvas; with none there, the body's does. The pattern covers
-      # the whole canvas, under everything — the command is the first
-      # push of the document frame. Length positions resolve against
-      # the source element's computed font-size (`ex` reads its font).
-      # Returns the patch slot for the root-sourced scroll case (nil —
-      # nothing to patch: a body-sourced pattern positions against the
-      # canvas itself, a `fixed` one against the viewport, both final
-      # at slot time).
+      # canvas; with `background: transparent` there (no image, no
+      # color — CSS css-backgrounds §2.2), the body's does. The
+      # pattern covers the whole canvas, under everything — the
+      # command is the first push of the document frame. Length
+      # positions resolve against the source element's computed
+      # font-size (`ex` reads its font); the ACCURATE position lands
+      # in the post-walk patch (the source box's padding box is the
+      # CSS positioning area — see #show), the slot-time one is a
+      # viewport-anchored provisional for the frame's first paint.
+      # Returns the patch slot (nil — nothing to patch).
       private def canvas_background_image(ui : Ui) : CanvasPattern?
         root = body.parent
         src : XML::Node? = nil
-        {root, body}.each do |el|
-          next unless el && el.element?
+        if root && root.element?
           decls = {"background", "background-image"}.map { |p|
-            css_prop(el, p) || "" }.join(" ")
-          if Html.background_url(decls)
-            src = el
-            break
-          end
+            css_prop(root, p) || "" }.join(" ")
+          src = root if Html.background_url(decls)
+        end
+        unless src
+          return nil unless body_background_propagates?
+          decls = {"background", "background-image"}.map { |p|
+            css_prop(body, p) || "" }.join(" ")
+          src = body if Html.background_url(decls)
         end
         el = src || return
         # The source element's background vocabulary (the shorthand
@@ -772,22 +835,39 @@ module Egui
           texture, Color32.new(255, 255, 255, 255),
           tile: tile, repeat: repeat, tile_pos: tile_pos,
           tile_fixed: tile_fixed))
-        # The root-sourced scroll pattern re-anchors to the root box
-        # after the walk (see #show); the other cases are final here.
-        return nil if tile_fixed || el != root || !root || !root.element?
+        # The patch after the walk re-anchors to the root element's
+        # padding box (the CSS positioning area — for the body
+        # propagation too, see the #show patch); `fixed` stays
+        # viewport-anchored, final at slot time.
+        return nil if tile_fixed
         CanvasPattern.new(index, texture, tile, repeat, tile_fixed,
-          screen_clip, paint_area, fr, ox, oy, ex,
-          propagation_anchor(el, ui, fs, fonts))
+          screen_clip, paint_area, fr, ox, oy, ex)
       end
 
-      # The canvas pattern's anchor offset: the ROOT element's own
-      # margin box origin (an `html {margin: 1in}` pushes the whole
-      # canvas pattern down/right — the browser's model, the root box
-      # carries the canvas). The BODY's margin does NOT: a body-
-      # propagated background positions against the canvas itself
-      # (`background-position: 12.5ex 0` lands at 12.5ex from the
-      # canvas edge, the body's 8px UA frame shifts the flow, not the
-      # canvas pattern).
+      # Whether the BODY's background propagates to the canvas: only
+      # when the root spells `background: transparent` — no image AND
+      # a transparent (or absent) color (CSS css-backgrounds §2.2).
+      # When it does, the body's used background values are the
+      # initial ones: the box paints nothing, the canvas carries it
+      # (#canvas_fill, #canvas_background_image, and the background
+      # strip in #canvas_box_style).
+      private def body_background_propagates? : Bool
+        root = body.parent
+        return false unless root && root.element?
+        decls = {"background", "background-color"}.map { |p|
+          css_prop(root, p) || "" }.join(" ")
+        return false if Html.background_url(decls)
+        Html.background_fill(decls).nil?
+      end
+
+      # The canvas pattern's PROVISIONAL anchor offset (the patch is
+      # the accurate one — see #show): the SOURCE element's own margin
+      # box origin (`html {margin: 1in}` pushes the whole canvas
+      # pattern down/right — the browser's model, the root box carries
+      # the canvas). The BODY's margin does not ride here: a body-
+      # propagated pattern anchors to the body's padding box in the
+      # patch, and until the body box exists the provisional stays
+      # viewport-anchored.
       private def propagation_anchor(el : XML::Node, ui : Ui? = nil,
                                      font_size : Float64? = nil,
                                      fonts : Fonts? = nil) : Vec2
@@ -801,6 +881,54 @@ module Egui
           cur = cur.parent
         end
         anchor
+      end
+
+      # The element's border widths (top, right, bottom, left) in px:
+      # the CSS padding box = the border box minus these — the canvas
+      # pattern's positioning area origin/size (see the #show patch).
+      private def border_widths(el : XML::Node, ui : Ui) : Tuple(Float64, Float64, Float64, Float64)
+        fs = element_font_size(el, ui, ui.fonts)
+        fonts = fonts_for_element(el, ui, ui.fonts)
+        width = ->(side : String) do
+          none = false
+          styled = false
+          w : Float64? = nil
+          if v = css_prop(el, "border-#{side}-width")
+            w = Html.border_len(v, ui, fs, fonts)
+          end
+          if v = css_prop(el, "border-#{side}-style")
+            none = {"none", "hidden"}.includes?(v.strip.downcase)
+            styled = !none
+          end
+          if w.nil? && (v = css_prop(el, "border-#{side}"))
+            toks = v.split.map(&.downcase)
+            w = toks.map { |t| Html.border_len(t, ui, fs, fonts) }.compact.first?
+            none ||= toks.includes?("none") || toks.includes?("hidden")
+            styled ||= toks.any? { |t|
+              {"solid", "dashed", "dotted", "double", "groove", "ridge",
+               "inset", "outset"}.includes?(t) }
+          end
+          if w.nil? && (v = css_prop(el, "border-width"))
+            toks = v.split
+            idx = {"top" => 0, "right" => 1, "bottom" => 2, "left" => 3}[side]?
+            vi = toks.size >= 3 ? (idx || 0) : (idx || 0) & 1
+            w = toks[vi]?.try { |t| Html.border_len(t, ui, fs, fonts) }
+          end
+          if w.nil? && (v = css_prop(el, "border"))
+            toks = v.split.map(&.downcase)
+            w = toks.map { |t| Html.border_len(t, ui, fs, fonts) }.compact.first?
+            none ||= toks.includes?("none") || toks.includes?("hidden")
+            styled ||= toks.any? { |t|
+              {"solid", "dashed", "dotted", "double", "groove", "ridge",
+               "inset", "outset"}.includes?(t) }
+          end
+          # CSS: the initial border-width is `medium` (3px) — a styled
+          # side with no length token (`border: solid blue`) paints 3px
+          return 0.0 if none
+          w || (styled ? 3.0 : 0.0)
+        end
+        {width.call("top"), width.call("right"),
+         width.call("bottom"), width.call("left")}
       end
 
       # The computed font-size of a canvas-propagation source element:
@@ -1024,14 +1152,16 @@ module Egui
             w.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
               row.seed_row_height(strut) if strut
               row.allocate_space(Vec2.new(text_indent || 0.0, 0.0))
-              render_inline_nodes(w, nodes, s)
+              render_inline_nodes(w, @bidi_override ? nodes.reverse : nodes,
+                s, @bidi_override)
             end
           end
         else
           ui.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
             row.seed_row_height(strut) if strut
             row.allocate_space(Vec2.new(text_indent || 0.0, 0.0))
-            render_inline_nodes(row, nodes, s)
+            render_inline_nodes(row, @bidi_override ? nodes.reverse : nodes,
+              s, @bidi_override)
           end
         end
         ui.painter.layer = prev_layer
@@ -1076,8 +1206,22 @@ module Egui
         # on entry and the pre-block value returns on exit.
         saved_ti = @text_indent_node
         @text_indent_node = node
-        render_block_inner(ui, node)
-        @text_indent_node = saved_ti
+        # CSS `unicode-bidi: bidi-override` on a block container: its
+        # whole inline flow reverses (see @bidi_override).
+        saved_bo = @bidi_override
+        @bidi_override = bidi_override?(node)
+        begin
+          render_block_inner(ui, node)
+        ensure
+          @bidi_override = saved_bo
+          @text_indent_node = saved_ti
+        end
+      end
+
+      # The element's own `unicode-bidi: bidi-override` declaration.
+      private def bidi_override?(node : XML::Node) : Bool
+        decl_map(node)["unicode-bidi"]?.try { |v|
+          v.strip.downcase == "bidi-override" } || false
       end
 
       private def render_block_inner(ui : Ui, node : XML::Node) : Nil
@@ -1248,14 +1392,17 @@ module Egui
       # clobber it (`p + div {margin-top: 76px}` reads 76).
       private def p_frame(ui : Ui, node : XML::Node? = nil,
                           &block : Ui ->) : Nil
-        fs = ui.style.font_size
         # The UA `1em` paragraph margins are defaults — the element's
         # own margin declarations replace them per side (the CSS
         # cascade: an author `margin: 0` beats the UA sheet, and the
-        # `margin` shorthand resets all four longhands). The declared
-        # sides ride the box's own css_margin below; only the
+        # `margin` shorthand resets all four longhands). The em rides
+        # the ELEMENT's computed font (CSS: margin lengths read the
+        # element's own style — a `font: 2em` body doubles its p's UA
+        # frame; the WPT bidi/background corpora hang on this). The
+        # declared sides ride the box's own css_margin below; only the
         # undeclared sides keep the UA reserve.
         md = node ? decl_map(node) : Hash(String, String).new
+        fs = node ? computed_font_size(ui, nil) : ui.style.font_size
         top_ua = md.has_key?("margin") || md.has_key?("margin-top") ?
                  0.0 : fs
         bottom_ua = md.has_key?("margin") || md.has_key?("margin-bottom") ?
@@ -2605,7 +2752,12 @@ module Egui
         family : String? = nil, line_height : Float64? = nil
 
       private def render_inline_nodes(ui : Ui, nodes,
-                                      s : RunStyle = RunStyle.new) : Nil
+                                      s : RunStyle = RunStyle.new,
+                                      bidi_reverse : Bool = false) : Nil
+        # Under `bidi-override` the caller hands the run's items in
+        # VISUAL order (logical reversed); each text node mirrors its
+        # edge spaces (see #render_inline) and the whole character
+        # stream reverses.
         nodes.each do |n|
           if n.text? && n.content.gsub(/[ \t\r\n\f\v]/, "").empty?
             # An ASCII-whitespace-only text node collapses to one
@@ -2627,12 +2779,12 @@ module Egui
           next if skip_node?(n) &&
                   !(n.text? && preserved_whitespace?(ui))
           next if display_of(n) == "none"
-          render_inline(ui, n, s)
+          render_inline(ui, n, s, bidi_reverse)
         end
       end
 
       private def render_inline(ui : Ui, node : XML::Node,
-                                s : RunStyle) : Nil
+                                s : RunStyle, bidi_reverse : Bool = false) : Nil
         if node.text?
           raw = node.content
           pre = preserved_whitespace?(ui)
@@ -2672,6 +2824,23 @@ module Egui
           # sibling follows. Under `pre` the run keeps its real edge
           # spaces — nothing to re-attach.
           text += " " if !pre && trailing_space?(node)
+          if bidi_reverse && !pre
+            # `bidi-override` (see @bidi_override): white space
+            # processing ran on the LOGICAL text, the visual stream
+            # reverses — so the edge spaces swap sides. The re-attached
+            # trailing boundary space (rendered after the core, before
+            # the following element) becomes this run's LEADING space
+            # (the element now renders before this node); a leading
+            # boundary space (after a preceding element — the LTR path
+            # drops it, the item gap stood in for it) lands visually
+            # after the reversed core. Whitespace at the logical run's
+            # own edges stays trimmed: the first node's leading space
+            # is the line's logical start (nothing precedes it), the
+            # last node's trailing space never re-attaches
+            # (#trailing_space? finds no following element).
+            lead = raw =~ /\A[ \t\r\n\f\v]/ && preceding_inline?(node) ? " " : ""
+            text = text.reverse + lead
+          end
           label = label_run(text, s, ui.style.font_size)
           # CSS `letter-spacing`/`word-spacing` inherit down the chain
           # like the other text properties (`normal` = 0).
@@ -2747,17 +2916,17 @@ module Egui
         end
 
         case node.name
-        when "b", "strong"     then nested_inline(ui, node, s.copy_with(bold: true))
+        when "b", "strong"     then nested_inline(ui, node, s.copy_with(bold: true), bidi_reverse)
         when "i", "em", "cite", "var", "dfn"
-          nested_inline(ui, node, s.copy_with(italic: true))
-        when "u"               then nested_inline(ui, node, s.copy_with(underline: true))
+          nested_inline(ui, node, s.copy_with(italic: true), bidi_reverse)
+        when "u"               then nested_inline(ui, node, s.copy_with(underline: true), bidi_reverse)
         when "s", "del", "strike"
-          nested_inline(ui, node, s.copy_with(strike: true))
+          nested_inline(ui, node, s.copy_with(strike: true), bidi_reverse)
         when "tt", "code", "kbd", "samp"
-          nested_inline(ui, node, s.copy_with(code: true))
+          nested_inline(ui, node, s.copy_with(code: true), bidi_reverse)
         when "small", "sub", "sup"
-          nested_inline(ui, node, s.copy_with(script: 0.75))
-        when "big"             then nested_inline(ui, node, s.copy_with(script: 1.2))
+          nested_inline(ui, node, s.copy_with(script: 0.75), bidi_reverse)
+        when "big"             then nested_inline(ui, node, s.copy_with(script: 1.2), bidi_reverse)
         when "mark"
           text = only_text(node)
           return unless text
@@ -2789,11 +2958,11 @@ module Egui
           @inline_glue = false
         when "span", "abbr", "bdo", "label", "ruby", "rt", "rp",
              "q", "time", "data", "ins", "nobr"
-          nested_inline(ui, node, s)
+          nested_inline(ui, node, s, bidi_reverse)
         else
           # unknown inline spelling (HTML's default for unknown
           # tags): transparent, children inline
-          nested_inline(ui, node, s)
+          nested_inline(ui, node, s, bidi_reverse)
         end
       end
 
@@ -2835,7 +3004,7 @@ module Egui
       end
 
       private def nested_inline(ui : Ui, node : XML::Node,
-                                s : RunStyle) : Nil
+                                s : RunStyle, bidi_reverse : Bool = false) : Nil
         # CSS blockification: an absolutely positioned (or fixed)
         # inline element is OUT OF FLOW — a placed box at its
         # hypothetical static position (the current cursor), the
@@ -2876,10 +3045,16 @@ module Egui
         # browsers flatten it): keep the children inline; the
         # element's declarations sit on the inherit chain while they
         # render. A relative span shifts/lifts bodily around its
-        # content (#inline_rel_bracket).
+        # content (#inline_rel_bracket). The element's own
+        # `unicode-bidi: bidi-override` reverses its subtree's
+        # character stream (CSS: the override embeds at the element).
+        saved_bo = @bidi_override
+        @bidi_override = bidi_override?(node) if bidi_override?(node)
         inline_rel_bracket(ui, node) do
-          render_inline_nodes(ui, node.children, s)
+          render_inline_nodes(ui, node.children, s,
+            bidi_reverse || @bidi_override)
         end
+        @bidi_override = saved_bo
         mar_r = css_prop(node, "margin-right")
         if mar_r && (n = font_len_px(mar_r, ui)) && n > 0
           ui.allocate_space(Vec2.new(n, 0.0))
