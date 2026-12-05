@@ -1,0 +1,64 @@
+<exml>
+  <!-- UnlockSlider demo: один виджет — три независимых скина через
+       element-классы (ECSS). Ключи класса описаны в шапке
+       src/egui/widgets/unlock_slider.cr. -->
+  <style>
+    /* 1 · прямоугольный: серый трек, зелёный прогресс, пустая ручка,
+       приглашение внутри. Радиусов нет — просто вложенные
+       прямоугольники. */
+    .unlock-plain {
+      width: 360; height: 48;
+      background: #8e8e93;
+      fill: #34c759;
+      knob_width: 60; knob_height: 44; knob_radius: 2;
+      knob_color: #f2f2f7;
+      text_color: #ffffff; font_size: 15;
+      visual_padding: 4;
+    }
+    /* 2 · скруглённый: длинная горизонтальная ручка со стрелкой,
+       подпись сверху. */
+    .unlock-arrow {
+      width: 360; height: 44; rounding: 8;
+      background: #e5e5ea;
+      fill: #aeaeb2;
+      knob_width: 120; knob_height: 36; knob_radius: 6;
+      knob_color: #ffffff; icon_color: #8e8e93;
+      text_color: #6d6d72; font_size: 13;
+      visual_padding: 4;
+    }
+    /* 3 · капсула: круглая белая ручка на полупрозрачном фоне;
+       после анлока фон зеленеет, стрелка меняется на галочку. */
+    .unlock-pill {
+      width: 360; height: 56; rounding: 9999;
+      background: #7a7a8066; background_unlock: #34c759;
+      fill: #34c7594d; fill_unlock: #34c759;
+      knob_width: 48; knob_height: 48; knob_radius: 9999;
+      knob_color: #ffffff; knob_color_unlock: #34c759;
+      icon_color: #8e8e93; icon_color_unlock: #ffffff;
+      text_color: #ffffff; font_size: 14;
+      visual_padding: 8;
+    }
+  </style>
+  <page id="root/root" title="UnlockSlider">
+    <central>
+      <heading text="UnlockSlider"/>
+      <label text="1 · прямоугольный — зелёный прогресс, текст внутри (unlocks: {u1})"/>
+      <unlock_slider class="unlock-plain" welcome="Slide to unlock"
+                     on_unlock="u1"/>
+      <separator/>
+      <label text="2 · скруглённый — длинная ручка-стрелка, текст сверху (unlocks: {u2})"/>
+      <unlock_slider class="unlock-arrow" welcome="Проведите для разблокировки"
+                     in_progress="До конца…" unlocked="Разблокировано"
+                     label_pos="top" icon="right" on_unlock="u2"/>
+      <separator/>
+      <label text="3 · капсула — при анлоке зелёный фон и галочка (unlocks: {u3})"/>
+      <unlock_slider class="unlock-pill" welcome="Slide to unlock"
+                     in_progress="Till the end…" unlocked="Unlocked"
+                     verifying="Checking…" verified_message="Verified"
+                     verified="{v3}"
+                     icon="right" icon_unlock="check" on_unlock="u3"/>
+      <separator/>
+      <label text="Разблокированную ручку можно утащить назад — слайдер снова закроется."/>
+    </central>
+  </page>
+</exml>
