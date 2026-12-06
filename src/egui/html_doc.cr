@@ -537,8 +537,19 @@ module Egui
         return nil if decls.empty?
         return nil if decls.any? { |h|
           h["display"]?.try(&.strip.downcase) == "none" }
-        # the pseudo's own counter state (CSS 12.4 — a ::before
-        # counter-reset/increment applies to ITS content's counter())
+        # the content resolves FIRST against the pre-pseudo counter
+        # state: `content: none` generates no box, and an element
+        # generating no box carries NO counter effects (CSS 12/G)
+        content = nil : String?
+        decls.each do |h|
+          if (v = h["content"]?)
+            content = resolve_content(v, node, kind)
+          end
+        end
+        return nil if content.nil?
+        # a generating box applies its own counter state; the content
+        # re-resolves with the updated counters (a ::before counter()
+        # sees ITS increment)
         decls.each do |h|
           if (v = h["counter-reset"]?)
             apply_counter_reset(v)
@@ -549,13 +560,13 @@ module Egui
             apply_counter_increment(v)
           end
         end
-        content = nil : String?
         decls.each do |h|
-          if (v = h["content"]?)
+          if (v = h["content"]?) &&
+             !(h["counter-reset"]? || h["counter-increment"]?).nil?
             content = resolve_content(v, node, kind)
           end
         end
-        content.nil? ? nil : {content.not_nil!, decls}
+        {content.not_nil!, decls}
       end
 
       # The CSS `content` value → the generated text: quoted strings
@@ -568,9 +579,8 @@ module Egui
         t = v.strip
         return nil if {"none", "normal", ""}.includes?(t.downcase)
         out = String.build do |b|
-          t.split(/\s+(?=(?:[^"]*"){2}[^"]*$)/).each do |tok|
-            s = tok.strip
-            next if s.empty?
+          content_tokens(t).each do |tok|
+            s = tok
             if s.starts_with?('"')
               b << unescape_css_string(s[1...-1])
             elsif s.downcase == "open-quote"
@@ -591,6 +601,35 @@ module Egui
           end
         end
         out.empty? ? "" : out
+      end
+
+      # The `content` value's space-separated tokens, quoted strings
+      # and parenthesized function calls held together (`counters(test,
+      # ".", none)` is ONE token — the commas live inside it).
+      private def content_tokens(v : String) : Array(String)
+        toks = [] of String
+        cur : String? = nil
+        depth = 0
+        in_quote = false
+        v.each_char do |ch|
+          if depth == 0 && !in_quote && ch.whitespace?
+            toks << cur if cur
+            cur = nil
+            next
+          end
+          cur = (cur || "") + ch
+          if in_quote
+            in_quote = false if ch == '"'
+          elsif ch == '"'
+            in_quote = true
+          elsif ch == '('
+            depth += 1
+          elsif ch == ')'
+            depth -= 1
+          end
+        end
+        toks << cur if cur
+        toks
       end
 
       # CSS escape sequences in a quoted string: `\A` newline, hex
@@ -630,10 +669,13 @@ module Egui
       # (see the reset/increment application in #walk_children).
       private def counter_text(spec : String, node : XML::Node) : String
         name = spec[/\(([^),]+)/, 1]?.try(&.strip) || ""
-        sep = spec.count(",") > 0 ? (spec[/,(?:\s*)"?([^")]+)"?\)/, 1]? ||
-          spec[/,(.*)\)/, 1]?.try(&.strip.strip('"')) || "") : ""
+        # the counter style argument: `none` renders the empty string
+        # (CSS 12 — the counter value spells through the style, none
+        # generates nothing)
+        style = spec[/,(?:\s*)"?([^")]+)"?\)/, 1]?.try(&.strip)
+        return "" if style && style.downcase == "none"
         v = @counters[name]? || 0
-        sep.empty? ? v.to_s : v.to_s
+        v.to_s
       end
 
       # The first-letter cluster (CSS 12.2): the letter with the

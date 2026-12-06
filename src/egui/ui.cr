@@ -2365,16 +2365,27 @@ module Egui
       # tail, so the background pattern area (`bg_area` — outer shrunk
       # by the border) and the child region agree, like CSS padding-box
       # vs content-box.
+      cb_pad_x = ml + mr
+      cb_pad_y = mt + mb
+      # the border widths (per-side over the uniform stroke), whatever
+      # the chrome fold paints below — the containing-block geometry
+      # needs them even for a box that paints nothing
+      cb_border_x = 0.0
+      cb_border_y = 0.0
       if sides
         ml += sides.left.width
         mr += sides.right.width
         mt += sides.top.width
         mb += sides.bottom.width
+        cb_border_x = sides.left.width + sides.right.width
+        cb_border_y = sides.top.width + sides.bottom.width
       elsif painted && stroke
         ml += eff_width
         mr += eff_width
         mt += eff_width
         mb += eff_width
+        cb_border_x = eff_width * 2
+        cb_border_y = eff_width * 2
       end
       # CSS class margins (separate from the historical `margin`
       # ARGUMENT, which behaves as padding — the XML `padding` attr
@@ -2434,6 +2445,12 @@ module Egui
           eff_width, shadow, stroke_style: stroke_style,
           definite_w: definite_w, definite_h: definite_h,
           capsule_rounding: capsule_rounding, bg_image: bg_image,
+          # CSS 10.1: the padding box (the border edge spanning the
+          # padding + the content) — the containing block for the
+          # box's absolutely positioned descendants
+          cb_pad: Vec2.new(cb_pad_x, cb_pad_y),
+          cb_border: Vec2.new(cb_border_x, cb_border_y),
+          cb_margin: Vec2.new(ml_margin, mar_top),
           # CSS static position (the auto offsets): the box sits where
           # its flow slot WOULD be — the previous sibling's trailing
           # margin still applies (the pending gap the flow branch
@@ -3623,6 +3640,9 @@ module Egui
                            capsule_rounding : Bool = false,
                            bg_image : BackgroundLayer? = nil,
                            static_dy : Float64 = 0.0,
+                           cb_pad : Vec2 = Vec2.zero,
+                           cb_border : Vec2 = Vec2.zero,
+                           cb_margin : Vec2 = Vec2.zero,
                            &block : Ui ->) : Rect
       ctx = @ctx
       ctx.memory.use_id(placement.id)
@@ -3714,9 +3734,19 @@ module Egui
       # runs, so the block rides the same settle scheme as the
       # right/bottom pinning — last frame's measured size — while a
       # stretched axis is definite right away (the offsets give it).
-      pc_size = Vec2.new(stretch_x ? x_edge - x : size.x,
-                         stretch_y ? y_edge - y : size.y)
-      child.pos_context = Rect.from_min_size(Pos2.new(x, y), pc_size)
+      # CSS 10.1: the containing block for the box's absolutely
+      # positioned descendants is the box's PADDING box — the border
+      # edge (inset by the borders) spanning the padding + the
+      # content; the box's own margins sit outside it.
+      pc_min = Pos2.new(x + cb_margin.x + cb_border.x,
+        y + cb_margin.y + cb_border.y)
+      # `size` here is the OUTER box (the content + the chrome): the
+      # padding box strips the borders back off
+      pc_size = Vec2.new(stretch_x ? x_edge - x - cb_margin.x - cb_border.x
+                                   : size.x - cb_border.x,
+                         stretch_y ? y_edge - y - cb_margin.y - cb_border.y
+                                   : size.y - cb_border.y)
+      child.pos_context = Rect.from_min_size(pc_min, pc_size)
       child.wrap_x = wrap if direction == :row
 
       # The chrome noop must be recorded INSIDE the box's layer (the
