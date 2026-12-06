@@ -153,6 +153,14 @@ module Egui
       # The float box widths as painted last frame (the settle cache —
       # an auto-width float's band takes its true shrink-wrap width).
       @float_painted = {} of UInt64 => Float64
+      # The generated-content state: the quote depth (CSS 12.3.1 —
+      # open-quote deepens, close-quote pops), the counter table
+      # (counter-reset/increment on the walk), and the pending
+      # ::before/::after specs the next line box consumes.
+      @quote_depth = 0
+      @counters = {} of String => Int32
+      @pseudo_before : {String, Array(Hash(String, String))}? = nil
+      @pseudo_after : {String, Array(Hash(String, String))}? = nil
 
       # The paint layer z of the enclosing STACKING CONTEXTS (the
       # root document context first, value 1 — the content ambient;
@@ -268,7 +276,8 @@ module Egui
         if (i = sel.index(':'))
           name = sel[(i + (sel[i + 1]? == ':' ? 2 : 1))..].downcase
           return nil if name.empty?
-          return nil unless {"first-letter", "first-line"}.includes?(name)
+          return nil unless {"first-letter", "first-line", "before",
+                             "after"}.includes?(name)
           pseudo = name
           sel = sel[0...i]
         end
@@ -453,6 +462,164 @@ module Egui
         end
       end
 
+      # The ::before/::after declarations matching the element (CSS
+      # 12.1): rules whose subject compound carries the pseudo, matched
+      # by that compound WITHOUT it, source order.
+      private def pseudo_decls(node : XML::Node, kind : String) : Array(Hash(String, String))
+        out = [] of Hash(String, String)
+        @rules.each do |r|
+          hit = r.selectors.any? do |parts|
+            parts.any? { |_, sel| sel.pseudo == kind } &&
+              rule_matches?(parts.map { |comb, sel|
+                {comb, SimpleSel.new(sel.tag, sel.classes, sel.id)}
+              }, node)
+          end
+          out << Html.declarations(r.declarations).to_h if hit
+        end
+        out
+      end
+
+      # A pseudo with a block-ish `display` renders as its own box
+      # (CSS 12.1 — the pseudo behaves like a real element inserted
+      # inside its associated element); inline spellings ride the
+      # element's line box.
+      GENERATING_KEYS = {"content", "quotes", "counter-reset",
+                         "counter-increment"}
+      PSEUDO_BLOCK_DISPLAYS = Set{"block", "table", "flex", "grid",
+                                  "list-item", "flow-root"}
+
+      private def pseudo_block_display?(decls_list :
+          Array(Hash(String, String))) : Bool
+        d = nil : String?
+        decls_list.reverse_each { |h| (v = h["display"]?) && (d = v) }
+        d.try { |v| PSEUDO_BLOCK_DISPLAYS.includes?(v.strip.downcase) } ||
+          false
+      end
+
+      # The block pseudo box: the pseudo's own declarations as the
+      # div's style, the generated text as its line (the cascade sits
+      # on the inherit chain while it renders).
+      private def render_pseudo_block(ui : Ui, node : XML::Node,
+                                      spec : {String,
+                                      Array(Hash(String, String))}) : Nil
+        text, decls_list = spec
+        style = String.build do |b|
+          decls_list.each do |h|
+            h.reject { |k, _| GENERATING_KEYS.includes?(k) }
+              .each { |k, v| b << "#{k}: #{v}; " }
+          end
+        end
+        merged = {} of String => String
+        decls_list.each { |h| merged.merge!(h) }
+        ui.div(style: style.empty? ? nil : style) do |d|
+          @decl_stack.push(merged)
+          s0 = RunStyle.new
+          if (c = inherited("color"))
+            s0 = s0.copy_with(color: Html.color(c) || Html.rgba_color?(c))
+          end
+          if (fam = inherited("font-family"))
+            s0 = s0.copy_with(family: css_family(fam))
+          end
+          s0 = s0.copy_with(size: computed_font_size(d, s0.family))
+          d.add(label_run(text, style_from_decls(d, s0, decls_list),
+            d.style.font_size))
+          @decl_stack.pop
+        end
+      end
+
+      # The generated-content spec for a pseudo-element: the resolved
+      # `content` text plus the pseudo's own declarations (its
+      # cascaded style). nil when no rules match or the content
+      # computes to none.
+      private def pseudo_spec(node : XML::Node,
+                              kind : Symbol) : {String, Array(Hash(String, String))}?
+        decls = pseudo_decls(node, kind.to_s)
+        return nil if decls.empty?
+        return nil if decls.any? { |h|
+          h["display"]?.try(&.strip.downcase) == "none" }
+        content = nil : String?
+        decls.each do |h|
+          if (v = h["content"]?)
+            content = resolve_content(v, node, kind)
+          end
+        end
+        content.nil? ? nil : {content.not_nil!, decls}
+      end
+
+      # The CSS `content` value → the generated text: quoted strings
+      # (with the CSS escapes), the quote keywords (`quotes` cascade —
+      # the depth stack below), `attr(X)`, `counter(name)` /
+      # `counters(name, sep)` over the walk's counters. Space-separated
+      # tokens concatenate; `none`/`normal` generate nothing.
+      private def resolve_content(v : String, node : XML::Node,
+                                  kind : Symbol) : String?
+        t = v.strip
+        return nil if {"none", "normal", ""}.includes?(t.downcase)
+        out = String.build do |b|
+          t.split(/\s+(?=(?:[^"]*"){2}[^"]*$)/).each do |tok|
+            s = tok.strip
+            next if s.empty?
+            if s.starts_with?('"')
+              b << unescape_css_string(s[1...-1])
+            elsif s.downcase == "open-quote"
+              b << quote_mark(node, true)
+            elsif s.downcase == "close-quote"
+              b << quote_mark(node, false)
+            elsif s.downcase.starts_with?("attr(") &&
+                  (name = s[/attr\(([^)]+)\)/i, 1]?)
+              b << node[name.strip]? || ""
+            elsif s.downcase.starts_with?("counter(") ||
+                  s.downcase.starts_with?("counters(")
+              b << counter_text(s, node)
+            else
+              b << s
+            end
+          end
+        end
+        out.empty? ? "" : out
+      end
+
+      # CSS escape sequences in a quoted string: `\A` newline, hex
+      # codepoints (`\201C`), the backslash-off for any other char.
+      private def unescape_css_string(s : String) : String
+        s.gsub(/\\([0-9a-fA-F]{1,6})[ \t]?/) do
+          (hex = $1?.try(&.to_i?(16))) ? hex.chr.to_s : ""
+        end.gsub(/\\(.)/m) { $1? ? $1.to_s : "" }
+      end
+
+      # The quote mark for open-quote/close-quote (CSS 12.3.1): the
+      # `quotes` cascade's value — space-separated pairs; the depth
+      # picks the pair, opening deepens, closing pops. No `quotes` or
+      # an exhausted depth renders nothing (the `none` computed value).
+      private def quote_mark(node : XML::Node, open : Bool) : String
+        q = inherited("quotes")
+        return "" unless q
+        marks = q.strip.scan(/"([^"]*)"|'([^']*)'/).map { |m|
+          m[1]? || m[2]? || "" }
+        return "" if marks.empty?
+        pairs : Int32 = (marks.size / 2).to_i32
+        if open
+          i = @quote_depth < pairs ? @quote_depth : pairs
+          @quote_depth += 1
+          marks[i * 2]
+        else
+          d = @quote_depth - 1
+          d = 0 if d < 0
+          i = d < pairs ? d : pairs - 1
+          marks[i * 2 + 1]
+        end
+      end
+
+      # counter(name) / counters(name, sep): the walk's counter table
+      # (see the reset/increment application in #walk_children).
+      private def counter_text(spec : String, node : XML::Node) : String
+        name = spec[/\(([^),]+)/, 1]?.try(&.strip) || ""
+        sep = spec.count(",") > 0 ? (spec[/,(?:\s*)"?([^")]+)"?\)/, 1]? ||
+          spec[/,(.*)\)/, 1]?.try(&.strip.strip('"')) || "") : ""
+        v = @counters[name]? || 0
+        sep.empty? ? v.to_s : v.to_s
+      end
+
       # The first-letter cluster (CSS 12.2): the letter with the
       # punctuation hugging it — leading marks lift into the cluster
       # (the `"«` quotes), trailing marks hang on (`don'`). nil when
@@ -472,8 +639,16 @@ module Egui
       # first letter's ink/size/face — the font properties the
       # corpus styles the drop letter with).
       private def first_letter_style(ui : Ui, s : RunStyle) : RunStyle
+        style_from_decls(ui, s, @first_letter || [] of Hash(String, String))
+      end
+
+      # A declarations list deepened onto the run style (the font
+      # properties the generated content/first-letter corpora style
+      # their runs with).
+      private def style_from_decls(ui : Ui, s : RunStyle,
+                                   decls_list : Array(Hash(String, String))) : RunStyle
         s2 = s
-        (@first_letter || [] of Hash(String, String)).each do |decls|
+        decls_list.each do |decls|
           decls.each do |k, v|
             case k
             when "color"
@@ -719,6 +894,10 @@ module Egui
       def show(ui : Ui) : Nil
         @float_bands.clear
         @first_letter = nil
+        @pseudo_before = nil
+        @pseudo_after = nil
+        @quote_depth = 0
+        @counters.clear
         @z_ctx = [1]
         @font_faces.each do |face|
           ctx = ui.ctx
@@ -834,7 +1013,7 @@ module Egui
           # down; the child's leading margin absorbs inside)
           first_margin_top: first_child_margin_top(body, ui,
             ua_em: ui.style.font_size)) do |bui|
-          walk_children(bui, body.children)
+          walk_children(bui, body)
         end
       end
 
@@ -1118,9 +1297,34 @@ module Egui
       # into one wrapping row. Block vs inline is the element's
       # EFFECTIVE display (CSS `display` over the tag default), not
       # the tag name; `display: none` drops the subtree.
-      private def walk_children(ui : Ui, nodes) : Nil
+      private def walk_children(ui : Ui, node : XML::Node) : Nil
+        # CSS 14.2/12: the walk chain's counter state — reset applies
+        # at this element, increment adds (before the pseudo content
+        # reads the value: a ::before counter sees the increment).
+        if (v = css_prop(node, "counter-reset"))
+          v.split.each do |tok|
+            name, inc = tok.split(" ", 2) + ["0"]
+            @counters[name] = inc.to_i? || 0
+          end
+        end
+        if (v = css_prop(node, "counter-increment"))
+          v.split.each do |tok|
+            name, inc = tok.split(" ", 2) + ["1"]
+            @counters[name] = (@counters[name]? || 0) +
+                              (inc.to_i? || 1)
+          end
+        end
+        # quotes reset at the element declaring them (the depth lives
+        # inside the element's content)
+        @quote_depth = 0 if css_prop(node, "quotes")
         run = [] of XML::Node
-        nodes.each do |n|
+        pb = pseudo_spec(node, :before)
+        if pb && pseudo_block_display?(pb[1])
+          render_pseudo_block(ui, node, pb)
+        else
+          @pseudo_before = pb
+        end
+        node.children.each do |n|
           next if skip_node?(n)
           d = display_of(n)
           next if d == "none"
@@ -1140,7 +1344,14 @@ module Egui
             run << n
           end
         end
-        flush_inline(ui, run)
+        pa = pseudo_spec(node, :after)
+        if pa && pseudo_block_display?(pa[1])
+          flush_inline(ui, run)
+          render_pseudo_block(ui, node, pa)
+        else
+          @pseudo_after = pa
+          flush_inline(ui, run)
+        end
       end
 
       # Whether the inline-level node's subtree reaches a block-level
@@ -1261,6 +1472,13 @@ module Egui
         # (blocks DOC_BASE, floats DOC_BASE+1, inline DOC_BASE+2).
         prev_layer = ui.painter.layer
         ui.painter.layer = prev_layer + 2
+        # the generated-content runs (the ::before text opens the
+        # line box, the ::after text closes it — the same line box
+        # the element's own content shares)
+        pb = @pseudo_before
+        @pseudo_before = nil
+        pa = @pseudo_after
+        @pseudo_after = nil
         if paint
           # the broken inline's background behind this fragment's rows
           # (see #inline_split_paint)
@@ -1268,19 +1486,34 @@ module Egui
             w.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
               row.seed_row_height(strut) if strut
               row.allocate_space(Vec2.new(text_indent || 0.0, 0.0))
+              emit_pseudo(row, pb, s) if pb
               render_inline_nodes(w, @bidi_override ? nodes.reverse : nodes,
                 s, @bidi_override)
+              emit_pseudo(row, pa, s) if pa
             end
           end
         else
           ui.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
             row.seed_row_height(strut) if strut
             row.allocate_space(Vec2.new(text_indent || 0.0, 0.0))
+            emit_pseudo(row, pb, s) if pb
             render_inline_nodes(row, @bidi_override ? nodes.reverse : nodes,
               s, @bidi_override)
+            emit_pseudo(row, pa, s) if pa
           end
         end
         ui.painter.layer = prev_layer
+      end
+
+      # The ::before/::after text run in the line box (the pseudo's
+      # own cascade over the run's inherited style).
+      private def emit_pseudo(ui : Ui, spec : {String,
+          Array(Hash(String, String))}, s : RunStyle) : Nil
+        text, decls_list = spec
+        return if text.empty?
+        ui.add(label_run(text, style_from_decls(ui, s, decls_list),
+          ui.style.font_size))
+        @inline_glue = false
       end
 
       # The declared line-height of the walk chain as a px strut (see
@@ -1376,14 +1609,14 @@ module Egui
               p_frame(ui, node) do
                 z_style(node, css_lengths_px(css_105_height(st), ui)) do |zst|
                   ui.div(style: zst) do |d|
-                    walk_children(d, node.children)
+                    walk_children(d, node)
                   end
                 end
               end
             end
           else
             with_decls(node) do
-              p_frame(ui, node) { walk_children(ui, node.children) }
+              p_frame(ui, node) { walk_children(ui, node) }
             end
           end
         when "div", "article", "section", "aside", "nav", "header",
@@ -1393,17 +1626,17 @@ module Egui
             z_style(node, css_lengths_px(css_105_height(st), ui)) do |zst|
               ui.div(style: zst,
                 first_margin_top: first_child_margin_top(node, ui)) do |dd|
-                walk_children(dd, node.children)
+                walk_children(dd, node)
               end
             end
           end
         when "address"
           with_decls(node) do
-            p_frame(ui, node) { walk_children(ui, node.children) }
+            p_frame(ui, node) { walk_children(ui, node) }
           end
         when "blockquote"
           ui.blockquote do |q|
-            with_decls(node) { walk_children(q, node.children) }
+            with_decls(node) { walk_children(q, node) }
           end
         when "pre"
           ui.pre(pre_text(node), style: st)
@@ -1430,12 +1663,12 @@ module Egui
             ui.li(text, style: st)
           else
             ui.li do |li|
-              with_decls(node) { walk_children(li, node.children) }
+              with_decls(node) { walk_children(li, node) }
             end
           end
         when "dl"
           ui.div do |dd|
-            with_decls(node) { walk_children(dd, node.children) }
+            with_decls(node) { walk_children(dd, node) }
           end
         when "dt"
           if (text = only_text(node))
@@ -1450,33 +1683,33 @@ module Egui
           ui.div do |dd|
             with_decls(node) do
               dd.allocate_space(Vec2.new(18.0, 0.0))
-              walk_children(dd, node.children)
+              walk_children(dd, node)
             end
           end
         when "table"
           render_table(ui, node, st)
         when "tr", "td", "th" # stray outside a table: plain blocks
           ui.div do |dd|
-            with_decls(node) { walk_children(dd, node.children) }
+            with_decls(node) { walk_children(dd, node) }
           end
         when "details"
           summary = node.children.select(&.element?)
             .find(&.name.==("summary")).try { |s| only_text(s) } || ""
           ui.details(summary, open: !node["open"]?.nil?) do |b|
-            with_decls(node) { walk_children(b, node.children) }
+            with_decls(node) { walk_children(b, node) }
           end
         when "summary" # rendered by <details> above
         when "fieldset"
           legend = node.children.select(&.element?)
             .find(&.name.==("legend")).try { |s| only_text(s) } || ""
           ui.fieldset(legend) do |f|
-            with_decls(node) { walk_children(f, node.children) }
+            with_decls(node) { walk_children(f, node) }
           end
         else
           # unknown block-ish spelling (or an inline tag promoted to
           # `display: block`): a styled transparent container
           ui.div(style: css_105_height(st)) do |dd|
-            with_decls(node) { walk_children(dd, node.children) }
+            with_decls(node) { walk_children(dd, node) }
           end
         end
       end
@@ -1863,7 +2096,7 @@ module Egui
             next if skip_node?(c)
             if c.name.downcase == "caption" || display_of(c) == "table-caption"
               t.div(style: css_style(c)) do |cc|
-                with_decls(c) { walk_children(cc, c.children) }
+                with_decls(c) { walk_children(cc, c) }
               end
             end
           end
@@ -2464,7 +2697,7 @@ module Egui
             ui.div(style: style) do |c|
               with_first_letter(cell.node) do
                 with_decls(cell.node) do
-                  walk_children(c, cell.node.children)
+                  walk_children(c, cell.node)
                 end
               end
             end
@@ -2792,7 +3025,7 @@ module Egui
             # negative one sinks per its stacking context)
             z_style(node, style, force_positioned: true) do |zst|
               rect = ui.div(style: zst) do |f|
-                with_first_letter(node) { walk_children(f, node.children) }
+                with_first_letter(node) { walk_children(f, node) }
               end
               @float_painted[node.object_id] = rect.width if rect
             end
@@ -2802,7 +3035,7 @@ module Egui
             # paint order, Appendix E)
             style = append_decl(style, "z-index", DOC_BASE_Z.to_s)
             rect = ui.div(style: style) do |f|
-              with_first_letter(node) { walk_children(f, node.children) }
+              with_first_letter(node) { walk_children(f, node) }
             end
             @float_painted[node.object_id] = rect.width if rect
           end
@@ -3256,7 +3489,7 @@ module Egui
               saved_ti = @text_indent_node
               @text_indent_node = node
               with_first_letter(node) do
-                with_decls(node) { walk_children(d, node.children) }
+                with_decls(node) { walk_children(d, node) }
               end
               @text_indent_node = saved_ti
             end
@@ -3369,7 +3602,7 @@ module Egui
           @inline_glue = false
           z_style(node, css_lengths_px(css_style(node), ui)) do |zst|
             ui.div(style: zst) do |d|
-              with_decls(node) { walk_children(d, node.children) }
+              with_decls(node) { walk_children(d, node) }
             end
           end
           return
@@ -3382,6 +3615,13 @@ module Egui
         # The decls sit on the chain first so font-relative padding
         # (`padding-left: 2em`) reads the element's own font-size.
         @decl_stack.push(decl_map(node))
+        # CSS 12.1: the inline element's ::before/::after content —
+        # the pseudo's cascade resolves on the element's chain (the
+        # quotes cascade reads here), the labels join the same line
+        # box, styled on the element's own deepened run style.
+        pb = pseudo_spec(node, :before)
+        pa = pseudo_spec(node, :after)
+        s_span = pb || pa ? html_run_style(ui, node, s) : s
         pad_l = css_prop(node, "padding-left") || css_prop(node, "padding")
         if pad_l && (n = font_len_px(pad_l, ui)) && n > 0
           ui.allocate_space(Vec2.new(n, 0.0))
@@ -3404,8 +3644,10 @@ module Egui
         saved_bo = @bidi_override
         @bidi_override = bidi_override?(node) if bidi_override?(node)
         inline_rel_bracket(ui, node) do
+          emit_pseudo(ui, pb, s_span) if pb
           render_inline_nodes(ui, node.children, s,
             bidi_reverse || @bidi_override)
+          emit_pseudo(ui, pa, s_span) if pa
         end
         @bidi_override = saved_bo
         mar_r = css_prop(node, "margin-right")
