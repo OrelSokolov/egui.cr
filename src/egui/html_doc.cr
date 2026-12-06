@@ -78,7 +78,8 @@ module Egui
 
       # One simple selector: the optional tag (`nil` = any, `*` = any),
       # its class list and id. A compound `div.card#x` fills all three.
-      record SimpleSel, tag : String?, classes : Array(String), id : String?
+      record SimpleSel, tag : String?, classes : Array(String), id : String?,
+        pseudo : String? = nil
 
       # One selector — compounds with their combinators. Each part
       # carries HOW it attaches to the part on its LEFT (`:root` for
@@ -145,6 +146,13 @@ module Egui
         bottom : Float64, side : Symbol
 
       @float_bands = [] of FloatBand
+      # The active ::first-letter declarations (the block chain's
+      # merged pseudo cascade) — consumed by the first letter the
+      # walk renders, nil once taken.
+      @first_letter : Array(Hash(String, String))? = nil
+      # The float box widths as painted last frame (the settle cache —
+      # an auto-width float's band takes its true shrink-wrap width).
+      @float_painted = {} of UInt64 => Float64
 
       # The paint layer z of the enclosing STACKING CONTEXTS (the
       # root document context first, value 1 — the content ambient;
@@ -250,11 +258,20 @@ module Egui
       end
 
       # One compound of a selector: `div`, `.card`, `#x`, `div.card#x`,
-      # `*`. Anything with pseudo/attribute syntax (`:`/`[` leftovers)
-      # parses to a tag name that can never match — those stay
-      # unsupported without erroring.
+      # `*`, plus the supported pseudo-element (`div:first-letter` —
+      # the double-colon spelling too). Any other pseudo/attribute
+      # syntax (`:`/`[` leftovers) parses to a tag name that can never
+      # match — those stay unsupported without erroring.
       private def parse_compound(sel : String) : SimpleSel?
         return nil if sel.empty?
+        pseudo = nil : String?
+        if (i = sel.index(':'))
+          name = sel[(i + (sel[i + 1]? == ':' ? 2 : 1))..].downcase
+          return nil if name.empty?
+          return nil unless {"first-letter", "first-line"}.includes?(name)
+          pseudo = name
+          sel = sel[0...i]
+        end
         tag : String? = nil
         classes = [] of String
         id : String? = nil
@@ -267,7 +284,7 @@ module Egui
             tag = part
           end
         end
-        SimpleSel.new(tag, classes, id)
+        SimpleSel.new(tag, classes, id, pseudo)
       end
 
       # A full selector: compounds joined by the combinators — `ul li`
@@ -400,7 +417,105 @@ module Egui
         s
       end
 
+      # The ::first-letter/:first-letter declarations matching the
+      # element (CSS 12.2): rules whose selector carries the pseudo on
+      # its subject compound, matched by that compound WITHOUT the
+      # pseudo (the pseudo styles the block's first letter, the
+      # element selector still selects the block). Source order.
+      private def first_letter_decls(node : XML::Node) : Array(Hash(String, String))
+        out = [] of Hash(String, String)
+        @rules.each do |r|
+          hit = r.selectors.any? do |parts|
+            parts.any? { |_, sel| sel.pseudo == "first-letter" } &&
+              rule_matches?(parts.map { |comb, sel|
+                {comb, SimpleSel.new(sel.tag, sel.classes, sel.id)}
+              }, node)
+          end
+          out << Html.declarations(r.declarations).to_h if hit
+        end
+        out
+      end
+
+      # The block-scoped ::first-letter state: the block's own pseudo
+      # cascade deepens the pending chain (a descendant without own
+      # rules passes the ancestor's on — CSS 12.2 applies onto the
+      # first formatted line whatever block holds it), the pre-block
+      # state returns on exit.
+      private def with_first_letter(node : XML::Node, &) : Nil
+        saved = @first_letter
+        own = first_letter_decls(node)
+        @first_letter = own.empty? ? saved
+          : (saved || [] of Hash(String, String)) + own
+        begin
+          yield
+        ensure
+          @first_letter = saved
+        end
+      end
+
+      # The first-letter cluster (CSS 12.2): the letter with the
+      # punctuation hugging it — leading marks lift into the cluster
+      # (the `"«` quotes), trailing marks hang on (`don'`). nil when
+      # the text opens no letter (whitespace, pure punctuation).
+      private def first_letter_split(text : String) : {String, String}?
+        j = text.index(/\S/) || return nil
+        i = text.index(/\p{L}|\p{Nd}/, j) || return nil
+        e = i + 1
+        while e < text.size && (c = text[e]) &&
+              !(c.whitespace? || c.letter? || c.number?)
+          e += 1
+        end
+        {text[j...e], text[0...j] + text[e..]}
+      end
+
+      # The pseudo's declarations deepened onto the run style (the
+      # first letter's ink/size/face — the font properties the
+      # corpus styles the drop letter with).
+      private def first_letter_style(ui : Ui, s : RunStyle) : RunStyle
+        s2 = s
+        (@first_letter || [] of Hash(String, String)).each do |decls|
+          decls.each do |k, v|
+            case k
+            when "color"
+              if (c = Html.color(v) || Html.rgba_color?(v))
+                s2 = s2.copy_with(color: c)
+              end
+            when "font-size"
+              if (px = font_len_px(v, ui))
+                s2 = s2.copy_with(size: px)
+              end
+            when "font-family"
+              s2 = s2.copy_with(family: css_family(v))
+            when "font-weight"
+              s2 = s2.copy_with(bold: {"bold", "bolder", "600", "700",
+                                       "800", "900"}.includes?(v.strip.downcase))
+            when "font-style"
+              s2 = s2.copy_with(italic: v.strip.downcase == "italic")
+            when "text-decoration"
+              d = v.strip.downcase
+              s2 = s2.copy_with(underline: d.includes?("underline"),
+                                strike: d.includes?("line-through"))
+            when "line-height"
+              # the unitless number rides as-is (the run's factor);
+              # px/em/% resolve and divide back by the letter's size
+              t = v.strip
+              if t =~ /\A[\d.]+\z/
+                s2 = s2.copy_with(line_height: t.to_f64?)
+              elsif (px = font_len_px(t, ui)) &&
+                    (base = s2.size || ui.style.font_size) && base > 0
+                s2 = s2.copy_with(line_height: px / base)
+              end
+            end
+          end
+        end
+        s2
+      end
+
       private def compound_matches?(sel : SimpleSel, node : XML::Node) : Bool
+        # a pseudo-element compound never matches in the normal cascade
+        # (the ::first-letter styles the letter, not the block —
+        # #first_letter_decls strips the pseudo before matching)
+        return false if sel.pseudo
         return false unless sel.tag.nil? || sel.tag == "*" ||
                             sel.tag == node.name.downcase
         return false if sel.id && sel.id != node["id"]?
@@ -603,6 +718,7 @@ module Egui
       # family is usable THIS frame), remote urls through WebFonts.
       def show(ui : Ui) : Nil
         @float_bands.clear
+        @first_letter = nil
         @z_ctx = [1]
         @font_faces.each do |face|
           ctx = ui.ctx
@@ -1210,11 +1326,17 @@ module Egui
         # whole inline flow reverses (see @bidi_override).
         saved_bo = @bidi_override
         @bidi_override = bidi_override?(node)
-        begin
-          render_block_inner(ui, node)
-        ensure
-          @bidi_override = saved_bo
-          @text_indent_node = saved_ti
+        # CSS 12.2: the block's ::first-letter cascade deepens the
+        # pending chain (a descendant block without own rules passes
+        # the ancestor's on — the first letter of the first formatted
+        # line styles through); the pre-block state returns on exit.
+        with_first_letter(node) do
+          begin
+            render_block_inner(ui, node)
+          ensure
+            @bidi_override = saved_bo
+            @text_indent_node = saved_ti
+          end
         end
       end
 
@@ -2340,8 +2462,10 @@ module Egui
                 va == "bottom" ? "flex-end" : "center")
             end
             ui.div(style: style) do |c|
-              with_decls(cell.node) do
-                walk_children(c, cell.node.children)
+              with_first_letter(cell.node) do
+                with_decls(cell.node) do
+                  walk_children(c, cell.node.children)
+                end
               end
             end
             first_cell = false
@@ -2569,6 +2693,20 @@ module Egui
         end
       end
 
+      # The element's text content, whitespace-collapsed (the
+      # shrink-wrap measurement input).
+      private def collect_text(node : XML::Node, b : IO) : Nil
+        node.children.each do |c|
+          next if skip_node?(c) || display_of(c) == "none"
+          if c.text? || c.type.cdata_section_node?
+            t = norm(c.content)
+            b << t unless t.empty?
+          elsif c.element?
+            collect_text(c, b)
+          end
+        end
+      end
+
       private def render_float(ui : Ui, node : XML::Node, st : String?,
                                side : Symbol = :right) : Nil
         decls = decl_map(node)
@@ -2589,6 +2727,26 @@ module Egui
         h = font_len_px(css_prop(node, "height") || "", ui) || 0.0
         ml = decls["margin-left"]?.try { |v| font_len_px(v, ui) } || 0.0
         mr = decls["margin-right"]?.try { |v| font_len_px(v, ui) } || 0.0
+        # CSS 10.3.5: an auto-width float SHRINK-WRAPS its content —
+        # the unwrapped text run measured at the float's computed font
+        # (the band stack needs the box width before the paint; the
+        # floats corpus spells short words side by side)
+        if w <= 0.0
+          size = font_len_px(css_prop(node, "font-size") || "", ui) ||
+                 computed_font_size(ui, css_family(css_prop(node,
+                   "font-family") || ""))
+          txt = String.build do |b|
+            collect_text(node, b)
+          end
+          unless txt.empty?
+            w = ui.fonts.measure_cached(txt, size).x
+            h = size * 1.3
+            {"padding-left", "padding-right", "border-left-width",
+             "border-right-width"}.each do |k|
+              w += decls[k]?.try { |v| font_len_px(v, ui) } || 0.0
+            end
+          end
+        end
         # the float's outer box pins to its side of the containing
         # block (CSS §9.5.1), stacked against earlier SAME-side floats
         # it would overlap (floats may not overlap each other)
@@ -2614,6 +2772,11 @@ module Egui
           fleft = outer_left
         end
         border_left = fleft + ml
+        # the settle pass: frame 1 measures blind, the band takes the
+        # width the float's box actually painted last frame (the
+        # shrink-wrap truth — the engines' steady-state contract, the
+        # raster comes from the settled frame)
+        w = @float_painted[node.object_id]? || w
         @float_bands << FloatBand.new(fleft, fleft + w + ml + mr, top,
           top + h, side)
         style = Html.declarations(css_lengths_px(st, ui) || "")
@@ -2628,18 +2791,20 @@ module Egui
             # (a positive value lifts past the positioned band, a
             # negative one sinks per its stacking context)
             z_style(node, style, force_positioned: true) do |zst|
-              ui.div(style: zst) do |f|
-                walk_children(f, node.children)
+              rect = ui.div(style: zst) do |f|
+                with_first_letter(node) { walk_children(f, node.children) }
               end
+              @float_painted[node.object_id] = rect.width if rect
             end
           else
             # the float band: one above the flow's block backgrounds,
             # under the positioned band and the inline bracket (CSS
             # paint order, Appendix E)
             style = append_decl(style, "z-index", DOC_BASE_Z.to_s)
-            ui.div(style: style) do |f|
-              walk_children(f, node.children)
+            rect = ui.div(style: style) do |f|
+              with_first_letter(node) { walk_children(f, node.children) }
             end
+            @float_painted[node.object_id] = rect.width if rect
           end
         end
       end
@@ -2957,7 +3122,7 @@ module Egui
 
       private def render_inline(ui : Ui, node : XML::Node,
                                 s : RunStyle, bidi_reverse : Bool = false) : Nil
-        if node.text?
+        if node.text? || node.type.cdata_section_node?
           raw = node.content
           pre = preserved_whitespace?(ui)
           # CSS `white-space: pre/pre-wrap`: phase-1 whitespace
@@ -2986,6 +3151,20 @@ module Egui
             base = s.size || ui.style.font_size
             s = s.copy_with(line_height: lh[:unitless] ? lh[:value]
                                                        : lh[:value] / base)
+          end
+          # CSS 12.2 ::first-letter: the pending cluster renders as its
+          # own run under the pseudo's cascade, the rest plain (the
+          # bidi-overridden run keeps its one-piece reversal).
+          if !bidi_reverse && @first_letter && !text.empty? &&
+             (split = first_letter_split(text))
+            head, tail = split
+            unless head.empty?
+              ui.add(label_run(head, first_letter_style(ui, s),
+                ui.style.font_size))
+            end
+            @first_letter = nil
+            text = tail
+            return if text.empty?
           end
           # CSS Text: a collapsible space at a text-node edge still
           # renders while inline content follows on the line — only
@@ -3076,7 +3255,9 @@ module Egui
               # line box opens the text-indent slot (see #flush_inline).
               saved_ti = @text_indent_node
               @text_indent_node = node
-              with_decls(node) { walk_children(d, node.children) }
+              with_first_letter(node) do
+                with_decls(node) { walk_children(d, node.children) }
+              end
               @text_indent_node = saved_ti
             end
           end
