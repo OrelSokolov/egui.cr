@@ -1306,16 +1306,23 @@ module Egui
         # at this element, increment adds (before the pseudo content
         # reads the value: a ::before counter sees the increment).
         if (v = css_prop(node, "counter-reset"))
-          v.split.each do |tok|
-            name, inc = tok.split(" ", 2) + ["0"]
-            @counters[name] = inc.to_i? || 0
+          toks = v.split
+          i = 0
+          while i < toks.size
+            name = toks[i]
+            inc = toks[i + 1]?.try(&.to_i?)
+            @counters[name] = inc || 0
+            i += inc.nil? ? 1 : 2
           end
         end
         if (v = css_prop(node, "counter-increment"))
-          v.split.each do |tok|
-            name, inc = tok.split(" ", 2) + ["1"]
-            @counters[name] = (@counters[name]? || 0) +
-                              (inc.to_i? || 1)
+          toks = v.split
+          i = 0
+          while i < toks.size
+            name = toks[i]
+            inc = toks[i + 1]?.try(&.to_i?)
+            @counters[name] = (@counters[name]? || 0) + (inc || 1)
+            i += inc.nil? ? 1 : 2
           end
         end
         # quotes reset at the element declaring them (the depth lives
@@ -1430,7 +1437,7 @@ module Egui
       private def flush_inline(ui : Ui, run : Array(XML::Node),
                                s : RunStyle = RunStyle.new,
                                paint : String? = nil) : Nil
-        return if run.empty?
+        return if run.empty? && @pseudo_before.nil? && @pseudo_after.nil?
         # The run renders ONCE: clear as we take it — walk_children's
         # final flush would otherwise re-render the whole run after the
         # interrupting block, at the new cursor (the anonymous-block
