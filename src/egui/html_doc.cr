@@ -249,10 +249,87 @@ module Egui
       # remains) are dropped.
       private def parse_stylesheet(css : String) : Array(StyleRule)
         rules = [] of StyleRule
+        collect_stylesheet(css, rules, 0)
+        rules
+      end
+
+      # The stylesheet text's rules into `out` — `@import` statements
+      # load their sheets inline (the imported rules cascade BEFORE
+      # the importing sheet's own, CSS 6.3); the depth guard caps the
+      # import cycles.
+      private def collect_stylesheet(css : String, rules : Array(StyleRule),
+                                     depth : Int32) : Nil
         css = css.gsub(/\/\*.*?\*\//m, " ")
         # The XHTML serialization wraps style content in CDATA — the
-        # HTML parser hands the markers through as text
+        # HTML parser hands the markers through as text. An @charset
+        # at-rule (the imported files' encoding tag) drops here too —
+        # the engine reads every sheet as UTF-8.
         css = css.gsub("<![CDATA[", " ").gsub("]]>", " ")
+          .gsub(/@charset\s+['"][^'"]*['"]\s*;/i, " ")
+        chunk = String::Builder.new
+        seen_rule = false
+        depth = 0
+        i = 0
+        n = css.size
+        while i < n
+          ch = css[i]
+          if ch == '{'
+            depth += 1
+          elsif ch == '}'
+            depth -= 1
+            parse_rules_chunk(chunk.to_s, rules)
+            seen_rule = true
+            chunk = String::Builder.new
+            i += 1
+            next
+          end
+          # CSS 6.3: @import stands at the stylesheet's TOP LEVEL and
+          # BEFORE every rule — inside a block or after a rule it is
+          # invalid and ignored
+          if depth == 0 && !seen_rule && depth >= 0 && ch == '@' &&
+             css[i..].size >= 7 &&
+             css[i..].downcase.starts_with?("@import")
+            j = css.index(';', i) || n
+            import_url(css[i...j], depth, rules)
+            i = j + 1
+            next
+          end
+          chunk << ch
+          i += 1
+        end
+        parse_rules_chunk(chunk.to_s, rules)
+      end
+
+      # One @import statement: the url spelling (`url("...")`) or the
+      # bare string; a trailing media query reads as `all` (the
+      # engine applies the sheet unconditionally).
+      private def import_url(stmt : String, depth : Int32,
+                             rules : Array(StyleRule)) : Nil
+        # an unterminated statement (the EOF corpus: no closing quote
+        # or semicolon) parses no url
+        url = stmt[/url\(\s*['"]?([^'")]+?)['"]?\s*\)/i, 1]? ||
+              stmt[/@import\s+['"]([^'"]+)['"]/i, 1]?
+        return unless url
+        # a trailing media list qualifies the import (CSS 6.3): the
+        # engine evaluates only the `all`/absent spelling — anything
+        # else skips the sheet
+        media = stmt.sub(/@import\s+/, "").sub(/url\(\s*['"]?([^'")]+?)['"]?\s*\)/i, "")
+          .sub(/['"][^'"]*['"]/, "").sub(";", "").strip
+        return unless media.empty? || media.downcase == "all"
+        u = url.strip
+        return if {"http://", "https://", "data:", "//"}.any? { |p|
+          u.starts_with?(p) }
+        return unless (base = @base_dir)
+        path = File.expand_path(u, base)
+        return unless File.file?(path)
+        # the engine reads every sheet as UTF-8 — an encoded sheet's
+        # bytes scrub to replacement chars (the at-charset corpus)
+        collect_stylesheet(File.read(path).scrub, rules, depth + 1)
+      end
+
+      # The `selector { declarations }` chunks of one stylesheet
+      # segment (between @import statements).
+      private def parse_rules_chunk(css : String, rules : Array(StyleRule)) : Nil
         css.split('}') do |chunk|
           i = chunk.index('{') || next
           sels = chunk[0...i].split(',').map do |sel|
@@ -260,9 +337,8 @@ module Egui
           end.compact
           decls = chunk[(i + 1)..].strip
           rules << StyleRule.new(sels, decls) unless sels.empty? ||
-                                                    decls.empty?
+                                                     decls.empty?
         end
-        rules
       end
 
       # One compound of a selector: `div`, `.card`, `#x`, `div.card#x`,
@@ -327,6 +403,7 @@ module Egui
       # attribute last (it wins). nil when nothing matches.
       private def css_style(node : XML::Node) : String?
         matched = [] of {Int32, Int32, Int32, Int32, String}
+        important = [] of {Int32, Int32, Int32, Int32, String}
         @rules.each_with_index do |r, i|
           # the rule cascades at its best matching selector's weight
           # (a selector group is one rule per selector, CSS-wise)
@@ -334,13 +411,21 @@ module Egui
             rule_matches?(s, node) ? selector_specificity(s) : nil
           }.max?
           next unless spec
-          matched << {spec[0], spec[1], spec[2], i, r.declarations}
+          # the !important flag splits the rule's declarations — the
+          # important bucket cascades ABOVE every normal declaration
+          # (CSS 6.4.4: author important > author normal > the inline
+          # style attribute)
+          norm, imp = split_importance(r.declarations)
+          matched << {spec[0], spec[1], spec[2], i, norm} unless norm.empty?
+          important << {spec[0], spec[1], spec[2], i, imp} unless imp.empty?
         end
         matched.sort_by! { |e| {e[0], e[1], e[2], e[3]} }
+        important.sort_by! { |e| {e[0], e[1], e[2], e[3]} }
         parts = matched.map(&.[4]).reject(&.empty?)
         if (own = node["style"]?) && !own.strip.empty?
           parts << own.strip
         end
+        important.each { |e| parts << e[4] }
         return nil if parts.empty? && inherited("color").nil?
         style = resolve_inherit(parts.join("; "))
         # The computed-value inheritance of `color`: an element without
@@ -352,6 +437,23 @@ module Egui
           style = style.empty? ? "color: #{c}" : "#{style}; color: #{c}"
         end
         resolve_urls(resolve_current_color(style))
+      end
+
+      # The rule's declarations split by the !important flag (CSS
+      # 6.3): the flag strips off the value, the two halves cascade in
+      # separate buckets.
+      private def split_importance(decls : String) : {String, String}
+        norm = [] of String
+        imp = [] of String
+        Html.declarations(decls).each do |k, v|
+          if v.downcase.gsub(/\s+/, "").ends_with?("!important")
+            val = v.sub(/!\s*important\s*\z/i, "").strip
+            imp << "#{k}: #{val}"
+          else
+            norm << "#{k}: #{v}"
+          end
+        end
+        {norm.join("; "), imp.join("; ")}
       end
 
       # CSS `currentColor` (and an `inherit` on `border-color` that no
@@ -432,17 +534,7 @@ module Egui
       # pseudo (the pseudo styles the block's first letter, the
       # element selector still selects the block). Source order.
       private def first_letter_decls(node : XML::Node) : Array(Hash(String, String))
-        out = [] of Hash(String, String)
-        @rules.each do |r|
-          hit = r.selectors.any? do |parts|
-            parts.any? { |_, sel| sel.pseudo == "first-letter" } &&
-              rule_matches?(parts.map { |comb, sel|
-                {comb, SimpleSel.new(sel.tag, sel.classes, sel.id)}
-              }, node)
-          end
-          out << Html.declarations(r.declarations).to_h if hit
-        end
-        out
+        first_pseudo_decls(node, "first-letter")
       end
 
       # The block-scoped ::first-letter state: the block's own pseudo
@@ -466,7 +558,17 @@ module Egui
       # 12.1): rules whose subject compound carries the pseudo, matched
       # by that compound WITHOUT it, source order.
       private def pseudo_decls(node : XML::Node, kind : String) : Array(Hash(String, String))
-        out = [] of Hash(String, String)
+        first_pseudo_decls(node, kind)
+      end
+
+      # The shared ::first-letter/::before/::after cascade: the rules
+      # whose subject compound carries the pseudo, matched by that
+      # compound WITHOUT it, source order — the !important bucket
+      # cascades above EVERY normal declaration (CSS 6.4.4).
+      private def first_pseudo_decls(node : XML::Node,
+                                     kind : String) : Array(Hash(String, String))
+        norms = [] of Hash(String, String)
+        imps = [] of Hash(String, String)
         @rules.each do |r|
           hit = r.selectors.any? do |parts|
             parts.any? { |_, sel| sel.pseudo == kind } &&
@@ -474,9 +576,12 @@ module Egui
                 {comb, SimpleSel.new(sel.tag, sel.classes, sel.id)}
               }, node)
           end
-          out << Html.declarations(r.declarations).to_h if hit
+          next unless hit
+          norm, imp = split_importance(r.declarations)
+          norms << Html.declarations(norm).to_h unless norm.empty?
+          imps << Html.declarations(imp).to_h unless imp.empty?
         end
-        out
+        norms + imps
       end
 
       # A pseudo with a block-ish `display` renders as its own box
