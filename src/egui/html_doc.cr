@@ -537,6 +537,18 @@ module Egui
         return nil if decls.empty?
         return nil if decls.any? { |h|
           h["display"]?.try(&.strip.downcase) == "none" }
+        # the pseudo's own counter state (CSS 12.4 — a ::before
+        # counter-reset/increment applies to ITS content's counter())
+        decls.each do |h|
+          if (v = h["counter-reset"]?)
+            apply_counter_reset(v)
+          end
+        end
+        decls.each do |h|
+          if (v = h["counter-increment"]?)
+            apply_counter_increment(v)
+          end
+        end
         content = nil : String?
         decls.each do |h|
           if (v = h["content"]?)
@@ -1301,29 +1313,41 @@ module Egui
       # into one wrapping row. Block vs inline is the element's
       # EFFECTIVE display (CSS `display` over the tag default), not
       # the tag name; `display: none` drops the subtree.
+      # One `counter-reset` value: `name [int]` pairs — the integer
+      # resets to, its absence to 0.
+      private def apply_counter_reset(v : String) : Nil
+        toks = v.split
+        i = 0
+        while i < toks.size
+          name = toks[i]
+          inc = toks[i + 1]?.try(&.to_i?)
+          @counters[name] = inc || 0
+          i += inc.nil? ? 1 : 2
+        end
+      end
+
+      # One `counter-increment` value: `name [int]` pairs — the
+      # integer adds, its absence adds 1.
+      private def apply_counter_increment(v : String) : Nil
+        toks = v.split
+        i = 0
+        while i < toks.size
+          name = toks[i]
+          inc = toks[i + 1]?.try(&.to_i?)
+          @counters[name] = (@counters[name]? || 0) + (inc || 1)
+          i += inc.nil? ? 1 : 2
+        end
+      end
+
       private def walk_children(ui : Ui, node : XML::Node) : Nil
         # CSS 14.2/12: the walk chain's counter state — reset applies
         # at this element, increment adds (before the pseudo content
         # reads the value: a ::before counter sees the increment).
         if (v = css_prop(node, "counter-reset"))
-          toks = v.split
-          i = 0
-          while i < toks.size
-            name = toks[i]
-            inc = toks[i + 1]?.try(&.to_i?)
-            @counters[name] = inc || 0
-            i += inc.nil? ? 1 : 2
-          end
+          apply_counter_reset(v)
         end
         if (v = css_prop(node, "counter-increment"))
-          toks = v.split
-          i = 0
-          while i < toks.size
-            name = toks[i]
-            inc = toks[i + 1]?.try(&.to_i?)
-            @counters[name] = (@counters[name]? || 0) + (inc || 1)
-            i += inc.nil? ? 1 : 2
-          end
+          apply_counter_increment(v)
         end
         # quotes reset at the element declaring them (the depth lives
         # inside the element's content)
