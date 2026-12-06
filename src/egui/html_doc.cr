@@ -565,6 +565,8 @@ module Egui
               b << quote_mark(node, true)
             elsif s.downcase == "close-quote"
               b << quote_mark(node, false)
+            elsif {"no-open-quote", "no-close-quote"}.includes?(s.downcase)
+              # CSS 12.3.1: renders nothing, the depth stands
             elsif s.downcase.starts_with?("attr(") &&
                   (name = s[/attr\(([^)]+)\)/i, 1]?)
               b << node[name.strip]? || ""
@@ -596,17 +598,19 @@ module Egui
         return "" unless q
         marks = q.strip.scan(/"([^"]*)"|'([^']*)'/).map { |m|
           m[1]? || m[2]? || "" }
-        return "" if marks.empty?
+        return "" if marks.size < 2
         pairs : Int32 = (marks.size / 2).to_i32
         if open
           i = @quote_depth < pairs ? @quote_depth : pairs
           @quote_depth += 1
-          marks[i * 2]
+          idx = i * 2
+          idx < marks.size ? marks[idx] : ""
         else
           d = @quote_depth - 1
           d = 0 if d < 0
           i = d < pairs ? d : pairs - 1
-          marks[i * 2 + 1]
+          idx = i * 2 + 1
+          idx < marks.size ? marks[idx] : ""
         end
       end
 
@@ -3186,6 +3190,8 @@ module Egui
       private def row_border_height(row : TableRowRec,
                                     cellpad : Float64? = nil) : Float64?
         return nil unless row.cells.all? { |c| cell_empty?(c.node) }
+        # an empty row (cells stripped at collect) has no border extent
+        return 0.0 if row.cells.empty?
         row.cells.map do |c|
           d = decl_map(c.node)
           cell_border_v(d) + cell_pad_v(d, c.node, cellpad)
