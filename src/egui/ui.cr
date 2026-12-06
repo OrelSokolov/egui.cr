@@ -882,8 +882,14 @@ module Egui
     # lookup — shared by the replay path and the measure-only path.
     def paint_cache_hit(widget : Widget, key)
       id = widget.cache_id(self)
+      # The ambient clip rides the key: a container whose clip ANIMATES
+      # (RoundedWindow growing its card, a panel resize transition)
+      # would otherwise let a mid-animation capture — commands baked
+      # hard-cut to the smaller clip on the contained path — replay
+      # that truncated paint forever (replay can only INTERSECT clips,
+      # never widen them back).
       full = {key, id, @ctx.memory.focus.id == id, @ctx.font_scale,
-              @ctx.pixels_per_point}.hash
+              @ctx.pixels_per_point, painter.clip}.hash
       @ctx.paint_cache.lookup(full, @ctx.measuring?)
     end
 
@@ -910,8 +916,10 @@ module Egui
       # the ctx scalars its output depends on (font_scale scales
       # sizes, ppp scales baked rasters).
       full = Egui::Bench.span("paintcache.key") do
+        # Same ambient-clip term as #paint_cache_hit (the capture is
+        # only valid for the clip it was taken under).
         {key, id, @ctx.memory.focus.id == id, @ctx.font_scale,
-         @ctx.pixels_per_point}.hash
+         @ctx.pixels_per_point, painter.clip}.hash
       end
       if (entry = Egui::Bench.span("paintcache.key") { cache.lookup(full) })
         # Re-mint the widget's id span so siblings keep their ids,
@@ -1119,8 +1127,13 @@ module Egui
       # transition settles would serve that near-invisible paint forever.
       anims = @ctx.subtree_animations_running?
       cache = @ctx.paint_cache
+      # The ambient clip rides the key, like the leaf cache's
+      # (#paint_cache_hit): a capture taken under a mid-animation
+      # container clip must not replay after the clip has grown —
+      # the recorded commands are baked to the clip they were taken
+      # under, and replay can only intersect.
       full = {key, @id, @max_rect.width, @max_rect.height,
-              @ctx.font_scale, @ctx.pixels_per_point}.hash
+              @ctx.font_scale, @ctx.pixels_per_point, painter.clip}.hash
       if !anims && (entry = cache.lookup(full))
         if subtree_hit_ok?(entry)
           Egui::Bench.span("paintcache.subtree.replay") do

@@ -13,7 +13,7 @@
 #
 # The apps are hardcoded (name + description + an embedded Lucide
 # icon) — no system scan, it is a shape demo, not a real launcher.
-# ↑/↓ move the selection, ↵ flashes a fake launch, Esc clears the
+# ↑/↓ move the selection, Enter flashes a fake launch, Esc clears the
 # query (and quits when it is already empty), drag anywhere to move.
 
 require "../src/egui/driver_selector"
@@ -28,7 +28,7 @@ class RoundedWindowApp < Egui::App
   PAD     = 14.0  # card inner padding (RoundedWindow `pad:`)
   BAR_H   = 44.0  # the search row
   ROW_H   = 46.0  # one result row
-  FOOT_H  = 40.0  # the radius-slider row
+  FOOT_H  = 44.0  # the radius-slider row (label line + rail)
   MAX_ROWS = 6
 
   # Spotlight-ish palette. The fill is OPAQUE: on X11 the GL swap
@@ -94,12 +94,9 @@ class RoundedWindowApp < Egui::App
   @selected = 0
   @focused = false
   @themed = false
-  @flash : {String, Float64}? # "↵ launch" toast: app name + shown-at time
+  @flash : {String, Float64}? # "launch" toast: app name + shown-at time
 
   def update(ctx : Egui::Context) : Nil
-    # The card height eases toward its target every frame — repaint
-    # continuously so the growth animates.
-    ctx.request_repaint
     screen = ctx.input.screen_rect
     time = ctx.input.time
 
@@ -114,8 +111,8 @@ class RoundedWindowApp < Egui::App
       .first(MAX_ROWS)
     @selected = results.empty? ? 0 : {@selected, results.size - 1}.min
 
-    # Keyboard: ↑/↓ move the selection, ↵ "launches" (a flash toast —
-    # hardcoded demo, nothing to actually start), Esc clears then quits.
+    # Keyboard: ↑/↓ move the selection, Enter "launches" (a flash toast
+    # — hardcoded demo, nothing to actually start), Esc clears then quits.
     if ctx.input.key_pressed?(Egui::KeyCode::Down)
       @selected = {@selected + 1, results.size - 1}.min
     end
@@ -134,10 +131,13 @@ class RoundedWindowApp < Egui::App
     end
 
     # The card: search bar + one row per result + the slider footer.
-    # Height eases toward the target (exponential, snapped when close).
+    # Height eases toward the target (exponential, snapped when close);
+    # repaint only while something is actually moving — the growth
+    # animation, or the launch toast counting down.
     target = BAR_H + results.size * ROW_H + FOOT_H + 2 * PAD
     delta = target - @height
-    @height = delta.abs < 1.0 ? target : @height + delta * 0.28
+    animating = delta.abs >= 1.0
+    @height = animating ? @height + delta * 0.28 : target
 
     card = Egui::Rect.from_min_size(
       Egui::Pos2.new(screen.center.x - CARD_W / 2.0, CARD_TOP),
@@ -207,20 +207,23 @@ class RoundedWindowApp < Egui::App
 
       flash = @flash.try { |f| time - f[1] < 1.5 ? f[0] : nil }
       @flash = nil if flash.nil? && @flash
+      ctx.request_repaint if animating || flash
       ui.horizontal do |row|
         slider = row.add_sized(
-          Egui::Vec2.new(inner.width * 0.5, 20.0),
+          Egui::Vec2.new(inner.width * 0.5, FOOT_H),
           Egui::Slider.new(@radius, 0.0..24.0, "Radius"))
         if slider.changed? && (v = slider.widget_value)
           @radius = v.round
         end
-        row.label(flash ? "↵ Launch: #{flash}" : "↑↓ · ↵ · Esc")
+        row.label(flash ? "Launch: #{flash}" : "↑↓ · Enter · Esc")
       end
     end
   end
 end
 
+{% unless env("EGUI_EMBEDDED") %}
 Egui.run(RoundedWindowApp.new,
   title: "egui-cr — rounded window", width: RoundedWindowApp::OS_W.to_i32,
   height: RoundedWindowApp::OS_H.to_i32,
   decorations: false, transparent: true, inspector: :hidden)
+{% end %}
