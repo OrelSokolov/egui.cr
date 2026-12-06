@@ -328,7 +328,7 @@ module Egui
           # apply (CSS §border-width: `<length> | thin | medium |
           # thick`) — a `%` (and the viewport/env spellings) is an
           # invalid value, not a resolvable one.
-          next nil unless {:px, :em, :ex, :in, :cm, :mm, :pt, :pc}
+          next nil unless {:px, :em, :ex, :ch, :in, :cm, :mm, :pt, :pc}
                            .includes?(sl.unit)
           px = sl.absolute_px
           next nil if px && px < 0
@@ -438,6 +438,24 @@ module Egui
         n = sl.resolve_at(font_size, ui, fonts)
       end
       n && n >= 0 ? n : nil
+    end
+
+    # The CSS padding shorthand (1-4 lengths, the TRBL expansion —
+    # `padding: 0 10px 0 5px`), font-relative tokens against the
+    # element's computed font. The inline-path twin of #margin_box
+    # (padding values are never negative nor `auto`).
+    def self.padding_box(val : String, ui : Ui? = nil,
+                         font_size : Float64? = nil,
+                         fonts : Fonts? = nil) : StyleBox?
+      vals = val.split.map { |s| css_padding_len(s, ui, font_size, fonts) }
+      return nil if vals.empty? || vals.any?(&.nil?)
+      v = vals.compact
+      case v.size
+      when 1 then StyleBox.new(v[0], v[0], v[0], v[0])
+      when 2 then StyleBox.new(v[0], v[1], v[0], v[1])
+      when 3 then StyleBox.new(v[0], v[1], v[2], v[1])
+      else        StyleBox.new(v[0], v[1], v[2], v[3])
+      end
     end
 
     # The CSS margin shorthand (1-4 lengths, the TRBL expansion —

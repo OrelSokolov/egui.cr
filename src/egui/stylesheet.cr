@@ -79,7 +79,7 @@ module Egui
     # `env(top)` forms carry an implicit 1.0 multiplier. The unitless
     # zero is a valid length everywhere in CSS.
     UNITS = {"%" => :percent, "vmin" => :vmin, "vmax" => :vmax,
-             "rem" => :rem, "em" => :em, "ex" => :ex,
+             "rem" => :rem, "em" => :em, "ex" => :ex, "ch" => :ch,
              "vw" => :vw, "vh" => :vh, "px" => :px,
              "in" => :in, "cm" => :cm, "mm" => :mm, "pt" => :pt,
              "pc" => :pc,
@@ -106,7 +106,7 @@ module Egui
       if @unit == :percent
         base = axis == :x ? percent_base_x(ui) : percent_base_y(ui)
         base ? @value / 100.0 * base : nil
-      elsif @unit == :em || @unit == :ex
+      elsif @unit == :em || @unit == :ex || @unit == :ch
         # The font-relative units read the AMBIENT style (the CSS
         # computed `font-size` of the element resolving the length).
         resolve_font_relative(ui.style.font_size, ui)
@@ -124,6 +124,10 @@ module Egui
                                       fonts : Fonts? = nil) : Float64
       if @unit == :em
         @value * size
+      elsif @unit == :ch
+        # the `ch` unit: the "0" glyph's advance (CSS 5.1.1.3 — the
+        # measure needs the face, the fallback is the 0.5em classic)
+        fonts ? @value * fonts.measure_cached("0", size).x : @value * size * 0.5
       elsif fonts
         @value * fonts.x_height_at(size)
       elsif ui
@@ -185,7 +189,7 @@ module Egui
       case @unit
       when :px, :in, :cm, :mm, :pt, :pc then absolute_px
       when :rem  then @value * ctx.style.font_size * ctx.font_scale
-      when :em, :ex then resolve_font_relative(
+      when :em, :ex, :ch then resolve_font_relative(
         ctx.style.font_size * ctx.font_scale, ctx: ctx)
       when :vw   then @value / 100.0 * ctx.visible_screen.width
       when :vh   then @value / 100.0 * ctx.visible_screen.height

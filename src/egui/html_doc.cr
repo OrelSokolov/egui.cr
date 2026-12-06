@@ -912,9 +912,61 @@ module Egui
             # inherit chain and run styles read (`font: 50px/1 Ahem`
             # → size/line-height/family).
             Html.font_shorthand(v).each { |lk, lv| map[lk] = lv }
+          elsif k == "margin" && (mbx = Html.margin_box(v))
+            # the margin shorthand expands into the INLINE-path keys
+            # (`margin: 0 60px 0 30px` — the box-model TRBL, absolute
+            # tokens only); the `inline:`-prefixed spellings keep the
+            # expansion away from the block-model consumers that read
+            # the presence of the raw longhands
+            map["inline:margin-top"] = mbx.top.to_s
+            map["inline:margin-right"] = mbx.right.to_s
+            map["inline:margin-bottom"] = mbx.bottom.to_s
+            map["inline:margin-left"] = mbx.left.to_s
+            map[k] = v
+          elsif k == "padding" && (pbx = Html.padding_box(v))
+            map["inline:padding-top"] = pbx.top.to_s
+            map["inline:padding-right"] = pbx.right.to_s
+            map["inline:padding-bottom"] = pbx.bottom.to_s
+            map["inline:padding-left"] = pbx.left.to_s
+            map[k] = v
           else
             map[k] = v
           end
+        end
+        # The CSS Logical Properties slice (LTR writing mode): the
+        # inline axis maps to left/right, the block axis to top/bottom
+        # (the corpus's `-inline`/`-block` spellings).
+        if (v = map.delete("margin-inline"))
+          toks = v.split
+          map["margin-left"] = toks[0]
+          map["margin-right"] = toks[1]? || toks[0]
+        end
+        if (v = map.delete("margin-inline-start"))
+          map["margin-left"] = v
+        end
+        if (v = map.delete("margin-inline-end"))
+          map["margin-right"] = v
+        end
+        if (v = map.delete("padding-inline"))
+          toks = v.split
+          map["padding-left"] = toks[0]
+          map["padding-right"] = toks[1]? || toks[0]
+        end
+        if (v = map.delete("padding-inline-start"))
+          map["padding-left"] = v
+        end
+        if (v = map.delete("padding-inline-end"))
+          map["padding-right"] = v
+        end
+        if (v = map.delete("margin-block"))
+          toks = v.split
+          map["margin-top"] = toks[0]
+          map["margin-bottom"] = toks[1]? || toks[0]
+        end
+        if (v = map.delete("padding-block"))
+          toks = v.split
+          map["padding-top"] = toks[0]
+          map["padding-bottom"] = toks[1]? || toks[0]
         end
         map
       end
@@ -1570,22 +1622,68 @@ module Egui
           inline_rel_bracket(ui, node) do
             s = html_run_style(ui, node, s)
             paint = inline_split_paint(node)
+            # the inline box's side chrome (CSS 8.3/8.4): the
+            # margin/border/padding LEFT paints on the FIRST fragment's
+            # line box, the RIGHT side on the LAST's — the wrapper
+            # carries the declarations (see #inline_split_paint)
+            md = decl_map(node)
+            # the side chrome exists only with a border/padding (a
+            # bare margin shifts no fragment line — the splits corpus
+            # keeps its line geometry without the chrome)
+            chrome = md.keys.any? do |k|
+              k.starts_with?("border-left") || k.starts_with?("border") &&
+                !k.starts_with?("border-collapse") ||
+                k.starts_with?("padding-left") ||
+                k.starts_with?("inline:padding-left") ||
+                {"padding", "border"}.includes?(k)
+            end
+            lead_parts = chrome ?
+              (["border-left-width", "border-left-color",
+               "border-left-style", "border-left", "padding-left",
+               "margin-left"].select { |k| md[k]? }
+                .map { |k| "#{k}: #{md[k]}" } +
+               ["inline:padding-left", "inline:margin-left"]
+                .select { |k| md[k]? }
+                .map { |k| "#{k.lchop("inline:")}: #{md[k]}" }) : [] of String
+            trail_parts = chrome ?
+              (["border-right-width", "border-right-color",
+               "border-right-style", "border-right", "padding-right",
+               "margin-right"].select { |k| md[k]? }
+                .map { |k| "#{k}: #{md[k]}" } +
+               ["inline:padding-right", "inline:margin-right"]
+                .select { |k| md[k]? }
+                .map { |k| "#{k.lchop("inline:")}: #{md[k]}" }) : [] of String
+            all_lead = paint ? [paint] + lead_parts : lead_parts
+            all_trail = paint ? [paint] + trail_parts : trail_parts
+            lead_paint = all_lead.reject(&.empty?).join("; ")
+            trail_paint = all_trail.reject(&.empty?).join("; ")
+            first_fragment = true
+            # the LEADING margin shifts the first fragment's line box
+            # (the inline margin allocation the unsplit path makes in
+            # #nested_inline — only with the side chrome present)
+            if chrome && (n = md["margin-left"]?.try { |v| font_len_px(v, ui) } ||
+               md["inline:margin-left"]?.try(&.to_f?)) && n > 0
+              ui.allocate_space(Vec2.new(n, 0.0))
+            end
             run = [] of XML::Node
             node.children.each do |c|
               next if skip_node?(c)
               d = display_of(c)
               next if d == "none"
               if d == "block" || TABLE_DISPLAYS.includes?(d)
-                flush_inline(ui, run, s, paint)
+                flush_inline(ui, run, s, first_fragment ? lead_paint : paint)
+                first_fragment = false
                 render_block(ui, c)
               elsif d == "inline" && block_in_inline?(c)
-                flush_inline(ui, run, s, paint)
+                flush_inline(ui, run, s, first_fragment ? lead_paint : paint)
+                first_fragment = false
                 split_block_in_inline(ui, c, s)
               else
                 run << c
               end
             end
-            flush_inline(ui, run, s, paint)
+            flush_inline(ui, run, s, first_fragment ? lead_paint : trail_paint)
+            first_fragment = false
           end
         end
       end
@@ -3799,6 +3897,15 @@ module Egui
         # The decls sit on the chain first so font-relative padding
         # (`padding-left: 2em`) reads the element's own font-size.
         @decl_stack.push(decl_map(node))
+        # the padding/margin SHORTHANDS (the TRBL spellings the
+        # inline path reads per-side: `padding: 0 10px 0 5px` indents
+        # the first line by the left side, the last by the right)
+        pad_box = Html.padding_box(css_prop(node, "padding") || "", ui,
+          computed_font_size(ui, css_family(css_prop(node,
+            "font-family") || "")), ui.fonts)
+        mar_box = Html.margin_box(css_prop(node, "margin") || "", ui,
+          computed_font_size(ui, css_family(css_prop(node,
+            "font-family") || "")), ui.fonts)
         # CSS 12.1: the inline element's ::before/::after content —
         # the pseudo's cascade resolves on the element's chain (the
         # quotes cascade reads here), the labels join the same line
@@ -3806,17 +3913,21 @@ module Egui
         pb = pseudo_spec(node, :before)
         pa = pseudo_spec(node, :after)
         s_span = pb || pa ? html_run_style(ui, node, s) : s
-        pad_l = css_prop(node, "padding-left") || css_prop(node, "padding")
-        if pad_l && (n = font_len_px(pad_l, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
+        pad_l_px = css_prop(node, "padding-left").try { |v| font_len_px(v, ui) } ||
+                   pad_box.try(&.left) ||
+                   css_prop(node, "inline:padding-left").try(&.to_f?)
+        if pad_l_px && pad_l_px > 0
+          ui.allocate_space(Vec2.new(pad_l_px, 0.0))
         end
         # CSS inline margin: the same two-sided line reservation as
         # padding (CSS 8.3 — horizontal margins apply to inline non-
         # replaced elements; `margin-left: 96px` on a span indents the
         # run along the line, `margin-right` reserves the trailing gap).
-        mar_l = css_prop(node, "margin-left")
-        if mar_l && (n = font_len_px(mar_l, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
+        mar_l_px = css_prop(node, "margin-left").try { |v| font_len_px(v, ui) } ||
+                   mar_box.try(&.left) ||
+                   css_prop(node, "inline:margin-left").try(&.to_f?)
+        if mar_l_px && mar_l_px > 0
+          ui.allocate_space(Vec2.new(mar_l_px, 0.0))
         end
         # a block child of an inline element (invalid-ish HTML but
         # browsers flatten it): keep the children inline; the
@@ -3834,13 +3945,17 @@ module Egui
           emit_pseudo(ui, pa, s_span) if pa
         end
         @bidi_override = saved_bo
-        mar_r = css_prop(node, "margin-right")
-        if mar_r && (n = font_len_px(mar_r, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
+        mar_r_px = css_prop(node, "margin-right").try { |v| font_len_px(v, ui) } ||
+                   mar_box.try(&.right) ||
+                   css_prop(node, "inline:margin-right").try(&.to_f?)
+        if mar_r_px && mar_r_px > 0
+          ui.allocate_space(Vec2.new(mar_r_px, 0.0))
         end
-        pad_r = css_prop(node, "padding-right")
-        if pad_r && (n = font_len_px(pad_r, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
+        pad_r_px = css_prop(node, "padding-right").try { |v| font_len_px(v, ui) } ||
+                   pad_box.try(&.right) ||
+                   css_prop(node, "inline:padding-right").try(&.to_f?)
+        if pad_r_px && pad_r_px > 0
+          ui.allocate_space(Vec2.new(pad_r_px, 0.0))
         end
         @decl_stack.pop
       end
