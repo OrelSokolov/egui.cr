@@ -94,9 +94,18 @@ module Egui
       # ── the `<style>` cascade (first slice) ────────────────────────
 
       # One simple selector: the optional tag (`nil` = any, `*` = any),
-      # its class list and id. A compound `div.card#x` fills all three.
+      # its class list, id, attribute tests and the pseudo spellings.
+      # A compound `div.card#x[title]` fills them all.
+      record AttrSel, name : String, op : Symbol, value : String, ci : Bool
       record SimpleSel, tag : String?, classes : Array(String), id : String?,
-        pseudo : String? = nil
+        pseudo : String? = nil, pclass : String? = nil,
+        attrs : Array(AttrSel) = [] of AttrSel
+
+      # The legacy single-colon pseudo-ELEMENT spellings (CSS 2.1);
+      # everything else after `:` parses as a pseudo-CLASS — an
+      # unknown one invalidates the selector (CSS 4: matches nothing).
+      PSEUDO_ELEMENTS = {"first-letter", "first-line", "before", "after"}
+      PSEUDO_CLASSES  = {"first-child", "last-child", "only-child", "empty"}
 
       # One selector — compounds with their combinators. Each part
       # carries HOW it attaches to the part on its LEFT (`:root` for
@@ -174,6 +183,9 @@ module Egui
       # merged pseudo cascade) — consumed by the first letter the
       # walk renders, nil once taken.
       @first_letter : Array(Hash(String, String))? = nil
+      # the walk's Ui (set at #show): the parent-font resolution for
+      # computed-value inheritance (#resolve_inherit) needs it
+      @walk_ui : Ui? = nil
       # The float box widths as painted last frame (the settle cache —
       # an auto-width float's band takes its true shrink-wrap width).
       @float_painted = {} of UInt64 => Float64
@@ -290,8 +302,14 @@ module Egui
         # the engine reads every sheet as UTF-8.
         css = css.gsub("<![CDATA[", " ").gsub("]]>", " ")
           .gsub(/@charset\s+['"][^'"]*['"]\s*;/i, " ")
+          # CDO/CDC (`<!--`, `-->`) are ignored tokens at the
+          # stylesheet's top level (CSS 4.1.9) — the HTML-comment
+          # spelling around style content must not glue into
+          # selectors (css1 c11-import-000)
+          .gsub("<!--", " ").gsub("-->", " ")
         chunk = String::Builder.new
         seen_rule = false
+        pending = false # non-whitespace garbage accumulated since the last rule end
         depth = 0
         i = 0
         n = css.size
@@ -301,23 +319,40 @@ module Egui
             depth += 1
           elsif ch == '}'
             depth -= 1
-            parse_rules_chunk(chunk.to_s, rules)
-            seen_rule = true
+            # an INVALID ruleset (no selector parses) is dropped, not
+            # a rule — it does not block a following @import (CSS
+            # 6.3: the rule must precede every VALID rule)
+            added = parse_rules_chunk(chunk.to_s, rules)
+            seen_rule = true if added
             chunk = String::Builder.new
+            pending = false
             i += 1
             next
           end
           # CSS 6.3: @import stands at the stylesheet's TOP LEVEL and
-          # BEFORE every rule — inside a block or after a rule it is
-          # invalid and ignored
-          if depth == 0 && !seen_rule && depth >= 0 && ch == '@' &&
-             css[i..].size >= 7 &&
-             css[i..].downcase.starts_with?("@import")
+          # BEFORE every valid rule — inside a block, after a rule, or
+          # after garbage in the pending prelude it is invalid and
+          # ignored (the garbage ruleset swallows it — at-import-011)
+          if depth == 0 && !seen_rule && ch == '@' && !pending &&
+             css[i..].size >= 7 && css[i..].downcase.starts_with?("@import")
             j = css.index(';', i) || n
             import_url(css[i...j], depth, rules)
             i = j + 1
             next
           end
+          # a top-level blockless at-rule (`@media;`, `@page;`,
+          # `@charset;`) is syntactically valid and ignored — it does
+          # not block a following @import (at-import-009); skip its
+          # statement so it doesn't pile up as pending garbage
+          if depth == 0 && ch == '@'
+            j = css.index(';', i)
+            k = css.index('{', i)
+            if j && (!k || j < k)
+              i = j + 1
+              next
+            end
+          end
+          pending = true unless ch.whitespace?
           chunk << ch
           i += 1
         end
@@ -335,11 +370,16 @@ module Egui
               stmt[/@import\s+['"]([^'"]+)['"]/i, 1]?
         return unless url
         # a trailing media list qualifies the import (CSS 6.3): the
-        # engine evaluates only the `all`/absent spelling — anything
-        # else skips the sheet
+        # engine renders screen media — an empty/`all`/`screen` term
+        # applies the sheet, anything print-ish or unsatisfiable skips
+        # it (a comma list applies if ANY term matches)
         media = stmt.sub(/@import\s+/, "").sub(/url\(\s*['"]?([^'")]+?)['"]?\s*\)/i, "")
           .sub(/['"][^'"]*['"]/, "").sub(";", "").strip
-        return unless media.empty? || media.downcase == "all"
+        ok = media.empty? || media.split(',').any? do |term|
+          t = term.strip.downcase
+          t == "all" || t == "screen"
+        end
+        return unless ok
         u = url.strip
         return if {"http://", "https://", "data:", "//"}.any? { |p|
           u.starts_with?(p) }
@@ -352,8 +392,11 @@ module Egui
       end
 
       # The `selector { declarations }` chunks of one stylesheet
-      # segment (between @import statements).
-      private def parse_rules_chunk(css : String, rules : Array(StyleRule)) : Nil
+      # segment (between @import statements). Returns whether any rule
+      # was kept (a valid selector list) — an invalid ruleset reports
+      # false, the @import ordering check must not see it as a rule.
+      private def parse_rules_chunk(css : String, rules : Array(StyleRule)) : Bool
+        added = false
         css.split('}') do |chunk|
           i = chunk.index('{') || next
           sels = chunk[0...i].split(',').map do |sel|
@@ -363,40 +406,97 @@ module Egui
             parse_selector(sel.strip)
           end.compact
           decls = chunk[(i + 1)..].strip
-          rules << StyleRule.new(sels, decls) unless sels.empty? ||
-                                                     decls.empty?
+          next if sels.empty? || decls.empty?
+          rules << StyleRule.new(sels, decls)
+          added = true
         end
+        added
       end
 
       # One compound of a selector: `div`, `.card`, `#x`, `div.card#x`,
-      # `*`, plus the supported pseudo-element (`div:first-letter` —
-      # the double-colon spelling too). Any other pseudo/attribute
-      # syntax (`:`/`[` leftovers) parses to a tag name that can never
-      # match — those stay unsupported without erroring.
+      # `*`, attribute tests (`[id=id1]`, `[title="t"]`, `[href^="h"]`)
+      # and the pseudo spellings — pseudo-ELEMENTS (first-letter/
+      # first-line/before/after, the legacy single-colon too) and the
+      # structural pseudo-classes. Anything else after `:` parses to a
+      # selector that can never match — those stay unsupported without
+      # erroring.
       private def parse_compound(sel : String) : SimpleSel?
         return nil if sel.empty?
-        pseudo = nil : String?
-        if (i = sel.index(':'))
-          name = sel[(i + (sel[i + 1]? == ':' ? 2 : 1))..].downcase
-          return nil if name.empty?
-          return nil unless {"first-letter", "first-line", "before",
-                             "after"}.includes?(name)
-          pseudo = name
+        pseudo : String? = nil
+        pclass : String? = nil
+        attrs : Array(AttrSel) = [] of AttrSel
+        # the `[...]` tests pull out first (a value may itself carry
+        # `.`/`#`/`:` punctuation)
+        while (m = sel.match(/\[([^\[\]]+)\]/))
+          a = parse_attr_sel(m[1]) || return nil
+          attrs << a
+          sel = sel.sub(m[0], " ")
+        end
+        sel = sel.strip
+        while (i = sel.index(':'))
+          tail = sel[(i + (sel[i + 1]? == ':' ? 2 : 1))..]
+          return nil if tail.empty?
+          name = tail.downcase
+          if PSEUDO_ELEMENTS.includes?(name)
+            pseudo = name
+          else
+            return nil unless PSEUDO_CLASSES.includes?(name)
+            pclass = name
+          end
           sel = sel[0...i]
         end
         tag : String? = nil
         classes = [] of String
         id : String? = nil
         sel.split(/(?=[.#])/).each do |part|
+          next if part.empty?
           if part.starts_with?('.')
+            return nil if part.size < 2 # bare `.` — invalid selector
+            # CSS ident syntax: a class name cannot start with a digit
+            # (unescaped) — `.1` is an invalid selector, the rule drops
+            # (css1 c14-classes-000)
+            return nil if part[1].number?
             classes << part[1..]
           elsif part.starts_with?('#')
+            return nil if part.size < 2 # bare `#` — invalid selector
+            return nil if part[1].number?
             id = part[1..]
           else
             tag = part.downcase
           end
         end
-        SimpleSel.new(tag, classes, id, pseudo)
+        SimpleSel.new(tag, classes, id, pseudo, pclass, attrs)
+      end
+
+      # One `[...]` compound piece: `[attr]`, `[attr=val]`, `[attr~=w]`,
+      # `[attr|=p]`, `[attr^=s]`, `[attr$=s]`, `[attr*=s]` — the value
+      # may be quoted; a trailing ` i` flag (CSS Selectors 4) matches
+      # case-insensitively. Attribute names fold to lowercase (HTML
+      # attribute names are case-insensitive), values stay verbatim.
+      private def parse_attr_sel(text : String) : AttrSel?
+        m = text.strip.match(/\A([-\w]+)\s*(\~=|\|=|\^=|\$=|\*=|=)?\s*(.*?)\s*\z/)
+        return nil unless m
+        name = m[1].downcase
+        op = m[2]? || ""
+        val = m[3]? || ""
+        ci = false
+        if val.match(/\s[iIsS]\z/) && (val =~ /\A["']/)
+          ci = val[-1..].downcase == "i"
+          val = val[0...-1].rstrip
+        end
+        if (q = val.match(/\A(["'])(.*)\1\z/))
+          val = q[2]
+        end
+        sym = case op
+              when ""    then :presence
+              when "="   then :eq
+              when "~=" then :word
+              when "|=" then :dash
+              when "^=" then :prefix
+              when "$=" then :suffix
+              else            :substr
+              end
+        AttrSel.new(name, sym, val, ci)
       end
 
       # A full selector: compounds joined by the combinators — `ul li`
@@ -454,7 +554,12 @@ module Egui
         end
         important.each { |e| parts << e[4] }
         return nil if parts.empty? && inherited("color").nil?
-        style = resolve_inherit(parts.join("; "))
+        # CSS error handling (3.1): an invalid declaration drops at
+        # parse time — re-parse through the validating splitter so a
+        # bad `color` (`'red'`, `#red`) never overrides the earlier
+        # valid one in the cascade (colors/colors-007)
+        style = resolve_inherit(Html.declarations(parts.join("; "))
+          .map { |k, v| "#{k}: #{v}" }.join("; "))
         # The computed-value inheritance of `color`: an element without
         # its own declaration takes the enclosing one — block text
         # (`ui.p`, `li`, headings) reads it off the style string, the
@@ -590,13 +695,16 @@ module Egui
 
       # The shared ::first-letter/::before/::after cascade: the rules
       # whose subject compound carries the pseudo, matched by that
-      # compound WITHOUT it, source order — the !important bucket
-      # cascades above EVERY normal declaration (CSS 6.4.4).
+      # compound WITHOUT it. The cascade is specificity order (the
+      # best matching selector's weight; source order breaks ties),
+      # the !important bucket cascades above EVERY normal declaration
+      # (CSS 6.4.4) — `p:after` (0,0,2) beats `div :after` (0,0,2)'s
+      # earlier position only via the tie-break.
       private def first_pseudo_decls(node : XML::Node,
                                      kind : String) : Array(Hash(String, String))
-        norms = [] of Hash(String, String)
-        imps = [] of Hash(String, String)
-        @rules.each do |r|
+        matched = [] of {Int32, Int32, Int32, Int32, Hash(String, String)}
+        important = [] of {Int32, Int32, Int32, Int32, Hash(String, String)}
+        @rules.each_with_index do |r, i|
           hit = r.selectors.any? do |parts|
             parts.any? { |_, sel| sel.pseudo == kind } &&
               rule_matches?(parts.map { |comb, sel|
@@ -604,11 +712,41 @@ module Egui
               }, node)
           end
           next unless hit
+          # the rule cascades at its best matching selector's weight —
+          # the subject compound's pseudo stays IN the specificity
+          # (the pseudo-element is the styled box)
+          spec = r.selectors.compact_map { |s|
+            parts = s.map { |comb, sel|
+              {comb, SimpleSel.new(sel.tag, sel.classes, sel.id, sel.pseudo,
+                sel.pclass, sel.attrs)}
+            }
+            parts.any? { |_, sel| sel.pseudo == kind } &&
+              rule_matches?(parts.map { |comb, sel|
+                {comb, SimpleSel.new(sel.tag, sel.classes, sel.id)}
+              }, node) ? selector_specificity(parts) : nil
+          }.max?
+          spec ||= {0, 0, 0}
           norm, imp = split_importance(r.declarations)
-          norms << Html.declarations(norm).to_h unless norm.empty?
-          imps << Html.declarations(imp).to_h unless imp.empty?
+          matched << {spec[0], spec[1], spec[2], i,
+                      Html.declarations(norm).to_h} unless norm.empty?
+          important << {spec[0], spec[1], spec[2], i,
+                        Html.declarations(imp).to_h} unless imp.empty?
         end
-        norms + imps
+        matched.sort_by! { |e| {e[0], e[1], e[2], e[3]} }
+        important.sort_by! { |e| {e[0], e[1], e[2], e[3]} }
+        norms = {} of String => String
+        imps = {} of String => String
+        matched.each { |e| norms.merge!(e[4]) }
+        important.each { |e| imps.merge!(e[4]) }
+        out = [] of Hash(String, String)
+        {norms, imps}.each do |bucket|
+          bucket.each do |k, v|
+            h = {} of String => String
+            h[k] = v
+            out << h
+          end
+        end
+        out
       end
 
       # A pseudo with a block-ish `display` renders as its own box
@@ -885,17 +1023,74 @@ module Egui
                             sel.tag == node.name.downcase
         return false if sel.id && sel.id != node["id"]?
         classes = (node["class"]? || "").split
-        sel.classes.all? { |c| classes.includes?(c) }
+        return false unless sel.classes.all? { |c| classes.includes?(c) }
+        return false unless pclass_matches?(sel.pclass, node)
+        sel.attrs.all? { |a| attr_matches?(a, node) }
+      end
+
+      # The structural pseudo-classes (`:first-child` etc.) read off
+      # the element tree: the parent's ELEMENT children only (text and
+      # comments don't count — CSS Selectors).
+      private def pclass_matches?(name : String?, node : XML::Node) : Bool
+        return true unless name
+        parent = node.parent
+        return false unless parent
+        elems = parent.children.select(&.element?)
+        case name
+        when "first-child"
+          elems.first? == node
+        when "last-child"
+          elems.last? == node
+        when "only-child"
+          elems.size == 1 && elems.first? == node
+        when "empty"
+          node.children.none? do |c|
+            c.element? || (c.text? && !c.content.empty?)
+          end
+        else false
+        end
+      end
+
+      # One attribute test against the element's attributes (CSS
+      # Selectors 3.3): presence, equality, the word/dash/prefix/
+      # suffix/substring operators — the case-insensitive flag folds
+      # both sides.
+      private def attr_matches?(a : AttrSel, node : XML::Node) : Bool
+        v = node[a.name]?
+        if v.nil?
+          node.attributes.each do |x|
+            if x.name.downcase == a.name
+              v = x.content
+              break
+            end
+          end
+        end
+        return !v.nil? if a.op == :presence
+        return false unless v
+        val = a.ci ? a.value.downcase : a.value
+        hay = a.ci ? v.downcase : v
+        case a.op
+        when :eq     then hay == val
+        when :word   then hay.split.includes?(val)        # [attr~=w]
+        when :dash   then hay == val ||
+                          hay.starts_with?("#{val}-")     # [attr|=p]
+        when :prefix then !val.empty? && hay.starts_with?(val)
+        when :suffix then !val.empty? && hay.ends_with?(val)
+        when :substr then !val.empty? && hay.includes?(val)
+        else              false
+        end
       end
 
       # The CSS specificity triple (a, b, c): id, class and tag counts
-      # summed over the selector's compounds (`*` adds nothing).
+      # summed over the selector's compounds (`*` adds nothing; the
+      # attribute tests and pseudo-classes count as classes; a
+      # pseudo-ELEMENT counts as an element — CSS Selectors 3.6).
       private def selector_specificity(parts : Array(SelPart)) : {Int32, Int32, Int32}
         a = b = c = 0
         parts.each do |_, sel|
           a += 1 if sel.id
-          b += sel.classes.size
-          c += 1 if sel.tag && sel.tag != "*"
+          b += sel.classes.size + sel.attrs.size + (sel.pclass ? 1 : 0)
+          c += 1 if (sel.tag && sel.tag != "*") || sel.pseudo
         end
         {a, b, c}
       end
@@ -939,6 +1134,19 @@ module Egui
             # inherit chain and run styles read (`font: 50px/1 Ahem`
             # → size/line-height/family).
             Html.font_shorthand(v).each { |lk, lv| map[lk] = lv }
+          elsif k == "margin-inline" || k == "padding-inline"
+            # CSS logical properties (LTR engine): the inline-axis
+            # shorthand's slots map to the physical sides — one value
+            # both sides, two values start/end (CSS Logical 2.2)
+            slots = v.split
+            if (s0 = slots[0]?)
+              map["#{k.split("-")[0]}-left"] = s0
+              map["#{k.split("-")[0]}-right"] = slots[1]? || s0
+            end
+          elsif k == "margin-inline-start" || k == "padding-inline-start"
+            map["#{k.split("-")[0]}-left"] = v
+          elsif k == "margin-inline-end" || k == "padding-inline-end"
+            map["#{k.split("-")[0]}-right"] = v
           else
             map[k] = v
           end
@@ -960,13 +1168,24 @@ module Egui
 
       # `inherit` keyword substitution: the nearest enclosing declared
       # value on the walk chain (the CSS computed-value chain
-      # approximated on declarations).
-      private def resolve_inherit(style : String) : String
+      # approximated on declarations). A font-relative inherited
+      # length (`border-width: 1em` under a `font-size: 2em` child)
+      # resolves to px HERE — the parent's computed value, not the
+      # child's re-resolution (CSS 6.2.1: inherit takes the computed
+      # value); the decl stack at #css_style time IS the parent chain,
+      # so #font_len_px resolves against the parent's font.
+      private def resolve_inherit(style : String, ui : Ui? = nil) : String
+        ui ||= @walk_ui
         return style if @decl_stack.empty?
         decls = Html.declarations(style)
         return style unless decls.any? { |_, v| v.strip.downcase == "inherit" }
         decls.map do |k, v|
-          v.strip.downcase == "inherit" ? {k, inherited(k) || v} : {k, v}
+          next {k, v} unless v.strip.downcase == "inherit"
+          par = inherited(k) || v
+          if ui && (px = font_len_px(par, ui))
+            par = "#{px}px" # the parent's computed length (inherit-computed-002)
+          end
+          {k, par}
         end.map { |k, v| "#{k}: #{v}" }.join("; ")
       end
 
@@ -1122,6 +1341,7 @@ module Egui
       # register first: local files synchronously (the deferred
       # family is usable THIS frame), remote urls through WebFonts.
       def show(ui : Ui) : Nil
+        @walk_ui = ui
         @float_bands.clear
         @first_letter = nil
         @pseudo_before = nil
@@ -3535,6 +3755,10 @@ module Egui
       # margin (the max), so nothing applies inside the border box.
       private def first_child_margin_top(node : XML::Node, ui : Ui? = nil,
                                          ua_em : Float64? = nil) : Float64?
+        # the UA `1em` p reserve defaults to the ambient font size —
+        # every nesting level folds the same UA margin (the body call
+        # spells it explicitly, the plain block levels pick it up)
+        ua_em ||= ui.try(&.style.font_size)
         node.children.each do |c|
           next if skip_node?(c)
           d = display_of(c)
@@ -3544,7 +3768,7 @@ module Egui
           # block child — the scan continues past it)
           next if decl_map(c)["float"]?.try { |v| v.strip.downcase != "none" }
           decls = decl_map(c)
-          if c.name.downcase == "p"
+          own = if c.name.downcase == "p"
             # the UA `1em` paragraph margin-top survives an author
             # margin that doesn't spell the top side (`p { margin-
             # bottom: … }` — the top reserve still collapses with the
@@ -3553,33 +3777,63 @@ module Egui
               # font-relative margins (`margin: 1em 0`) resolve against
               # the child's computed font (see #font_len_px); the
               # ui-less spelling keeps the px-only historical parse
-              return ui ? (font_len_px(v, ui) || 0.0) :
-                          (Html.css_margin_len(v) || 0.0)
-            end
-            if (v = decls["margin"]?)
+              ui ? (font_len_px(v, ui) || 0.0) :
+                  (Html.css_margin_len(v) || 0.0)
+            elsif (v = decls["margin"]?)
               box = ui ? Html.margin_box(v, ui, computed_font_size(ui, nil)) :
                          Html.margin_box(v)
-              return box.try(&.top) ||
-                     (ui && (tok = v.split[0]?) ? (font_len_px(tok, ui) || 0.0) : 0.0)
+              box.try(&.top) ||
+                (ui && (tok = v.split[0]?) ? (font_len_px(tok, ui) || 0.0) : 0.0)
+            else
+              ua_em
             end
-            return ua_em
-          end
-          if (v = decls["margin-top"]?)
-            # font-relative margins (`margin: 1em 0`) resolve against
-            # the child's computed font (see #font_len_px); the ui-less
-            # spelling keeps the px-only historical parse
-            return ui ? (font_len_px(v, ui) || 0.0) :
-                        (Html.css_margin_len(v) || 0.0)
-          end
-          if (v = decls["margin"]?)
+          elsif (v = decls["margin-top"]?)
+            ui ? (font_len_px(v, ui) || 0.0) : (Html.css_margin_len(v) || 0.0)
+          elsif (v = decls["margin"]?)
             box = ui ? Html.margin_box(v, ui, computed_font_size(ui, nil)) :
                        Html.margin_box(v)
-            return box.try(&.top) ||
-                   (ui && (tok = v.split[0]?) ? (font_len_px(tok, ui) || 0.0) : 0.0)
+            box.try(&.top) ||
+              (ui && (tok = v.split[0]?) ? (font_len_px(tok, ui) || 0.0) : 0.0)
+          else
+            0.0
           end
-          return 0.0
+          # the adjoining fold (CSS 8.3.1): the child's own top margin
+          # collapses further with its first block child's — the max
+          # lifts to the outermost border box (`body > div > p`)
+          if top_margins_adjoining?(decls)
+            inner = first_child_margin_top(c, ui, ua_em)
+            own = {own || 0.0, inner || 0.0}.max if inner
+          end
+          return own
         end
         nil
+      end
+
+      # Whether the element's top margin stays ADJOINING its first
+      # child's top margin: nothing separates them — no top
+      # padding/border, no BFC-establishing overflow/position. The
+      # block-display and float gates live in the caller.
+      private def top_margins_adjoining?(decls : Hash(String, String)) : Bool
+        ov = decls["overflow"]?
+        return false if ov && ov.strip.downcase != "visible"
+        pos = decls["position"]?
+        return false if pos && {"absolute", "fixed", "sticky"}.includes?(
+          pos.strip.downcase)
+        # a top padding separates (a zero one doesn't — adjoining
+        # margins need no border/padding in between); the px-only
+        # length parse stands in for the font-resolved one (the
+        # collapse gate only cares about zero vs non-zero)
+        if (v = decls["padding-top"]?) ||
+           (v = decls["padding"]?.try { |s| s.split[0]? })
+          return false if (px = Html.css_margin_len(v)) && px > 0
+        end
+        # a top border separates when its declaration turns a style on
+        ["border-top", "border"].each do |k|
+          next unless (v = decls[k]?)
+          return false if v.split.any? { |t|
+            Html::BORDER_STYLE_KEYWORDS.includes?(t.downcase) }
+        end
+        true
       end
 
       # The minimal CSS right-float slice: the box leaves the flow and
@@ -5302,10 +5556,24 @@ module Egui
       private def computed_size_step(v : String, cur : Float64,
                                      fam : String?, ui : Ui) : Float64
         s = v.strip.downcase
+        # a NEGATIVE font-size is an invalid declaration (CSS 15.7:
+        # font-size takes non-negative values) — the step keeps the
+        # enclosing computed size (c526-font-sz-003's `-0.5in`)
+        return cur if s.starts_with?('-')
         if s.ends_with?("px") && (n = s.rchop("px").to_f64?)
           n
         elsif s.ends_with?("pt") && (n = s.rchop("pt").to_f64?)
           n * 96.0 / 72.0
+        elsif s.ends_with?("pc") && (n = s.rchop("pc").to_f64?)
+          n * 16.0 # 1pc = 12pt = 16px at the 96dpi reference
+        elsif s.ends_with?("in") && (n = s.rchop("in").to_f64?)
+          n * 96.0
+        elsif s.ends_with?("cm") && (n = s.rchop("cm").to_f64?)
+          n * 96.0 / 2.54
+        elsif s.ends_with?("mm") && (n = s.rchop("mm").to_f64?)
+          n * 96.0 / 25.4
+        elsif s.ends_with?("%") && (n = s.rchop("%").to_f64?)
+          n * cur / 100.0
         elsif s.ends_with?("rem") && (n = s.rchop("rem").to_f64?)
           n * ui.style.font_size
         elsif s.ends_with?("em") && (n = s.rchop("em").to_f64?)
@@ -5402,6 +5670,18 @@ module Egui
           end
           fonts = family ? ui.ctx.fonts_for(family) : ui.fonts
           n * fonts.x_height_at(size)
+        elsif s.ends_with?("ch") && (n = s.rchop("ch").to_f64?)
+          # `ch` — the same family walk, the "0" advance width
+          # (Fonts#ch_width_at); `family` reuses the ex branch's var
+          # (one scope — no second declaration)
+          size2 = computed_font_size(ui, nil)
+          family = nil
+          @decl_stack.each do |m|
+            next if family
+            family = css_family(m["font-family"]) if m["font-family"]?
+          end
+          fonts2 = family ? ui.ctx.fonts_for(family) : ui.fonts
+          n * fonts2.ch_width_at(size2)
         else
           Html.style_len_px(s)
         end

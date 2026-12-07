@@ -2750,8 +2750,9 @@ module Egui
         # `first_margin_top` above — the collapse may lift the box's
         # own margin to the child's)
         eff_top = mt == 0.0 ? {mar_top, first_margin_top || 0.0}.max : mar_top
-        child.margin_absorb = eff_top if absorb_child_margin &&
-                                         mt == 0.0 && eff_top > 0.0
+        if absorb_child_margin && mt == 0.0 && eff_top > 0.0
+          child.margin_absorb = eff_top
+        end
         # CSS `direction: rtl` (see the `rtl` flag above)
         child.rtl_static = true if rtl
 

@@ -98,6 +98,13 @@ module Egui
       size * 0.5
     end
 
+    # The `ch` unit (CSS): the advance width of "0" in the stack at
+    # `size`. The generic measure covers every backend; stacks with a
+    # cached glyph table may override.
+    def ch_width_at(size : Float64) : Float64
+      measure("0", size).x
+    end
+
     # Memoized `measure` for STATIC text (label-like widgets — see
     # AtlasFonts#measure_cached for the cache design). The base class
     # and every non-AtlasFonts backend just measure; only the real

@@ -68,12 +68,13 @@ module Egui
     # ("green", "red", …) → the table. nil on anything else (the
     # declaration is skipped, not guessed).
     def self.color(s : String) : Color32?
-      return NAMED_COLORS[s.strip.downcase] if NAMED_COLORS.has_key?(s.strip.downcase)
+      t = css_unescape(s.strip)
+      return NAMED_COLORS[t.downcase] if NAMED_COLORS.has_key?(t.downcase)
       # CSS `transparent` — a fully transparent black (works as a
       # background fill, a border color, anything a color fits)
-      return Color32.new(0, 0, 0, 0) if s.strip.downcase == "transparent"
-      return nil unless s.starts_with?('#')
-      hex = s[1..]
+      return Color32.new(0, 0, 0, 0) if t.downcase == "transparent"
+      return nil unless t.starts_with?('#')
+      hex = t[1..]
       hex = hex.chars.map { |c| "#{c}#{c}" }.join if hex.size == 3
       return nil unless hex.size == 6 || hex.size == 8
       pair = ->(i : Int32) { hex[i, 2].to_u8?(16) }
@@ -83,6 +84,37 @@ module Egui
       a = hex.size == 8 ? pair.call(6) : 255_u8
       return nil unless r && g && b && a
       Color32.new(r, g, b, a)
+    end
+
+    # CSS escape sequences in a token (CSS Syntax 4.3.8, the "consume
+    # escaped code point" rule): `\HHHH` reads 1-6 hex digits plus one
+    # optional whitespace terminator as a code point, `\X` (any other
+    # char) as the literal X — `g\re\45n` names the green keyword.
+    def self.css_unescape(s : String) : String
+      return s unless s.includes?('\\')
+      String.build do |b|
+        i = 0
+        n = s.size
+        while i < n
+          ch = s[i]
+          if ch == '\\' && (m = s[i..].match(/\A\\([0-9a-fA-F]{1,6})(\r\n|[ \t\r\n\f])?/))
+            hex = m[1]
+            cp = hex.to_i?(16) || 0xFFFD
+            b << cp.chr unless cp.zero? || cp > 0x10FFFF ||
+                                (0xD800..0xDFFF).includes?(cp)
+            i += m[0].size
+          elsif ch == '\\'
+            i += 1
+            if i < n
+              b << s[i]
+              i += 1
+            end
+          else
+            b << ch
+            i += 1
+          end
+        end
+      end
     end
 
     # "key: value; key: value" → the parsed per-key pairs (empty
@@ -99,8 +131,29 @@ module Egui
       end.reject do |k, v|
         next true if k.empty? || v.empty?
         next true if k == "background-image" && !background_image_value?(v)
+        # CSS error handling (3.1): an invalid declaration drops at
+        # parse time — a bad `color` (`'red'`, `#red`) must not sit in
+        # the cascade overriding the previous valid one
+        # (colors/colors-007). The `!important` flag strips BEFORE the
+        # check — `green!important` is a valid color plus a flag, not
+        # junk (cascade-009's `color: green!important`)
+        next true if k == "color" &&
+                     !color_value?(v.sub(/!\s*important\s*\z/i, ""))
         false
       end
+    end
+
+    # A valid `color` property value: a color keyword/hex/functional
+    # spelling, currentColor, or the universal keywords.
+    def self.color_value?(v : String) : Bool
+      t = v.strip.downcase
+      return true if {"inherit", "initial", "unset", "revert",
+                      "currentcolor"}.includes?(t)
+      # locals, not the inline `!x.nil? || !y` spelling — the inline
+      # form mis-evaluates here (the callers saw `true` on junk)
+      c = color(v)
+      r = rgba_color?(v)
+      !c.nil? || !r.nil?
     end
 
     # A valid `background-image` value: `none` or a comma list of
