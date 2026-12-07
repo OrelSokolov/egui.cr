@@ -21,6 +21,10 @@ module Egui
     # locale → page_id → localized title.
     @@pages : Hash(String, Hash(String, String)) =
       {} of String => Hash(String, String)
+    # locale → ключ → строка (общая таблица: права Requirements,
+    # состояния, любые app-ключи).
+    @@strings : Hash(String, Hash(String, String)) =
+      {} of String => Hash(String, String)
 
     # The active locale — the lookup key into the pages table.
     def self.locale : String
@@ -44,9 +48,26 @@ module Egui
       @@pages[@@locale]?.try(&.[page_id]?)
     end
 
+    # Общие строки: locale → {ключ => текст}. Ре-регистрация обновляет
+    # отдельные записи, остальное не трогает.
+    def self.register_strings(locale : String,
+                              strings : Hash(String, String)) : Nil
+      table = (@@strings[locale] ||= {} of String => String)
+      strings.each { |key, text| table[key] = text }
+    end
+
+    # Значение по ключу в текущей локали; фолбэк — дефолт-локаль
+    # ("en"); nil = перевода нет (потребитель решает: показать сам
+    # ключ как диагностику или своё значение).
+    def self.t(key : String) : String?
+      @@strings[@@locale]?.try(&.[key]?) ||
+        (@@locale == "en" ? nil : @@strings["en"]?.try(&.[key]?))
+    end
+
     # Drop every table (spec isolation).
     def self.reset : Nil
       @@pages = {} of String => Hash(String, String)
+      @@strings = {} of String => Hash(String, String)
       @@locale = "en"
     end
   end

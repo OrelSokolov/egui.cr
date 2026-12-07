@@ -56,6 +56,23 @@ module Egui
 
       # The shared implementation over the shim's uniform camera C API.
       class NativeCam < Camera::Implementation
+        {% if flag?(:darwin) && !flag?(:ios) %}
+        # Камера — TCC-право macOS: бэкенд при установке ставит чекер
+        # и фикс в реестр прав (system_ports/requirements.cr); метка
+        # права — в каталоге CATALOG. Платформы без permission-модели
+        # ничего не ставят — на странице переходов состояние OK.
+        def initialize
+          SystemPorts::Requirements.check(:camera) { permission_granted? }
+          SystemPorts::Requirements.fix(:camera) do
+            open_permission_settings
+          end
+        end
+
+        def open_permission_settings : Bool
+          SystemPorts::OpenUrl.show(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+        end
+        {% end %}
         {% if flag?(:win32) %}
           # The shim's LoadLibrary probe: false on N editions without
           # Media Foundation (mfplat.dll missing), true elsewhere.

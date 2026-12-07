@@ -142,6 +142,12 @@ module Egui
         false
       end
 
+      # Открыть системные настройки права (фик реестра; зовётся
+      # бэкендом, когда он ставит fix).
+      def open_permission_settings : Bool
+        false
+      end
+
       def request_permission! : Nil
       end
 
