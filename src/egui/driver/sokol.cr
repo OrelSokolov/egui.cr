@@ -3494,12 +3494,41 @@ module Egui
       # backend chain, memoized per file (see @@materialized) and baked
       # into the registry's shared glyph atlas. Evictable by LRU (see
       # #evict_stale_stacks) — a re-pick simply re-parses the file.
+      #
+      # A ONE-FILE stack rides the bundled symbol fallback faces behind
+      # it — the same two #install_bundled_fonts chains into its app
+      # stacks. Cut stacks ("wght:<path>", what a .bold RichText
+      # resolves through on the weight axis) and the one-file system
+      # families carry no chain of their own, so the symbols the UI
+      # draws (the braille spinner ⠋, tree arrows ▾, ✓) would render as
+      # .notdef through them — a bold spinner logged one warning per
+      # braille codepoint. Metrics still come from the stack's own
+      # primary face; the fallbacks only fill the glyphs it lacks.
       private def self.materialize_font(paths : Array(String)) : Egui::Driver::AtlasFonts?
         key = paths.first? || return nil
         unless @@materialized.has_key?(key)
-          @@materialized[key] = fonts_from_system(paths, shared_atlas)
+          stack = paths
+          if paths.size == 1 &&
+             !(extra = symbol_fallback_faces.reject { |p| p == paths.first }).empty?
+            stack = paths + extra
+          end
+          @@materialized[key] = fonts_from_system(stack, shared_atlas)
         end
         @@materialized[key]
+      end
+
+      # The bundled symbol faces a one-file deferred stack chains (see
+      # #materialize_font). Empty on a device whose sandbox ships no
+      # assets/fonts (Android) — stacks stay exactly as registered.
+      @@symbol_fallback_faces : Array(String)? = nil
+
+      private def self.symbol_fallback_faces : Array(String)
+        @@symbol_fallback_faces ||= begin
+          dir = File.expand_path("../../../assets/fonts", __DIR__)
+          ["NotoSansSymbols2-Regular.ttf", "NotoSansMath-Arrows-Regular.ttf"]
+            .map { |f| File.join(dir, f) }
+            .select { |p| File.exists?(p) }
+        end
       end
 
       # The stack a TextCmd's family resolves to (the backend twin of

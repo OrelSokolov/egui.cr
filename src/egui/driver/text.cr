@@ -231,6 +231,11 @@ module Egui
         pen = 0.0
         prev = 0
         text.each_char_with_index do |ch, idx|
+          # Line separators are whitespace, never glyphs: #layout breaks
+          # rows on them, but a direct measure/walk caller passing raw
+          # multi-line text used to look U+000A up in the cmap — a
+          # .notdef blank box plus a spurious "no glyph" warning.
+          next if ch == '\n' || ch == '\r'
           gid = glyph_index(ch.ord)
           warn_missing_glyph(ch) if gid == 0
           pen += kern_at(prev, gid, size) if prev > 0
