@@ -129,6 +129,14 @@ module Egui
     @@log_flagged : Hash(UInt64, Set(Int64)) = Hash(UInt64, Set(Int64)).new
 
     def self.log_install! : Nil
+      # Android: cwd is read-only (a NativeActivity process starts in
+      # "/"), and the log is a desktop dev aid — opening it there
+      # raises File::Error and takes the process down (SIGSEGV via the
+      # unhandled raise in the pre-frame boot). Skip on any mobile
+      # container platform; EGUI_SCROLL_LOG=0 does the same anywhere.
+      {% if flag?(:android) || flag?(:ios) %}
+        return
+      {% end %}
       return if ENV["EGUI_SCROLL_LOG"]? == "0"
       @@log_path = ".#{File.basename(PROGRAM_NAME)}_scroll"
       # Файл и строка в stdout — СРАЗУ при старте: живой лог виден

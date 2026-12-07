@@ -768,7 +768,7 @@ module Egui
     # died in the RENDER path (destroyed-Surface FenceMonitor abort),
     # not audio — this build is to confirm the Java backend is clean
     # under the same scenario. To go back: AudioRunner.new below.
-    SystemPorts::Audio.use(JavaAudioRunner.new)
+    SystemPorts::Audio.use(AudioRunner.new)
     SystemPorts::Microphone.use(MicRunner.new)
   end
 end
