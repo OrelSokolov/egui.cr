@@ -1228,6 +1228,20 @@ module Egui
           if ui && (px = font_len_px(par, ui))
             par = "#{px}px" # the parent's computed length (inherit-computed-002)
           end
+          # `border: inherit` takes the parent's computed border — its
+          # color slot is the parent's COMPUTED `color` (CSS Color 3:
+          # currentColor computes to the color value), not the using
+          # element's own ink (inherit-computed-001: `em {color: red;
+          # border: inherit}` paints the paragraph's black frame)
+          if k == "border" && par.split.none? { |t| Html.color(t) }
+            ink = inherited("color")
+            if ink
+              par = "#{par} #{ink.strip}"
+            elsif ui
+              dc = ui.style.visuals.text_color
+              par = "#{par} #{sprintf("#%02x%02x%02x", dc.r, dc.g, dc.b)}"
+            end
+          end
           {k, par}
         end.map { |k, v| "#{k}: #{v}" }.join("; ")
       end
