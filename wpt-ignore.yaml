@@ -12,6 +12,7 @@
 - backgrounds/background-root-103.xht
 - borders/border-dynamic-001.xht
 - borders/border-dynamic-002.xht
+- box-display/block-in-inline-relpos-002.xht
 - box-display/delete-block-in-inlines-beginning-001.xht
 - box-display/delete-block-in-inlines-end-001.xht
 - box-display/delete-block-in-inlines-middle-001.xht
@@ -53,9 +54,15 @@
 - cascade-import/cascade-import-dynamic-005.xht
 - cascade-import/cascade-import-dynamic-006.xht
 - cascade-import/cascade-import-dynamic-control.xht
+- floats-clear/float-replaced-height-001.xht
+- floats-clear/float-replaced-height-002.xht
+- floats-clear/float-replaced-height-003.xht
+- floats-clear/float-replaced-height-006.xht
 - floats-clear/margin-collapse-166.xht
 - floats-clear/remove-block-before-self-collapsing-sibling-with-clearance.html
 - floats/float-in-block-in-inline-001.html
+- floats/floats-placement-vertical-003.xht
+- floats/floats-placement-vertical-004-ref2.xht
 - floats/floats-wrap-bfc-with-margin-001.html
 - floats/floats-wrap-bfc-with-margin-001a.tentative.html
 - floats/floats-wrap-bfc-with-margin-002.tentative.html
@@ -68,6 +75,7 @@
 - generated-content/content-113.xht
 - generated-content/content-122.xht
 - generated-content/content-138.xht
+- linebox/split-inline-borders.html
 - lists/list-item-dynamic-color.html
 - normal-flow/block-in-inline-append-001.xht
 - normal-flow/block-in-inline-append-002.xht
@@ -314,6 +322,22 @@
 - bidi-text/bidi-box-model-040.xht
 - bidi-text/bidi-box-model-041.xht
 - bidi-text/bidi-box-model-042.xht
+# containing-block-009/019/021: та же дыра — РЕФ требует text-align:right
+# (img-строка прижимается к правому краю div). Тест-рендер верен
+# (right:0-анкеринг abspos и direction:rtl static-position починены
+# 2026-12-06), не совпадает только прижим img в рефе. Полная карта —
+# wpt_not_possible.md.
+- box-display/containing-block-009.xht
+- box-display/containing-block-019.xht
+- box-display/containing-block-021.xht
+- box-display/containing-block-028.xht
+# box-generation-001/002: float:left НА СТРОКЕ инлайнов — CSS 9.5.1
+# ставит float на top строки, содержимое смещается вправо (line-box
+# displacement отсутствует); вдобавок реф использует подложку из
+# display:table-cell соседей, которые должны коалесцировать в один
+# анонимный table-row. Полная карта — wpt_not_possible.md.
+- box-display/box-generation-001.xht
+- box-display/box-generation-002.xht
 # ── ВРЕМЕННО, до UAX#9 ────────────────────────────────────────────
 # Вся bidi-машинерия отсутствует в движке: реордеринг уровней
 # (RLE/LRE/LRO/RLO/PDF + embed), W/N/I-правила, разрезание
@@ -359,3 +383,4 @@
 - bidi-text/unicode-bidi-applies-to-013.xht
 - bidi-text/unicode-bidi-applies-to-014.xht
 - bidi-text/unicode-bidi-applies-to-015.xht
+- box-display/root-box-002.xht

@@ -539,6 +539,11 @@ module Egui
       # which behaves as padding. Resolved px per side; forwarded to
       # `Ui#box`'s `css_margin` (the flow-gap mechanism).
       property css_margin : StyleBox?
+      # CSS `direction` (`rtl`/`ltr`, inherited): the out-of-flow
+      # static-position resolution reads it — a `left/top: auto`
+      # absolute child of an rtl block pins its RIGHT margin edge at
+      # the static position (CSS 10.3.7).
+      property css_direction : String?
       # The element's computed font (CSS): the size/family the
       # font-relative lengths (`width: 1em`, `height: 2ex`) resolve
       # against — `Ui#box`'s `font_size`/`font_family` arguments.
@@ -630,9 +635,17 @@ module Egui
         return nil if side_widths.empty? && side_colors.empty? &&
                       side_styles.empty?
         side = ->(s : Symbol) do
-          on = side_styles[s]? || style_on || uniform_on
-          SideStroke.new(on ? (side_widths[s]? || default_width) : 0.0,
-            side_colors[s]? || default_color)
+          explicit_style = side_styles[s]?
+          on = explicit_style || style_on || uniform_on
+          # A side turned on with no per-side width token takes the
+          # uniform width the caller resolved (`border-width` scalar or
+          # the initial `medium` 3px — the caller's `||= 3.0` supplies
+          # it when no width was declared at all; CSS 8.5.4: the width
+          # slots reset to medium when the style is set and no length
+          # is spelled; `-1pt` is invalid and drops to it). The uniform
+          # gates (`style_on`/`uniform_on`) keep the caller's scalar.
+          width = side_widths[s]? || default_width
+          SideStroke.new(on ? width : 0.0, side_colors[s]? || default_color)
         end
         StrokeSides.new(side.call(:top), side.call(:right),
           side.call(:bottom), side.call(:left))
@@ -771,7 +784,14 @@ module Egui
           base.stroke = color(val)
           base.legacy_stroke = true
         when "border-color"
-          base.stroke = color(val)
+          # `inherit`/`currentColor`: CSS — the keyword (as of
+          # css-color-3 inherited as a keyword, border-color-012)
+          # resolves at THIS element: the computed ink
+          # (`.inner {border-color: inherit; color: green}` paints
+          # green, not the ambient ink)
+          base.stroke = color(val) ||
+                        ({"inherit", "currentcolor"}.includes?(
+                           val.strip.downcase) ? fallback_ink : nil)
         when "border-style"
           # CSS `border-style`: the keyword re-styles the uniform
           # stroke (dashed/dotted/double/groove/ridge/inset/outset);
@@ -990,6 +1010,12 @@ module Egui
               else                      StyleBox.new(b.top, b.right, b.bottom, n)
               end
           end
+        when "direction"
+          # CSS §10 text direction — `ltr`/`rtl` only, whitespace
+          # tolerated; any other value drops the declaration (CSS
+          # parsing rules)
+          v = val.strip.downcase
+          base.css_direction = v if {"ltr", "rtl"}.includes?(v)
         when "position"
           base.position = val
         when "z-index"
@@ -1354,6 +1380,9 @@ module Egui
             # declaration vocabulary), reserves/collapses through the
             # flow-gap mechanism
             css_margin: params.css_margin,
+            # CSS `direction: rtl` — the static-position side for the
+            # box's out-of-flow children (see #placed_box)
+            css_direction: params.css_direction,
             # CSS block flow: divs stack contiguously (margins only)
             flow_gap: 0.0,
             &block
@@ -1544,13 +1573,30 @@ module Egui
     # content-sized block like the browser's `<pre>`, NOT the full
     # available height a bare scroll area would take (in an unbounded
     # parent that would swallow the rest of the page).
-    def pre(text : String, **attrs) : Rect?
-      line_h = style.font_size * Fonts::LINE_H_FACTOR
-      height = text.count('\n') * line_h + line_h + 8.0
+    def pre(text : String, line_height : Float64? = nil,
+            font_size : Float64? = nil, **attrs) : Rect?
+      # the walk chain's font-size (CSS: `pre` inherits it — the UA
+      # sheet only forces the monospace FAMILY, not the size); nil
+      # keeps the ambient size
+      fs = font_size || style.font_size
+      # the Label multiplier (`1` = the font's own size per line); the
+      # height estimate resolves it against the resolved font size
+      lh_px = line_height ? line_height * fs : fs * Fonts::LINE_H_FACTOR
+      height = text.count('\n') * lh_px + lh_px + 8.0
+      # the pre owns a box (the `style:` margins — the UA `pre
+      # {margin: 1em 0}` — reserve through the box's css_margin)
       rect = nil
-      html_block(attrs) do |ui|
-        rect = ui.scroll_area(max_height: height, hbar: :bottom) do |area|
-          area.rich(RichText.new(text).code, wrap: false)
+      div(**attrs) do |ui|
+        rect = ui.scroll_area(max_height: height, hbar: :bottom,
+          show_bars: false) do |area|
+          # `show_bars: false` (CSS `scrollbar-width: none`): the UA
+          # `pre` never scrolls vertically (the box is its content's
+          # own height) and no strips are reserved — the text takes
+          # the full extent
+          rt = RichText.new(text).code
+          rt = rt.size(fs) if font_size
+          area.add(Label.new(rt, wrap: false,
+            line_height: line_height))
         end
       end
       rect

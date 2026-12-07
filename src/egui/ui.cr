@@ -113,6 +113,14 @@ module Egui
     @flow_prev_v : Float64? = nil
     @flow_prev_h : Float64? = nil
     @flow_pending : StyleBox? = nil
+    # The last flow item's full margin box (see #record_flow_trailing):
+    # the out-of-flow shrink-wrap (#placed_box) reads the trailing
+    # right/bottom margins the flow bookkeeping itself drops.
+    getter flow_trailing : StyleBox? = nil
+    # CSS `direction: rtl` flow (inherited): an out-of-flow child with
+    # auto left/right pins its RIGHT margin edge at the static position
+    # — the flow region's right edge (CSS 10.3.7, #placed_box).
+    property rtl_static : Bool = false
     @flow_started : Bool = false
     # The leading-gap correction the CURRENT item consumed at its start
     # (#apply_flow_gap) and the previous sibling's trailing margin that
@@ -253,6 +261,11 @@ module Egui
     # left_to_right layouts.
     @row_h : Float64 = 0.0
 
+    # The flow row height (see #@row_h): read/restored by the html
+    # line-box two-pass — #flush_inline measures the row at the same
+    # origin #horizontal would open it at.
+    property row_h : Float64
+
     # Seed the row height (see #@row_h): #horizontal and #add_sized open
     # a row whose baseline height is known upfront.
     def seed_row_height(h : Float64) : Nil
@@ -391,8 +404,9 @@ module Egui
     # `overflow-y`: the content grows past the bottom on purpose,
     # clipped by `clip` and scrolled by the owning ScrollArea).
     # The flow advance spacing: zero in tight flow (CSS — gaps are
-    # margins), the theme item spacing otherwise.
-    private def flow_spacing : Vec2
+    # margins), the theme item spacing otherwise. Public for the same
+    # two-pass line-box reader (#flush_inline).
+    def flow_spacing : Vec2
       tight_flow? ? Vec2.zero : style.spacing.item_spacing
     end
 
@@ -671,6 +685,12 @@ module Egui
     # stacking with the default item_spacing.
     private def record_flow_trailing : Nil
       if (pend = @flow_pending)
+        # The full margin box rides along for the out-of-flow
+        # shrink-wrap (#placed_box): CSS 10.3.7 preferred widths include
+        # the contents' margin boxes, but the flow bookkeeping below
+        # only carries the NEXT sibling's collapsed gap — the trailing
+        # right margin is otherwise dropped in vertical flow.
+        @flow_trailing = pend
         if @layout.horizontal?
           @flow_prev_h = pend.right
         else
@@ -763,6 +783,7 @@ module Egui
       child.set_style_scope(@style_scope)
       child.scope_hover_ids = @scope_hover_ids
       child.pos_context = @pos_context
+      child.rtl_static = @rtl_static
       child.unit_slot = @unit_slot
       child.unit_explicit = @unit_explicit
       child.scroll_port = @scroll_port
@@ -1409,8 +1430,10 @@ module Egui
     # on horizontal scrolling with the bar on that edge (see ScrollArea).
     def scroll_area(max_height : Float64? = nil, scrollbar : Symbol = :overlay,
                     vbar : Symbol = :right, hbar : Symbol? = nil,
-                    virtual : Bool = false, &block : Ui ->) : Rect
-      ScrollArea.new(max_height, scrollbar, vbar, hbar, nil, virtual).show(self, &block)
+                    virtual : Bool = false, show_bars : Bool = true,
+                    &block : Ui ->) : Rect
+      ScrollArea.new(max_height, scrollbar, vbar, hbar, nil, virtual,
+        show_bars: show_bars).show(self, &block)
     end
 
     # A virtualized row of a `virtual:` ScrollArea: the row's extent
@@ -2188,6 +2211,11 @@ module Egui
             bg_image : BackgroundLayer? = nil,
             flow_gap : Float64? = nil,
             css_margin : StyleBox? = nil,
+            # CSS `direction` (`rtl`/`ltr`): sets the static-position
+            # side for this box's out-of-flow children (`left/top: auto`
+            # pins the right margin edge in an rtl flow — CSS 10.3.7;
+            # see #placed_box and `rtl_static`)
+            css_direction : String? = nil,
             # CSS first-in-flow-child margin collapse: with no top
             # padding/border on the box, the first block child's
             # margin-top collapses with the box's own — the MAX rides
@@ -2451,6 +2479,7 @@ module Egui
           cb_pad: Vec2.new(cb_pad_x, cb_pad_y),
           cb_border: Vec2.new(cb_border_x, cb_border_y),
           cb_margin: Vec2.new(ml_margin, mar_top),
+          cb_margin_end: Vec2.new(mar_right, mar_bottom),
           # CSS static position (the auto offsets): the box sits where
           # its flow slot WOULD be — the previous sibling's trailing
           # margin still applies (the pending gap the flow branch
@@ -2482,9 +2511,13 @@ module Egui
         eff_top = mt == 0.0 && first_margin_top ?
                     margin_collapse_pair(mar_top, first_margin_top) : mar_top
         if eff_top != 0.0 || mar_bottom != 0.0
-          reserve_flow_margin(StyleBox.new(eff_top, 0.0, mar_bottom, 0.0))
+          reserve_flow_margin(StyleBox.new(eff_top, mar_right, mar_bottom,
+            ml_margin))
         end
       end
+      # CSS `direction: rtl` — this box's flow children resolve their
+      # out-of-flow static position from the RIGHT edge (CSS 10.3.7).
+      rtl = css_direction.try(&.strip.downcase) == "rtl"
       apply_flow_gap
       # CSS `position: sticky` (see #sticky_shift): the box keeps its
       # flow slot — space reserved, siblings never move — while the
@@ -2719,6 +2752,8 @@ module Egui
         eff_top = mt == 0.0 ? {mar_top, first_margin_top || 0.0}.max : mar_top
         child.margin_absorb = eff_top if absorb_child_margin &&
                                          mt == 0.0 && eff_top > 0.0
+        # CSS `direction: rtl` (see the `rtl` flag above)
+        child.rtl_static = true if rtl
 
       # A `relative`/`sticky` box is the containing block for its
       # `absolute` descendants (CSS: sticky is a positioned value too).
@@ -3473,6 +3508,12 @@ module Egui
       @min_rect = @min_rect.union(row.min_rect)
       @cursor = Pos2.new(@max_rect.min.x,
         row.min_rect.bottom + flow_spacing.y)
+      # The row block IS flow content: whatever follows is no longer
+      # the parent's first child — a following box's leading margin
+      # must not parent-absorb (#apply_flow_gap's `!@flow_started`
+      # branch), it collapses against the row as a sibling. The same
+      # record #record_flow_trailing makes for ordinary items.
+      @flow_started = true
       # A horizontal parent continues on a fresh line below the row
       # block — its line-height tracker starts over.
       @row_h = 0.0 if @layout.horizontal?
@@ -3643,6 +3684,7 @@ module Egui
                            cb_pad : Vec2 = Vec2.zero,
                            cb_border : Vec2 = Vec2.zero,
                            cb_margin : Vec2 = Vec2.zero,
+                           cb_margin_end : Vec2 = Vec2.zero,
                            &block : Ui ->) : Rect
       ctx = @ctx
       ctx.memory.use_id(placement.id)
@@ -3662,26 +3704,45 @@ module Egui
         outer_h || measured.try(&.y) || Overlay::ESTIMATE.y)
 
       cb = placement.containing
+      # The offsets pin the box's MARGIN box (CSS 10.3.7: the offset is
+      # the distance from the containing block edge to the margin edge),
+      # so the painted border box insets by the element's own margins on
+      # each anchored side (the static branch reads them pre-applied:
+      # `static_dy` folds the collapsed leading margin in).
+      mx = cb_margin.x
+      my = cb_margin.y
+      mx_end = cb_margin_end.x
+      my_end = cb_margin_end.y
       x, x_edge =
         if (l = placement.left) && (r = placement.right)
-          {cb.min.x + l, cb.max.x - r}
+          {cb.min.x + l + mx, cb.max.x - r - mx_end}
         elsif (l = placement.left)
-          {cb.min.x + l, cb.max.x}
+          {cb.min.x + l + mx, cb.max.x}
         elsif (r = placement.right)
-          {cb.max.x - r - size.x, cb.max.x - r}
+          {cb.max.x - r - mx_end - size.x, cb.max.x - r - mx_end}
         else
-          {@cursor.x, cb.max.x}
+          # the static position: the would-be flow slot. In an rtl flow
+          # (CSS 10.3.7) the static position pins the RIGHT margin edge
+          # — the flow region's right edge — so the border box hangs
+          # leftward of it by the box's width and right margin.
+          x = if @rtl_static && !placement.left && !placement.right
+            @max_rect.right - mx_end - size.x
+          else
+            @cursor.x + mx
+          end
+          {x, cb.max.x}
         end
       y, y_edge =
         if (t = placement.top) && (b = placement.bottom)
-          {cb.min.y + t, cb.max.y - b}
+          {cb.min.y + t + my, cb.max.y - b - my_end}
         elsif (t = placement.top)
-          {cb.min.y + t, cb.max.y}
+          {cb.min.y + t + my, cb.max.y}
         elsif (b = placement.bottom)
-          {cb.max.y - b - size.y, cb.max.y - b}
+          {cb.max.y - b - my_end - size.y, cb.max.y - b - my_end}
         else
           # the static position: the would-be flow slot (see
-          # #static_position_dy — the pending sibling gap rides in)
+          # #static_position_dy — the pending sibling gap rides in,
+          # already carrying the collapsed own margin)
           {@cursor.y + static_dy, cb.max.y}
         end
       # The pinned point is the OUTER rect's top-left; the content
@@ -3693,7 +3754,10 @@ module Egui
       stretch_x = !!(placement.left && placement.right)
       stretch_y = !!(placement.top && placement.bottom)
       content_min = Pos2.new(x + m.x, y + m.y)
-      content_w = definite_w ? {definite_w, 1.0}.max
+      # A DEFINITE 0 extent stays 0 (CSS `width: 0` — the 019/020/021/
+      # 022 containing-block corpus: a 0-wide padded abspos box hosts
+      # rtl/ltr static-position children exactly at its content edge)
+      content_w = definite_w ? {definite_w, 0.0}.max
                              : {x_edge - m.x - content_min.x, 1.0}.max
       content_h = definite_h ? {definite_h, 1.0}.max
                              : (stretch_y ? {y_edge - m.y - content_min.y, 1.0}.max : 1e6)
@@ -3738,8 +3802,7 @@ module Egui
       # positioned descendants is the box's PADDING box — the border
       # edge (inset by the borders) spanning the padding + the
       # content; the box's own margins sit outside it.
-      pc_min = Pos2.new(x + cb_margin.x + cb_border.x,
-        y + cb_margin.y + cb_border.y)
+      pc_min = Pos2.new(x + cb_border.x / 2.0, y + cb_border.y / 2.0)
       # `size` here is the OUTER box (the content + the chrome): the
       # padding box strips the borders back off
       pc_size = Vec2.new(stretch_x ? x_edge - x - cb_margin.x - cb_border.x
@@ -3809,6 +3872,18 @@ module Egui
       @unit_slot = {@unit_slot, child.unit_slot}.max
 
       outer = Rect.new(child.min_rect.min - m, child.min_rect.max + m)
+      # CSS shrink-to-fit (10.3.7): the preferred extents of the
+      # contents include their MARGIN boxes — but a flow child's own
+      # margins never reach this Ui's min_rect (the paint-only
+      # `margin.left` shift, the trailing margin riding the next
+      # sibling's gap — see the #box flow tail). The out-of-flow
+      # shrink-wrap adds the last flow child's trailing sides back on
+      # the hugged axes (a stretched/definite axis overrides below).
+      if (trail = child.flow_trailing)
+        outer = Rect.new(outer.min,
+          Pos2.new(outer.max.x + trail.left + trail.right,
+            outer.max.y + trail.bottom))
+      end
       # Both offsets on an axis STRETCH the box to span them (CSS
       # width/height from the offsets) — content hugs, the box (and
       # its paint) spans the full stretched rect.

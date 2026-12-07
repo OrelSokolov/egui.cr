@@ -3,6 +3,102 @@
 Движковые изменения под браузерную совместимость (WPT), которые меняют
 существующее поведение/визуал не-WPT сцен. Новые записи сверху.
 
+## 2026-12-06 — партия B: abspos margin'ы, shrink-to-fit margin-боксов, rtl static, va:top, tr height (`ui.cr`, `html.cr`, `html_doc.cr`)
+
+Срез batchB (box-display containing-block/box-generation): 0/13 → 6/13
+живых + 6 корректно исключены (009/019/021/028 — реф `text-align:right`
+на строке; box-generation-001/002 — float-displacement строк + анонимные
+table-cell ряды; см. wpt_not_possible.md).
+
+- **`position: absolute/fixed` применяет собственные margin'ы**
+  (`#placed_box`): offset'ы (`top/left/right/bottom`) пинкуют
+  MARGIN-бокс (CSS 10.3.7), граница бокса сдвигается на margin
+  якоренной стороны (`margin: 50px` на abspos раньше игнорировался
+  целиком — бокс рисовался в 0,0). Нюанс: `#render_float`/`#render_img_float`
+  теперь эмитят margin-edge координаты (margin раньше запекался в
+  `left`/`top` — с применением margin'ов в `#placed_box` он
+  удваивался; `floats-*` семья −9 красных).
+- **Shrink-to-fit out-of-flow бокса видит margin-боксы детей**
+  (`#flow_trailing` + расширение `outer` в `#placed_box`; в вертикальном
+  flow `reserve_flow_margin` больше не выбрасывает `mar_right`/`ml_margin`):
+  `div {position:absolute}` вокруг `div {margin:50px; width:1in}` —
+  202×202, не 102×102 (containing-block-008/010). Раньше margin'ы
+  последнего flow-ребёнка выпадали из `min_rect` (paint-only
+  `margin.left`-сдвиг, trailing margin уезжал в gap следующего).
+- **Padding box позиционированного предка: инсет на ЛЕВУЮ границу**,
+  не на сумму сторон (`#placed_box` `pc_min = x + cb_border/2` — суммы
+  per-side в движке нет; symmetric-борды сходятся точно). Раньше CB
+  потомков был сдвинут на лишние border-left пиксели.
+- **`width: 0` на abspos — честный ноль** (`#placed_box` `content_w`:
+  пол 1.0px снят для definite extent): контент-бокс 0 ширины
+  (019/020/021/022 — static-position дети садятся ровно на край).
+- **`direction: rtl` static-position** (парсинг `direction` в
+  `Html.box_style`, `Ui#css_direction` → `Ui#rtl_static`, наследуется
+  в `#child_ui`): `left: auto` у abspos-ребёнка rtl-блока пинкует
+  ПРАВУЮ margin-грань на static position (CSS 10.3.7;
+  containing-block-020/022).
+- **`vertical-align: top` инлайн-реплейсмента** (`#render_img_inline`:
+  `cross_align(:top)`, раньше был только `bottom`): img прижимается к
+  верху строки, не центрируется в бэнде (containing-block-030).
+- **`tr { height }` — минимум высоты строки** (`#render_table` rowh:
+  высота строки читается и с самой `tr`, не только с ячеек;
+  containing-block-029).
+
+## 2026-12-06 — инлайн-кластер: chrome инлайн-боксов, line-join сплит-фрагментов, em-базы, pre/p margin-коллапс (`html_doc.cr`, `html.cr`, `ui.cr`)
+
+Срез batchA (7 красных инлайн-тестов): 0/7 → 6/7 (border-width-applies-to-008,
+block-in-inline-001/-002/-007, followed-by-empty-span, relpos-001;
+relpos-002 → wpt-ignore, floats не вытесняют строки — см.
+wpt_not_possible.md).
+
+- **Chrome инлайн-бокса** (`#nested_inline`, gate `#inline_box_paint?`):
+  инлайн с border (gate — border-style) или background рендерится
+  hug-content боксом в строке; вертикальный chrome (border/padding
+  top+bottom) поднимается paint-трансляцией `translateY(-t)` — CSS
+  10.8.1: вертикальный chrome инлайна рисуется ВНЕ line box и не
+  растит его (прежде border/background инлайна не рисовались вовсе).
+  Ручные padding-аллокации на этом пути стоят down (css_padding бокса).
+- **Line-join сплит-фрагментов** (`#split_block_in_inline`, RunItem =
+  Tuple(node, RunStyle), `#render_inline_items`): ведущий и замыкающий
+  фрагменты сплит-инлайна больше не создают собственных строк — они
+  join'ят pending run ОКРУЖАЮЩЕГО walk'а (anonymous blocks 1/N, CSS
+  9.2.1.1: инлайн-контент до первого/после последнего блока живёт на
+  одной строке с соседями). Стиль фрагмента (каскад сплит-элемента и
+  его relative-offset) едут на айтеме: новый `RunStyle.paint_dx/paint_dy`
+  — paint-only translate на айтем (deferred painter frame — immediate
+  frame трансформирует дважды: emit + back-patch noop-слота label'а).
+  `#inline_rel_bracket`/`#inline_rel_offsets` переведены на deferred
+  frame + `#font_len_px` (chain em) — прежде resolve_px (ambient em).
+- **`RunItem`-run'ы**: `run : Array(XML::Node)` → `Array(RunItem)` по
+  всему walk'у; `#flush_inline` рендерит через `#render_inline_items`
+  (per-item style).
+- **em-базы бордов** (`#css_lengths_px`): border-словарь
+  (`border`, `border-<side>`, `-width`) добавлен к box-набору —
+  font-relative длины бордов резолвятся на computed chain font
+  (наследуемый `font: 20px/1` рамерит `border-left: 2em` в 40px),
+  как margin/width/padding. Раньше border em падал в ambient 16px
+  (box_style computed font видит только собственные декларации).
+- **cell border medium** (`#cell_border_h/v`, новый
+  `#border_side_v`): стилизованная сторона без width-токена —
+  `medium` (3px, дефолт paint-пути), прежде 0: `border: solid black`
+  на ячейке теперь резервирует 6px по горизонтали/вертикали — контент
+  ячейки inset в бордер (split-inline фоны больше не наезжают на
+  border td).
+- **`<pre>`**: собственный бокс (через `#div` — css margin'ы)
+  + UA `margin: 1em 0` (если автор не объявил сторону) + наследуемый
+  line-height (`font: 1em/1` предка питает строки; прежде фактор 1.3).
+- **UA margin-top `p` при author margin-bottom**
+  (`#first_child_margin_top`): авторский margin-bottom больше не
+  убивает UA 1em margin-top при коллапсе с родителем.
+- **`#horizontal` ставит `flow_started`** (`ui.cr`): строка-блок — это
+  flow-контент; следующий бокс больше не поглощается родительским
+  margin-top (parent-first-child absorb веткой `!@flow_started`):
+  margin-top блока после строкового row'а коллапсирует как sibling.
+- **phantom line box** (`#inline_phantom?`, PHANTOM_INLINE_TAGS):
+  пустой прозрачный инлайн (`<span></span>` без контента и chrome)
+  выбрасывается из run'а — не создаёт line box и не блокирует
+  margin-коллапс через родителя.
+
 ## 2026-12-05 — bidi-override (`unicode-bidi`), %-margin, root no-collapse, трим конечных пробелов, видимый overflow у definite-height (`html.cr`, `html_doc.cr`, `ui.cr`, `fonts.cr`)
 
 Срез wpt:verify[0,400]: 358 → 371/400 (+13; все 9 background-root,
