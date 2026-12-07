@@ -1761,6 +1761,14 @@ module Egui
                                         s : RunStyle) : Nil
         s = html_run_style(ui, node, s)
         paint = inline_split_paint(node)
+        # The fragment chrome (CSS 8.6): a bordered split inline keeps
+        # its LEFT side on the leading fragment and its RIGHT side on
+        # the trailing one (the sides facing the break drop — see
+        # #inline_split_chrome). The leading chrome rides only when the
+        # flush owns the whole line box (`own`): a shared line (the
+        # enclosing content precedes) keeps the chrome-free flush.
+        lead_chrome = inline_split_chrome(node, ui, s, true)
+        trail_chrome = inline_split_chrome(node, ui, s, false)
         # the `position: relative` offset resolves on the element's own
         # cascade (font-relative `left: 2em` reads the chain WITH the
         # element's declarations); phase 1 below stays OUTSIDE the decl
@@ -1801,7 +1809,7 @@ module Egui
         # item, so the chain's own ink doesn't bleed onto them.
         with_decls(node) do
           flush_inline(ui, parent_run, own ? s : RunStyle.new,
-            own ? paint : nil)
+            own ? paint : nil, own ? lead_chrome : nil)
         end
         # ── phase 2: everything after the first block descendant
         # renders inside the relative bracket — the blocks and the
@@ -1830,7 +1838,7 @@ module Egui
         # bracket above, so THIS split's offset stays baked into the
         # items. A fragment background keeps its own line instead
         # (the paint wrapper can't cross into the enclosing run).
-        if paint.nil?
+        if paint.nil? && trail_chrome.nil?
           # the deferred fragment's items carry the split element's
           # line-height (the enclosing flush renders them outside this
           # decl chain — the strut wouldn't see `line-height: 200px`):
@@ -1848,7 +1856,7 @@ module Egui
             parent_run << {n, baked}
           end
         else
-          with_decls(node) { flush_inline(ui, run, s, paint) }
+          with_decls(node) { flush_inline(ui, run, s, paint, trail_chrome) }
         end
       end
 
@@ -1890,7 +1898,8 @@ module Egui
 
       private def flush_inline(ui : Ui, run : Array(RunItem),
                                s : RunStyle = RunStyle.new,
-                               paint : String? = nil) : Nil
+                               paint : String? = nil,
+                               chrome : FragPaint? = nil) : Nil
         return if run.empty? && @pseudo_before.nil? && @pseudo_after.nil?
         # The run renders ONCE: clear as we take it — walk_children's
         # final flush would otherwise re-render the whole run after the
@@ -2027,13 +2036,79 @@ module Egui
             row.cursor = Pos2.new(row.cursor.x + shift, row.cursor.y) if shift > 0.0
             emit_row.call(row)
           end
-        elsif paint
-          # the broken inline's background behind this fragment's rows
-          # (see #inline_split_paint)
-          ui.div(style: paint) do |w|
+        elsif paint || chrome
+          # The broken inline's per-segment paint: the background
+          # style behind this fragment's rows (see #inline_split_paint)
+          # and — on a bordered split (#inline_split_chrome) — the
+          # fragment's chrome strips around the fill box (CSS 8.6: the
+          # sides facing the break drop, the outer sides survive; the
+          # strips paint OUTSIDE the box's rect, the css margin band
+          # carried them, like the boxed-inline path of #nested_inline)
+          style = chrome ? chrome.style : paint
+          if chrome
+            # The fragment box HUGS its content (the strips wrap the
+            # content, not the containing block's width — a bordered
+            # broken inline is not a full-width block). The extent is
+            # unknowable before layout, so a blind measure pass (the
+            # text-align pattern) sizes the box and the real pass
+            # renders under the measured width. The state the pass
+            # would dirty (float bands, counters, the flow cursor)
+            # restores after — the real pass re-applies everything.
+            bands0 = @float_bands.dup
+            painted0 = @float_painted.dup
+            counters0 = @counters.dup
+            cur0 = ui.cursor
+            min0 = ui.min_rect
+            row_h0 = ui.row_h
+            flow0 = ui.flow_started
+            extent = 0.0
+            ui.ctx.measure do
+              mrow = ui.child_ui(Rect.new(
+                Pos2.new(ui.max_rect.min.x,
+                  ui.cursor.y + ui.row_h + ui.flow_spacing.y),
+                Pos2.new(ui.max_rect.right, ui.max_rect.bottom)),
+                layout: Layout.left_to_right)
+              mrow.wrap_x = true
+              mrow.tight_flow = true
+              emit_row.call(mrow)
+              extent = mrow.min_rect.width
+            end
+            ui.cursor = cur0
+            ui.min_rect = min0
+            ui.row_h = row_h0
+            ui.flow_started = flow0
+            @float_bands = bands0
+            @float_painted = painted0
+            @counters = counters0
+            style = append_decl(style, "width", "#{extent}px") if extent > 0
+          end
+          painter = ui.painter
+          top_slot = painter.add_noop
+          bottom_slot = painter.add_noop
+          left_slot = painter.add_noop
+          right_slot = painter.add_noop
+          r = ui.div(style: style) do |w|
             w.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
               emit_row.call(row)
             end
+          end
+          if chrome && (rr = r)
+            painter.set(top_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(rr.min.x - chrome.bl, rr.min.y - chrome.bt),
+                Pos2.new(rr.max.x + chrome.br, rr.min.y)),
+              0.0, chrome.btc, nil, 0.0)) if chrome.bt > 0
+            painter.set(bottom_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(rr.min.x, rr.max.y),
+                Pos2.new(rr.max.x + chrome.br, rr.max.y + chrome.bb)),
+              0.0, chrome.bbc, nil, 0.0)) if chrome.bb > 0
+            painter.set(left_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(rr.min.x - chrome.bl, rr.min.y),
+                Pos2.new(rr.min.x, rr.max.y + chrome.bb)),
+              0.0, chrome.blc, nil, 0.0)) if chrome.bl > 0
+            painter.set(right_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(rr.max.x, rr.min.y),
+                Pos2.new(rr.max.x + chrome.br, rr.max.y + chrome.bb)),
+              0.0, chrome.brc, nil, 0.0)) if chrome.br > 0
           end
         else
           ui.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
@@ -2044,13 +2119,32 @@ module Egui
       end
 
       # The ::before/::after text run in the line box (the pseudo's
-      # own cascade over the run's inherited style).
+      # own cascade over the run's inherited style). The inherited
+      # text facts (color, family, size, line-height) resolve off the
+      # walk chain like the text-node branch of #render_inline — the
+      # pseudo rides the ELEMENT's computed font (`font: 16px
+      # monospace` on the host styles its ::before, CSS inheritance);
+      # the pseudo's own declarations win over the inherited values.
       private def emit_pseudo(ui : Ui, spec : {String,
           Array(Hash(String, String))}, s : RunStyle) : Nil
         text, decls_list = spec
         return if text.empty?
-        ui.add(label_run(text, style_from_decls(ui, s, decls_list),
-          ui.style.font_size))
+        s = style_from_decls(ui, s, decls_list)
+        if s.color.nil? && (c = inherited("color"))
+          s = s.copy_with(color: Html.color(c))
+        end
+        if s.family.nil? && (fam = inherited("font-family"))
+          s = s.copy_with(family: css_family(fam))
+        end
+        if s.size.nil?
+          s = s.copy_with(size: computed_font_size(ui, s.family))
+        end
+        if s.line_height.nil? && (lh = declared_line_height(ui))
+          base = s.size || ui.style.font_size
+          s = s.copy_with(line_height: lh[:unitless] ? lh[:value]
+                                                     : lh[:value] / base)
+        end
+        ui.add(label_run(text, s, ui.style.font_size))
         @inline_glue = false
       end
 
@@ -4686,8 +4780,14 @@ module Egui
         s_span = pb || pa ? html_run_style(ui, node, s) : s
         # CSS 8.4/14.1: the inline box paints its own chrome — border
         # and background — around its fragment (see the render below).
-        boxed = inline_box_paint?(node) && !inline_box_splits?(node)
-        pad_l = boxed ? nil : css_prop(node, "padding-left") ||
+        # A `br`-split inline renders PER-FRAGMENT chrome (CSS 8.6:
+        # the sides facing the break drop — see #render_chrome_fragment);
+        # any other split grammar (a block descendant, a nested split)
+        # keeps the chrome-free fallback.
+        paints = inline_box_paint?(node)
+        boxed = paints && !inline_box_splits?(node)
+        frags = paints && !boxed ? br_fragments(node) : nil
+        pad_l = boxed || frags ? nil : css_prop(node, "padding-left") ||
                                        css_prop(node, "padding")
         if pad_l && (n = font_len_px(pad_l, ui)) && n > 0
           ui.allocate_space(Vec2.new(n, 0.0))
@@ -4695,10 +4795,12 @@ module Egui
         # CSS inline margin: the same two-sided line reservation as
         # padding (CSS 8.3 — horizontal margins apply to inline non-
         # replaced elements; `margin-left: 96px` on a span indents the
-        # run along the line, `margin-right` reserves the trailing gap).
-        mar_l = css_prop(node, "margin-left")
-        if mar_l && (n = font_len_px(mar_l, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
+        # run along the line, `margin-right` reserves the trailing
+        # gap). The `margin` shorthand's slots ride (see
+        # #inline_margin_px); negative lengths stay unmodeled.
+        mar_l = inline_margin_px(node, "left", ui)
+        if mar_l > 0
+          ui.allocate_space(Vec2.new(mar_l, 0.0))
         end
         # a block child of an inline element (invalid-ish HTML but
         # browsers flatten it): keep the children inline; the
@@ -4780,15 +4882,27 @@ module Egui
                 0.0, brc, nil, 0.0)) if br > 0
             end
           else
-            render_inline_nodes(ui, node.children, s,
-              bidi_reverse || @bidi_override)
+            if frags
+              # the br-split fragments: each fragment in its own
+              # chrome box, the `br` boundaries re-emitted between
+              # them (the sides facing a break drop — CSS 8.6)
+              frags.each_with_index do |kids, fi|
+                ui.br if fi > 0
+                render_chrome_fragment(ui, node, s, kids,
+                  bidi_reverse || @bidi_override,
+                  fi.zero?, fi == frags.size - 1)
+              end
+            else
+              render_inline_nodes(ui, node.children, s,
+                bidi_reverse || @bidi_override)
+            end
           end
           emit_pseudo(ui, pa, s_span) if pa
         end
         @bidi_override = saved_bo
-        mar_r = css_prop(node, "margin-right")
-        if mar_r && (n = font_len_px(mar_r, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
+        mar_r = inline_margin_px(node, "right", ui)
+        if mar_r > 0
+          ui.allocate_space(Vec2.new(mar_r, 0.0))
         end
         if boxed
           # the right-side chrome pushes the following line content
@@ -4800,7 +4914,7 @@ module Egui
           if brr + prr > 0
             ui.cursor = Pos2.new(ui.cursor.x + brr + prr, ui.cursor.y)
           end
-        else
+        elsif frags.nil?
           pad_r = css_prop(node, "padding-right")
           if pad_r && (n = font_len_px(pad_r, ui)) && n > 0
             ui.allocate_space(Vec2.new(n, 0.0))
@@ -4851,9 +4965,21 @@ module Egui
           col ||= Html.color(v.split[0]? || "")
         end
         if (v = decls["border-style"]?)
+          # 1-4 values per the CSS 8.5.4 TRBL slot order — a per-side
+          # `none` kills only ITS side (`border-style: solid none solid
+          # solid` keeps the styled sides)
           toks = v.split.map(&.downcase)
-          none_style ||= toks.any? { |t| {"none", "hidden"}.includes?(t) }
-          styled ||= toks.any? { |t| BORDER_STYLE_VALUES.includes?(t) }
+          idx = {"top" => 0, "right" => 1, "bottom" => 2, "left" => 3}[side]?
+          vi = case toks.size
+               when 1 then 0
+               when 2 then (idx || 0) & 1
+               when 3 then (idx || 0) == 2 ? 2 : (idx || 0) == 0 ? 0 : 1
+               else (idx || 0)
+               end
+          if (t = toks[vi]?)
+            none_style ||= {"none", "hidden"}.includes?(t)
+            styled ||= BORDER_STYLE_VALUES.includes?(t)
+          end
         end
         if w.nil? && (v = decls["border-width"]?)
           # 1-4 values: `all`, `tb lr`, `top lr bottom`, `t r b l`
@@ -4924,12 +5050,16 @@ module Egui
 
       # Whether the inline box will BREAK across line boxes (CSS 8.4
       # bidi box model: a broken inline drops its border/padding/margin
-      # at the break edges — per-fragment chrome this engine does not
-      # model; the chrome paints as ONE box). A `br`, or a block child
-      # flattening the run (the box/ltr-* corpus), means a split: the
-      # caller renders the box chrome-free instead — a full box around
-      # the whole run is strictly worse than no chrome at every break
-      # edge. Atomic inlines (inline-block/tables) keep their own
+      # at the break edges). A `br`, or a block child flattening the
+      # run (the box/ltr-* corpus), means a split. The caller renders
+      # the split's chrome per fragment where the grammar allows: a
+      # `br`-partitionable subtree rides #br_fragments +
+      # #render_chrome_fragment (first fragment keeps its left side,
+      # last its right), a block-in-inline split rides
+      # #inline_split_chrome through #flush_inline; any other split
+      # grammar keeps the chrome-free fallback (a full box around the
+      # whole run is strictly worse than no chrome at every break
+      # edge). Atomic inlines (inline-block/tables) keep their own
       # boxes — they don't split the outer line.
       private def inline_box_splits?(node : XML::Node) : Bool
         node.children.each do |c|
@@ -4944,6 +5074,175 @@ module Egui
           return true if inline_box_splits?(c)
         end
         false
+      end
+
+      # One margin side (px) of an inline box: the longhand, else the
+      # `margin` shorthand's per-side slot (1-4 TRBL values, the
+      # `margin: 0 60px 0 30px` grammar — the #margin_box expansion,
+      # the same read the inline img path makes). `auto` reads 0
+      # (CSS 8.3 in the flow). Negative lengths return as-is — the
+      # callers gate them (negatives stay unmodeled on the run path).
+      private def inline_margin_px(node : XML::Node, side : String,
+                                   ui : Ui) : Float64
+        md = decl_map(node)
+        n = md["margin-#{side}"]?.try { |v| font_len_px(v, ui) } ||
+            md["margin"]?.try do |v|
+              Html.margin_box(v, ui, computed_font_size(ui, nil)).try do |m|
+                side == "left" ? m.left : m.right
+              end
+            end
+        n || 0.0
+      end
+
+      # The br-split partition of a chrome-carrying inline's children:
+      # arrays of children between TOP-LEVEL `br` boundaries. nil when
+      # the split grammar is beyond the partition — a block descendant,
+      # a nested split deeper in, a leading/trailing empty fragment —
+      # the caller keeps its chrome-free fallback (see #nested_inline).
+      private def br_fragments(node : XML::Node) : Array(Array(XML::Node))?
+        frags = [[] of XML::Node]
+        node.children.each do |c|
+          next if skip_node?(c)
+          if c.element?
+            d = display_of(c)
+            next if d == "none"
+            if c.name.downcase == "br" && d == "inline"
+              return nil if frags.last.empty?
+              frags << [] of XML::Node
+              next
+            end
+            return nil if d != "inline" ||
+                          TABLE_DISPLAYS.includes?(d) ||
+                          inline_box_splits?(c)
+          end
+          frags.last << c
+        end
+        return nil if frags.size < 2 || frags.last.empty?
+        frags
+      end
+
+      # One chrome fragment of a br-split inline box (see #br_fragments,
+      # CSS 8.6): the fragment renders in its own hug-content box (the
+      # element's non-border declarations with the padding/margin
+      # overrides), the border chrome paints as strips around the rect.
+      # `left`/`right` cut the sides AT THE BREAK EDGES — the first
+      # fragment keeps its left side only, the last its right only, a
+      # middle one neither (the browser's broken-inline lines). The
+      # construction mirrors the boxed-inline path of #nested_inline.
+      private def render_chrome_fragment(ui : Ui, node : XML::Node,
+                                         s : RunStyle,
+                                         kids : Array(XML::Node),
+                                         bidi_reverse : Bool,
+                                         left : Bool, right : Bool) : Nil
+        decls = decl_map(node)
+        bl, blc = left ? inline_border_side(decls, "left", ui, s) : {0.0, nil}
+        br, brc = right ? inline_border_side(decls, "right", ui, s) : {0.0, nil}
+        bt, btc = inline_border_side(decls, "top", ui, s)
+        bb, bbc = inline_border_side(decls, "bottom", ui, s)
+        pl = left ? pad_side(decls, "left", node) : 0.0
+        pr = right ? pad_side(decls, "right", node) : 0.0
+        pt = pad_side(decls, "top", node)
+        pbm = pad_side(decls, "bottom", node)
+        fill_style = Html.declarations(css_style(node) || "")
+          .reject { |k, _| k.starts_with?("border") }
+          .map { |k, v| "#{k}: #{v}" }.join("; ")
+        fill_style = append_decl(fill_style, "padding",
+          "#{px(pt)} #{px(pr)} #{px(pbm)} #{px(pl)}")
+        fill_style = append_decl(fill_style, "margin",
+          "#{px(bt)} #{px(br)} #{px(pbm)} #{px(bl)}")
+        painter = ui.painter
+        top_slot = painter.add_noop
+        bottom_slot = painter.add_noop
+        left_slot = painter.add_noop
+        right_slot = painter.add_noop
+        rect : Rect? = nil
+        z_style(node, css_lengths_px(
+          fill_style.empty? ? nil : fill_style, ui)) do |zst|
+          rect = ui.div(style: zst) do |d|
+            render_inline_nodes(d, kids, s, bidi_reverse)
+          end
+        end
+        # the strips: OUTSIDE the box's rect (the box = the padding
+        # box; the margin band carried them), like the boxed path
+        if (r = rect)
+          painter.set(top_slot, RectCmd.new(painter.clip,
+            Rect.new(Pos2.new(r.min.x - bl, r.min.y - bt),
+              Pos2.new(r.max.x + br, r.min.y)),
+            0.0, btc, nil, 0.0)) if bt > 0
+          painter.set(bottom_slot, RectCmd.new(painter.clip,
+            Rect.new(Pos2.new(r.min.x, r.max.y),
+              Pos2.new(r.max.x + br, r.max.y + bb)),
+            0.0, bbc, nil, 0.0)) if bb > 0
+          painter.set(left_slot, RectCmd.new(painter.clip,
+            Rect.new(Pos2.new(r.min.x - bl, r.min.y),
+              Pos2.new(r.min.x, r.max.y + bb)),
+            0.0, blc, nil, 0.0)) if bl > 0
+          painter.set(right_slot, RectCmd.new(painter.clip,
+            Rect.new(Pos2.new(r.max.x, r.min.y),
+              Pos2.new(r.max.x + br, r.max.y + bb)),
+            0.0, brc, nil, 0.0)) if br > 0
+        end
+        # the right-side chrome pushes the following line content out
+        # (see #nested_inline's boxed path)
+        if right && br + pr > 0
+          ui.cursor = Pos2.new(ui.cursor.x + br + pr, ui.cursor.y)
+        end
+      end
+
+      # The per-fragment chrome of a BLOCK-in-inline split (CSS 8.6,
+      # see #split_block_in_inline): the border sides the fragment
+      # KEEPS (the leading fragment its left side, the trailing one
+      # its right — the sides facing the break drop), the padding
+      # riding the same sides, the fragment's own margin side folded
+      # into the fill box's css margin, and the fill style (the
+      # element's non-border declarations) the fragment box renders
+      # under. nil when the element declares no border — the
+      # background-only split keeps the plain per-segment paint
+      # (#inline_split_paint). The font-relative lengths resolve
+      # upfront (#css_lengths_px), the flush renders the style raw.
+      private record FragPaint, style : String?,
+        bl : Float64 = 0.0, blc : Color32? = nil,
+        br : Float64 = 0.0, brc : Color32? = nil,
+        bt : Float64 = 0.0, btc : Color32? = nil,
+        bb : Float64 = 0.0, bbc : Color32? = nil
+
+      private def inline_split_chrome(node : XML::Node, ui : Ui,
+                                      s : RunStyle,
+                                      lead : Bool) : FragPaint?
+        decls = decl_map(node)
+        bordered = decls.any? do |k, v|
+          k.starts_with?("border") &&
+            v.split.any? { |t| BORDER_STYLE_VALUES.includes?(t.downcase) }
+        end
+        return nil unless bordered
+        bl, blc = lead ? inline_border_side(decls, "left", ui, s) : {0.0, nil}
+        br, brc = lead ? {0.0, nil} : inline_border_side(decls, "right", ui, s)
+        bt, btc = inline_border_side(decls, "top", ui, s)
+        bb, bbc = inline_border_side(decls, "bottom", ui, s)
+        pl = lead ? pad_side(decls, "left", node) : 0.0
+        pr = lead ? 0.0 : pad_side(decls, "right", node)
+        ml = lead ? inline_margin_px(node, "left", ui) : 0.0
+        mr = lead ? 0.0 : inline_margin_px(node, "right", ui)
+        pt = pad_side(decls, "top", node)
+        pbm = pad_side(decls, "bottom", node)
+        fill_style = Html.declarations(css_style(node) || "")
+          .reject { |k, _| k.starts_with?("border") }
+          .map { |k, v| "#{k}: #{v}" }.join("; ")
+        fill_style = append_decl(fill_style, "padding",
+          "#{px(pt)} #{px(pr)} #{px(pbm)} #{px(pl)}")
+        # the css margin: the HORIZONTAL border strips' band (the
+        # strips paint OUTSIDE the fragment box's rect — see the
+        # boxed-inline path) with the fragment's own margin side
+        # folded in. The vertical sides stay zero: as a BLOCK child
+        # the fragment's margin bands would grow the flow (the boxed
+        # path's bands only work on a row item) — the vertical strips
+        # hang outside the box instead (CSS 10.8.1).
+        fill_style = append_decl(fill_style, "margin",
+          "0 #{px(br + mr)} 0 #{px(bl + ml)}")
+        FragPaint.new(style: css_lengths_px(
+          fill_style.empty? ? nil : fill_style, ui),
+          bl: bl, blc: blc, br: br, brc: brc,
+          bt: bt, btc: btc, bb: bb, bbc: bbc)
       end
 
       # A CSS line-height value → the Label multiplier (relative to

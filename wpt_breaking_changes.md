@@ -3,6 +3,44 @@
 Движковые изменения под браузерную совместимость (WPT), которые меняют
 существующее поведение/визуал не-WPT сцен. Новые записи сверху.
 
+## 2026-12-06 — партия C: пофрагментный chrome инлайна, margin-шортхенды инлайна, наследование в псевдо (`html_doc.cr`)
+
+Срез box/*: ltr-basic/ltr-ib/ltr-span-only/ltr-span-only-ib +
+negative-margin-inline-001 — 5/5 зелёных; по старому красному списку
+(2049) ещё 4 случайных фиксa (generated-content/content-141,
+margin-padding-clear/margin-collapse-001, text/white-space-processing-016/018);
+срез 0..1000 — 1000/1000 (было 995/5). Ничего не сломано.
+
+- **Пофрагментный chrome расщеплённого инлайна** (CSS 8.6 bidi box
+  model): раньше инлайн с border/background при расщеплении (`br` или
+  block-ребёнок) рисовался ВООБЩЕ без chrome («цельный бокс строго
+  хуже отсутствия chrome на каждом крае разрыва»). Теперь `br`-разбиваемое
+  поддерево рисуется фрагментами (`#br_fragments` +
+  `#render_chrome_fragment`: первый фрагмент хранит левую сторону,
+  последний — правую, средние — ни одной), block-in-inline разрыв —
+  через `#inline_split_chrome` + `chrome:`-параметр `#flush_inline`
+  (lead/trail chrome, фрагментный бокс обнимает контент через
+  measure-проход — полосы вертикального chrome как блок-ребёнок
+  больше не растят поток). Прочие грамматики разрыва (display:none
+  ребёнок, вложенный разрыв) — прежний chrome-free фолбэк.
+- **Margin-шортхенд на инлайне** (`#inline_margin_px`): `margin: 0
+  60px 0 30px` на span/img-инлайне раньше читался только точными
+  лонгхендами — шортхенд целиком игнорировался. Отрицательные длины
+  по-прежнему unmodeled (гейт `> 0` сохранён).
+- **`border-style` с 1-4 значениями разбирается по TRBL-слотам**
+  (`#inline_border_side`): раньше любое `none` в значении убивало все
+  четыре стороны (`border-style: solid none solid solid` рисовал
+  объект вовсе без рамок). Пофрагментный chrome инлайна сделал это
+  видимым (reftest `linebox/inline-box-001` — ref с `solid none solid
+  solid`-спанами совпадал с chromeless тестом только потому, что обе
+  страницы рисовались без рамок). Блочный парсер `#border_side_v`
+  сохраняет прежнее поведение — до отдельной партии.
+- **`::before`/`::after` наследуют text-факты** (`#emit_pseudo`):
+  color/font-family/font-size/line-height резолвятся с цепочки, как у
+  текстовых узлов (`font: 16px monospace` на хосте стилизует его
+  псевдо; раньше псевдо рисовалось дефолтным шрифтом/цветом темы).
+  Возможный визуальный сдвиг в приложениях с псевдоконтентом.
+
 ## 2026-12-06 — партия B: abspos margin'ы, shrink-to-fit margin-боксов, rtl static, va:top, tr height (`ui.cr`, `html.cr`, `html_doc.cr`)
 
 Срез batchB (box-display containing-block/box-generation): 0/13 → 6/13
