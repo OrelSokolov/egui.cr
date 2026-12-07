@@ -14,6 +14,7 @@
 # lib/ for other shard deps, then the host stdlib) — plain `crystal
 # build` from a fresh checkout does not find the framework on its own.
 
+require "file_utils"
 require "./config"
 
 module Egui
@@ -92,6 +93,35 @@ module Egui
       def assets_dir : String
         File.join(framework_dir, "src", "egui", "cmd", "assets")
       end
+
+      # The manifest file name inside a staged assets dir: the runtime
+      # extractor reads the relative path list from it (the NDK
+      # AAssetManager cannot enumerate directories, so the APK-packed
+      # assets are unpacked from this list, not by walking).
+      ASSET_INDEX = "OCTO_ASSET_INDEX"
+
+      # The common packaging step every builder calls before packaging
+      # its artifact. <project>/assets is staged verbatim into the
+      # platform build dir and the ASSET_INDEX manifest is written
+      # alongside. Returns the staged path, or nil when the project has
+      # no assets dir. Delivery is the only platform-specific bit:
+      #   AndroidBuilder → aapt -A <stage>    (APK assets/)
+      #   IosBuilder     → copy next to the .app binary
+      #   HostBuilder    → copy next to the artifact (bin/)
+      # so every platform carries the SAME asset set + manifest.
+      def asset_stage(platform : String) : String?
+        src = File.join(project_dir, "assets")
+        return nil unless Dir.exists?(src)
+        stage = File.join(build_root, platform, "assets")
+        FileUtils.rm_rf(stage)
+        Dir.mkdir_p(File.dirname(stage))
+        FileUtils.cp_r(src, stage)
+        files = Dir.glob(File.join(stage, "**", "*"))
+          .select { |f| File.file?(f) && File.basename(f) != ASSET_INDEX }
+          .map { |f| f[(stage.size + 1)..] }
+        File.write(File.join(stage, ASSET_INDEX), files.sort.join('\n') + "\n")
+        stage
+      end
     end
 
     # Desktop build for the host OS — the plain `crystal build` path
@@ -119,6 +149,13 @@ module Egui
 
         Cmd.run_args(Cmd.crystal, args, cwd: project_dir,
                      env: {"CRYSTAL_PATH" => crystal_path})
+        # Assets ride with the artifact (Egui::Assets.path resolves
+        # <exe dir>/assets) — the desktop twin of the APK/bundle pack.
+        if (stage = asset_stage("host"))
+          dst = File.join(File.dirname(bin_path), "assets")
+          FileUtils.rm_rf(dst)
+          FileUtils.cp_r(stage, dst)
+        end
         bin_path
       end
 

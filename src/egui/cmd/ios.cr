@@ -155,6 +155,14 @@ module Egui
                    AppIcon.gradient_png(config.display_name, build_root) ||
                    File.join(framework_dir, "assets", "icon.png")
         icons(icon_src, app_dir)
+        # Assets ride inside the bundle next to the binary
+        # (Egui::Assets.path resolves <exe dir>/assets) — must land
+        # BEFORE codesign, which stamps the bundle contents.
+        if (stage = asset_stage("ios"))
+          dst = File.join(app_dir, "assets")
+          FileUtils.rm_rf(dst)
+          FileUtils.cp_r(stage, dst)
+        end
 
         # 5) device: embed the provisioning profile + codesign
         sign(app_dir) if device
