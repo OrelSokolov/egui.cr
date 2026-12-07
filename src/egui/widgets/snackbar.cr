@@ -58,17 +58,23 @@ module Egui
         false, false, 0, false, false, false, false, false, Vec2.zero)
       return empty unless @visible
 
-      # Measure the text to size the bar (one line, clipped — the
-      # Material bar truncates rather than wraps).
+      # Measure the text to size the bar. Long messages wrap within the
+      # available width (a diagnostic reason truncated mid-word is
+      # unreadable); the bar grows upward from the single-line M3
+      # height by the number of wrapped lines.
       font_size = vars.f64("font_size", style.font_size)
       fonts, family, bold = ui.ctx.fonts_for_weight(
         style.font_family, style.font_weight, false)
-      text_size = fonts.measure(@text, font_size)
       pad = vars.f64("side_padding", 16.0)
       gap = vars.f64("inner_gap", 12.0)
       action_size = @action_text ? fonts.measure(@action_text.not_nil!, font_size) : Vec2.zero
-      h = vars.f64("height", 48.0)
-      w = pad + text_size.x +
+      text_avail = ui.available_width - pad * 2 -
+                   (@action_text ? gap + action_size.x : 0.0)
+      lines = wrap_lines(fonts, @text, font_size, Math.max(text_avail, 120.0))
+      line_h = fonts.measure("Иg", font_size).y
+      text_w = lines.max_of { |l| fonts.measure(l, font_size).x }
+      h = [(lines.size * line_h), vars.f64("height", 48.0)].max
+      w = pad + text_w +
           (@action_text ? gap + action_size.x + pad : pad)
       size = styled_size(Vec2.new(w, h), vars, ui, id)
       rect = ui.allocate_at_least(size)
@@ -77,9 +83,15 @@ module Egui
       rounding = vars.rounding_px("rounding", rect, 8.0)
       ui.painter.rect(rect, rounding,
         vars.color("background", Color32.rgb(50, 50, 50)))
-      ui.painter.text(Pos2.new(rect.left + pad, rect.center.y), @text,
-        font_size, vars.color("text_color", Color32.rgb(255, 255, 255)),
-        family: family, bold: bold)
+      # Same per-row center anchor the single-line bar used, one row
+      # per wrapped line, distributed over the grown height.
+      row_h = h / lines.size
+      lines.each_with_index do |line, i|
+        ui.painter.text(
+          Pos2.new(rect.left + pad, rect.top + (i + 0.5) * row_h), line,
+          font_size, vars.color("text_color", Color32.rgb(255, 255, 255)),
+          family: family, bold: bold)
+      end
       if (action = @action_text)
         ui.painter.text(
           Pos2.new(rect.right - pad - action_size.x, rect.center.y), action,
@@ -89,6 +101,27 @@ module Egui
 
       response.mark_changed if response.clicked?
       response
+    end
+
+    # Greedy word wrap honoring explicit '\n' (Fonts#measure for the
+    # fit test — cached internally, one pass per line candidate).
+    private def wrap_lines(fonts : Fonts, text : String, size : Float64,
+                           max_w : Float64) : Array(String)
+      lines = [] of String
+      text.split('\n').each do |para|
+        cur = ""
+        para.split(' ').each do |word|
+          cand = cur.empty? ? word : cur + ' ' + word
+          if cur.empty? || fonts.measure(cand, size).x <= max_w
+            cur = cand
+          else
+            lines << cur
+            cur = word
+          end
+        end
+        lines << cur unless cur.empty?
+      end
+      lines.empty? ? [text] : lines
     end
   end
 end

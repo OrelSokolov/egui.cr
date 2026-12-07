@@ -151,6 +151,12 @@ module Egui
       @@states.delete(Id.from(id_name).value)
     end
 
+    # Re-lock every slider (an app-wide lifecycle event — a session
+    # restart or re-arm must not inherit the previous unlocked phase).
+    def self.reset_all : Nil
+      @@states.clear
+    end
+
     def self.unlocked?(id_name : String) : Bool
       st = @@states[Id.from(id_name).value]?
       st ? st.unlocked : false
