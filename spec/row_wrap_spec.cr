@@ -191,3 +191,30 @@ describe "horizontal row wrap" do
     r.not_nil!.width.should be <= 402.0 + 0.01
   end
 end
+
+describe "wrap threshold float dust" do
+  # The room a wrapped label counts on is a float round-trip
+  # (`Ui#available_width` = max_rect.right − cursor.x over a flex
+  # slot): the sum can land an ULP below the galley's exact width.
+  # A strict `>` at the wrap threshold used to cost the whole last
+  # word to that dust — a caption whose text EXACTLY fits its
+  # centered slot wrapped onto a second line (the splash-tag bug on
+  # 392.727…pt-wide phone screens). The threshold carries the same
+  # sub-pixel slack `Fonts#fit` always had.
+  it "keeps one row when the text exactly fits a dusty max_width" do
+    fonts = Egui::Context.new.fonts
+    runs = [Egui::TextRun.new("aaa bbb", 12.5)]
+    exact = ["aaa", " ", "bbb"].sum { |t| fonts.measure(t, 12.5).x }
+    dusty = exact - 1e-13
+    galley = fonts.layout(runs, dusty)
+    galley.rows.size.should eq(1)
+  end
+
+  it "still wraps when the text genuinely overflows the room" do
+    fonts = Egui::Context.new.fonts
+    runs = [Egui::TextRun.new("aaa bbb", 12.5)]
+    exact = ["aaa", " ", "bbb"].sum { |t| fonts.measure(t, 12.5).x }
+    galley = fonts.layout(runs, exact - 0.01)
+    galley.rows.size.should eq(2)
+  end
+end

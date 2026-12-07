@@ -58,7 +58,7 @@ BIN_APPS   = %w[
   egui_scroll fullscreen_demo android_modal back_forward_demo tv_demo
   inputs_oracle context_menu webfonts download_folder_open file_open
   folder_gallery scroll_anim appicon_gallery style_tag_demo
-  very_long_scroll
+  unlock_slider very_long_scroll empty
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase
