@@ -1026,6 +1026,13 @@ module Egui
         # holds for the whole process lifetime, never scrolls out).
         @@peak = {} of String => Int64
         @@frames = 0
+        # The REAL average, over the LAST AVG_WINDOW_S seconds of
+        # drawing: frames recorded in the window ÷ the wall span they
+        # actually filled (plain float division). Unlike the
+        # p50-based "≈ N fps CPU" estimate it includes everything
+        # real drawing costs between frames — vsync, swap, idle gaps.
+        AVG_WINDOW_S = 5.0
+        @@avg_stamps = [] of Time::Instant
 
         # Cache hit/miss counters: the framework's Bench.count calls
         # (paintcache.*, fonts.layout.*, style.resolve.*, svg.raster.*,
@@ -1060,6 +1067,7 @@ module Egui
           @@ns.clear
           @@peak.clear
           @@frames = 0
+          @@avg_stamps.clear
           @@cache_snap.clear
           @@cache_win.clear
           @@cache_frames = 0
@@ -1095,6 +1103,7 @@ module Egui
             @@ns.clear
             @@peak.clear
             @@frames = 0
+            @@avg_stamps.clear
             @@cache_snap.clear
             @@cache_win.clear
             @@cache_frames = 0
@@ -1143,6 +1152,13 @@ module Egui
           a.shift if a.size > HISTORY
           record_peak("cmds", commands.to_i64)
           @@frames &+= 1
+          # Real-average bookkeeping: stamp this frame, drop the
+          # stamps that fell out of the window (see AVG_WINDOW_S).
+          now = Time.instant
+          @@avg_stamps << now
+          while (now - @@avg_stamps.first).total_seconds > AVG_WINDOW_S
+            @@avg_stamps.shift
+          end
           # Cache-rate window (see CACHE_WINDOW): snapshot the
           # monotonic counters once per window, keep the deltas.
           @@cache_frames += 1
@@ -1412,9 +1428,11 @@ module Egui
           rows = {"begin_frame", "update", "end_frame", "paint.fonts",
                   "paint.emit", "bench.hud", "frame"}
           caches = cache_rows.first(6)
+          avg = avg_fps_line
           panel_w = 332.0
           panel_h = LINE + 22.0 + LINE + rows.size * LINE + LINE + 8.0
           panel_h += LINE + caches.size * LINE unless caches.empty?
+          panel_h += LINE if avg
           # The raw canvas starts at the glass: on Android/iOS the status
           # bar / notch covers the top strip. The app's own panels get
           # the inset through VisibleScreen; this HUD anchors to the RAW
@@ -1491,11 +1509,31 @@ module Egui
               y += LINE
             end
           end
+
+          # The last line of the table: the honest all-time average.
+          if avg
+            y += LINE
+            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), avg, PT, accent)
+          end
         end
 
         private def self.ms(a : Array(Int64)?, q : Float64) : Float64
           return 0.0 unless a && !a.empty?
           pct(a, q) / 1_000_000.0
+        end
+
+        # The REAL average line for the table/dump: frames recorded in
+        # the last AVG_WINDOW_S seconds ÷ the wall span they filled
+        # (plain float division — vsync, swap and idle gaps between
+        # frames are inside, unlike the p50-based "≈ N fps CPU"
+        # estimate). nil until two frames exist in the window.
+        private def self.avg_fps_line : String?
+          s = @@avg_stamps
+          return nil unless s.size > 1
+          wall = (s.last - s.first).total_seconds
+          return nil if wall <= 0.0
+          "real %.1f fps avg (last #{AVG_WINDOW_S.to_i}s) — %d frames / %.1f s" %
+            {s.size / wall, s.size, wall}
         end
 
         # The same phase table as show_table, but to an IO — for devices
@@ -1538,6 +1576,9 @@ module Egui
               io << "bench:   %-24s %5.1f%% hit · %4.1f misses/frame\n" %
                     {base, pct, misses.to_f64 / CACHE_WINDOW}
             end
+          end
+          if (avg = avg_fps_line)
+            io << "bench: " << avg << '\n'
           end
         end
       end

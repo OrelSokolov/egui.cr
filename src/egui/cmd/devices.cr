@@ -201,7 +201,7 @@ module Egui
         if (t = wifi_transport!(entry))
           return t[:serial]
         end
-        raise "#{entry.name} (#{entry.addr}) is not connected — try `octo device connect #{entry.name}` (on the phone: Settings → Developer options → Wireless debugging, screen unlocked, same wifi network:\n  1) the toggle is OFF → turn it ON;\n  2) already ON → switch it OFF and ON again — a phone silently stops advertising its connect service after a while, the restart re-announces it; a sleeping phone does not advertise itself)"
+        raise "#{entry.name} (#{entry.addr}) is not connected — try `octo device connect #{entry.name}` (on the phone: Settings → Developer options → Wireless debugging, screen unlocked, same wifi network:\n  1) the toggle is OFF → turn it ON;\n  2) already ON → switch it OFF and ON again — a phone silently stops advertising its connect service after a while, the restart re-announces it; a sleeping phone does not advertise itself)#{stale_mdns_hint(entry)}"
       end
 
       # The full reconnect flow for a wifi android entry — what that
@@ -273,6 +273,30 @@ module Egui
           end
         end
         nil
+      end
+
+      # True when the phone itself keeps answering mDNS with a port it
+      # then refuses: HyperOS/MIUI can rotate the wireless-debugging
+      # port (the toggle restarts adbd) without re-registering the
+      # service — the mdns responder goes on serving the OLD record.
+      # No Mac-side scan can learn the real port while that record
+      # stands, and the plain "toggle OFF and ON" advice does not fix
+      # it: the service must be re-registered (wifi restart / USB).
+      private def self.stale_mdns?(entry : Entry) : Bool
+        mdns_services.each do |s|
+          next unless s[:type] == "_adb-tls-connect._tcp" || s[:type] == "_adb._tcp"
+          next unless s[:addr].split(':', 2)[0] == entry.ip
+          io = IO::Memory.new
+          Process.run(adb, ["connect", s[:addr]], output: io)
+          return true if io.to_s.includes?("failed to connect")
+        end
+        false
+      end
+
+      # The extra hint for the stale-record case, "" when the phone is
+      # simply not advertising.
+      private def self.stale_mdns_hint(entry : Entry) : String
+        stale_mdns?(entry) ? "\n  the phone answers mDNS with its OLD port and refuses connections on it — the wireless-debugging service rotated half-way: on the phone turn wifi OFF and ON (the debug toggle alone is not enough), or plug USB once, then retry" : ""
       end
 
       # Does this transport really belong to the entry? The stored `id`
@@ -680,7 +704,7 @@ module Egui
           if (t = wifi_transport!(entry))
             puts "connected #{name}: #{Cmd.green(t[:serial])}#{t[:model] ? " (#{t[:model]})" : ""}"
           else
-            raise "#{name} (#{entry.addr}) is not reachable — on the phone: Settings → Developer options → Wireless debugging, screen unlocked, same wifi network:\n  1) the toggle is OFF → turn it ON;\n  2) already ON → switch it OFF and ON again — a phone silently stops advertising its connect service after a while, the restart re-announces it (a phone in deep sleep does not advertise itself)"
+            raise "#{name} (#{entry.addr}) is not reachable — on the phone: Settings → Developer options → Wireless debugging, screen unlocked, same wifi network:\n  1) the toggle is OFF → turn it ON;\n  2) already ON → switch it OFF and ON again — a phone silently stops advertising its connect service after a while, the restart re-announces it (a phone in deep sleep does not advertise itself)#{stale_mdns_hint(entry)}"
           end
         when s = entry.serial
           if (t = transports.find { |x| x[:serial] == s })
