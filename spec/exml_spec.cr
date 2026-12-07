@@ -116,7 +116,7 @@ describe Egui::Exml do
     ))
     rt = Egui::Exml::Runtime.new
     rt.strings["sel"] = "Jazz"
-    rt.lists["genres"] = ["Rock", "Pop", "Jazz"]
+    rt.lists["genres"] = Egui::Exml::TrackedArray{"Rock", "Pop", "Jazz"}
     renderer = Egui::Exml::Renderer.new
 
     ctx = Egui::Context.new
@@ -134,7 +134,9 @@ describe Egui::Exml do
       .map(&.text).should contain("Rock")
 
     # the app mutates the SAME array in place — no realloc, the next
-    # frame reads it fresh (the push model: the store owns the data)
+    # frame reads it fresh (the push model: the store owns the data;
+    # the tracked container also dirties the store, so the frame
+    # repaints without a manual request_repaint)
     rt.lists["genres"] << "Blues"
     exml_frame(ctx, doc.pages.first.children, rt, renderer, time: 0.064)
     ctx.painter.commands.select(Egui::TextCmd)
@@ -143,11 +145,72 @@ describe Egui::Exml do
 
   it "scoped runtimes fall back to the parent's list slot" do
     parent = Egui::Exml::Runtime.new
-    parent.lists["genres"] = %w(a b)
+    parent.lists["genres"] = Egui::Exml::TrackedArray{"a", "b"}
     scope = Egui::Exml::ScopedRuntime.new(parent)
     scope.list?("genres").should eq(%w(a b))
-    scope.lists["genres"] = %w(c)
+    scope.lists["genres"] = Egui::Exml::TrackedArray{"c"}
     scope.list?("genres").should eq(%w(c))
+  end
+
+  it "tracked containers dirty the store version on in-place mutation" do
+    rt = Egui::Exml::Runtime.new
+    rt.total_writes.should eq(0)
+
+    # get-or-create sugar: creation bumps like any first write
+    l = rt.list("genres")
+    rt.total_writes.should eq(1)
+
+    # in-place mutations move both the slot and the global version
+    l << "Rock"
+    rt.slot_version("genres").should eq(2)
+    rt.total_writes.should eq(2)
+
+    d = rt.dict("settings")
+    before = rt.total_writes
+    d["precision"] = "3"
+    rt.total_writes.should be > before
+
+    # same-value dict write bumps nothing (steady-state republish
+    # stays repaint-silent)
+    before = rt.total_writes
+    d["precision"] = "3"
+    rt.total_writes.should eq(before)
+
+    # a NEW dict with the same content is a no-op too (value diff)
+    rt.dicts["settings"] = Egui::Exml::TrackedHash{"precision" => "3"}
+    rt.total_writes.should eq(before)
+    rt.dicts["settings"] = Egui::Exml::TrackedHash{"precision" => "9"}
+    rt.total_writes.should be > before
+
+    # deleting an entry mutates
+    before = rt.total_writes
+    rt.dicts["settings"].delete("precision")
+    rt.total_writes.should be > before
+  end
+
+  it "a frozen list slot ignores in-place mutations" do
+    rt = Egui::Exml::Runtime.new
+    l = rt.list("page")
+    rt.freeze("page")
+    before = rt.total_writes
+    l << "x"
+    rt.total_writes.should eq(before)
+    rt.unfreeze("page")
+    l << "y"
+    rt.total_writes.should be > before
+  end
+
+  it "strings/floats/bools feed the same global store version" do
+    rt = Egui::Exml::Runtime.new
+    rt.total_writes.should eq(0)
+    rt.strings["a"] = "x"
+    rt.total_writes.should eq(1)
+    rt.strings["a"] = "x" # same value — no bump
+    rt.total_writes.should eq(1)
+    rt.floats["f"] = 1.0
+    rt.total_writes.should eq(2)
+    rt.bools["b"] = true
+    rt.total_writes.should eq(3)
   end
 
   it "splits modal buttons= on a custom delimiter" do
@@ -1027,8 +1090,8 @@ describe Egui::Exml do
       %(<page id="p"><propped v-bind="settings" label="explicit"/></page>)
     )
     rt = Egui::Exml::Runtime.new
-    rt.dicts["settings"] = {"precision" => "3", "label" => "spread",
-                            "plain" => "y"}
+    rt.dicts["settings"] = Egui::Exml::TrackedHash{"precision" => "3", "label" => "spread",
+                             "plain" => "y"}
     renderer = Egui::Exml::Renderer.new
     renderer.component(Propped.new)
 
@@ -1045,7 +1108,7 @@ describe Egui::Exml do
       %(<page id="p"><propped v-bind="settings"/></page>)
     )
     rt = Egui::Exml::Runtime.new
-    rt.dicts["settings"] = {"precision" => "1", "plain" => "x"}
+    rt.dicts["settings"] = Egui::Exml::TrackedHash{"precision" => "1", "plain" => "x"}
     renderer = Egui::Exml::Renderer.new
     renderer.component(Propped.new)
 

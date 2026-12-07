@@ -2461,9 +2461,24 @@ module Egui
     end
 
     class SlotHash(K, V) < Hash(K, V)
+      # `bump` — the owning store's global change counter (Runtime#
+      # bump_store): fired whenever a slot version moves, so the
+      # frame-level dirty checks read one UInt64 instead of summing
+      # the whole versions hash.
       def initialize(@versions : Hash(K, UInt64), @always : Bool = false,
-                     @freeze : SlotFreeze? = nil)
+                     @freeze : SlotFreeze? = nil, @bump : Proc(Nil)? = nil)
         super()
+      end
+
+      # Subclasses (TrackedSlotHash) share the parent store's
+      # versions/freeze/bump wiring. NOTE: the freeze ivar is
+      # `@freeze` — a generated `getter freeze_registry` would read a
+      # non-existent `@freeze_registry`.
+      protected getter versions : Hash(K, UInt64)
+      protected getter bump : Proc(Nil)?
+
+      protected def freeze_registry : SlotFreeze?
+        @freeze
       end
 
       # The runtime-tree-shared registry (Runtime#initialize wires its
@@ -2480,17 +2495,344 @@ module Egui
         end
         if @always || (old = self[key]?).nil? || old != value
           @versions[key] = (@versions[key]? || 0u64) &+ 1
+          @bump.try(&.call)
         end
         super(key, value)
       end
 
       def delete(key : K) : V?
         @versions[key] = (@versions[key]? || 0u64) &+ 1
+        @bump.try(&.call)
         super(key)
       end
     end
 
+    # The touch hook shared by every tracked container: the owning
+    # store arms it on insert, the container fires it on EVERY
+    # in-place mutation — app-owned data (`lists`/`dicts`, the push
+    # model) can no longer change behind the store's back. Single
+    # mutation path: the store is written on the UI thread only.
+    module Tracked
+      @touch : Proc(Nil)? = nil
+
+      def touch_hook=(cb : Proc(Nil)?) : Nil
+        @touch = cb
+      end
+
+      private def touched : Nil
+        @touch.try(&.call)
+      end
+    end
+
+    # An Array that reports every in-place mutation to its store. The
+    # interface is the plain Array's, but a BARE Array(T) is a compile
+    # error where a tracked one is expected (the property types spell
+    # the tracked class) — data reaches the store only through a
+    # container the store knows about.
+    #
+    # Only the stdlib MUTATION LEAVES touch the hook: wrappers that
+    # delegate to a leaf (`<<` → push, `unshift(*v)` → unshift,
+    # `delete_at(range)` → delete_at(start, count), the `[]=` range
+    # forms, `pop`/`shift`/`pop?`/`shift?` → the `&` leaf) must NOT
+    # touch, or every call would double-bump. The `unless` guards
+    # mark the stdlib leaves that internally re-dispatch (insert(0)
+    # → unshift, `[]= (start, 0, v)` → insert, truncate(_, 0) →
+    # clear, pop/shift no-ops on empty).
+    class TrackedArray(T) < Array(T)
+      include Tracked
+
+      def push(value : T)
+        v = super
+        touched
+        v
+      end
+
+      def push(*values : T)
+        v = super
+        touched
+        v
+      end
+
+      def unshift(object : T)
+        v = super
+        touched
+        v
+      end
+
+      def insert(index : Int, object : T)
+        v = super
+        touched unless index == 0
+        v
+      end
+
+      def []=(index : Int, value : T) : T
+        v = super
+        touched
+        v
+      end
+
+      def []=(start : Int, count : Int, value : T) : T
+        v = super
+        touched unless count == 0
+        v
+      end
+
+      def []=(start : Int, count : Int, values : Array(T)) : Array(T)
+        v = super
+        touched
+        v
+      end
+
+      # pop/shift (no block) delegate to the stdlib &-leaf internally,
+      # so the touch lives here. The block forms `l.pop { … }` /
+      # `l.shift { … }` are NOT intercepted (the stdlib &-leaf can
+      # neither be shadowed via super nor previous_def) — they mutate
+      # untracked; don't use them on store lists.
+      def pop : T
+        v = super
+        touched
+        v
+      end
+
+      def pop? : T?
+        v = super
+        touched unless v.nil?
+        v
+      end
+
+      def pop(n : Int) : Array(T)
+        was = size
+        v = super
+        touched if size != was
+        v
+      end
+
+      def shift : T
+        v = super
+        touched
+        v
+      end
+
+      def shift? : T?
+        v = super
+        touched unless v.nil?
+        v
+      end
+
+      def shift(n : Int) : Array(T)
+        was = size
+        v = super
+        touched if size != was
+        v
+      end
+
+      def delete(obj : T) : T?
+        v = super
+        touched unless v.nil?
+        v
+      end
+
+      def delete_at(index : Int) : T
+        v = super
+        touched
+        v
+      end
+
+      # Direct (no super): the stdlib range form is annotated `self`
+      # but its body returns a fresh plain Array — shadowing the
+      # (start, count) leaf breaks its instantiation, so the range
+      # form re-dispatches to the tracked leaf itself.
+      def delete_at(range : Range)
+        start, count = Indexable.range_to_index_and_count(range, size) ||
+                        raise IndexError.new
+        delete_at(start, count)
+      end
+
+      def delete_at(start : Int, count : Int)
+        v = super
+        touched
+        v
+      end
+
+      def clear
+        v = super
+        touched
+        v
+      end
+
+      def concat(other : Indexable)
+        v = super
+        touched
+        v
+      end
+
+      def concat(other : Enumerable)
+        v = super
+        touched
+        v
+      end
+
+      def replace(other : Array)
+        v = super
+        touched
+        v
+      end
+
+      def fill(value : T)
+        v = super
+        touched
+        v
+      end
+
+      def reverse!
+        v = super
+        touched
+        v
+      end
+
+      def rotate!(n : Int = 1)
+        v = super
+        touched
+        v
+      end
+
+      def shuffle!(random : Random? = nil)
+        v = super
+        touched
+        v
+      end
+
+      # The `_`-generic block breaks super resolution — map a plain
+      # copy, write back through the tracked replace leaf.
+      def map!(& : T -> _)
+        plain = Array(T).new
+        plain.concat(self)
+        plain.map! { |e| yield e }
+        replace(plain)
+      end
+
+      def sort! : Array(T)
+        v = super
+        touched
+        v
+      end
+
+      # Block-generic forms can't call super (the `_`/forall block
+      # type breaks super resolution) — sort a plain copy, write back
+      # through the tracked replace leaf.
+      def sort!(&block : T, T -> U) : self forall U
+        plain = Array(T).new
+        plain.concat(self)
+        plain.sort! { |a, b| block.call(a, b) }
+        replace(plain)
+      end
+
+      def sort_by!(&block : T -> _) : Array(T)
+        plain = Array(T).new
+        plain.concat(self)
+        plain.sort_by!(&block)
+        replace(plain)
+      end
+
+      def uniq!
+        v = super
+        touched if size > 1 # stdlib no-ops on ≤1 element
+        v
+      end
+
+      def truncate(start : Int, count : Int)
+        v = super
+        touched unless count == 0
+        v
+      end
+    end
+
+    # A Hash that reports every in-place mutation to its store — the
+    # Hash twin of TrackedArray. A value-diffing `[]=` (like
+    # SlotHash): rewriting the same value bumps nothing, so a
+    # steady-state app republishing an unchanged dict every frame
+    # stays repaint-silent.
+    class TrackedHash(K, V) < Hash(K, V)
+      include Tracked
+
+      def []=(key : K, value : V) : V
+        old = self[key]?
+        v = super
+        touched if old.nil? || old != value
+        v
+      end
+
+      def delete(key : K) : V?
+        v = super
+        touched unless v.nil?
+        v
+      end
+
+      def clear : self
+        v = super
+        touched
+        v
+      end
+
+      # No explicit touch: stdlib merge_into! routes every entry
+      # through the diffing []= above — only changed keys bump.
+      def merge!(other : Hash(K, V)) : self
+        v = super
+        v
+      end
+    end
+
+    # The `lists`/`dicts` hash: a SlotHash whose values are tracked
+    # containers. On every stored value the container's touch hook is
+    # (re)armed to bump the slot's version — an in-place `<<` or
+    # `dict[key] = …` then dirties the frame exactly like a strings/
+    # floats/bools write (slot_version memos, computed deps, the
+    # repaint check and band_version all read the same versions hash).
+    # A frozen slot neither stores nor arms (writes stay no-ops).
+    class TrackedSlotHash(V) < SlotHash(String, V)
+      @hooks = {} of String => Proc(Nil)
+
+      def []=(key : String, value : V) : V
+        v = super
+        arm(value, key)
+        v
+      end
+
+      # One Proc per slot name (reused across re-stores — no
+      # per-write allocation). Last arm wins: aliasing one container
+      # under two names arms it for the last name only.
+      private def arm(value : V, key : String) : Nil
+        return unless value.is_a?(Tracked)
+        return if (registry = freeze_registry) && registry.includes?(key)
+        value.touch_hook = (@hooks[key] ||= ->{ touch_slot(key) })
+      end
+
+      private def touch_slot(key : String) : Nil
+        if (registry = freeze_registry) && registry.includes?(key)
+          registry.warn_once(key)
+          return
+        end
+        versions[key] = (versions[key]? || 0u64) &+ 1
+        bump.try(&.call)
+      end
+    end
+
     class Runtime
+      # The store's GLOBAL change counter: bumped by the same events
+      # that move a per-slot version (SlotHash writes, tracked
+      # `lists`/`dicts` mutations). Strictly monotonic, so comparing
+      # it across frames answers "did the store change" — and it
+      # replaced the old O(n) sum over @slot_versions (computed twice
+      # per frame plus per scroll container in band_version) with an
+      # UInt64 read. Per-slot versions stay: the global counter knows
+      # THAT something changed, not WHAT — computed deps, memoized
+      # keys and bind-state keep keying on their exact slots.
+      @store_version : UInt64 = 0u64
+
+      protected def bump_store : Nil
+        @store_version &+= 1
+      end
+
       @slot_versions = {} of String => UInt64
       # The slot-freeze registry (see #freeze): created here, SHARED by
       # every scope of the tree (ScopedRuntime re-points its hashes at
@@ -2538,12 +2880,13 @@ module Egui
       # означает, что разметка читала устаревшие значения, и следующий
       # кадр планируется сам (приложение не помнит о цикле
       # перерисовки, ручные request_repaint не нужны). Считаются
-      # только value-диффящие сторы (strings/floats/bools — запись
-      # того же значения версии не поднимает): повторяющаяся
-      # идентичная публикация rows/lists каждый кадр не превращается
-      # в вечный цикл перерисовки.
+      # только value-диффящие записи (strings/floats/bools, tracked
+      # dicts — запись того же значения версии не поднимает) и все
+      # мутации tracked-контейнеров lists: повторяющаяся идентичная
+      # публикация каждый кадр не превращается в вечный цикл
+      # перерисовки. O(1) — глобальный счётчик, не сумма по слотам.
       def total_writes : UInt64
-        @slot_versions.values.sum
+        @store_version
       end
 
       property strings : SlotHash(String, String)
@@ -2553,28 +2896,57 @@ module Egui
       # List slots — the `<repeat over="…">` data: rows of string
       # fields the app publishes (one nesting level; format numbers
       # on the app side, like every other slot). Combo `<combo
-      # :options="…">` uses the same push model with a plain
-      # Array(String): the app owns the array's lifetime (may mutate
-      # it in place), the renderer only reads — a steady-state frame
-      # allocates nothing.
+      # :options="…">` uses the same push model with a tracked
+      # TrackedArray(String): the app owns the array's lifetime and
+      # mutates it in place — every mutation fires the armed touch
+      # hook, so the store KNOWS it changed (a bare Array(T) is a
+      # compile error here; `rt.list("name")` get-or-creates) — a
+      # steady-state frame allocates nothing.
       property rows : SlotHash(String, Array(Hash(String, String)))
-      property lists = {} of String => Array(String)
+      property lists : TrackedSlotHash(TrackedArray(String))
       # Dict slots — named field sets the app publishes; `v-bind=
       # "settings"` spreads a dict's fields as component use-site
-      # props (config-like props). A plain Hash the app OWNS (may
-      # mutate in place), the renderer only reads — same push model
-      # as `lists`.
-      property dicts = {} of String => Hash(String, String)
+      # props (config-like props). A tracked TrackedHash the app
+      # OWNS (may mutate in place — every mutation fires the armed
+      # touch hook, so the store KNOWS it changed; a bare Hash is a
+      # compile error here), the renderer only reads — same push
+      # model as `lists`; `rt.dict("name")` get-or-creates.
+      property dicts : TrackedSlotHash(TrackedHash(String, String))
 
       def initialize
+        bump = ->{ bump_store }
         @strings = SlotHash(String, String).new(@slot_versions,
-          freeze: @freeze)
+          freeze: @freeze, bump: bump)
         @floats = SlotHash(String, Float64).new(@slot_versions,
-          freeze: @freeze)
+          freeze: @freeze, bump: bump)
         @bools = SlotHash(String, Bool).new(@slot_versions,
-          freeze: @freeze)
+          freeze: @freeze, bump: bump)
         @rows = SlotHash(String, Array(Hash(String, String))).new(
-          @slot_versions, always: true, freeze: @freeze)
+          @slot_versions, always: true, freeze: @freeze, bump: bump)
+        @lists = TrackedSlotHash(TrackedArray(String)).new(
+          @slot_versions, freeze: @freeze, bump: bump)
+        @dicts = TrackedSlotHash(TrackedHash(String, String)).new(
+          @slot_versions, freeze: @freeze, bump: bump)
+      end
+
+      # Get-or-create sugar for the tracked push-model slots:
+      # `rt.list("genres") << "Rock"` works without seeding the slot
+      # first (creation bumps the slot's version like any first
+      # write, so slot_version memos see the slot appear).
+      def list(name : String) : TrackedArray(String)
+        lists[name]? || begin
+          a = TrackedArray(String).new
+          lists[name] = a
+          a
+        end
+      end
+
+      def dict(name : String) : TrackedHash(String, String)
+        dicts[name]? || begin
+          d = TrackedHash(String, String).new
+          dicts[name] = d
+          d
+        end
       end
 
       # The rows of a list slot; nil = no such slot (a warn-once at
@@ -2829,6 +3201,8 @@ module Egui
         @floats.freeze_registry = @freeze
         @bools.freeze_registry = @freeze
         @rows.freeze_registry = @freeze
+        @lists.freeze_registry = @freeze
+        @dicts.freeze_registry = @freeze
       end
 
       # The `<repeat>` row this scope renders (nil outside a repeat):

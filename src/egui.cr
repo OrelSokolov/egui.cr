@@ -168,6 +168,9 @@ require "./egui/exml_svg"
 require "./egui/exml_img"
 require "./egui/exml_scroll"
 require "./egui/exml_text_path"
+# exml custom tags defined by the framework itself — after `exml`:
+# registration goes through the top-level `widget` sugar.
+require "./egui/widgets/unlock_slider"
 require "./egui/context"
 require "./egui/webfonts"
 require "./egui/visible_screen"
