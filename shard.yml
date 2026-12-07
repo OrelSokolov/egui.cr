@@ -47,7 +47,10 @@ dependencies:
   # master clock) для examples/video.
   minaudio:
     github: OrelSokolov/minaudio.cr
-    version: 0.3.0
+    # >= 0.3.1: pthread_create EINVAL на Vivo (freezer помечает треды —
+    # sched_get_priority_min/max == -1 -> мусорный sched_param), guard в
+    # ma_thread_create__posix; alarm-lane init; aaudio=10/opensl=11.
+    version: ">= 0.3.1"
   # FP-инструментарий: многоклозовые функции с матчингом значений
   # (deff + fn с when:-guard'ами), pipe-пайплайн, compose/curry.
   functional:
