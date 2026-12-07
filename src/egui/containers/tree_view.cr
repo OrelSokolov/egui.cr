@@ -40,11 +40,15 @@
 #
 # Scrolling: the root renders its rows through an internal scroll
 # viewport (the host's remaining height; `max_height:` bounds it), so a
-# tree taller than the window keeps every row reachable. The WHEEL is
-# navigation, not pixel travel: over the tree each notch steps the
-# keyboard cursor to the next/previous visible row — exactly the Up/
-# Down keys — and the viewport follows the cursor. `scroll_mode:` picks
-# the flavor (an option on #initialize / Ui#tree_view):
+# tree taller than the window keeps every row reachable. The WHEEL
+# pixel-scrolls the viewport whenever the rows overflow it — kinetic,
+# the ScrollArea scheme (a notched wheel feeds `style.scroll_speed` px
+# per notch and glides after the last one, a trackpad's precise stream
+# applies 1:1); a fitting tree chains the wheel to whatever scrollable
+# sits under it (browser rule). The keyboard CURSOR is navigation: the
+# viewport reveals the cursor row when the walk moves it.
+# `scroll_mode:` picks the cursor flavor (an option on #initialize /
+# Ui#tree_view):
 #   :default   — the cursor row is outlined with a DASHED ring that
 #                GLIDES from row to row: the ring MARKS the FUTURE
 #                active element, nothing activates by itself — Enter/
@@ -53,9 +57,6 @@
 #   :immediate — no outline at all: the row the cursor lands on
 #                ACTIVATES right away (the leaf turns selected/blue
 #                instantly, like a click), and the viewport snaps.
-# The tree claims the wheel only while its rows overflow the viewport
-# (a fitting tree chains the wheel to whatever scrollable sits under
-# it, browser rule).
 
 module Egui
   class TreeView
@@ -106,9 +107,10 @@ module Egui
       # Ids the root owns (children reach them through the shared ref).
       getter focus_id : Id
       getter cursor_cell : Id
-      # The root's internal-viewport id (offset/content cells + the
-      # gliding-ring cells hang off it) — paint_row runs on nested
-      # child instances whose own @base_id is a node id, not the root.
+      # The root's internal-viewport id (offset/content cells, the
+      # kinetic velocity and the gliding-ring cells hang off it) —
+      # paint_row runs on nested child instances whose own @base_id is
+      # a node id, not the root.
       getter scroll_id : Id
 
       def initialize(@focus_id : Id, @cursor_cell : Id, @scroll_id : Id)
@@ -125,14 +127,9 @@ module Egui
       property prev_row : Id? = nil
       property last_row : Id? = nil
       property bounds : Rect? = nil
-      # Rows in render order + their rects (by node id value): the
-      # wheel walk resolves against the order after traversal, the
-      # reveal and the ring glide need the cursor row's rect.
-      property rows = [] of Id
+      # Row rects by node id value: the reveal and the ring glide need
+      # the cursor row's rect.
       property row_rects = {} of UInt64 => Rect
-      # Net wheel notches latched this frame (a row per notch; resolved
-      # against `rows` in finish_frame).
-      property wheel : Int32 = 0
       # The cursor moved this frame (a navigation key, the wheel or a
       # click) — the viewport reveal may run.
       property cursor_moved = false
@@ -200,6 +197,32 @@ module Egui
       prev_content = memory.data.get_vec2(scroll_id.child(0),
         Vec2.new(-1.0, -1.0))
 
+      # Kinetic pixel scroll (the ScrollArea scheme, vertical-only): a
+      # notched wheel feeds `style.scroll_speed` px per notch through
+      # the scroller (the glide carries the last notches), a trackpad's
+      # precise stream applies 1:1 like the scrollbar thumb, idle
+      # frames glide the latched velocity out. The scroller starts from
+      # the stored offset and hard-clamps (mouse input — no rubber
+      # band).
+      kin_id = scroll_id.child(VKIN_SALT)
+      memory.use_id(kin_id)
+      input = ctx.input
+      max_v_prev = {prev_content.y - viewport.height, 0.0}.max
+      v_kin = KineticScroller.new(offset.y,
+        memory.data.get_f64(kin_id, 0.0), memory.scroll_history(scroll_id))
+      if memory.active_scroll_area? == scroll_id && !input.scroll.y.zero?
+        if input.scroll_precise?
+          v_kin.direct(input.scroll.y, max_v_prev)
+        else
+          v_kin.input(input.scroll.y * ui.style.scroll_speed, input.time,
+            max_v_prev, touch: false)
+        end
+      else
+        v_kin.glide(input.dt, max_v_prev, ctx)
+      end
+      offset = Vec2.new(offset.x, v_kin.offset)
+      memory.data.set_f64(kin_id, v_kin.velocity)
+
       # Wheel ownership (browser chaining rule): only a tree whose rows
       # overflow the viewport claims the wheel — a fitting one hands it
       # to whatever scrollable sits under it. register_scroll_area also
@@ -233,6 +256,9 @@ module Egui
           Vec2.new(viewport.width, viewport.height)),
         id: scroll_id.child(1))
       inner.v_overflow = true
+      # Tree rows sit flush one under another (a Finder/Xcode list) —
+      # the flow item_spacing gap stays with the host layout.
+      inner.tight_flow = true
       inner.layer = ui.layer
       inner.clip = window
 
@@ -274,6 +300,8 @@ module Egui
 
       if f.cursor_moved && (vp = @viewport) && (hid = f.highlight) &&
          (rect = f.row_rects[hid.value]?)
+        # Direct cursor control kills a wheel glide in flight.
+        memory.data.set_f64(scroll_id.child(VKIN_SALT), 0.0)
         content = memory.data.get_vec2(scroll_id.child(0),
           Vec2.new(-1.0, -1.0))
         max_v = content.y >= 0.0 ? {content.y - vp.height, 0.0}.max : 0.0
@@ -375,18 +403,6 @@ module Egui
       cursor = ctx.memory.data.get_string(cursor_cell, "")
       frame.highlight = Id.new(cursor.to_u64(16)) unless cursor.empty?
       frame.dashed_cursor = @scroll_mode == :default
-      # The wheel over the tree (the tree owns the sink while it
-      # overflows): a row per notch, the exact Up/Down walk. The wheel
-      # also drives the tree's keyboard focus — the ring shows right
-      # away, and the arrows continue from wherever the wheel left the
-      # cursor. Notches resolve against the full row order AFTER the
-      # traversal (finish_frame) — the walk order is render order.
-      if ctx.memory.active_scroll_area? == @base_id.child(SCROLL_SALT) &&
-         !(scroll_y = ctx.input.scroll.y).zero? &&
-         (steps = scroll_y.round.to_i) != 0
-        frame.wheel = steps
-        ctx.memory.focus.request(focus_id)
-      end
       frame
     end
 
@@ -404,22 +420,6 @@ module Egui
         f.cursor_moved = true
         f.changed = true
         step_activation(ctx, f.last_row)
-      end
-      # The wheel walk: net notches against the rendered row order.
-      # Down from no cursor starts at the first row; the ends clamp.
-      if f.wheel != 0 && !f.rows.empty?
-        steps = f.wheel
-        f.wheel = 0
-        idx = f.highlight.try { |h| f.rows.index(h) }
-        idx = steps > 0 ? -1 : f.rows.size if idx.nil?
-        target = (idx + steps).clamp(0, f.rows.size - 1)
-        if (hid = f.rows[target]?) && hid != f.highlight
-          f.highlight = hid
-          f.highlight_seen = true
-          f.cursor_moved = true
-          f.changed = true
-          step_activation(ctx, hid)
-        end
       end
       if f.focused
         ctx.input.consume_key(KeyCode::Up) if f.up
@@ -542,7 +542,7 @@ module Egui
       response.context_menu { |menu_ui| menu.not_nil!.call(menu_ui) } if menu
 
       highlighted = f.highlight == node_id
-      # The leaf's click handler, reachable by the wheel/key walk
+      # The leaf's click handler, reachable by the key walk
       # (nodes never auto-activate — their click toggles the branch).
       f.handlers[node_id.value] = on_activate if leaf_row
 
@@ -635,7 +635,6 @@ module Egui
 
       f.prev_row = node_id
       f.last_row = node_id
-      f.rows << node_id
       f.row_rects[node_id.value] = row
       f.bounds = (b = f.bounds) ? b.union(row) : row
     end
@@ -728,6 +727,7 @@ module Egui
     CURSOR_SALT = 0xC0_u64    # cursor
     SCROLL_SALT = 0x5C0_u64   # the internal viewport (offset/content)
     SMOOTH_SALT = 0x540B_u64  # eased-reveal target (NaN = none)
+    VKIN_SALT   = 0x03_u64    # vertical kinetic velocity (px/s)
     RING_MIN_SALT  = 0x21_u64 # gliding ring: animated min corner
     RING_SIZE_SALT = 0x22_u64 # gliding ring: animated size
     # Sentinel "no ring stored" (Rect coordinates are always on-screen

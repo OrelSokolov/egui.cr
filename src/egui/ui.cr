@@ -1792,8 +1792,9 @@ module Egui
     end
 
     # Hierarchical list; see `TreeView`. The returned Response is
-    # `changed` on any branch toggle, cursor move or activation.
-    # `scroll_mode:` picks the wheel/cursor behavior: :default (a
+    # `changed` on any branch toggle, cursor move or activation. The
+    # wheel pixel-scrolls the viewport when the rows overflow it;
+    # `scroll_mode:` picks the keyboard-cursor flavor: :default (a
     # dashed ring glides and marks the future active element —
     # activation stays with Enter/Space/click) or :immediate (no ring:
     # the leaf activates instantly, like a click). `max_height:` bounds

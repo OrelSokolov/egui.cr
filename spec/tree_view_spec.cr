@@ -2,11 +2,12 @@
 # state (Memory, keyed by node path ids), clicks focus the tree and
 # move the cursor, the navigation keys walk the cursor while focused
 # (Enter/Space activate), expand_all/collapse_all sweep the branches,
-# row icons shift the label right, and the wheel STEPS THE CURSOR (a
-# row per notch) with the internal viewport following it — the default
-# mode's dashed ring MARKS the future active element (activation only
-# on Enter/Space/click), :immediate activates the row the cursor
-# lands on at once (blue, no ring).
+# row icons shift the label right, and the wheel PIXEL-SCROLLS the
+# internal viewport when the rows overflow it (a fitting tree never
+# claims the wheel) — the cursor is keyboard-only. The default mode's
+# dashed ring MARKS the future active element (activation only on
+# Enter/Space/click), :immediate activates the row the cursor lands on
+# at once (blue, no ring).
 
 require "spec"
 require "../src/egui"
@@ -195,38 +196,51 @@ describe Egui::TreeView do
     (marked.x - plain.x).should be >= 15.0
   end
 
-  it "steps the cursor with the mouse wheel (a row per notch, no pixel scroll)" do
+  it "pixel-scrolls with the mouse wheel when the rows overflow" do
     ctx = Egui::Context.new
     tree_frame(ctx, [] of Egui::Event, 0.016) { |t| tall_tree(t) }
     tree_frame(ctx, [] of Egui::Event, 0.032) { |t| tall_tree(t) }
     pos = text_pos(ctx, "row1").not_nil!
     # Settle the pointer over the tree, then two notches down: the
-    # cursor walks two rows; the viewport offset never pixel-moves (the
-    # cursor row is in view, there is nothing to reveal).
+    # viewport pixel-scrolls (scroll_speed px per notch) and the wheel
+    # never touches the keyboard cursor (there is none yet).
     tree_frame(ctx, [Egui::Event.pointer_moved(pos)], 0.048) { |t| tall_tree(t) }
     tree_frame(ctx, [Egui::Event.pointer_moved(pos),
       Egui::Event.scroll(Egui::Vec2.new(0.0, 2.0))], 0.064) { |t| tall_tree(t) }
-    tree_cursor_hex(ctx).should eq(row_hex("row2"))
     ctx.memory.data.get_vec2(tree_scroll_id, Egui::Vec2.zero).y
-      .should eq(0.0)
-    # A notch up steps back one row.
+      .should be > 0.0
+    tree_cursor_hex(ctx).should eq("")
+    # A notch up scrolls back.
     tree_frame(ctx, [Egui::Event.pointer_moved(pos),
       Egui::Event.scroll(Egui::Vec2.new(0.0, -1.0))], 0.080) { |t| tall_tree(t) }
-    tree_cursor_hex(ctx).should eq(row_hex("row1"))
+    ctx.memory.data.get_vec2(tree_scroll_id, Egui::Vec2.zero).y
+      .should be > 0.0
+    tree_cursor_hex(ctx).should eq("")
+  end
+
+  it "does not claim the wheel when the rows fit the viewport" do
+    ctx = Egui::Context.new
+    sel = ["none"]
+    tree_frame(ctx, [] of Egui::Event, 0.016) { |t| flat_tree(t, sel) }
+    tree_frame(ctx, [] of Egui::Event, 0.032) { |t| flat_tree(t, sel) }
+    pos = text_pos(ctx, "a").not_nil!
+    tree_frame(ctx, [Egui::Event.pointer_moved(pos),
+      Egui::Event.scroll(Egui::Vec2.new(0.0, 5.0))], 0.048) { |t| flat_tree(t, sel) }
+    # A fitting tree chains the wheel: no sink, no offset movement.
+    ctx.memory.data.get_vec2(tree_scroll_id, Egui::Vec2.zero).y
+      .should eq(0.0)
   end
 
   it "activates the leaf instantly with no ring in :immediate mode" do
     ctx = Egui::Context.new
     sel = ["none"]
     tree_frame(ctx, [] of Egui::Event, 0.016, :immediate) { |t| tall_tree(t, sel) }
-    tree_frame(ctx, [] of Egui::Event, 0.032, :immediate) { |t| tall_tree(t, sel) }
     pos = text_pos(ctx, "row1").not_nil!
-    tree_frame(ctx, [Egui::Event.pointer_moved(pos)], 0.048,
+    # Click row1: it ACTIVATES at once — it turns selected (blue) via
+    # its click handler, no dashed ring anywhere.
+    tree_frame(ctx, [Egui::Event.pointer_pressed(pos)], 0.032,
       :immediate) { |t| tall_tree(t, sel) }
-    # One wheel notch: the leaf ACTIVATES in the same frame — it turns
-    # selected (blue) via its click handler, no dashed ring anywhere.
-    tree_frame(ctx, [Egui::Event.pointer_moved(pos),
-      Egui::Event.scroll(Egui::Vec2.new(0.0, 1.0))], 0.064,
+    tree_frame(ctx, [Egui::Event.pointer_released(pos)], 0.048,
       :immediate) { |t| tall_tree(t, sel) }
     sel[0].should eq("row1")
     dashed_ring(ctx).should be_nil
@@ -248,28 +262,29 @@ describe Egui::TreeView do
     ctx = Egui::Context.new
     sel = ["none"]
     tree_frame(ctx, [] of Egui::Event, 0.016, :default) { |t| tall_tree(t, sel) }
-    tree_frame(ctx, [] of Egui::Event, 0.032, :default) { |t| tall_tree(t, sel) }
     pos = text_pos(ctx, "row1").not_nil!
-    tree_frame(ctx, [Egui::Event.pointer_moved(pos)], 0.048,
+    # Click row1: the cursor lands on it and the tree gains focus (the
+    # dashed ring shows from the next frame, when the focus lands).
+    tree_frame(ctx, [Egui::Event.pointer_pressed(pos)], 0.032,
       :default) { |t| tall_tree(t, sel) }
-    # One wheel notch: the cursor moves and the ring is dashed — but
-    # nothing activates, ever, on its own: the ring only marks the
-    # FUTURE active element (the dashed ring shows from the next frame,
-    # when the wheel's focus request lands).
-    tree_frame(ctx, [Egui::Event.pointer_moved(pos),
-      Egui::Event.scroll(Egui::Vec2.new(0.0, 1.0))], 0.064,
+    tree_frame(ctx, [Egui::Event.pointer_released(pos)], 0.048,
       :default) { |t| tall_tree(t, sel) }
     tree_cursor_hex(ctx).should eq(row_hex("row1"))
-    tree_frame(ctx, [] of Egui::Event, 0.080, :default) { |t| tall_tree(t, sel) }
+    tree_frame(ctx, [] of Egui::Event, 0.064, :default) { |t| tall_tree(t, sel) }
     dashed_ring(ctx).should_not be_nil
+    # Down moves the cursor — the ring glides, nothing activates, ever,
+    # on its own: the ring only marks the FUTURE active element.
+    tree_frame(ctx, [Egui::Event.key_pressed(Egui::KeyCode::Down)], 0.080,
+      :default) { |t| tall_tree(t, sel) }
+    tree_cursor_hex(ctx).should eq(row_hex("row2"))
     12.times do |i|
       tree_frame(ctx, [] of Egui::Event, 0.096 + i * 0.016,
         :default) { |t| tall_tree(t, sel) }
     end
-    sel[0].should eq("none") # still nothing activated
+    sel[0].should eq("row1") # still only the click confirmed
     # Enter confirms: the ring's row becomes the active (selected) one.
     tree_frame(ctx, [Egui::Event.key_pressed(Egui::KeyCode::Enter)], 0.288,
       :default) { |t| tall_tree(t, sel) }
-    sel[0].should eq("row1")
+    sel[0].should eq("row2")
   end
 end
