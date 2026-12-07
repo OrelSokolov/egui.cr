@@ -73,7 +73,7 @@ if (m = music)
   Smoke.check(m.cursor > 0.0f32, "cursor advanced (#{m.cursor.round(2)}s)")
   Smoke.check(m.length > 0.0f32, "length known (#{m.length.round(2)}s)")
   m.volume = 0.3f32
-  m.fade_out_and_stop(150)
+  m.stop
 end
 
 puts "-- buses/master --"

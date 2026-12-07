@@ -1491,4 +1491,254 @@ public class EguiCrActivity extends NativeActivity {
     native static void nativeMsgboxResult(int value);
     native static void nativeClipboardChanged(String text);
     native static void nativeOrientationChanged(int orientation);
+
+    // MobileTray action click (EguiCrTrayService action button — the
+    // JNI surface keeps static helpers HERE, so the service forwards).
+    native static void nativeTrayClick(int id);
+
+    // MobileTray static bridge (egui_cr_android_tray_start/update/stop
+    // in backend/sokol_shim.c) — forwarded to EguiCrTrayService.
+    public static boolean mobileTrayStart(String title, String text,
+                                          String actions) {
+        return EguiCrTrayService.start(title, text, actions);
+    }
+
+    public static boolean mobileTrayUpdate(String title, String text,
+                                           String actions) {
+        return EguiCrTrayService.update(title, text, actions);
+    }
+
+    public static boolean mobileTrayStop() {
+        return EguiCrTrayService.stop();
+    }
+
+    public static void mobileTrayLockVisibility(int visibility) {
+        EguiCrTrayService.setLockVisibility(visibility);
+    }
+
+    // Alarm ring bridge (egui_cr_android_alarm_arm/cancel/status/
+    // request/complete in backend/sokol_shim.c) — forwarded to
+    // EguiCrAlarmService, same static-helper pattern as the tray. The
+    // fire direction is its own native: the delivery arrives on the
+    // service's UI thread and queues into the sokol loop (never a
+    // Crystal call from here).
+    native static void nativeAlarmFire(String id);
+
+    public static boolean alarmArm(String id, long atMs, boolean sound) {
+        return EguiCrAlarmService.arm(id, atMs, sound);
+    }
+
+    public static boolean alarmCancel(String id) {
+        return EguiCrAlarmService.cancel(id);
+    }
+
+    public static int alarmStatus() {
+        return EguiCrAlarmService.status();
+    }
+
+    public static boolean alarmRequest() {
+        return EguiCrAlarmService.request();
+    }
+
+    public static boolean alarmComplete() {
+        return EguiCrAlarmService.complete();
+    }
+
+    // The ring sound rides the service's own MediaPlayer (USAGE_ALARM)
+    // — see EguiCrAlarmService.playSound.
+    public static boolean alarmPlaySound(String path) {
+        return EguiCrAlarmService.playSound(path);
+    }
+
+    public static boolean alarmStopSound() {
+        return EguiCrAlarmService.stopSound();
+    }
+
+    public static int alarmSoundPlaying() {
+        return EguiCrAlarmService.soundPlaying();
+    }
+
+    // Причина последнего отказа playSound (см. EguiCrAlarmService).
+    public static String alarmLastError() {
+        return EguiCrAlarmService.lastSoundError();
+    }
+
+    // ── Audio playback pool (SystemPorts::Audio, the Java backend) ──
+    //
+    // A platform MediaPlayer per sound: the same playback path every
+    // regular app uses — nothing of AAudio/OpenSL in the loop, so the
+    // vendor quirks of native-activity audio (Xiaomi silence, Vivo
+    // background teardown) don't apply. The runner surface lives in
+    // egui/driver/audio.cr (JavaAudioRunner); these statics are the
+    // whole pool bookkeeping: id → player, looping, volume (applied
+    // by the runner), completion → auto-release. Called on the JNI
+    // worker (sokol_shim egui_cr_android_audio_*); MediaPlayer falls
+    // back to the main looper for its event callbacks (the worker has
+    // no looper of its own).
+    private static final java.util.Map<Integer, android.media.MediaPlayer> sAudio =
+        new java.util.HashMap<Integer, android.media.MediaPlayer>();
+    // Explicitly paused ids: audioPlaying reports 0 for them even
+    // though the player still lives in the pool.
+    private static final java.util.Set<Integer> sAudioPaused =
+        new java.util.HashSet<Integer>();
+    private static final java.util.concurrent.atomic.AtomicInteger sAudioSeq =
+        new java.util.concurrent.atomic.AtomicInteger(1);
+    // Причина последнего отказа audioPlay (null — успех); читается
+    // JNI-гетом egui_cr_android_audio_last_error.
+    private static String sAudioLastError;
+
+    // usage: 0 = USAGE_MEDIA (previews, ui sounds), 1 = USAGE_ALARM
+    // (the SystemPorts::Audio.alarm_stream lane). Returns the pool id,
+    // 0 = refused (reason in sAudioLastError).
+    public static int audioPlay(String path, int loop, int usage) {
+        try {
+            android.media.MediaPlayer p = new android.media.MediaPlayer();
+            android.media.AudioAttributes attrs =
+                new android.media.AudioAttributes.Builder()
+                .setUsage(usage == 1
+                    ? android.media.AudioAttributes.USAGE_ALARM
+                    : android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+            p.setAudioAttributes(attrs);
+            p.setDataSource(path);
+            p.setLooping(loop != 0);
+            p.setOnCompletionListener(new android.media.MediaPlayer.OnCompletionListener() {
+                @Override public void onCompletion(android.media.MediaPlayer mp) {
+                    audioRelease(mp);
+                }
+            });
+            p.setOnErrorListener(new android.media.MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(android.media.MediaPlayer mp,
+                                                 int what, int extra) {
+                    sAudioLastError = "media player error " + what + "/" + extra;
+                    audioRelease(mp);
+                    return true;
+                }
+            });
+            // prepareAsync, not prepare: the caller is the app's frame
+            // thread (via the blocking JNI worker) — a synchronous
+            // prepare wedges the frame for the codec's setup time, in
+            // the background long enough to trip the frame watchdog.
+            // start rides onPrepared (main looper); the pool id is
+            // known immediately, playback begins when the player is
+            // ready (isPlaying reports false until then).
+            p.setOnPreparedListener(new android.media.MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(android.media.MediaPlayer mp) {
+                    try { mp.start(); } catch (Exception e) {
+                        sAudioLastError = "start: " + e;
+                        audioRelease(mp);
+                    }
+                }
+            });
+            p.prepareAsync();
+            int id = sAudioSeq.getAndIncrement();
+            synchronized (sAudio) { sAudio.put(id, p); }
+            sAudioLastError = null;
+            return id;
+        } catch (Exception e) {
+            sAudioLastError = e.toString();
+            android.util.Log.i("egui_cr", "audioPlay failed: " + e);
+            return 0;
+        }
+    }
+
+    // Completion/error teardown: drop the player from the pool and
+    // release it. The id stays known to the runner (its Crystal-side
+    // record remains) — an absent player just reports "not playing".
+    private static void audioRelease(android.media.MediaPlayer p) {
+        synchronized (sAudio) {
+            for (java.util.Iterator<java.util.Map.Entry<Integer,
+                     android.media.MediaPlayer>> it = sAudio.entrySet().iterator();
+                 it.hasNext(); ) {
+                if (it.next().getValue() == p) it.remove();
+            }
+        }
+        try { p.release(); } catch (Exception e) { }
+    }
+
+    public static void audioStop(int id) {
+        android.media.MediaPlayer p;
+        synchronized (sAudio) {
+            p = sAudio.remove(id);
+            sAudioPaused.remove(id);
+        }
+        if (p == null) return;
+        try { p.stop(); } catch (Exception e) { }
+        p.release();
+    }
+
+    public static void audioStopAll() {
+        synchronized (sAudio) {
+            for (android.media.MediaPlayer p : sAudio.values()) {
+                try { p.stop(); } catch (Exception e) { }
+                p.release();
+            }
+            sAudio.clear();
+            sAudioPaused.clear();
+        }
+    }
+
+    public static void audioSetVolume(int id, float v) {
+        synchronized (sAudio) {
+            android.media.MediaPlayer p = sAudio.get(id);
+            if (p != null) {
+                try { p.setVolume(v, v); } catch (Exception e) { }
+            }
+        }
+    }
+
+    public static void audioPause(int id) {
+        synchronized (sAudio) {
+            if (sAudio.containsKey(id)) sAudioPaused.add(id);
+            android.media.MediaPlayer p = sAudio.get(id);
+            if (p != null) {
+                try { p.pause(); } catch (Exception e) { }
+            }
+        }
+    }
+
+    public static void audioResume(int id) {
+        synchronized (sAudio) {
+            sAudioPaused.remove(id);
+            android.media.MediaPlayer p = sAudio.get(id);
+            if (p != null) {
+                try { p.start(); } catch (Exception e) { }
+            }
+        }
+    }
+
+    // "In flight" semantics, not literally isPlaying(): 1 while the
+    // player lives in the pool and isn't explicitly paused — INCLUDING
+    // the async-prepare window (prepareAsync's isPlaying() is false
+    // there; the port contract needs play → playing? to hold from the
+    // first frame, the app clears its preview state on the first
+    // false). 0 after completion/error/stop (the player is gone) or
+    // pause.
+    public static int audioPlaying(int id) {
+        synchronized (sAudio) {
+            return (sAudio.containsKey(id) && !sAudioPaused.contains(id)) ? 1 : 0;
+        }
+    }
+
+    // Позиция/длительность в мс; -1 = неизвестно (плеера нет или отказ).
+    public static int audioCursor(int id) {
+        synchronized (sAudio) {
+            android.media.MediaPlayer p = sAudio.get(id);
+            try { return p != null ? p.getCurrentPosition() : -1; }
+            catch (Exception e) { return -1; }
+        }
+    }
+
+    public static int audioLength(int id) {
+        synchronized (sAudio) {
+            android.media.MediaPlayer p = sAudio.get(id);
+            try { return p != null ? p.getDuration() : -1; }
+            catch (Exception e) { return -1; }
+        }
+    }
+
+    public static String audioLastError() {
+        return sAudioLastError;
+    }
 }

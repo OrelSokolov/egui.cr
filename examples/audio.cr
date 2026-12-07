@@ -218,8 +218,8 @@ class AudioApp < Egui::App
             end
           end
         else
-          if scroll.button("Стоп (с фейдом 400 мс)").clicked?
-            music.fade_out_and_stop(400)
+          if scroll.button("Стоп").clicked?
+            music.stop
             @music = nil
           end
           if scroll.button(music.playing? ? "Пауза" : "Продолжить").clicked?

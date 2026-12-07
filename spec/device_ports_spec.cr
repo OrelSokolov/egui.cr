@@ -75,28 +75,12 @@ class FullAudioRecorder < AudioRecorder
     @controls << {:volume, id, volume}
   end
 
-  def set_pan(id : Int32, pan : Float32) : Nil
-    @controls << {:pan, id, pan}
-  end
-
-  def set_pitch(id : Int32, pitch : Float32) : Nil
-    @controls << {:pitch, id, pitch}
-  end
-
   def pause(id : Int32) : Nil
     @controls << {:pause, id, 0.0f32}
   end
 
   def resume(id : Int32) : Nil
     @controls << {:resume, id, 0.0f32}
-  end
-
-  def stop(id : Int32, fade_ms : Int32) : Nil
-    @controls << {:fade_stop, id, fade_ms.to_f32}
-  end
-
-  def fade_out(id : Int32, fade_ms : Int32) : Nil
-    @controls << {:fade_out, id, fade_ms.to_f32}
   end
 
   def playing?(id : Int32) : Bool
@@ -228,20 +212,15 @@ describe Egui::SystemPorts do
       rec.streams.should eq([{"m.ogg", 0.5f32, true, "music"}])
 
       music.not_nil!.volume = 0.2f32
-      music.not_nil!.pan = -0.5f32
-      music.not_nil!.pitch = 1.5f32
       music.not_nil!.pause
       music.not_nil!.resume
       music.not_nil!.paused = true
-      music.not_nil!.fade_out(300)
-      music.not_nil!.fade_out_and_stop(500)
+      music.not_nil!.stop
       music.not_nil!.playing?.should be_true # fake: odd ids play
       music.not_nil!.cursor.should eq(mid.to_f32 * 0.5f32)
       music.not_nil!.length.should eq(42.0f32)
-      rec.controls.should eq([{:volume, mid, 0.2f32}, {:pan, mid, -0.5f32},
-        {:pitch, mid, 1.5f32}, {:pause, mid, 0.0f32},
-        {:resume, mid, 0.0f32}, {:pause, mid, 0.0f32},
-        {:fade_out, mid, 300.0f32}, {:fade_stop, mid, 500.0f32}])
+      rec.controls.should eq([{:volume, mid, 0.2f32}, {:pause, mid, 0.0f32},
+        {:resume, mid, 0.0f32}, {:pause, mid, 0.0f32}])
 
       click = Egui::SystemPorts::Audio.sample("click.wav")
       click.should_not be_nil

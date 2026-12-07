@@ -971,6 +971,168 @@ char* egui_cr_android_audio_diag(void) {
     return j.out;
 }
 
+// ── Java audio backend (SystemPorts::Audio, Android) ────────────────
+// The playback pool on EguiCrActivity (see JavaAudioRunner in
+// egui/driver/audio.cr): platform MediaPlayer per sound — the vendor
+// AAudio/OpenSL quirks of native-activity audio never enter the path.
+// usage: 0 media / 1 alarm. Every call rides the JNI worker like the
+// rest of the sys surface; player events (completion/errors) go to
+// the main looper (the worker has none).
+typedef struct { const char* path; int loop, usage, id; } sh_audio_play_t;
+
+static void sh_audio_play_run(JNIEnv* env, void* ctx) {
+    sh_audio_play_t* j = (sh_audio_play_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jstring js = sh_utf8_to_jstr(env, j->path);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioPlay",
+        "(Ljava/lang/String;II)I") : NULL;
+    if (m && js)
+        j->id = (*env)->CallStaticIntMethod(env, cls, m, js,
+                                            (jint)j->loop, (jint)j->usage);
+    if ((*env)->ExceptionCheck(env)) { j->id = 0; (*env)->ExceptionClear(env); }
+    if (js) (*env)->DeleteLocalRef(env, js);
+}
+
+int egui_cr_android_audio_play(const char* path, int loop, int usage) {
+    sh_audio_play_t j = { path, loop, usage, 0 };
+    sh_jni_run(sh_audio_play_run, &j);
+    return j.id;
+}
+
+static void sh_audio_stop_run(JNIEnv* env, void* ctx) {
+    int id = *(int*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioStop",
+                                                  "(I)V") : NULL;
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)id);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+void egui_cr_android_audio_stop(int id) {
+    sh_jni_run(sh_audio_stop_run, &id);
+}
+
+static void sh_audio_stop_all_run(JNIEnv* env, void* ctx) {
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioStopAll",
+                                                  "()V") : NULL;
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+void egui_cr_android_audio_stop_all(void) {
+    sh_jni_run(sh_audio_stop_all_run, NULL);
+}
+
+typedef struct { int id; float v; } sh_audio_vol_t;
+
+static void sh_audio_set_volume_run(JNIEnv* env, void* ctx) {
+    sh_audio_vol_t* j = (sh_audio_vol_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioSetVolume",
+                                                  "(IF)V") : NULL;
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)j->id,
+                                        (jfloat)j->v);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+void egui_cr_android_audio_set_volume(int id, float v) {
+    sh_audio_vol_t j = { id, v };
+    sh_jni_run(sh_audio_set_volume_run, &j);
+}
+
+static void sh_audio_pause_run(JNIEnv* env, void* ctx) {
+    int id = *(int*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioPause",
+                                                  "(I)V") : NULL;
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)id);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+void egui_cr_android_audio_pause(int id) {
+    sh_jni_run(sh_audio_pause_run, &id);
+}
+
+static void sh_audio_resume_run(JNIEnv* env, void* ctx) {
+    int id = *(int*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioResume",
+                                                  "(I)V") : NULL;
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)id);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+void egui_cr_android_audio_resume(int id) {
+    sh_jni_run(sh_audio_resume_run, &id);
+}
+
+// The (I)I probes: 1/0 playing, ms cursor/length (-1 = unknown).
+typedef struct { int id, out; } sh_audio_probe_t;
+
+#define SH_AUDIO_PROBE_RUN(FN, METHOD)                                        \
+    static void FN(JNIEnv* env, void* ctx) {                                  \
+        sh_audio_probe_t* j = (sh_audio_probe_t*)ctx;                         \
+        jclass cls = sh_act_class(env);                                       \
+        jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, METHOD,       \
+                                                      "(I)I") : NULL;         \
+        if (m) j->out = (*env)->CallStaticIntMethod(env, cls, m, (jint)j->id);\
+        if ((*env)->ExceptionCheck(env)) { j->out = -1;                       \
+            (*env)->ExceptionClear(env); }                                    \
+    }
+
+SH_AUDIO_PROBE_RUN(sh_audio_playing_run, "audioPlaying")
+SH_AUDIO_PROBE_RUN(sh_audio_cursor_run, "audioCursor")
+SH_AUDIO_PROBE_RUN(sh_audio_length_run, "audioLength")
+
+int egui_cr_android_audio_playing(int id) {
+    sh_audio_probe_t j = { id, 0 };
+    sh_jni_run(sh_audio_playing_run, &j);
+    return j.out;
+}
+
+int egui_cr_android_audio_cursor(int id) {
+    sh_audio_probe_t j = { id, -1 };
+    sh_jni_run(sh_audio_cursor_run, &j);
+    return j.out;
+}
+
+int egui_cr_android_audio_length(int id) {
+    sh_audio_probe_t j = { id, -1 };
+    sh_jni_run(sh_audio_length_run, &j);
+    return j.out;
+}
+
+// The last audioPlay failure reason (EguiCrActivity.sAudioLastError):
+// malloc'd UTF-8, ownership to the caller (Crystal frees via
+// egui_cr_mem_free); NULL = no error.
+static void sh_audio_last_error_run(JNIEnv* env, void* ctx) {
+    char** out = (char**)ctx;
+    *out = NULL;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "audioLastError",
+                                                  "()Ljava/lang/String;") : NULL;
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (!m) return;
+    jstring s = (*env)->CallStaticObjectMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
+    if (!s) return;
+    jsize n = (*env)->GetStringLength(env, s);
+    char* buf = (char*)malloc((size_t)n * 4 + 1);
+    if (buf) {
+        buf[0] = 0;
+        sh_ime_jstr_utf8(env, s, buf, (size_t)n * 4 + 1);
+        *out = buf;
+    }
+    (*env)->DeleteLocalRef(env, s);
+}
+
+char* egui_cr_android_audio_last_error(void) {
+    char* out = NULL;
+    sh_jni_run(sh_audio_last_error_run, &out);
+    return out;
+}
+
 
 // level: 0 info / 1 warning / 2 error / 3 question; confirm=1 → yes/no
 // buttons whose answer arrives via nativeMsgboxResult.

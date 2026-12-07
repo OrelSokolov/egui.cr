@@ -11,7 +11,7 @@
 #   click.play(volume: 0.8f32, bus: "ui")      # cheap overlaid replays
 #   music = Audio.play_stream("music.ogg",     # streamed handle
 #     loop: true, bus: "music")
-#   music.try &.fade_out_and_stop(500)
+#   music.try &.stop
 #
 # Buses are named volume/stop groups (SDL_mixer channels, one level
 # deep): `Audio.bus("sfx").volume = 0.5f32`. Without a runner installed
@@ -28,6 +28,22 @@ module Egui
       # surfaced by UI so a refused playback is diagnosable on a device
       # without adb. Nil after a successful play.
       @@last_error : String?
+
+      # Android playback lane: false = miniaudio defaults (MEDIA —
+      # what OEM background-audio policy restricts), true = the alarm
+      # lane (STREAM_ALARM / USAGE_ALARM — the system alarm stream:
+      # the wake-and-ring lane and the alarm volume slider). Set once
+      # at startup by alarm-style apps; read when the engine opens.
+      @@alarm_stream = false
+
+      def self.alarm_stream=(alarm : Bool) : Nil
+        @@alarm_stream = alarm
+      end
+
+      # Runner-internal: the lane the engine should open on.
+      def self.alarm_stream? : Bool
+        @@alarm_stream
+      end
 
       def self.last_error : String?
         @@last_error
@@ -81,25 +97,10 @@ module Egui
         def set_volume(id : Int32, volume : Float32) : Nil
         end
 
-        def set_pan(id : Int32, pan : Float32) : Nil
-        end
-
-        def set_pitch(id : Int32, pitch : Float32) : Nil
-        end
-
         def pause(id : Int32) : Nil
         end
 
         def resume(id : Int32) : Nil
-        end
-
-        # Stop with a fade-out over fade_ms milliseconds (0 = hard stop
-        # — the v1 stop behavior).
-        def stop(id : Int32, fade_ms : Int32) : Nil
-          stop(id)
-        end
-
-        def fade_out(id : Int32, fade_ms : Int32) : Nil
         end
 
         def playing?(id : Int32) : Bool
@@ -132,6 +133,15 @@ module Egui
         end
 
         def resume_all : Nil
+        end
+
+        # v2: device recovery — tear the playback engine down so the
+        # next play opens a fresh device. A device that died while the
+        # app was backgrounded (route change / vendor background
+        # manager) never plays again on the old engine; the wake-and-
+        # ring caller resets before starting the ring. Default: nothing
+        # to recover.
+        def reset_device : Nil
         end
       end
 
@@ -217,6 +227,12 @@ module Egui
         @@runner.try(&.resume_all)
       end
 
+      # Device recovery for the wake-and-ring case (see Runner#reset_device):
+      # drop the playback engine; the next play opens a fresh device.
+      def self.reset_device : Nil
+        @@runner.try(&.reset_device)
+      end
+
       # A named volume/stop bus (created on first use). Sounds attach by
       # passing `bus:` at play time; without a runner the handle is an
       # honest no-op.
@@ -224,9 +240,9 @@ module Egui
         Bus.new(name)
       end
 
-      # A playing sound: live volume/pan/pitch, pause, fade, position.
-      # Methods are no-ops after #stop (and when no runner is installed)
-      # — the frame loop may hold a Sound for a sound that already ended.
+      # A playing sound: live volume, pause, position. Methods are
+      # no-ops after #stop (and when no runner is installed) — the
+      # frame loop may hold a Sound for a sound that already ended.
       class Sound
         getter id : Int32
 
@@ -236,14 +252,6 @@ module Egui
 
         def volume=(volume : Float32) : Nil
           runner.try(&.set_volume(@id, volume))
-        end
-
-        def pan=(pan : Float32) : Nil
-          runner.try(&.set_pan(@id, pan))
-        end
-
-        def pitch=(pitch : Float32) : Nil
-          runner.try(&.set_pitch(@id, pitch))
         end
 
         def pause : Nil
@@ -258,17 +266,6 @@ module Egui
           r = runner
           return unless r
           paused ? r.pause(@id) : r.resume(@id)
-        end
-
-        # Fade the volume to zero over fade_ms but keep "playing" —
-        # for ducking; see #fade_out_and_stop for the usual exit.
-        def fade_out(fade_ms : Int32) : Nil
-          runner.try(&.fade_out(@id, fade_ms))
-        end
-
-        # The usual music exit: fade then stop.
-        def fade_out_and_stop(fade_ms : Int32) : Nil
-          runner.try(&.stop(@id, fade_ms))
         end
 
         def stop : Nil
