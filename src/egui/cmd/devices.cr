@@ -31,8 +31,9 @@
 # ro.serialno`, backfilled on the first successful resolve of an older
 # entry): transports are ip:port or mDNS names and both die with the
 # session, the serial never changes. resolve picks whatever transport
-# that host (or identity, or model) currently carries — modern adb
-# auto-connects paired phones via mDNS, and the last-known port is
+# that host (or identity, or model) currently carries — discovery is
+# mDNS-based (adb's list merged with the system resolver: adb's own
+# backend stays empty on many macOS hosts), and the last-known port is
 # only an `adb connect` fallback.
 
 require "yaml"
@@ -200,7 +201,7 @@ module Egui
         if (t = wifi_transport!(entry))
           return t[:serial]
         end
-        raise "#{entry.name} (#{entry.addr}) is not connected — try `octo device connect #{entry.name}` (wireless debugging on the phone must be ON; a sleeping phone does not advertise itself)"
+        raise "#{entry.name} (#{entry.addr}) is not connected — try `octo device connect #{entry.name}` (on the phone: Settings → Developer options → Wireless debugging, screen unlocked, same wifi network:\n  1) the toggle is OFF → turn it ON;\n  2) already ON → switch it OFF and ON again — a phone silently stops advertising its connect service after a while, the restart re-announces it; a sleeping phone does not advertise itself)"
       end
 
       # The full reconnect flow for a wifi android entry — what that
@@ -210,9 +211,12 @@ module Egui
       #      the host usually did not) → the stored `id` (ro.serialno —
       #      catches a moved/mDNS-renamed transport even when DHCP gave
       #      the phone a new ip) → the model tag (last, it is not unique)
-      #   2. `adb mdns services`: a paired phone advertises its CURRENT
-      #      connect port there; `adb connect` it, verify the identity
-      #      when the host is not the stored one
+      #   2. mDNS (adb's list merged with the system resolver — adb's
+      #      own backend stays empty on many macOS hosts): a paired
+      #      phone advertises its CURRENT `_adb-tls-connect._tcp` port
+      #      there, a classic tcpip-mode phone its fixed `_adb._tcp`
+      #      :5555; `adb connect` it, verify the identity when the
+      #      host is not the stored one
       #   3. `adb connect` on the last-known port, then the classic
       #      fixed :5555 (tcpip mode)
       #
@@ -222,7 +226,7 @@ module Egui
       private def self.wifi_transport!(entry : Entry) : Transport?
         ts = transports
         if ip = entry.ip
-          if (t = ts.find { |x| x[:serial] == ip || x[:serial].starts_with?("#{ip}:") }) && t[:state] == "device"
+          if (t = ts.find { |x| x[:serial] == ip || x[:serial].starts_with?("#{ip}:") }) && t[:state] == "device" && ours?(entry, t)
             remember!(entry, t)
             return t
           end
@@ -236,13 +240,13 @@ module Egui
           end
         end
         if m = entry.model
-          if (t = ts.find { |x| x[:state] == "device" && x[:model] == m })
+          if (t = ts.find { |x| x[:state] == "device" && x[:model] == m }) && ours?(entry, t)
             remember!(entry, t)
             return t
           end
         end
         mdns_services.each do |s|
-          next unless s[:type] == "_adb-tls-connect._tcp"
+          next unless s[:type] == "_adb-tls-connect._tcp" || s[:type] == "_adb._tcp"
           addr = s[:addr]
           next if ts.any? { |x| x[:serial] == addr } # already attached, but no match above
           host = addr.split(':', 2)[0]
@@ -250,10 +254,9 @@ module Egui
           next unless host == entry.ip || entry.id || entry.model
           connect_if_wifi(addr)
           if (t = transports.find { |x| x[:serial] == addr }) && t[:state] == "device"
-            if host != entry.ip # not the stored host — prove it is OUR phone
-              next if entry.id && wifi_id(addr) != entry.id
-              next if !entry.id && entry.model && t[:model] != entry.model
-            end
+            # not the stored host (or an id entry) — prove it is OUR phone
+            next unless ours?(entry, t)
+            next if !entry.id && entry.model && host != entry.ip && t[:model] != entry.model
             remember!(entry, t, addr)
             return t
           end
@@ -263,13 +266,23 @@ module Egui
           ports.uniq.each do |p|
             addr = "#{ip}:#{p}"
             connect_if_wifi(addr)
-            if (t = transports.find { |x| x[:serial] == addr }) && t[:state] == "device"
+            if (t = transports.find { |x| x[:serial] == addr }) && t[:state] == "device" && ours?(entry, t)
               remember!(entry, t, addr)
               return t
             end
           end
         end
         nil
+      end
+
+      # Does this transport really belong to the entry? The stored `id`
+      # (ro.serialno) decides when it is known; entries without an id
+      # keep the legacy weak matching (host/model only). A stale ip can
+      # be re-assigned by DHCP to a different adb device, and a model
+      # tag rotates too — neither may claim a phone on its own.
+      private def self.ours?(entry : Entry, t : Transport) : Bool
+        return true unless entry.id
+        wifi_id(t[:serial]) == entry.id
       end
 
       # `ro.serialno` of a transport — the one identity of a phone that
@@ -293,13 +306,21 @@ module Egui
       # Self-heal the registry after a wifi entry resolved: keep the
       # coordinates the connection actually went through (they rotate)
       # and capture the identity once. No-op unless something changed.
+      # A transport that fails the stored identity is never written —
+      # a stale ip or a rotated model tag must not rewrite the entry
+      # into somebody else's phone.
       private def self.remember!(entry : Entry, t : Transport, addr : String? = nil) : Nil
         host = port = nil
-        if (a = addr) && (m = a.match(/^((\d{1,3}\.){3}\d{1,3}):(\d+)$/))
+        # the transport serial carries the fresh coordinates too (a
+        # phone found by identity/model on a rotated ip) — the regex
+        # only bites on dotted-ip:port, never on USB serials or mDNS
+        # names
+        if (a = addr || t[:serial]) && (m = a.match(/^((\d{1,3}\.){3}\d{1,3}):(\d+)$/))
           host = m[1]
           port = m[3]
         end
         id = entry.id || wifi_id(t[:serial])
+        return if entry.id && id != entry.id
         model = t[:model] || entry.model
         return if id == entry.id && host == entry.ip && port == entry.port && model == entry.model
         entries = load
@@ -355,11 +376,20 @@ module Egui
         list
       end
 
-      # `adb mdns services` rows: the mDNS services adb sees on this
-      # network — `_adb-tls-pairing._tcp` while a phone shows its
-      # pairing dialog, `_adb-tls-connect._tcp` for the (rotating)
-      # port a paired phone listens on. Same wifi network only.
+      # The mDNS services adb sees on this network: `_adb-tls-pairing._tcp`
+      # while a phone shows its pairing dialog, `_adb-tls-connect._tcp`
+      # for the (rotating) port a paired phone listens on, `_adb._tcp`
+      # for classic tcpip-mode phones on the fixed :5555. Same wifi
+      # network only. adb's own mDNS backend stays EMPTY on many macOS
+      # hosts (the services are there — the system resolver sees them),
+      # so its list is merged with a system-mDNS scan (dns-sd +
+      # dscacheutil): rediscovery must not depend on which backend
+      # happens to work on this box.
       def self.mdns_services : Array(Mdns)
+        adb_mdns_services | dns_sd_services
+      end
+
+      private def self.adb_mdns_services : Array(Mdns)
         list = [] of Mdns
         out = begin
           Cmd.capture(adb, "mdns", "services")
@@ -369,11 +399,79 @@ module Egui
         out.each_line do |line|
           parts = line.split(/\t|\s{2,}/).reject(&.empty?)
           next unless parts.size >= 3
-          next unless parts[1] =~ /^_adb-tls-(pairing|connect)\._tcp$/
+          next unless parts[1] =~ /^_adb(-tls-(pairing|connect))?\._tcp$/
           next unless parts[2] =~ /^(\d{1,3}\.){3}\d{1,3}:\d+$/
           list << {name: parts[0], type: parts[1], addr: parts[2]}
         end
         list
+      end
+
+      # The same service types straight from the system mDNS resolver:
+      # browse for the instances, resolve each to host:port, then the
+      # host to an IPv4 (dscacheutil resolves .local names on macOS).
+      def self.dns_sd_services : Array(Mdns)
+        list = [] of Mdns
+        {"_adb-tls-connect._tcp", "_adb._tcp", "_adb-tls-pairing._tcp"}.each do |type|
+          dns_sd_browse(type).each do |instance|
+            next unless hp = dns_sd_reachable(instance, type)
+            next unless ip = dns_sd_ip(hp[0])
+            list << {name: instance, type: type, addr: "#{ip}:#{hp[1]}"}
+          end
+        end
+        list
+      end
+
+      private def self.dns_sd_browse(type : String) : Array(String)
+        instances = [] of String
+        dns_sd(["-B", type, "."]).each_line do |line|
+          # "19:56:48.475  Add  2  12  local.  _adb._tcp.  adb-…"
+          parts = line.split(/\s+/).reject(&.empty?)
+          next unless parts.size >= 7 && parts[1] == "Add"
+          instances << parts[6..].join(" ")
+        end
+        instances
+      end
+
+      private def self.dns_sd_reachable(instance : String, type : String) : {String, String}?
+        dns_sd(["-L", instance, type, "."]).each_line do |line|
+          # "… adb-…._adb._tcp.local. can be reached at Android-2.local.:5555 (interface 12)"
+          if m = line.match(/can be reached at (.+?):(\d+)/)
+            return {m[1].sub(/\.$/, ""), m[2]}
+          end
+        end
+        nil
+      end
+
+      private def self.dns_sd_ip(host : String) : String?
+        return host if host =~ /^(\d{1,3}\.){3}\d{1,3}$/
+        dns_sd(["-G", "v4", host]).each_line do |line|
+          parts = line.split(/\s+/).reject(&.empty?)
+          next unless parts.size >= 5 && parts[1] == "Add"
+          # the row ends with a TTL (120) sometimes, so the address is
+          # not parts.last — take the ipv4-looking token instead
+          parts.each do |tok|
+            return tok if tok =~ /^(\d{1,3}\.){3}\d{1,3}$/
+          end
+        end
+        nil
+      end
+
+      # dns-sd answers within a moment and then runs forever — spawn,
+      # give it a couple of seconds, kill, return what it printed.
+      # The output is read straight off the pipe (not pumped into an
+      # IO): the pump fiber races p.wait and loses, an empty output
+      # would make the whole scan flaky. Empty also when the tool is
+      # missing (Linux): adb's list is then the only source.
+      private def self.dns_sd(args : Array(String)) : String
+        p = Process.new("dns-sd", args, output: Process::Redirect::Pipe,
+          error: Process::Redirect::Close)
+        sleep 1.5.seconds
+        p.terminate
+        data = p.output.gets_to_end
+        p.wait
+        data
+      rescue
+        ""
       end
 
 
@@ -582,7 +680,7 @@ module Egui
           if (t = wifi_transport!(entry))
             puts "connected #{name}: #{Cmd.green(t[:serial])}#{t[:model] ? " (#{t[:model]})" : ""}"
           else
-            raise "#{name} (#{entry.addr}) is not reachable — on the phone: Settings → Developer options → Wireless debugging ON, screen unlocked (a phone in deep sleep does not advertise itself); same wifi network?"
+            raise "#{name} (#{entry.addr}) is not reachable — on the phone: Settings → Developer options → Wireless debugging, screen unlocked, same wifi network:\n  1) the toggle is OFF → turn it ON;\n  2) already ON → switch it OFF and ON again — a phone silently stops advertising its connect service after a while, the restart re-announces it (a phone in deep sleep does not advertise itself)"
           end
         when s = entry.serial
           if (t = transports.find { |x| x[:serial] == s })
