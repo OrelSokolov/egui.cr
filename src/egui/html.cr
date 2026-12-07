@@ -1648,6 +1648,13 @@ module Egui
           # the full extent
           rt = RichText.new(text).code
           rt = rt.size(fs) if font_size
+          # the cascade ink (`color: green` on the pre or an ancestor —
+          # the c14-classes corpus): the code-grey only when no
+          # declared color rides the style
+          if (style = html_str(attrs, :style)) &&
+             (c = Html.widget_style(style).text_color)
+            rt = rt.color(c)
+          end
           area.add(Label.new(rt, wrap: false,
             line_height: line_height))
         end
@@ -1764,7 +1771,14 @@ module Egui
     def li(text : String, **attrs) : Response?
       resp = nil
       li_row(attrs) do |ui|
-        resp = ui.label(text)
+        lbl = Label.new(text)
+        # the cascade color/size reach the run (the c32-cascading
+        # corpus styles `body *` — a bare `ui.label` ignored them)
+        if (style = html_str(attrs, :style))
+          parsed = Html.widget_style(style)
+          lbl.style { |ws| ws.overlay(parsed) }
+        end
+        resp = ui.add(lbl)
       end
       resp
     end
@@ -1779,8 +1793,26 @@ module Egui
       ctx.html_list_scopes.push(Context::HTMLListScope.new(ordered, start))
       begin
         rect = nil
+        # the cascade margin over the UA reserve (`body * { margin: 0 }`
+        # strips the list indent — the c32-cascading corpus); undeclared
+        # sides keep the default
+        margin = Vec2.new(14.0, 2.0)
+        if (style = html_str(attrs, :style))
+          decls = Html.declarations(style).to_h
+          if (v = decls["margin-left"]?) && (n = Html.border_len(v))
+            margin.x = n
+          elsif (v = decls["margin"]?)
+            toks = v.split.map { |t| Html.border_len(t) }
+            if (t = toks[3]? || toks[1]? || toks[0]?)
+              margin.x = t
+            end
+            if (t = toks[0]?)
+              margin.y = t
+            end
+          end
+        end
         html_block(attrs, scoped: false) do |ui|
-          rect = ui.box(margin: Vec2.new(14.0, 2.0),
+          rect = ui.box(margin: margin,
             style_class: html_class_path(attrs)) do |inner|
             block.call(inner)
           end
@@ -1797,9 +1829,21 @@ module Egui
     LI_MARKER_GAP = 5.0
 
     private def li_row(attrs, &block : Ui ->)
+      # CSS `list-style: none` strips the marker (the c32-cascading
+      # corpus — `body * { list-style: none }`)
+      marker = li_marker
+      if (style = html_str(attrs, :style)) &&
+         Html.declarations(style).any? { |k, v|
+           k == "list-style" || k == "list-style-type"
+         } && Html.declarations(style).any? { |k, v|
+           (k == "list-style" || k == "list-style-type") &&
+           v.strip.downcase.in?("none")
+         }
+        marker = ""
+      end
       html_scope(html_class_path(attrs)) do |ui|
         ui.horizontal(wrap: false) do |row|
-          row.label(li_marker)
+          row.label(marker) unless marker.empty?
           # The label already advanced the cursor by item_spacing.x —
           # pull it back so the net gap is exactly LI_MARKER_GAP.
           row.cursor = row.layout.advance(row.cursor, Vec2.zero,

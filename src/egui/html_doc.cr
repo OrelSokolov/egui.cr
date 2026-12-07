@@ -77,6 +77,10 @@ module Egui
       BORDER_STYLE_VALUES = {"solid", "dashed", "dotted", "double",
                              "groove", "ridge", "inset", "outset"}
 
+      # The `font-weight` values the run's bold face carries (the CSS
+      # keywords and the ladder's upper half — 600+ maps to bold).
+      RUN_BOLD_WEIGHTS = {"bold", "bolder", "600", "700", "800", "900"}
+
       # The inline container tags #inline_phantom? may drop from a run
       # when the whole subtree is empty — the transparent containers
       # and the pure-text formatting tags (the nested_inline
@@ -183,6 +187,13 @@ module Egui
       # merged pseudo cascade) — consumed by the first letter the
       # walk renders, nil once taken.
       @first_letter : Array(Hash(String, String))? = nil
+      # The active ::first-line declarations (the block chain's merged
+      # pseudo cascade) — consumed by the block's FIRST line box (the
+      # first #flush_inline under the declaring block).
+      @first_line : Array(Hash(String, String))? = nil
+      # The flushing line box closes with an ::after box — the last
+      # run's trailing space renders before it (see #trailing_space?).
+      @after_closes_line = false
       # the walk's Ui (set at #show): the parent-font resolution for
       # computed-value inheritance (#resolve_inherit) needs it
       @walk_ui : Ui? = nil
@@ -436,12 +447,19 @@ module Egui
         while (i = sel.index(':'))
           tail = sel[(i + (sel[i + 1]? == ':' ? 2 : 1))..]
           return nil if tail.empty?
-          name = tail.downcase
-          if PSEUDO_ELEMENTS.includes?(name)
-            pseudo = name
-          else
-            return nil unless PSEUDO_CLASSES.includes?(name)
-            pclass = name
+          # the pseudo names run to the compound's end — a compound may
+          # STACK them (`div:first-child:first-line`): each spelling
+          # parses in turn, the pseudo-element (only one per compound,
+          # CSS Selectors) and the pseudo-class ride their own fields
+          tail.gsub("::", ":").split(':').each do |nm|
+            return nil if nm.empty?
+            name = nm.downcase
+            if PSEUDO_ELEMENTS.includes?(name)
+              pseudo = name
+            else
+              return nil unless PSEUDO_CLASSES.includes?(name)
+              pclass = name
+            end
           end
           sel = sel[0...i]
         end
@@ -683,6 +701,29 @@ module Egui
           yield
         ensure
           @first_letter = saved
+        end
+      end
+
+      # The ::first-line/:first-line declarations matching the element
+      # (CSS 12.1): the shared pseudo cascade, kind "first-line".
+      private def first_line_decls(node : XML::Node) : Array(Hash(String, String))
+        first_pseudo_decls(node, "first-line")
+      end
+
+      # The block-scoped ::first-line state: the block's own pseudo
+      # cascade deepens the pending chain (a descendant block without
+      # own rules passes the ancestor's on — CSS 12.1's inherited
+      # pseudo properties propagate into the first line's inline
+      # descendants), the pre-block state returns on exit.
+      private def with_first_line(node : XML::Node, &) : Nil
+        saved = @first_line
+        own = first_line_decls(node)
+        @first_line = own.empty? ? saved
+          : (saved || [] of Hash(String, String)) + own
+        begin
+          yield
+        ensure
+          @first_line = saved
         end
       end
 
@@ -1084,13 +1125,15 @@ module Egui
       # The CSS specificity triple (a, b, c): id, class and tag counts
       # summed over the selector's compounds (`*` adds nothing; the
       # attribute tests and pseudo-classes count as classes; a
-      # pseudo-ELEMENT counts as an element — CSS Selectors 3.6).
+      # pseudo-ELEMENT counts as an element ON TOP of the compound's
+      # tag — `div:first-line` is (0,0,2), CSS Selectors 3.6).
       private def selector_specificity(parts : Array(SelPart)) : {Int32, Int32, Int32}
         a = b = c = 0
         parts.each do |_, sel|
           a += 1 if sel.id
           b += sel.classes.size + sel.attrs.size + (sel.pclass ? 1 : 0)
-          c += 1 if (sel.tag && sel.tag != "*") || sel.pseudo
+          c += 1 if sel.tag && sel.tag != "*"
+          c += 1 if sel.pseudo
         end
         {a, b, c}
       end
@@ -1237,13 +1280,17 @@ module Egui
           end
           # Ascend only through INLINE parents: a block parent's line
           # has ended — the browser trims the run-edge space there.
+          # A generating ::after is the exception: the pseudo's box
+          # continues the line, the space before it renders
+          # (specificity-011: `This test has: ` + `p:after`).
           parent = cur.parent
-          return false unless parent && parent.element? &&
-                              (d = display_of(parent)) && d != "block" &&
-                              !TABLE_DISPLAYS.includes?(d)
+          return @after_closes_line unless parent &&
+                                          parent.element? &&
+              (d = display_of(parent)) && d != "block" &&
+              !TABLE_DISPLAYS.includes?(d)
           cur = parent
         end
-        false
+        @after_closes_line
       end
 
       # What collapsible space precedes this node on the line box:
@@ -1344,6 +1391,7 @@ module Egui
         @walk_ui = ui
         @float_bands.clear
         @first_letter = nil
+        @first_line = nil
         @pseudo_before = nil
         @pseudo_after = nil
         @quote_depth = 0
@@ -2127,6 +2175,30 @@ module Egui
         # case: "text <div>" painted its inline part twice).
         items = run.dup
         run.clear
+        # CSS 12.1 ::first-line: the block's FIRST line box deepens its
+        # inline runs with the pseudo's cascade — consumed HERE (a
+        # wrapped second line and the later flushes of the same block
+        # render plain). The background decls ride the row wrapper (the
+        # line box paints full-width, like the browser's first-line
+        # background).
+        first_line = @first_line
+        @first_line = nil
+        # the ::first-line background fill (nil = the line carries no
+        # pseudo background)
+        fl_fill : Color32? = nil
+        if first_line
+          items = items.map { |(n, is)| {n, style_from_decls(ui, is, first_line)} }
+          bg = [] of String
+          first_line.each do |h|
+            h.each do |k, v|
+              bg << "#{k}: #{v}" if {"background", "background-color",
+                                     "background-image"}.includes?(k)
+            end
+          end
+          # the fill color rides a dedicated branch below (the bar
+          # hugs the line's content, not the containing block width)
+          fl_fill = Html.widget_style(bg.join("; ")).background if !bg.empty?
+        end
         # A fresh line box: no glue carries across rows (CSS — a soft
         # wrap opportunity resets at the break; the next run starts its
         # own line boundary bookkeeping).
@@ -2173,6 +2245,9 @@ module Egui
         @pseudo_before = nil
         pa = @pseudo_after
         @pseudo_after = nil
+        # the ::after box continues the line: the last run's trailing
+        # space renders before it (see #trailing_space?)
+        @after_closes_line = !pa.nil?
         # The hoisted floats of THIS line box (the whole run tree —
         # nested inline spans included): they paint in a front pass so
         # the line's content lays out beside them (see
@@ -2256,6 +2331,54 @@ module Egui
             row.cursor = Pos2.new(row.cursor.x + shift, row.cursor.y) if shift > 0.0
             emit_row.call(row)
           end
+        elsif fl_fill
+          # CSS 12.1 ::first-line: the background bar hugs the line's
+          # inline content (the pseudo's inline box — the
+          # c25-pseudo-elmnt corpus), not the containing block's
+          # width. A blind measure pass sizes the content extent (the
+          # text-align pattern), the real pass paints the fill BEHIND
+          # the row's commands — the slot was added first and rides one
+          # layer below the inline content.
+          bands0 = @float_bands.dup
+          painted0 = @float_painted.dup
+          counters0 = @counters.dup
+          cur0 = ui.cursor
+          min0 = ui.min_rect
+          row_h0 = ui.row_h
+          flow0 = ui.flow_started
+          origin = Pos2.new(ui.max_rect.min.x,
+            ui.cursor.y + ui.row_h + ui.flow_spacing.y)
+          extent = 0.0
+          band = 0.0
+          ui.ctx.measure do
+            mrow = ui.child_ui(Rect.new(origin,
+              Pos2.new(ui.max_rect.right, ui.max_rect.bottom)),
+              layout: Layout.left_to_right)
+            mrow.wrap_x = true
+            mrow.tight_flow = true
+            emit_row.call(mrow)
+            extent = mrow.min_rect.width
+            band = mrow.min_rect.height
+          end
+          ui.cursor = cur0
+          ui.min_rect = min0
+          ui.row_h = row_h0
+          ui.flow_started = flow0
+          @float_bands = bands0
+          @float_painted = painted0
+          @counters = counters0
+          painter = ui.painter
+          fill_slot = painter.add_noop
+          ui.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
+            emit_row.call(row)
+          end
+          if extent > 0 && band > 0
+            painter.layer = prev_layer + 1
+            painter.set(fill_slot, RectCmd.new(painter.clip,
+              Rect.new(origin, Pos2.new(origin.x + extent, origin.y + band)),
+              0.0, fl_fill, nil, 0.0))
+            painter.layer = prev_layer
+          end
         elsif paint || chrome
           # The broken inline's per-segment paint: the background
           # style behind this fragment's rows (see #inline_split_paint)
@@ -2335,6 +2458,7 @@ module Egui
             emit_row.call(row)
           end
         end
+        @after_closes_line = false
         ui.painter.layer = prev_layer
       end
 
@@ -2345,6 +2469,33 @@ module Egui
       # pseudo rides the ELEMENT's computed font (`font: 16px
       # monospace` on the host styles its ::before, CSS inheritance);
       # the pseudo's own declarations win over the inherited values.
+      # The pseudo border map with the cascade order restored: a
+      # per-side declaration (`border-top: solid teal`) overrides the
+      # `border` shorthand's slot for ITS side no matter the merge
+      # order (specificity-011: `p:after {border: none}` loses its top
+      # slot to `div :after {border-top: solid teal}`).
+      private def resolve_border_cascade(decls_list :
+          Array(Hash(String, String))) : Hash(String, String)
+        flat = decls_list.reject(&.empty?).map(&.to_a).flatten
+        keys = flat.map(&.[0])
+        resolved = {} of String => String
+        flat.each_with_index do |(k, v), idx|
+          if k == "border" || k == "border-width" || k == "border-style" ||
+             k == "border-color"
+            kind = k == "border" ? "" : "-#{k.split('-')[1]}"
+            {"top", "right", "bottom", "left"}.each do |sd|
+              base = "border-#{sd}#{kind}"
+              later = keys[(idx + 1)..].any? { |k2| k2 == base ||
+                k2.starts_with?("#{base}-") }
+              resolved[base] = v unless later
+            end
+          else
+            resolved[k] = v
+          end
+        end
+        resolved
+      end
+
       private def emit_pseudo(ui : Ui, spec : {String,
           Array(Hash(String, String))}, s : RunStyle) : Nil
         text, decls_list = spec
@@ -2364,7 +2515,58 @@ module Egui
           s = s.copy_with(line_height: lh[:unitless] ? lh[:value]
                                                      : lh[:value] / base)
         end
-        ui.add(label_run(text, s, ui.style.font_size))
+        # CSS 12.1: the pseudo's box chrome — a generated run carrying
+        # border paint renders like the boxed-inline path of
+        # #nested_inline: a bare hug-content box for the text, the
+        # border strips painted OUTSIDE its rect (specificity-011: the
+        # `div :after` content carries `border-top`/`border-bottom`).
+        map = resolve_border_cascade(decls_list)
+        bl, blc = inline_border_side(map, "left", ui, s)
+        br, brc = inline_border_side(map, "right", ui, s)
+        bt, btc = inline_border_side(map, "top", ui, s)
+        bb, bbc = inline_border_side(map, "bottom", ui, s)
+        label = label_run(text, s, ui.style.font_size)
+        if bt > 0 || bb > 0 || bl > 0 || br > 0
+          # the content style: the pseudo's declarations minus the
+          # border vocabulary; the border widths ride as css margins
+          # (the strips' band — the inline's vertical chrome hangs
+          # outside the line box, CSS 10.8.1)
+          fill = decls_list.map(&.reject { |k, _| k.starts_with?("border") })
+            .select { |h| !h.empty? }
+            .map { |h| h.map { |k, v| "#{k}: #{v}" }.join("; ") }
+            .join("; ")
+          fill = append_decl(fill, "margin",
+            "#{px(bt)} #{px(br)} #{px(bb)} #{px(bl)}")
+          painter = ui.painter
+          top_slot = painter.add_noop
+          bottom_slot = painter.add_noop
+          left_slot = painter.add_noop
+          right_slot = painter.add_noop
+          rect : Rect? = nil
+          rect = ui.div(style: css_lengths_px(fill.empty? ? nil : fill, ui)) do |d|
+            d.add(label)
+          end
+          if (r = rect)
+            painter.set(top_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(r.min.x - bl, r.min.y - bt),
+                Pos2.new(r.max.x + br, r.min.y)),
+              0.0, btc, nil, 0.0)) if bt > 0
+            painter.set(bottom_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(r.min.x, r.max.y),
+                Pos2.new(r.max.x + br, r.max.y + bb)),
+              0.0, bbc, nil, 0.0)) if bb > 0
+            painter.set(left_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(r.min.x - bl, r.min.y),
+                Pos2.new(r.min.x, r.max.y + bb)),
+              0.0, blc, nil, 0.0)) if bl > 0
+            painter.set(right_slot, RectCmd.new(painter.clip,
+              Rect.new(Pos2.new(r.max.x, r.min.y),
+                Pos2.new(r.max.x + br, r.max.y + bb)),
+              0.0, brc, nil, 0.0)) if br > 0
+          end
+        else
+          ui.add(label)
+        end
         @inline_glue = false
       end
 
@@ -2416,11 +2618,13 @@ module Egui
         # the ancestor's on — the first letter of the first formatted
         # line styles through); the pre-block state returns on exit.
         with_first_letter(node) do
-          begin
-            render_block_inner(ui, node)
-          ensure
-            @bidi_override = saved_bo
-            @text_indent_node = saved_ti
+          with_first_line(node) do
+            begin
+              render_block_inner(ui, node)
+            ensure
+              @bidi_override = saved_bo
+              @text_indent_node = saved_ti
+            end
           end
         end
       end
@@ -2547,16 +2751,45 @@ module Egui
         when "h5" then render_heading(ui, node, 5, 0.83)
         when "h6" then render_heading(ui, node, 6, 0.67)
         when "ul"
-          ui.ul { |l| list_items(l, node.children) }
+          # the ul's declarations ride the inherit chain (the marker's
+          # `list-style-type` inherits onto the li — c16-descendant)
+          with_decls(node) do
+            ui.ul(style: st) { |l| list_items(l, node.children) }
+          end
         when "ol"
           start = node["start"]?.try(&.to_i?) || 1
-          ui.ol(start: start) { |l| list_items(l, node.children) }
+          with_decls(node) do
+            ui.ol(start: start, style: st) { |l| list_items(l, node.children) }
+          end
         when "li"
-          if (text = only_text(node))
+          # CSS `list-style-type` inherits — the ul's sheet rule (or a
+          # `body *` shorthand) reaches the li through the cascade (the
+          # c16-descendant corpus pairs a `li {list-style: none}` test
+          # with an `ul {list-style-type: none}` ref). The resolved
+          # value rides the li's style for the marker.
+          lst = decl_map(node)["list-style"]? ||
+                decl_map(node)["list-style-type"]? ||
+                inherited("list-style-type") ||
+                inherited("list-style")
+          st = append_decl(st, "list-style", lst.strip) if lst &&
+                                                          !lst.strip.empty?
+          # the pure-text fast path only when the li holds no ELEMENT
+          # children (only_text concatenates through spans — the span
+          # cascade would never apply, the c32-cascading corpus styles
+          # each span individually)
+          if !node.children.any?(&.element?) && (text = only_text(node))
             ui.li(text, style: st)
-          else
-            ui.li do |li|
+          elsif block_in_inline?(node)
+            ui.li(style: st) do |li|
               with_decls(node) { walk_children(li, node) }
+            end
+          else
+            # inline-only content renders as RUNS (the span cascade —
+            # per-span colors, the c32-cascading corpus styles the
+            # spans individually) inside the marker row; a block
+            # descendant needs the full walk (it breaks the line)
+            ui.li(style: st) do |li|
+              with_decls(node) { render_inline_nodes(li, node.children) }
             end
           end
         when "dl"
@@ -3673,8 +3906,10 @@ module Egui
             end
             ui.div(style: style) do |c|
               with_first_letter(cell.node) do
-                with_decls(cell.node) do
-                  walk_children(c, cell.node)
+                with_first_line(cell.node) do
+                  with_decls(cell.node) do
+                    walk_children(c, cell.node)
+                  end
                 end
               end
             end
@@ -4139,7 +4374,9 @@ module Egui
         if body == :table
           render_table(ui, node, st)
         else
-          with_first_letter(node) { walk_children(ui, node) }
+          with_first_letter(node) do
+            with_first_line(node) { walk_children(ui, node) }
+          end
         end
       end
 
@@ -4694,6 +4931,19 @@ module Egui
             s = s.copy_with(line_height: lh[:unitless] ? lh[:value]
                                                        : lh[:value] / base)
           end
+          # CSS inherited font emphasis: `font-weight`/`font-style`
+          # inherit down the chain like the other font properties (the
+          # c13-inheritance corpus: `span.a1 {font-style: italic}` —
+          # the run reads its own class rule or an ancestor's). The
+          # declaration beats the UA tag emphasis (`<b>` inside
+          # `font-weight: normal` renders normal — author > UA sheet).
+          if (fw = inherited("font-weight"))
+            s = s.copy_with(bold: RUN_BOLD_WEIGHTS.includes?(fw.strip.downcase))
+          end
+          if (fst = inherited("font-style"))
+            s = s.copy_with(italic: {"italic", "oblique"}.includes?(
+              fst.strip.downcase))
+          end
           # CSS 12.2 ::first-letter: the pending cluster renders as its
           # own run under the pseudo's cascade, the rest plain (the
           # bidi-overridden run keeps its one-piece reversal).
@@ -4827,7 +5077,9 @@ module Egui
               saved_ti = @text_indent_node
               @text_indent_node = node
               with_first_letter(node) do
-                with_decls(node) { walk_children(d, node) }
+                with_first_line(node) do
+                  with_decls(node) { walk_children(d, node) }
+                end
               end
               @text_indent_node = saved_ti
             end
@@ -5276,9 +5528,18 @@ module Egui
         st = css_style(node) || return s
         ws = Html.widget_style(st)
         fam = ws.font_family
-        s.copy_with(color: ws.text_color || s.color,
+        s = s.copy_with(color: ws.text_color || s.color,
           size: ws.font_size || s.size,
           family: fam ? css_family(fam) : s.family)
+        # CSS `text-decoration` does NOT inherit — only the element's
+        # own declaration decorates its runs (the `u`/`s` UA spellings
+        # stay on the tag branches).
+        if (td = decl_map(node)["text-decoration"]?)
+          t = td.strip.downcase
+          s = s.copy_with(underline: s.underline || t.includes?("underline"),
+            strike: s.strike || t.includes?("line-through"))
+        end
+        s
       end
 
       # Whether the inline element declares box chrome the run path

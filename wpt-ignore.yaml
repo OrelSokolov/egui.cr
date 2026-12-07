@@ -384,3 +384,33 @@
 - bidi-text/unicode-bidi-applies-to-014.xht
 - bidi-text/unicode-bidi-applies-to-015.xht
 - box-display/root-box-002.xht
+
+# ── box/: RTL-модель боксов и отрицательные inline-маргины ────────
+# direction:rtl на строке инлайнов — line-box размещается
+# справа-налево (порядок фрагментов, физические left/right
+# паддинги/маргины остаются физическими); движок раскладывает строки
+# слева-направо, RTL пока даёт только text-align:start→right и
+# зеркалирование колонок таблицы. Возврат: построчная RTL-машинерия
+# line-box'ов (см. wpt_not_possible.md).
+- box/rtl-basic.xht
+- box/rtl-ib.xht
+- box/rtl-linebreak.xht
+- box/rtl-span-only-ib.xht
+- box/rtl-span-only.xht
+# Отрицательные inline-маргины на обёртке контента: каждая wrapped
+# строка удлиняется на |margin| (контент выступает за content-box с
+# ОБОИХ концов на каждой строке, включая min/fit-content ширины
+# обёртки). У строк нет собственного смещения origin — фрагментная
+# машинерия построчных маргинов отсутствует. Возврат: per-line
+# offsets в row-модели (wpt_not_possible.md).
+- box/negative-margin-inline-001.html
+- box/negative-margin-inline-003.html
+- box/negative-margin-inline-004.html
+- box/negative-margin-inline-005.html
+- box/negative-margin-inline-006.html
+- box/negative-margin-inline-007.html
+# User stylesheet: тест требует установленного USER stylesheet'а
+# (инструкции внутри теста — «set your user stylesheet to the
+# following»), у движка концепции user-origin каскада нет. Возврат:
+# origin-слои каскада (user > author для normal-деклараций).
+- cascade/html-precedence-004.xht
