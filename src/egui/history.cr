@@ -404,8 +404,17 @@ module Egui
       end
       target = raw.clamp(0.0, max_offset)
       # Hitting either edge kills the glide (content can't compress).
-      if target == @offset && (max_offset.zero? || @offset == 0.0 ||
-                               @offset == max_offset)
+      # Inequalities, not `==`: the clamp above lands the offset ON the
+      # edge bitwise, but a dust-off-edge offset (content re-measured
+      # under a resting scroller) must still kill the glide — strict
+      # equality would leave the velocity alive with nowhere to go.
+      # Safe to widen: `target == @offset` can only hold at the edges
+      # (a clamp inside the range returns `raw` ≠ a resting offset) or
+      # when `velocity * dt` underflows mid-content — where the clause
+      # stays false and the STOP_VELOCITY decay ends the glide as
+      # before.
+      if target == @offset && (max_offset.zero? || @offset <= 0.0 ||
+                               @offset >= max_offset)
         @velocity = 0.0
         return
       end

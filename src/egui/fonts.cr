@@ -450,6 +450,17 @@ module Egui
     # source TextRun for style: measuring goes through the run's
     # family stack (see #stack_for), and build_row copies its
     # size/color/underline/family/bold/italic into the RowRun.
+    #
+    # The `>` thresholds compare with the layout epsilon
+    # (`LAYOUT_EPSILON`, see math.cr) — the standard layout-engine
+    # policy for line breaking (Blink/WebKit do the same). The room a
+    # wrapped label lays out against can carry sub-pixel float dust:
+    # `Rect` stores min+max, so a room read back through coordinates
+    # (`(min + w) − min`) can land an ULP (~1e-13) BELOW the galley's
+    # exact width — and a strict `>` then costs the whole last word to
+    # that hair (an exactly-fitting flex-centered caption wrapped onto
+    # a second line: the splash-tag bug on 392.727…pt phone screens).
+    # Genuinely wider text still wraps.
     private class WrapState
       alias Token = Tuple(String, TextRun, Float64)
 
@@ -593,7 +604,8 @@ module Egui
       def add_word(word : String, run : TextRun) : Nil
         stack = stack_for(run.family, run.bold?, run.italic?)
         w = measure_token(stack, word, run.size)
-        if (mw = @max_width) && !@tokens.empty? && @width + w > mw
+        if (mw = @max_width) && !@tokens.empty? &&
+           @width + w > mw + LAYOUT_EPSILON
           @wrap_flush = true
           flush
         end

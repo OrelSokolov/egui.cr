@@ -1036,13 +1036,19 @@ module Egui
       class FlexLayout
         getter inputs : UInt64
         getter slots : Array(Rect)
+        # The slots' EXACT extents, parallel to #slots — what place()
+        # built each Rect from (Child#exact_size). A Rect re-derives its
+        # extent from the min/max coordinate pair and can drift an ULP;
+        # reused layouts hand the canonical size back to the cells (see
+        # Ui#definite_size) so a stationary frame never loses exactness.
+        getter sizes : Array(Vec2)
         # The last REAL pass's content extent (min_rect relative to
         # max_rect.min, children overflow included). An off-screen cull
         # replays it into the flow without running the children — see
         # #render_uncached's cull block.
         property content : Rect?
 
-        def initialize(@inputs, @slots)
+        def initialize(@inputs, @slots, @sizes)
         end
       end
 

@@ -59,6 +59,15 @@ module Egui
       property natural : Vec2 = Vec2.zero
       property base : Float64 = 0.0
       property slot : Rect = Rect.zero
+      # The slot's EXACT extent — what #place built the slot Rect from
+      # (`slot_cross`/`size_i`). A Rect stores min+max, so its
+      # #width/#height re-derive the extent from coordinates and can
+      # drift an ULP below the size (the coordinate round-trip behind
+      # the splash-tag wrap bug); consumers that need the canonical
+      # room read THIS — the real pass hands it to the child cell as
+      # `Ui#definite_size`, and the incremental-layout memo persists it
+      # across frames (see FlexLayout#sizes).
+      property exact_size : Vec2 = Vec2.zero
 
       def initialize(@grow : Float64 = 0.0, @shrink : Float64 = 1.0,
                      @basis : Float64 | String | Nil = nil,
@@ -252,6 +261,9 @@ module Egui
             child.slot = Rect.from_min_size(
               Pos2.new(ui.max_rect.min.x + r.min.x,
                 ui.max_rect.min.y + r.min.y), r.size)
+            # The memoized slot's EXACT extent — the Rect re-derives its
+            # extent from coordinates (see Child#exact_size).
+            child.exact_size = lay.sizes[i]
           end
         end
       else
@@ -277,6 +289,10 @@ module Egui
           # Ui#flex_item_measure) — EXCEPT grid items, which stretch
           # into their track (CSS `justify-self: stretch`).
           cell.flex_item_measure = @columns <= 0
+          # The measure cell's own extent, canonically (see
+          # Ui#definite_size): 1e6-tall content-driven region, definite
+          # width = the container width the item measures against.
+          cell.definite_size = Vec2.new(cell_w, 1e6)
           if measuring
             # Already inside the ancestor's measure bracket: the paint
             # is truncated by it and interact is dead — run directly.
@@ -347,8 +363,12 @@ module Egui
             Rect.from_min_size(Pos2.new(s.min.x - min.x, s.min.y - min.y),
               s.size)
           end
+          # The slots' EXACT extents (see Child#exact_size): the Rects
+          # above re-derive their extent from min/max pairs; these stay
+          # bitwise what place() computed.
+          sizes = ordered.map(&.exact_size)
           memo.layout = Context::FlexMeasure::FlexLayout.new(
-            layout_inputs_hash(ordered, main_size, cross_size), slots)
+            layout_inputs_hash(ordered, main_size, cross_size), slots, sizes)
         end
       end
 
@@ -420,6 +440,10 @@ module Egui
           # natural size, so the bounded region cannot squeeze content.
           cell.flex_cell = child.slot.width > child.natural.x + EPS ||
                            child.slot.height > child.natural.y + EPS
+          # The slot's canonical extent into the cell (see
+          # Ui#definite_size): widgets lay out against the size place()
+          # computed, not against a coordinate-derived Rect width.
+          cell.definite_size = child.exact_size
           # CSS: a flex item's percentage MAIN-axis extent resolves
           # against the flex container's content size (the item's
           # containing block), never the slot — the slot itself was
@@ -728,6 +752,10 @@ module Egui
           a = child.align_self || @align
           slot_cross, cross_off = cross_slot(child, a, line.cross, row)
           cell_cross_pos = cross_pos + cross_off
+          # The exact extent travels with the slot (see Child#exact_size):
+          # what the Rect below re-derives through min/max can drift.
+          child.exact_size = row ? Vec2.new(size_i, slot_cross)
+                                 : Vec2.new(slot_cross, size_i)
 
           child.slot = if row
             Rect.from_min_size(

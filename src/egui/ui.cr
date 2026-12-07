@@ -214,6 +214,23 @@ module Egui
     # content is unaffected — child Ui's never inherit it.
     property flex_item_percent_base : Vec2? = nil
 
+    # This Ui is a container cell (a flex item's real/measure cell)
+    # carrying the slot's EXACT extent. THE canonical room for
+    # anything laid out inside: a size placed into a `Rect` loses an
+    # ULP to the coordinate round-trip — `Rect` stores min+max, so
+    # `Rect#width` recomputes `(min.x + w) − min.x`, which rounds
+    # against min.x and can land BELOW w. A wrapped label laying out
+    # against that dusty room wrapped an EXACTLY-fitting caption onto
+    # a second line (a flex-centered slabel on 392.727…pt phone
+    # screens): the last word cost to ~1e-14 of float dust. Set by
+    # Flex for every child cell (the measure cell included);
+    # `#available_width`/`#available_height` read it canonically —
+    # the slot's own size minus the cursor's advance INSIDE it (a
+    # fresh cell advances exactly 0.0, so the room equals the slot
+    # size bitwise). Nested child Uis re-seed their own (never
+    # inherited), same as `flex_item_percent_base`.
+    property definite_size : Vec2? = nil
+
     @child_counter : UInt64 = 0
     # read by the exml renderer's below-clip culling (extent records)
     getter child_counter : UInt64
@@ -392,8 +409,14 @@ module Egui
         # word slightly wider than the wrap limit) — tolerate up to
         # one item spacing so such a widget still breaks to a fresh
         # line instead of collapsing into the end-of-row sliver.
+        # remaining = @max_rect.right - @cursor.x carries sub-pixel
+        # float dust (the cursor accumulates sizes+gaps; `right` is the
+        # max of a min+max pair) — compare with the layout epsilon so a
+        # widget that EXACTLY fills the remainder does not break onto a
+        # fresh line (the row then reads as jumping without a content
+        # change; same dust class as the wrap-threshold bug).
         remaining = @max_rect.right - @cursor.x
-        if @cursor.x > @max_rect.min.x && size.x > remaining &&
+        if @cursor.x > @max_rect.min.x && size.x > remaining + LAYOUT_EPSILON &&
            size.x <= @max_rect.width + style.spacing.item_spacing.x
           step = @row_h + flow_spacing.y
           @cursor = Pos2.new(@max_rect.min.x,
@@ -2007,20 +2030,36 @@ module Egui
     end
 
     def available_width : Float64
-      w = {@max_rect.right - @cursor.x, 0.0}.max
-      Egui.finite_guard("Ui#available_width (max_rect.right - cursor.x)", w,
-        @max_rect)
+      w = if (d = @definite_size)
+            # canonical: the cell's own extent minus the cursor's
+            # advance inside it — never the coordinate round-trip
+            # (`max_rect.right − cursor.x`), which re-derives the
+            # extent from a min/max pair and can land an ULP below it
+            # (see #definite_size).
+            d.x - (@cursor.x - @max_rect.min.x)
+          else
+            @max_rect.right - @cursor.x
+          end
+      w = {w, 0.0}.max
+      Egui.finite_guard("Ui#available_width", w, @max_rect)
       w
     end
 
     def available_height : Float64
-      if @layout.bottom_up?
-        h = {@cursor.y - @max_rect.min.y, 0.0}.max
-      else
-        h = {@max_rect.bottom - @cursor.y, 0.0}.max
-      end
-      Egui.finite_guard("Ui#available_height (max_rect.bottom - cursor.y)", h,
-        @max_rect)
+      h = if (d = @definite_size)
+            # canonical form of #available_width (see #definite_size):
+            # the cell's extent minus the consumed run inside it, on
+            # whichever side the flow grows.
+            consumed = @layout.bottom_up? ? @max_rect.max.y - @cursor.y
+                                          : @cursor.y - @max_rect.min.y
+            d.y - consumed
+          elsif @layout.bottom_up?
+            {@cursor.y - @max_rect.min.y, 0.0}.max
+          else
+            {@max_rect.bottom - @cursor.y, 0.0}.max
+          end
+      h = {h, 0.0}.max unless @definite_size
+      Egui.finite_guard("Ui#available_height", h, @max_rect)
       h
     end
 
@@ -2535,8 +2574,12 @@ module Egui
       if inline_row
         inline_id = next_widget_id
         if (nat = @ctx.memory.inline_box_widths[inline_id]?)
+          # LAYOUT_EPSILON: same coordinate dust as #allocate_space —
+          # a box that exactly fills the remainder must not break the
+          # line (see the wrap branch there).
           remaining = @max_rect.right - @cursor.x
-          if @wrap_x && @cursor.x > @max_rect.min.x && nat > remaining &&
+          if @wrap_x && @cursor.x > @max_rect.min.x &&
+             nat > remaining + LAYOUT_EPSILON &&
              nat <= @max_rect.width + style.spacing.item_spacing.x
             step = @row_h + flow_spacing.y
             @cursor = Pos2.new(@max_rect.min.x,

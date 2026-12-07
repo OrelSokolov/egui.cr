@@ -15,6 +15,20 @@ module Egui
   class NaNError < Exception
   end
 
+  # The layout comparison epsilon: sub-pixel float dust absorbed by the
+  # strict thresholds of the layout engine (line wrap in `WrapState`,
+  # row overflow in `Ui#allocate_space`, inline wrap, the wrap-capable
+  # label decision). Coordinates in the layout are float64 pairs
+  # (`Rect` stores min+max), so a room read back through them —
+  # `(min + w) − min` — can land an ULP (~1e-13) off the size the
+  # layout actually meant; a bare `>` then misjudges an EXACTLY
+  # fitting content (a caption wrapped onto a second line, a widget
+  # pushed onto a fresh row). 1e-6 pt is a millionth of a logical
+  # pixel — invisible at every density, yet orders of magnitude above
+  # the accumulation dust; genuinely overflowing content still
+  # trips the threshold.
+  LAYOUT_EPSILON = 1e-6
+
   struct Vec2
     property x : Float64
     property y : Float64

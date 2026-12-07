@@ -359,7 +359,11 @@ module Egui
         elsif ui.wrap_x
           natural = layout_with_tracking(fonts, runs, nil, resolve,
             tracking, word_gap).size.x
-          wrap = natural + pad.horizontal > ui.max_rect.width
+          # LAYOUT_EPSILON: `max_rect.width` is re-derived from the
+          # min/max coordinate pair and can sit an ULP below the room
+          # the layout meant — an exactly-fitting label must stay on
+          # its line (the splash-tag dust, row flavor).
+          wrap = natural + pad.horizontal > ui.max_rect.width + LAYOUT_EPSILON
         else
           wrap = false
         end
