@@ -42,5 +42,50 @@ __PERMISSIONS__
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
     </activity>
+
+    <!-- MobileTray (system_ports/mobile_tray.cr): the tray's mobile
+         twin — a foreground service whose ongoing notification is the
+         persistent block in the shade (tap = open the app, action
+         buttons = app-defined). Declared unconditionally: an
+         unstarted service is inert. `specialUse` + the PROPERTY
+         subtype because targetSdk 34 requires a typed FGS and no
+         stock type fits an app-timer keepalive (shortService caps at
+         3 minutes); needs the octo.yml `foreground_service`
+         capability (FOREGROUND_SERVICE + _SPECIAL_USE) at runtime —
+         the bridge refuses the start without it, never crashes.
+         `stopWithTask=false`: the default (true) stops the FGS — and
+         kills the process — when the task is swiped away in recents,
+         which would take the app timer down with it; with false the
+         service just gets onTaskRemoved() and keeps running. -->
+    <service
+        android:name="com.eguicr.ime.EguiCrTrayService"
+        android:exported="false"
+        android:stopWithTask="false"
+        android:foregroundServiceType="specialUse">
+      <property
+          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+          android:value="alarm_timer" />
+    </service>
+
+    <!-- Alarm ring (system_ports/alarm.cr SoundAlarm): the wake-and-ring
+         pair — receiver + typed FGS. AlarmManager.setAlarmClock fires
+         the receiver in Doze; the receiver grabs a PARTIAL_WAKE_LOCK and
+         starts the service (the setAlarmClock delivery puts the app on
+         the system's temporary allowlist, so the background FGS start
+         is permitted); the service posts the alarm notification with a
+         full-screen intent (over the lock screen), fires the alarm into
+         Crystal and holds the CPU while the sound plays. Declared
+         unconditionally (an unreceving receiver is inert); needs the
+         octo.yml `alarm` capability (USE_EXACT_ALARM + WAKE_LOCK +
+         USE_FULL_SCREEN_INTENT + FOREGROUND_SERVICE_MEDIA_PLAYBACK) at
+         runtime — the bridge refuses to arm without it, never crashes. -->
+    <receiver
+        android:name="com.eguicr.ime.EguiCrAlarmReceiver"
+        android:exported="false" />
+    <service
+        android:name="com.eguicr.ime.EguiCrAlarmService"
+        android:exported="false"
+        android:stopWithTask="false"
+        android:foregroundServiceType="mediaPlayback" />
   </application>
 </manifest>

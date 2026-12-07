@@ -44,6 +44,12 @@ require "../capybara/png" # --screenshot PNG encode
 # backend/sokol_shim.c and ANDROID_SUPPORT_PLAN.md).
 {% if flag?(:android) %}
   require "./android_boot"
+  # MobileTray surface: the ongoing-notification-over-FGS bridge (the
+  # tray's mobile twin, driver/mobile_tray_android.cr).
+  require "./mobile_tray_android"
+  # Alarm ring runner: AlarmManager arming + the EguiCrAlarmService FGS
+  # (driver/alarm_android.cr, system_ports/alarm.cr is the port).
+  require "./alarm_android"
 {% end %}
 # macOS: the system-tray adapter (NSStatusBar/NSStatusItem through
 # the minimal ObjC runtime layer). iOS has no status bar concept —
@@ -2032,7 +2038,13 @@ module Egui
                    vsync : Bool = true,
                    single_instance : Bool | String = true) : Nil
         # Android stage log: breadcrumbs for `adb logcat -s egui_cr`.
-        {% if flag?(:android) %} egui_android_log("run: entered") {% end %}
+        {% if flag?(:android) %}
+          egui_android_log("run: entered")
+          # APK assets → the data dir (Egui::Assets.path reads from
+          # there) — BEFORE app init: Exml::Document.load and the
+          # app's own boot (deploy_sounds) run inside it.
+          Egui::Assets.unpack
+        {% end %}
         # Single-instance gate (egui/single_instance.cr) — FIRST, before
         # any display/fonts/GL init: a second copy must exit before it
         # opens a window, grabs the camera or spins audio. ON by default:
@@ -2224,6 +2236,16 @@ module Egui
           # tray_windows.cr) — hidden window + GetMessage loop on a
           # dedicated thread; clicks drain via take_clicks from update.
           Egui::SystemPorts::Tray.use(Driver::WindowsTray.new)
+        {% end %}
+        {% if flag?(:android) %}
+          # MobileTray: the ongoing-notification-over-FGS surface (the
+          # tray's mobile twin, driver/mobile_tray_android.cr); clicks
+          # arrive through Android.pump → take_clicks from update.
+          Egui::SystemPorts::MobileTray.use(Driver::AndroidMobileTray.new)
+          # Alarm ring: the OS-level scheduler that survives a frozen
+          # process (driver/alarm_android.cr) — AlarmManager arming,
+          # delivery through Android.pump → Alarm.fire.
+          Egui::SystemPorts::Alarm.use(Driver::AndroidAlarmRunner.new)
         {% end %}
         Egui::ImageCodec.use(StbImageCodec.new)
         {% if flag?(:darwin) || flag?(:android) || flag?(:linux) || flag?(:win32) %}

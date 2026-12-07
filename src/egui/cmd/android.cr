@@ -63,11 +63,16 @@ module Egui
         Dir.mkdir_p(File.join(stage, "lib", "arm64-v8a"))
         Dir.mkdir_p(output_root)
 
+        # 0) the default static stack — openssl/sqlite/yaml/minaudio/
+        #    evp_shim, cross-built ONCE into the framework's
+        #    etc/arm64-v8a/android-libs (the ffmpeg precedent), linked
+        #    into every app .so
+        statics = provision_statics
+
         # 1) cross-compile the app object (host crystal, framework src
-        #    on CRYSTAL_PATH; -Dwithout_openssl: no libssl in the APK
-        #    link — see Rakefile run:android for the reasoning; octo.yml
-        #    openssl: true opts out: the app then links its own static
-        #    libs through android_libs)
+        #    on CRYSTAL_PATH; no -Dwithout_openssl — the stdlib OpenSSL
+        #    bindings compile everywhere and link the framework's
+        #    provisioned statics, see provision_statics)
         # NO -Dwithout_mt (FULL_DETACHED.md phase 2): the detached loop
         #    is the Android default now and needs Fiber::ExecutionContext
         #    (the A loop runs in the Concurrent "egui-a" context; A-side
@@ -82,11 +87,23 @@ module Egui
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{TRIPLE}",
                 "-Duse_pcre2", "-Dexecution_context"]
-        args << "-Dwithout_openssl" unless config.openssl
+        # NO -Dwithout_openssl: the stdlib OpenSSL bindings compile
+        # everywhere now — the .so links the static libssl/libcrypto
+        # (see provision_statics), so pg/digest/SSL apps work by
+        # default. Apps that never touch openssl pull no members from
+        # the archives.
         args << "--release" if release
         args << "-o" << app_o << config.entry
-        Cmd.run_args(Cmd.crystal, args, cwd: project_dir,
-                     env: {"CRYSTAL_PATH" => crystal_path, "ANDROID_PLATFORM" => API.to_s})
+        # PKG_CONFIG_PATH at the ANDROID openssl: the stdlib's
+        # compile-time version probe then detects the SAME openssl the
+        # .so links (3.3.2) and binds matching symbol names. Probe
+        # fails (no pkg-config on PATH)? The evp_shim object restores
+        # the old macro-alias names — either way dlopen resolves.
+        crystal_env = {"CRYSTAL_PATH" => crystal_path,
+                       "ANDROID_PLATFORM" => API.to_s}
+        pc = File.join(android_libs_dir, "openssl", "lib", "pkgconfig")
+        crystal_env = crystal_env.merge({"PKG_CONFIG_PATH" => pc}) if File.directory?(pc)
+        Cmd.run_args(Cmd.crystal, args, cwd: project_dir, env: crystal_env)
 
         # 2) C shims (GLES3; sokol_app owns ANativeActivity_onCreate on
         #    Android — no separate native_app_glue object)
@@ -110,11 +127,12 @@ module Egui
         # 2b) the video stack (octo.yml video: true — the FFmpeg-backed
         #     player shape, examples/video): the egui_video pool helper
         #     (backend/video_pool.c; its VAAPI/D3D11 hw paths compile out
-        #     on Android — sw decode only), the minaudio Android object
-        #     (the audio examples' rake build:android) and the FFmpeg
-        #     static libs. The system-FFmpeg desktop link has no Android
-        #     counterpart: without these the .so dlopens with ~40
-        #     undefined av* symbols.
+        #     on Android — sw decode only) and the FFmpeg static libs.
+        #     The system-FFmpeg desktop link has no Android counterpart:
+        #     without these the .so dlopens with ~40 undefined av*
+        #     symbols. (minaudio is provisioned for EVERY app —
+        #     provision_statics, sounds are the default — only FFmpeg is
+        #     opt-in.)
         video_inputs = [] of String
         ffmpeg = File.join(framework_dir, "etc", "arm64-v8a", "ffmpeg")
         if config.video
@@ -128,18 +146,15 @@ module Egui
                     "-I#{File.join(ffmpeg, "include")}",
                     "-c", vp_c, "-o", vp_o)
           end
-          ma = File.join(framework_dir, "lib", "minaudio", "ext",
-                         "miniaudio_android.o")
-          unless File.file?(ma)
-            Cmd.run("rake", "build:android",
-                    cwd: File.join(framework_dir, "lib", "minaudio"))
-          end
-          video_inputs << vp_o << ma
+          video_inputs << vp_o
         end
 
         # 3) link the shared library — the fixed name (see class doc).
         #    android_libs (octo.yml): app-owned cross-built .o/.a inputs
-        #    (e.g. static sqlite/openssl) — paths relative to the project.
+        #    — paths relative to the project. The default static stack
+        #    (openssl/sqlite/yaml/miniaudio/evp_shim) is provisioned by
+        #    the framework and linked into EVERY app — unused archives
+        #    pull no members.
         so = File.join(stage, "lib", "arm64-v8a", "libegui_cr_android.so")
         extra_libs = config.android_libs.map do |l|
           File.expand_path(l, project_dir).tap do |path|
@@ -153,8 +168,8 @@ module Egui
            "-lavfilter", "-lswscale", "-lswresample", "-lavutil"] : [] of String
         Cmd.run_args(cc, ["--target=#{TRIPLE}#{API}", "-shared",
                 "-u", "ANativeActivity_onCreate",
-                "-o", so, app_o, sokol_o, nanosvg_o] + extra_libs +
-                video_inputs + [
+                "-o", so, app_o, sokol_o, nanosvg_o] + statics +
+                extra_libs + video_inputs + [
                 "-L#{File.join(framework_dir, "etc", "arm64-v8a")}",
                 "-lgc", "-lpcre2-8", "-levent",
                 "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lz",
@@ -210,9 +225,18 @@ module Egui
         unaligned = File.join(bdir, "app.unaligned.apk")
         apk = File.join(output_root, "#{config.name}.apk")
         res = stage_res(bdir)
-        Cmd.run(aapt, "package", "-f",
-                "-M", manifest, "-S", res, "-I", platform_jar,
-                "-F", unaligned, stage)
+        aapt_args = ["package", "-f",
+                     "-M", manifest, "-S", res]
+        # Project assets → the APK (aapt -A). Must precede -I/-F: aapt
+        # parses option values positionally and chokes on -A after the
+        # input dirs. The staged dir carries the OCTO_ASSET_INDEX
+        # manifest; the boot-time extractor (Egui::Assets.unpack)
+        # unpacks the APK assets into the app's data dir from that list.
+        if (astage = asset_stage("android"))
+          aapt_args << "-A" << astage
+        end
+        aapt_args += ["-I", platform_jar, "-F", unaligned, stage]
+        Cmd.run_args(aapt, aapt_args)
         Cmd.run(zipalign, "-f", "4", unaligned, apk)
         Cmd.run(apksigner, "sign", "--ks", ks_path,
                 "--ks-pass", ks_pass, "--ks-key-alias", ks_alias,
@@ -414,8 +438,28 @@ module Egui
         when "network_state"
           "  <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n" \
           "  <uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\" />"
+        when "foreground_service"
+          "  <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />\n" \
+          "  <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_SPECIAL_USE\" />"
+        when "wake_lock"
+          "  <uses-permission android:name=\"android.permission.WAKE_LOCK\" />"
+        when "alarm"
+          # The alarm-clock bundle (system_ports/alarm.cr SoundAlarm):
+          # exact scheduling — USE_EXACT_ALARM is the auto-granted twin
+          # on Android 13+; SCHEDULE_EXACT_ALARM covers Android 12
+          # (granted at install there, user-revocable; its settings page
+          # is what the runner's request opens when revoked), a CPU hold
+          # across the ring, the lock-screen alarm activity, and the
+          # mediaPlayback FGS type the ring service runs under
+          # (declared unconditionally in the manifest template — an
+          # unstopped service is inert).
+          "  <uses-permission android:name=\"android.permission.USE_EXACT_ALARM\" />\n" \
+          "  <uses-permission android:name=\"android.permission.SCHEDULE_EXACT_ALARM\" />\n" \
+          "  <uses-permission android:name=\"android.permission.WAKE_LOCK\" />\n" \
+          "  <uses-permission android:name=\"android.permission.USE_FULL_SCREEN_INTENT\" />\n" \
+          "  <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\" />"
         else
-          raise "unknown octo.yml permission: #{name} (known: notifications, camera, record_audio, vibrate, internet, network_state)"
+          raise "unknown octo.yml permission: #{name} (known: notifications, camera, record_audio, vibrate, internet, network_state, foreground_service, wake_lock, alarm)"
         end
       end
 
@@ -457,6 +501,123 @@ module Egui
 
       private def apksigner : String
         File.join(build_tools, "apksigner")
+      end
+      # ── the default static stack ──────────────────────────────────
+      # The APK ships no C libraries, yet crystal apps routinely link
+      # them: openssl (pg's digest/md5 — and the stdlib OpenSSL
+      # bindings compile everywhere now, see #build), libsqlite3
+      # (sqlite3 shard / active_record_cr), libyaml (the stdlib YAML
+      # emitter active_record_cr pulls in), miniaudio (the sounds
+      # stack) and the evp_shim deprecated-alias restore. All are
+      # cross-built once into the framework's
+      # etc/arm64-v8a/android-libs (the ffmpeg precedent — build-time
+      # cache, not per-project Rakefiles) and linked into EVERY .so:
+      # unused archives pull no members, so an app that never touches
+      # them pays only file size.
+      private def android_libs_dir : String
+        File.join(framework_dir, "etc", "arm64-v8a", "android-libs")
+      end
+
+      # Returns the link inputs (shim object + static archives + the
+      # miniaudio object), provisioning what is missing. Idempotent:
+      # an existing artifact skips its whole recipe.
+      private def provision_statics : Array(String)
+        libs = android_libs_dir
+        dl = File.join(framework_dir, "tmp", "android", "dl")
+        Dir.mkdir_p(libs)
+        Dir.mkdir_p(dl)
+        cc_dir = File.dirname(cc)
+        ar = File.join(cc_dir, "llvm-ar")
+
+        # SQLite (amalgamation): one translation + ar
+        sqlite_a = File.join(libs, "libsqlite3.a")
+        unless File.file?(sqlite_a)
+          amalg = Dir[File.join(dl, "sqlite-amalgamation-*", "sqlite3.c")].sort.last?
+          unless amalg
+            Cmd.run("sh", "-c",
+              "cd #{dl} && curl -sL -o sqlite.zip " \
+              "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip && unzip -q sqlite.zip")
+            amalg = Dir[File.join(dl, "sqlite-amalgamation-*", "sqlite3.c")].sort.last?
+          end
+          raise "sqlite amalgamation download failed" unless amalg
+          sqlite_o = File.join(dl, "sqlite3_android.o")
+          Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
+                  "-c", amalg, "-o", sqlite_o)
+          Cmd.run(ar, "rcs", sqlite_a, sqlite_o)
+        end
+
+        # OpenSSL: Configure android-arm64 + build_libs + install_sw
+        ossl_prefix = File.join(libs, "openssl")
+        unless File.file?(File.join(ossl_prefix, "lib", "libcrypto.a"))
+          tree = Dir[File.join(dl, "openssl-*")].select { |d| File.directory?(d) }.sort.last?
+          unless tree
+            Cmd.run("sh", "-c",
+              "cd #{dl} && curl -sL -o openssl.tar.gz " \
+              "https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz " \
+              "&& tar xzf openssl.tar.gz")
+            tree = Dir[File.join(dl, "openssl-*")].select { |d| File.directory?(d) }.sort.last?
+          end
+          raise "openssl download failed" unless tree
+          env = {"ANDROID_NDK_ROOT" => ndk_dir,
+                 "PATH" => "#{cc_dir}:#{ENV["PATH"]}"}
+          Cmd.run_args("perl", ["Configure", "android-arm64", "no-shared",
+                          "no-tests", "no-apps",
+                          "-D__ANDROID_API__=#{API}",
+                          "--prefix=#{File.expand_path(ossl_prefix)}"],
+                       cwd: tree, env: env)
+          Cmd.run_args("make", ["-j8", "build_libs"], cwd: tree, env: env)
+          Cmd.run_args("make", ["install_sw"], cwd: tree, env: env)
+        end
+
+        # libyaml (the stdlib YAML emitter): autotools against the NDK,
+        # only src/*.o (the tests cannot cross-link), archived manually
+        yaml_a = File.join(libs, "libyaml.a")
+        unless File.file?(yaml_a)
+          tree = File.join(dl, "yaml-0.2.5")
+          unless File.directory?(tree)
+            Cmd.run("sh", "-c",
+              "cd #{dl} && curl -sL -o libyaml.tar.gz " \
+              "https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz " \
+              "&& tar xzf libyaml.tar.gz")
+          end
+          raise "libyaml download failed" unless File.directory?(tree)
+          Cmd.run("./configure", "--host=aarch64-linux-android",
+            "CC=#{cc}", "--disable-shared", "--enable-static",
+            "CFLAGS=--target=#{TRIPLE}#{API} -O2 -fPIC", cwd: tree)
+          objs = %w[api.o dumper.o emitter.o loader.o parser.o reader.o
+                    scanner.o writer.o]
+          Cmd.run("sh", "-c",
+            "cd #{File.join(tree, "src")} && make #{objs.join(' ')} " \
+            "&& #{ar} rcs #{File.expand_path(yaml_a)} #{objs.join(' ')}")
+        end
+
+        # miniaudio (the sounds stack): the framework shard's own
+        # android rake target
+        ma_o = File.join(framework_dir, "lib", "minaudio", "ext",
+                         "miniaudio_android.o")
+        unless File.file?(ma_o)
+          Cmd.run("rake", "build:android",
+                  cwd: File.join(framework_dir, "lib", "minaudio"),
+                  env: {"ANDROID_NDK" => ndk_dir, "API" => API.to_s})
+        end
+
+        # evp_shim: the deprecated-alias restore (backend/evp_shim.c) —
+        # EVP_MD_size / SSL_get_peer_certificate back on top of the new
+        # names, weak-imported so macro_run subcompiles link without
+        # -lcrypto
+        shim_o = File.join(libs, "evp_shim_android.o")
+        shim_c = File.join(framework_dir, "backend", "evp_shim.c")
+        if stale?(shim_o, shim_c)
+          Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
+                  "-I#{File.join(ossl_prefix, "include")}",
+                  "-c", shim_c, "-o", shim_o)
+        end
+
+        ossl_lib = File.join(ossl_prefix, "lib")
+        [shim_o,
+         File.join(ossl_lib, "libssl.a"),
+         File.join(ossl_lib, "libcrypto.a"),
+         sqlite_a, yaml_a, ma_o]
       end
     end
 
@@ -597,6 +758,7 @@ module Egui
       private def physical_devices : Array(String)
         connected_devices.reject(&.starts_with?("emulator"))
       end
+
     end
   end
 end

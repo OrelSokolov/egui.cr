@@ -71,6 +71,19 @@ module Egui
           fun tree_delete = egui_cr_android_tree_delete(uri : UInt8*) : Int32
           fun tree_write = egui_cr_android_tree_write(uri : UInt8*, bytes : UInt8*, len : Int32, append : Int32) : Int32
           fun tree_read = egui_cr_android_tree_read(uri : UInt8*, offset : Int64, len : Int32, out_len : Int64*) : UInt8*
+          fun tray_start = egui_cr_android_tray_start(title : UInt8*, text : UInt8*, actions : UInt8*) : Int32
+          fun tray_update = egui_cr_android_tray_update(title : UInt8*, text : UInt8*, actions : UInt8*) : Void
+          fun tray_stop = egui_cr_android_tray_stop : Void
+          fun tray_lock_visibility = egui_cr_android_tray_lock_visibility(v : Int32) : Void
+          fun alarm_arm = egui_cr_android_alarm_arm(id : UInt8*, at_ms : Int64, sound : Int32) : Int32
+          fun alarm_cancel = egui_cr_android_alarm_cancel(id : UInt8*) : Int32
+          fun alarm_status = egui_cr_android_alarm_status : Int32
+          fun alarm_request = egui_cr_android_alarm_request : Int32
+          fun alarm_complete = egui_cr_android_alarm_complete : Int32
+          fun alarm_play = egui_cr_android_alarm_play(path : UInt8*) : Int32
+          fun alarm_sound_stop = egui_cr_android_alarm_sound_stop : Int32
+          fun alarm_sound_playing = egui_cr_android_alarm_sound_playing : Int32
+          fun alarm_last_error = egui_cr_android_alarm_last_error : UInt8*
         end
 
         @@saf_seq = 0
@@ -261,6 +274,105 @@ module Egui
           end
         end
 
+        # ── MobileTray (SystemPorts::MobileTray) ─────────────────────────
+        # The tray's mobile twin: an ongoing notification over a
+        # foreground service (EguiCrTrayService). `actions` is the
+        # whole bundle — "id:title" lines; the service rebuilds the
+        # notification from it. Start returns 0 when the platform
+        # refused (missing FGS permission), never raises.
+
+        def self.tray_start(title : String, text : String,
+                            actions : String) : Bool
+          title.to_unsafe
+          text.to_unsafe
+          actions.to_unsafe
+          LibAndroidSys.tray_start(title.to_unsafe, text.to_unsafe,
+            actions.to_unsafe) != 0
+        end
+
+        def self.tray_update(title : String, text : String,
+                             actions : String) : Nil
+          title.to_unsafe
+          text.to_unsafe
+          actions.to_unsafe
+          LibAndroidSys.tray_update(title.to_unsafe, text.to_unsafe,
+            actions.to_unsafe)
+        end
+
+        def self.tray_stop : Nil
+          LibAndroidSys.tray_stop
+        end
+
+        # Lock-screen visibility of the tray block (raw
+        # Notification.VISIBILITY_*). Fire-and-forget: the Java static
+        # stores it and re-posts the block when live.
+        def self.tray_lock_visibility(v : Int32) : Nil
+          LibAndroidSys.tray_lock_visibility(v)
+        end
+
+        # ── Alarm ring (SystemPorts::Alarm) ──────────────────────────────
+        # The wake-and-ring surface (EguiCrAlarmService): arm schedules
+        # through AlarmManager (sound=true → setAlarmClock — Doze-proof
+        # and FGS-start-allowlisting; sound=false → setExactAndAllow-
+        # WhileIdle), fire arrives in #pump (sys type 5, id in the path
+        # slot). Refusals return false, never raise.
+
+        def self.alarm_arm(id : String, at_ms : Int64, sound : Bool) : Bool
+          id.to_unsafe
+          LibAndroidSys.alarm_arm(id.to_unsafe, at_ms, sound ? 1 : 0) != 0
+        end
+
+        def self.alarm_cancel(id : String) : Bool
+          id.to_unsafe
+          LibAndroidSys.alarm_cancel(id.to_unsafe) != 0
+        end
+
+        # 1 exact alarms granted / 0 not grantable right now.
+        def self.alarm_status : Int32
+          LibAndroidSys.alarm_status
+        end
+
+        def self.alarm_request : Bool
+          LibAndroidSys.alarm_request != 0
+        end
+
+        # Ring teardown (dismiss/stop): drop the alarm notification,
+        # stop the FGS, release the CPU hold. Fire-and-forget.
+        def self.alarm_complete : Nil
+          LibAndroidSys.alarm_complete
+        end
+
+        # ── звонок: звук через сервис ──────────────────────────────────
+        # MediaPlayer сервиса (USAGE_ALARM) — не miniaudio: вендорские
+        # менеджеры рвут native-устройства в фоне, а Java-плеер играет
+        # на системной alarm-lane безотказно. Path — файл в data dir.
+
+        def self.alarm_play(path : String) : Bool
+          path.to_unsafe
+          LibAndroidSys.alarm_play(path.to_unsafe) != 0
+        end
+
+        def self.alarm_sound_stop : Bool
+          LibAndroidSys.alarm_sound_stop != 0
+        end
+
+        def self.alarm_sound_playing? : Bool
+          LibAndroidSys.alarm_sound_playing != 0
+        end
+
+        # Причина последнего отказа alarm_play (исключение MediaPlayer
+        # на Java-стороне / мёртвый сервис): malloc'd строка из шима,
+        # освобождаем на месте. nil = ошибки нет.
+        def self.alarm_last_error : String?
+          ptr = LibAndroidSys.alarm_last_error
+          return nil if ptr.null?
+          begin
+            String.new(ptr)
+          ensure
+            LibAndroidSys.mem_free(ptr.as(Void*))
+          end
+        end
+
         # Start a SAF picker for a detached dialog request; the result
         # completes in #pump. `mime` is a single MIME type (see
         # .mime_for); `default_name` pre-fills the save dialog.
@@ -328,6 +440,13 @@ module Egui
                   AsyncDialogs.note_delivered # force a frame to drain it
                   Events.enqueue(Events::RotationChanged.new(orientation))
                 end
+              when 4 # MobileTray action click (EguiCrTrayService button)
+                SystemPorts::MobileTray.enqueue_click(r.value)
+              when 5 # Alarm fire (EguiCrAlarmService after AlarmManager
+                     # delivery, a freshly woken Doze process included)
+                id = String.new(r.path.to_unsafe)
+                egui_android_log("alarm fire: #{id}")
+                SystemPorts::Alarm.fire(id)
               end
             end
           end

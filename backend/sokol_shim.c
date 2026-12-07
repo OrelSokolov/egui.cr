@@ -179,6 +179,40 @@ static void sh_android_init_ppp(void) {
     if (dpi >= 120 && dpi <= 640) g_android_ppp = (float)dpi / 160.0f;
 }
 
+// ---- APK assets passthrough (octo packs <project>/assets via
+// aapt -A, see AndroidBuilder#asset_stage) --------------------------
+// The Crystal boot (Egui::Assets.unpack) extracts them into the app's
+// data dir so the file-based flows (Exml::Document.load,
+// Audio.play_stream) keep reading plain files. Two calls per file
+// (size, then read into a caller-provided buffer) keep buffer
+// ownership on the Crystal side — no malloc/free pairing across the
+// shim boundary.
+static AAssetManager* sh_aasset(void) {
+    ANativeActivity* act =
+        (ANativeActivity*)sapp_android_get_native_activity();
+    return (act && act->assetManager) ? act->assetManager : NULL;
+}
+
+long egui_cr_aasset_size(const char* path) {
+    AAssetManager* mgr = sh_aasset();
+    if (!mgr) return -1;
+    AAsset* a = AAssetManager_open(mgr, path, AASSET_MODE_BUFFER);
+    if (!a) return -1;
+    long n = (long)AAsset_getLength64(a);
+    AAsset_close(a);
+    return n;
+}
+
+int egui_cr_aasset_read(const char* path, void* buf, long len) {
+    AAssetManager* mgr = sh_aasset();
+    if (!mgr) return -1;
+    AAsset* a = AAssetManager_open(mgr, path, AASSET_MODE_BUFFER);
+    if (!a) return -1;
+    long n = (long)AAsset_read(a, buf, (size_t)len);
+    AAsset_close(a);
+    return (n == len) ? 0 : -1;
+}
+
 // ---- IME bridge (phase 5, ANDROID_SUPPORT_PLAN.md) ----------------------
 // The system keyboard talks to com.eguicr.ime.EguiCrActivity's
 // InputConnection (tmp/android/java/…, built to classes.dex). Its
@@ -516,7 +550,15 @@ int egui_cr_android_skip_swap_poll(void) {
 // clipboard can only be read on the UI thread — so the Java side owns
 // the text: an OnPrimaryClipChangedListener pushes every change here
 // (nativeClipboardChanged), and our own sets update the cache too.
-enum { EGUI_SYS_SAF = 1, EGUI_SYS_MSGBOX = 2, EGUI_SYS_ORIENT = 3 };
+// EGUI_SYS_TRAY: MobileTray action button (EguiCrTrayService) — the
+// id travels in value; the body tap never lands here (opening the app
+// is the service's built-in content intent).
+// EGUI_SYS_ALARM: alarm fire (EguiCrAlarmService after AlarmManager
+// delivery, possibly a freshly woken Doze process) — the port id
+// ("main:soft" &c) travels in path; the wake is what turns the
+// delivery into the frame whose pump hands it to SystemPorts::Alarm.
+enum { EGUI_SYS_SAF = 1, EGUI_SYS_MSGBOX = 2, EGUI_SYS_ORIENT = 3,
+       EGUI_SYS_TRAY = 4, EGUI_SYS_ALARM = 5 };
 typedef struct {
     int type;        // EGUI_SYS_*
     int seq;         // SAF: request id (Crystal's registry key)
@@ -842,6 +884,17 @@ int egui_cr_android_view_downloads() {
     return j.ok;
 }
 
+// MobileTray stop: no-arg → boolean static call (mobileTrayStop —
+// false when the service was not live; the caller ignores it).
+static void sh_tray_stop_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "mobileTrayStop",
+                                                  "()Z") : NULL;
+    if (m) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
 // 2-String → void static call (showNotification / toast &c).
 typedef struct { const char* a, *b; const char* mname; } sh_2str_v_t;
 
@@ -861,6 +914,217 @@ static void sh_2str_v_run(JNIEnv* env, void* ctx) {
 void egui_cr_android_notify(const char* title, const char* body) {
     sh_2str_v_t j = { title, body, "showNotification" };
     sh_jni_run(sh_2str_v_run, &j);
+}
+
+// MobileTray (SystemPorts::MobileTray): the ongoing-notification-over-
+// FGS surface (EguiCrTrayService). The whole visible state travels as
+// one bundle — title, text, and the actions as "id:title" lines; the
+// service rebuilds its notification from it. Start/update report
+// liveness as a boolean (0 = refused, e.g. missing FGS permission).
+typedef struct { const char* a, *b, *c; const char* mname; int ok; } sh_3str_b_t;
+
+static void sh_3str_b_run(JNIEnv* env, void* ctx) {
+    sh_3str_b_t* j = (sh_3str_b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jstring ja = j->a ? sh_utf8_to_jstr(env, j->a) : NULL;
+    jstring jb = j->b ? sh_utf8_to_jstr(env, j->b) : NULL;
+    jstring jc = j->c ? sh_utf8_to_jstr(env, j->c) : NULL;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, j->mname,
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z") : NULL;
+    if (m && ja && jb && jc)
+        j->ok = (*env)->CallStaticBooleanMethod(env, cls, m, ja, jb, jc) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+    if (ja) (*env)->DeleteLocalRef(env, ja);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
+    if (jc) (*env)->DeleteLocalRef(env, jc);
+}
+
+int egui_cr_android_tray_start(const char* title, const char* text,
+                               const char* actions) {
+    sh_3str_b_t j = { title, text, actions, "mobileTrayStart", 0 };
+    sh_jni_run(sh_3str_b_run, &j);
+    return j.ok;
+}
+
+void egui_cr_android_tray_update(const char* title, const char* text,
+                                 const char* actions) {
+    sh_3str_b_t j = { title, text, actions, "mobileTrayUpdate", 0 };
+    sh_jni_run(sh_3str_b_run, &j);
+}
+
+void egui_cr_android_tray_stop(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_tray_stop_run, &j);
+    (void)j.ok;
+}
+
+// 1-int → void static call (mobileTrayLockVisibility &c).
+typedef struct { int v; const char* mname; } sh_int_v_t;
+
+static void sh_int_v_run(JNIEnv* env, void* ctx) {
+    sh_int_v_t* j = (sh_int_v_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, j->mname,
+                                                  "(I)V") : NULL;
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m, (jint)j->v);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+// MobileTray lock-screen visibility (raw Notification.VISIBILITY_*):
+// the Java static stores it and re-posts the block when live — the
+// channel is rebuilt, because channels are immutable once created.
+void egui_cr_android_tray_lock_visibility(int v) {
+    sh_int_v_t j = { v, "mobileTrayLockVisibility" };
+    sh_jni_run(sh_int_v_run, &j);
+}
+
+// Alarm ring (SystemPorts::Alarm SoundAlarm via EguiCrAlarmService):
+// arm/cancel ride the JNI worker like every sys call (the caller can
+// be the alarm port's scheduler thread — a fiber/worker stack must not
+// hold JNI transition frames). Arm: (String id, long atMs, boolean
+// sound) → boolean; the rest are (String) → boolean / () → int /
+// () → boolean statics on EguiCrActivity.
+typedef struct { const char* id; long long at_ms; int sound; int ok; }
+    sh_alarm_arm_t;
+
+static void sh_alarm_arm_run(JNIEnv* env, void* ctx) {
+    sh_alarm_arm_t* j = (sh_alarm_arm_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jstring jid = j->id ? sh_utf8_to_jstr(env, j->id) : NULL;
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "alarmArm",
+        "(Ljava/lang/String;JZ)Z") : NULL;
+    if (m && jid)
+        j->ok = (*env)->CallStaticBooleanMethod(env, cls, m, jid,
+            (jlong)j->at_ms, (jboolean)(j->sound ? 1 : 0)) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+    if (jid) (*env)->DeleteLocalRef(env, jid);
+}
+
+int egui_cr_android_alarm_arm(const char* id, long long at_ms, int sound) {
+    sh_alarm_arm_t j = { id, at_ms, sound, 0 };
+    sh_jni_run(sh_alarm_arm_run, &j);
+    return j.ok;
+}
+
+// cancel rides the generic String→boolean runner (alarmCancel(String)).
+int egui_cr_android_alarm_cancel(const char* id) {
+    sh_str2b_t j = { id, "alarmCancel", 0 };
+    sh_jni_run(sh_str2b_run, &j);
+    return j.ok;
+}
+
+static void sh_alarm_status_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "alarmStatus",
+        "()I") : NULL;
+    if (m) j->ok = (*env)->CallStaticIntMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_alarm_status(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_alarm_status_run, &j);
+    return j.ok;
+}
+
+static void sh_alarm_request_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "alarmRequest",
+        "()Z") : NULL;
+    if (m) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_alarm_request(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_alarm_request_run, &j);
+    return j.ok;
+}
+
+static void sh_alarm_complete_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "alarmComplete",
+        "()Z") : NULL;
+    if (m) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_alarm_complete(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_alarm_complete_run, &j);
+    return j.ok;
+}
+
+// The ring sound (the service's own MediaPlayer, USAGE_ALARM — see
+// EguiCrAlarmService.playSound): play/stop/playing through dedicated
+// no-arg/String statics on EguiCrActivity.
+static void sh_alarm_sound_stop_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "alarmStopSound",
+        "()Z") : NULL;
+    if (m) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_alarm_play(const char* path) {
+    sh_str2b_t j = { path, "alarmPlaySound", 0 };
+    sh_jni_run(sh_str2b_run, &j);
+    return j.ok;
+}
+
+int egui_cr_android_alarm_sound_stop(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_alarm_sound_stop_run, &j);
+    return j.ok;
+}
+
+static void sh_alarm_sound_playing_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "alarmSoundPlaying",
+        "()I") : NULL;
+    if (m) j->ok = (*env)->CallStaticIntMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_alarm_sound_playing(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_alarm_sound_playing_run, &j);
+    return j.ok;
+}
+
+// The last playSound failure reason (EguiCrAlarmService.lastSoundError,
+// "alarmLastError" ()Ljava/lang/String;): malloc'd UTF-8, ownership to
+// the caller (Crystal frees via egui_cr_mem_free); NULL = no error.
+static void sh_alarm_last_error_run(JNIEnv* env, void* ctx) {
+    char** out = (char**)ctx;
+    *out = NULL;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "alarmLastError",
+                                                  "()Ljava/lang/String;") : NULL;
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (!m) return;
+    jstring s = (*env)->CallStaticObjectMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
+    if (!s) return;
+    jsize n = (*env)->GetStringLength(env, s);
+    char* buf = (char*)malloc((size_t)n * 4 + 1);
+    if (buf) {
+        buf[0] = 0;
+        sh_ime_jstr_utf8(env, s, buf, (size_t)n * 4 + 1);
+        *out = buf;
+    }
+    (*env)->DeleteLocalRef(env, s);
+}
+
+char* egui_cr_android_alarm_last_error(void) {
+    char* out = NULL;
+    sh_jni_run(sh_alarm_last_error_run, &out);
+    return out;
 }
 
 // Haptics (SystemPorts::Haptics): style 0 light / 1 medium / 2 heavy /
@@ -1610,6 +1874,37 @@ Java_com_eguicr_ime_EguiCrActivity_nativeOrientationChanged(JNIEnv* env,
     rec.type = EGUI_SYS_ORIENT;
     rec.value = value == 2 ? 2 : 1;
     sh_sys_push(&rec);
+}
+
+// MobileTray action click (EguiCrTrayService, its own UI thread):
+// wake included — the click lands whenever the user feels like it,
+// the loop may be parked on the doorbell read.
+JNIEXPORT void JNICALL
+Java_com_eguicr_ime_EguiCrActivity_nativeTrayClick(JNIEnv* env, jclass cls,
+                                                   jint id) {
+    (void)env; (void)cls;
+    egui_sys_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.type = EGUI_SYS_TRAY;
+    rec.value = (int)id;
+    sh_sys_push(&rec);
+    sh_wake_a(SH_WAKE_EVENTS);
+}
+
+// Alarm fire (EguiCrAlarmService, its UI thread, after the ring FGS is
+// up): the delivery can arrive with the loop parked in its doorbell
+// read — a freshly woken Doze process included — so push + wake, like
+// the tray click. The port id travels in path (EGUI_SYS_ALARM).
+JNIEXPORT void JNICALL
+Java_com_eguicr_ime_EguiCrActivity_nativeAlarmFire(JNIEnv* env, jclass cls,
+                                                   jstring id) {
+    (void)cls;
+    egui_sys_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.type = EGUI_SYS_ALARM;
+    if (id) sh_ime_jstr_utf8(env, id, rec.path, sizeof(rec.path));
+    sh_sys_push(&rec);
+    sh_wake_a(SH_WAKE_EVENTS);
 }
 
 JNIEXPORT void JNICALL
