@@ -144,6 +144,9 @@ class VideoPlayer
   getter audio_channels : Int32 = 0
   getter audio_codec : String? = nil
   getter video_codec : String? = nil
+  # nominal frame rate from the stream's avg_frame_rate metadata (the
+  # same source as @frame_dur); 0 = unknown (rate metadata missing)
+  getter fps : Float64 = 0.0
   # why audio is silent despite an audio stream (no device, decode fail)
   getter audio_note : String? = nil
 
@@ -510,7 +513,13 @@ class VideoPlayer
       @duration = 0.0
     end
     avg = st.value.avg_frame_rate
-    @frame_dur = avg.den > 0 && avg.num > 0 ? avg.den.to_f64 / avg.num : 1.0 / 30.0
+    if avg.num > 0 && avg.den > 0
+      @frame_dur = avg.den.to_f64 / avg.num
+      @fps = avg.num.to_f64 / avg.den
+    else
+      @frame_dur = 1.0 / 30.0
+      @fps = 0.0
+    end
 
     unless @zc || @nv12 || @mtl_zc # fast paths own no CPU pixels — the
                                   # copy-back texture materializes lazily
@@ -653,6 +662,133 @@ class VideoPlayer
     playing? ? pause : play
   end
 
+  # Frame stepping (paused only). Forward: decode exactly one frame and
+  # show it (clock = nil forces the convert — pacing must not swallow a
+  # manually requested frame). Back: keyframe seek + forward decode to
+  # the previous frame boundary — heavier than forward, but that is the
+  # codec's nature (frames past the previous keyframe are not stored).
+  # Stepping back out of Eof returns to Paused, so Play continues from
+  # the stepped-to frame instead of restarting the file.
+  def step_forward : Bool
+    return false unless open? && !playing?
+    ok = decode_next_frame(nil)
+    blit
+    @state = State::Paused if ok && @state == State::Eof
+    ok
+  end
+
+  # Pass 1 of #step_back: keyframe seek + decode forward to the first
+  # frame AT/PAST `shown`; returns the pts of the frame immediately
+  # before it (the one-real-frame-back target). nil when `shown` sits at
+  # the first frame — nothing before it. Every frame up to the break is
+  # converted (clock = nil), so the display already shows the frame at
+  # `shown`; the caller re-lands on the returned pts.
+  private def prev_frame_pts(shown : Float64) : Float64?
+    fmt = @fmt
+    return nil unless fmt
+    # metadata frame_dur is only a BACKWARD seek hint here — landing
+    # exactness comes from the pts-threshold break below
+    hint = {shown - @frame_dur, 0.0}.max
+    ts = ((hint + @start_off) * 1_000_000).to_i64
+    return nil if LibFF.avformat_seek_file(fmt, -1, Int64::MIN, ts, Int64::MAX,
+      LibFF::AVSEEK_FLAG_BACKWARD) < 0
+    LibFF.avcodec_flush_buffers(@codec_ctx.not_nil!) if @codec_ctx
+    hw_graph_reset
+    @video_eof = false
+    eps = 0.001
+    prev : Float64? = nil
+    guard = 600
+    while guard > 0
+      break unless decode_next_frame(nil)
+      break if @shown_pts >= shown - eps
+      prev = @shown_pts
+      guard -= 1
+    end
+    prev
+  end
+
+  # Pass 2 of #step_back: decode forward to EXACTLY the frame with pts
+  # `t` — a real frame boundary taken from a decoded frame. The break is
+  # pts-based (`>= t - eps`), not dur-tolerance based, so the landing is
+  # metadata-free: with monotonic pts the first frame satisfying it IS t.
+  # Returns false when the demuxer seek fails.
+  private def land_exact(t : Float64) : Bool
+    fmt = @fmt
+    return false unless fmt
+    ts = ((t + @start_off) * 1_000_000).to_i64
+    return false if LibFF.avformat_seek_file(fmt, -1, Int64::MIN, ts, Int64::MAX,
+      LibFF::AVSEEK_FLAG_BACKWARD) < 0
+    LibFF.avcodec_flush_buffers(@codec_ctx.not_nil!) if @codec_ctx
+    hw_graph_reset
+    @video_eof = false
+    eps = 0.001
+    guard = 600
+    while guard > 0
+      break unless decode_next_frame(nil)
+      break if @shown_pts >= t - eps
+      guard -= 1
+    end
+    true
+  end
+
+  # Stepping scans decode with the DISPLAY PUSH suspended (@land_target):
+  # frames strictly before the target are bookkeeping-only — no GPU push,
+  # no pixel conversion — so the keyframe-to-target walk is invisible on
+  # screen (it would otherwise read as a fast-forward scrub past the
+  # viewer). The first frame at/past the target clears the target and
+  # goes through the full push path — it IS the landed frame. INFINITY
+  # suspends everything (pass 1 of #step_back). nil = normal playback.
+  @land_target : Float64? = nil
+
+  private def push_suspended?(pts0 : Int64) : Bool
+    t = @land_target || return false
+    return true if pts0_to_sec(pts0) < t - 0.001
+    @land_target = nil # the landed frame — push it
+    false
+  end
+
+  private def pts0_to_sec(pts0 : Int64) : Float64
+    pts0 != LibFF::NOPTS && pts0 >= 0 ? pts_to_seconds(pts0) : @shown_pts + @frame_dur
+  end
+
+  # One bookkeeping-only decoded frame: pts advances, nothing displays.
+  private def scan_frame_only(frame : LibFF::AVFrame*, pts0 : Int64) : Nil
+    LibFF.av_frame_unref(frame)
+    @shown_pts = pts0_to_sec(pts0)
+    @next_pts = @shown_pts + @frame_dur
+    @frame_count += 1
+  end
+
+  def step_back : Bool
+    return false unless open? && !playing?
+    prev = nil
+    begin
+      # pass 1: pure pts scan with the display push suspended (INFINITY
+      # suspends everything) — the screen keeps showing the current
+      # frame while the decoder walks back to the keyframe and forward.
+      # The threshold rides the DISPLAYED frame (@display_pts), not the
+      # decode frontier: pause freezes shown_pts at the audio clock,
+      # which can sit a frame PAST the picture — a step back must undo a
+      # VISIBLE frame.
+      @land_target = Float64::INFINITY
+      shown = @display_pts < @shown_pts ? @display_pts : @shown_pts
+      prev = prev_frame_pts(shown)
+      STDERR.puts("video: step_back shown_old=#{shown.round(3)} prev=#{prev.try &.round(3)}") if ENV["EGUI_VIDEO_DEBUG"]?
+      return false unless prev
+      # pass 2: decode forward; exactly the frame at `prev` pushes
+      @land_target = prev
+      land_exact(prev)
+      STDERR.puts("video: step_back landed=#{@shown_pts.round(3)}") if ENV["EGUI_VIDEO_DEBUG"]?
+    ensure
+      @land_target = nil
+    end
+    seek_audio(prev)
+    blit
+    @next_pts = @shown_pts + @frame_dur
+    @state = State::Paused if @state == State::Eof
+    true
+  end
+
   def stop : Nil
     close
   end
@@ -710,6 +846,7 @@ class VideoPlayer
     @shown_pts = @display_pts = @next_pts = 0.0
     @frame_count = 0
     @disp_w = @disp_h = 0
+    @fps = 0.0
     @rotation = 0
     @video_eof = false
     # adaptation state: a fresh open re-runs the size search
@@ -1545,6 +1682,10 @@ class VideoPlayer
     # pts BEFORE any unref — the frame dies on both paths below
     pts0 = frame.value.pts
     pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    if push_suspended?(pts0)
+      scan_frame_only(frame, pts0)
+      return true
+    end
     # the pool slot identity AND the vaSyncSurface argument: the
     # VASurfaceID in data[3] (buf[0] is NOT a stable key — the pool
     # wraps each checkout in a fresh AVBufferRef, probed on ffmpeg 7.1)
@@ -1673,6 +1814,10 @@ class VideoPlayer
     # pts BEFORE any unref — the frame dies on both paths below
     pts0 = frame.value.pts
     pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    if push_suspended?(pts0)
+      scan_frame_only(frame, pts0)
+      return true
+    end
     cctx = @codec_ctx.not_nil!
     bt709 = cctx.value.colorspace != 5 # 5 = bt470bg (601); 0/unspec → 709
     full = cctx.value.color_range == 2
@@ -1794,6 +1939,10 @@ class VideoPlayer
     # pts BEFORE any unref — the frame dies on both paths below
     pts0 = frame.value.pts
     pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    if push_suspended?(pts0)
+      scan_frame_only(frame, pts0)
+      return true
+    end
     dst = (@sw_frame ||= LibFF.av_frame_alloc)
     LibFF.av_frame_unref(dst)
     code = LibFF.av_hwframe_transfer_data(dst, frame, 0)
@@ -1881,6 +2030,10 @@ class VideoPlayer
     end
     pts0 = frame.value.pts
     pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    if push_suspended?(pts0)
+      scan_frame_only(frame, pts0)
+      return true
+    end
     # 10-bit hint for the colorimetry offsets: the frame pool's
     # sw_format is p010le exactly when the surfaces carry 10-bit planes
     # (the C side re-derives it from the buffer's pixel format anyway)
@@ -2004,7 +2157,7 @@ class VideoPlayer
             mtl_teardown if @mtl_zc
             return false
           end
-          adapt_tick((Time.instant - t0).total_milliseconds) if @hw_transfer
+          adapt_tick((Time.instant - t0).total_milliseconds) if @hw_transfer && @land_target.nil?
           return ok
         end
         ok = false
@@ -2012,7 +2165,7 @@ class VideoPlayer
           convert_frame(cpu, clock)
           ok = true
         end
-        if @hw_transfer || @mc
+        if (@hw_transfer || @mc) && @land_target.nil?
           adapt_tick((Time.instant - t0).total_milliseconds)
         end
         return ok
@@ -2288,6 +2441,13 @@ class VideoPlayer
     pts = frame.value.pts
     pts = frame.value.best_effort_timestamp if pts == LibFF::NOPTS || pts < 0
     @shown_pts = pts != LibFF::NOPTS && pts >= 0 ? pts_to_seconds(pts) : @shown_pts + @frame_dur
+    # stepping scan: pts only, no pixel conversion (invisible; the landed
+    # frame converts on the push that clears @land_target)
+    if push_suspended?(pts)
+      @next_pts = @shown_pts + @frame_dur
+      @frame_count += 1
+      return
+    end
     if clock.nil? || @shown_pts <= clock + @frame_dur * 0.6
       fw = frame.value.width
       fh = frame.value.height

@@ -448,7 +448,7 @@ class VideoApp < Egui::App
       t(row1, time_txt, size: 13.0, color: MUTED)
 
       # строка 2: транспорт строго по центру
-      transport_w = 34.0 * 4 + 40.0 + 12.0 * 4
+      transport_w = p.open? && !p.playing? ? 316.0 : 234.0
       r2 = Egui::Rect.from_min_size(
         Egui::Pos2.new(rect.left + 16.0,
           rect.top + SEEK_STRIP_H + MOBILE_TOP_H),
@@ -574,7 +574,10 @@ class VideoApp < Egui::App
   end
 
   # Транспорт (общий для desktop и mobile): слева от play — replay
-  # (поворот) и rewind, справа — forward и stop.
+  # (поворот) и rewind, справа — forward и stop. На паузе вплотную к
+  # play ДОБАВЛЯЮТСЯ треугольники покадрового шага (caret-left/right) —
+  # без них транспорт уже на 2*(34+12); центровка строки считается от
+  # того же условия (controls_row / mobile_bar).
   private def transport(ui : Egui::Ui, ctx : Egui::Context) : Nil
     p = @player
     # ручной поворот содержимого: цикл 0° → 90° → 180° → 270°
@@ -587,8 +590,18 @@ class VideoApp < Egui::App
     ibtn(ui, ctx, "vbar/back", "rewind") do
       p.seek({p.position - 10.0, 0.0}.max) if p.open?
     end
+    if p.open? && !p.playing?
+      gap(ui, 12.0)
+      ibtn(ui, ctx, "vbar/step_back", "caret_left",
+        tint: ACCENT) { p.step_back }
+    end
     gap(ui, 12.0)
     playround(ui, ctx, "vbar/play", p.playing? ? "pause" : "play") { p.toggle }
+    if p.open? && !p.playing?
+      gap(ui, 12.0)
+      ibtn(ui, ctx, "vbar/step_fwd", "caret_right",
+        tint: ACCENT) { p.step_forward }
+    end
     gap(ui, 12.0)
     ibtn(ui, ctx, "vbar/fwd", "forward") do
       p.seek({p.position + 10.0, p.duration}.min) if p.open? && p.duration > 0
@@ -611,11 +624,12 @@ class VideoApp < Egui::App
 
     time_txt = "#{fmt_time(p.position)} / #{fmt_time(p.duration)}"
     time_w = ui.fonts.measure(time_txt, 12.0).x
-    transport_w = 34.0 + 12.0 + 40.0 + 12.0 + 34.0 + 12.0 + 34.0 + 12.0 + 34.0
+    transport_w = p.open? && !p.playing? ? 316.0 : 234.0
     avail = ui.available_width
-    # центр playround-кнопки = центр окна: слева от play 112px
-    # (replay 34 + gap + rewind 34 + gap), поэтому смещение 112 + 20
-    t_start = avail / 2.0 - 112.0
+    # центр playround-кнопки = центр окна: слева от play 138px на паузе
+    # (replay 34 + rewind 34 + покадровый caret 34 + три gap по 12) и
+    # 92px во время воспроизведения (без carets); смещение = слева + 20
+    t_start = avail / 2.0 - (p.open? && !p.playing? ? 158.0 : 112.0)
 
     # левая группа — две кнопки (миниатюра убрана: дублировала кадр) —
     # не заходит за транспорт
@@ -689,7 +703,11 @@ class VideoApp < Egui::App
   private def media_info : String
     p = @player
     return @status unless p.open?
+    # FPS рядом с разрешением: номинальный темп из метаданных потока
     parts = ["#{p.width}×#{p.height}"]
+    if p.fps > 0
+      parts << (p.fps % 1.0 == 0.0 ? "#{p.fps.to_i} fps" : "#{p.fps.round(2)} fps")
+    end
     parts << (p.video_codec || "?")
     if p.audio_rate > 0
       parts << "#{p.audio_codec} #{(p.audio_rate / 1000.0).round(1)} kHz · #{p.audio_channels}ch"
@@ -847,6 +865,8 @@ class VideoApp < Egui::App
     when {:lucide, :list_video} then Egui::Icon.from_file(:lucide, :list_video, tint: tint)
     when {:bootstrap, :rewind}  then Egui::Icon.from_file(:bootstrap, :rewind_fill, tint: tint)
     when {:bootstrap, :forward} then Egui::Icon.from_file(:bootstrap, :fast_forward_fill, tint: tint)
+    when {:bootstrap, :caret_left}  then Egui::Icon.from_file(:bootstrap, :caret_left_fill, tint: tint)
+    when {:bootstrap, :caret_right} then Egui::Icon.from_file(:bootstrap, :caret_right_fill, tint: tint)
     when {:bootstrap, :stop}    then Egui::Icon.from_file(:bootstrap, :stop_fill, tint: tint)
     when {:bootstrap, :play}    then Egui::Icon.from_file(:bootstrap, :play_fill, tint: tint)
     when {:bootstrap, :pause}   then Egui::Icon.from_file(:bootstrap, :pause_fill, tint: tint)
@@ -918,6 +938,8 @@ class VideoApp < Egui::App
     case name
     when "rewind"     then {:bootstrap, :rewind}
     when "forward"    then {:bootstrap, :forward}
+    when "caret_left"  then {:bootstrap, :caret_left}
+    when "caret_right" then {:bootstrap, :caret_right}
     when "stop"       then {:bootstrap, :stop}
     when "folder"     then {:lucide, :folder}
     when "volume_2"   then {:lucide, :volume_2}
