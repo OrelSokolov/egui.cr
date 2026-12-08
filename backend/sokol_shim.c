@@ -12836,6 +12836,36 @@ static void sh_scroll_delta(sh_scroll_t* s, float ppp, float* dx,
     *dy = fy;
 }
 
+// A-side fling handoff (touch): KineticScroller hands its release
+// velocity to R — the tail advances per presented tick in
+// sh_scroll_fling_tick and the replay translates the last packet,
+// instead of a full A frame per tick (Android touch: deltas reach A
+// as pointer events, nothing else writes g_applied there). Seeds the
+// applied entry with the CURRENT local offsets (the release point) so
+// the first translated replay lands exactly where A left off. The
+// gesture goes live immediately (last_wheel = now); the decay and the
+// stale-handback contract are the wheel path's own.
+void egui_cr_scroll_fling(unsigned long long id, double ox, double oy,
+                          double vx, double vy) {
+    sh_mx_lock(&g_applied_mx);
+    sh_applied_t* a = sh_applied_find(id);
+    if (!a && g_applied_n < SH_APPLIED_MAX) {
+        a = &g_applied[g_applied_n++];
+        memset(a, 0, sizeof *a);
+        a->id = id;
+    }
+    if (a) {
+        a->ox = ox;
+        a->oy = oy;
+        a->vx = vx;
+        a->vy = vy;
+        a->last_wheel = sh_now();
+        a->last_tick = sh_now();
+        sh_ai_store(&g_scroll_dirty, 1);
+    }
+    sh_mx_unlock(&g_applied_mx);
+}
+
 // A-side read-back: per-index fill, NAN in both components when the
 // id has no live gesture. `offs` is 2 doubles per id (x, y).
 int egui_cr_scroll_offsets(const uint64_t* ids, double* offs, int n) {
@@ -13002,7 +13032,16 @@ static void sh_scroll_fling_tick(void) {
         if (vertical) a->vy = v; else a->vx = v;
         if (target != before || v != 0.0) moved = 1;
     }
-    if (moved) sh_ai_store(&g_scroll_dirty, 1);
+    if (moved) {
+        sh_ai_store(&g_scroll_dirty, 1);
+        // Wake A: the catch-up frame adopts the advanced offset and
+        // refreshes the packet (new band around the new offset), the
+        // same contract as wheel consumption (sh_scroll_consume →
+        // sh_wake_a). Without the wake A sits in its pipe wait — the
+        // fling hits the recorded band's edge and freezes (observed on
+        // Android, where R presents only when A hands it a packet).
+        sh_wake_a(SH_WAKE_EVENTS);
+    }
 }
 
 

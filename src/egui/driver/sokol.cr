@@ -473,6 +473,14 @@ lib LibEguiCr
                                               offs : Float64*, n : Int32) : Int32
   # Clear-on-read: the render thread scrolled since the last adoption.
   fun scroll_dirty = egui_cr_scroll_dirty : Int32
+  # A-side fling handoff (touch): seed the render thread's applied
+  # offsets with the release point and hand it the velocity — the tail
+  # advances R-side per presented tick (translated replay) instead of a
+  # full A frame per tick. Android touch paths only; desktop wheels
+  # never call it (R consumes wheels directly).
+  fun scroll_fling = egui_cr_scroll_fling(id : UInt64, ox : Float64,
+                                          oy : Float64, vx : Float64,
+                                          vy : Float64)
 
   # textures (shim)
   fun make_texture = egui_cr_make_texture(w : Int32, h : Int32, data : UInt8*) : UInt32
@@ -519,8 +527,8 @@ lib LibEguiCr
   fun shader_create = egui_cr_shader_create(body : UInt8*) : UInt32
   fun shader_destroy = egui_cr_shader_destroy(id : UInt32)
   fun shader_quad = egui_cr_shader_quad(id : UInt32, x : Float32, y : Float32,
-    w : Float32, h : Float32, cx : Float32, cy : Float32, cw : Float32,
-    ch : Float32, u : Float32*, ucount : Int32)
+                                        w : Float32, h : Float32, cx : Float32, cy : Float32, cw : Float32,
+                                        ch : Float32, u : Float32*, ucount : Int32)
   fun sgl_bind_texture = egui_cr_sgl_texture(view_id : UInt32)
   fun sgl_bind_texture_nearest = egui_cr_sgl_texture_nearest(view_id : UInt32)
   fun sgl_enable_texture = egui_cr_sgl_enable_texture
@@ -683,12 +691,20 @@ module Egui
         # Composited scroll (plans/COMPOSITED_SCROLL.md): the detached
         # render thread (Linux/Win32 pthread, or the AppKit main thread
         # in the inverted macOS loop) can translate a scroll bracket at
-        # replay time. Off on the legacy loop (no render thread), under
-        # EGUI_SDF (SDF instances draw outside the modelview bracket)
-        # and via the EGUI_COMPOSITED_SCROLL=0 kill-switch.
+        # replay time. Android rides the same detached shape (R = the
+        # choreographer/loop thread replaying packets) and the same
+        # shared opstream translation (SH_OP_SCROLL: scr_dx/dy applied
+        # to geometry/video/blur/shader ops — platform-neutral C), so
+        # the gate now includes it; the offsets only change A-side
+        # today (touch deltas go to A as POINTER events, no R-side
+        # wheel consumption), so the R translation engages between
+        # produces. Off on the legacy loop (EGUI_RENDER_THREAD=0, no
+        # render thread), under EGUI_SDF (SDF instances draw outside
+        # the modelview bracket), via the EGUI_COMPOSITED_SCROLL=0
+        # kill-switch, and on iOS (MTKView/GLKView path unvalidated).
         def composited_scroll? : Bool
           {% if (flag?(:linux) && !flag?(:android)) || flag?(:win32) ||
-                  (flag?(:darwin) && !flag?(:ios)) %}
+                  (flag?(:darwin) && !flag?(:ios)) || flag?(:android) %}
             return false if ENV["EGUI_COMPOSITED_SCROLL"]? == "0"
             Sokol.natural_scheduler? && !Sokol.sdf?
           {% else %}
@@ -2616,11 +2632,29 @@ module Egui
               # Record the injection itself: the saved events channel
               # must reflect the input egui actually received this run
               # (the injected schedule, at injection time), so the
-              # offset curve has its input curve alongside.
-              due_replay.each do |ev|
-                ScrollRecorder.record_event(-ev.scroll.y, ev.scroll.x,
-                  ev.scroll_precise?, ev.scroll_momentum?, ev.scroll_gesture?,
-                  injected: true)
+              # offset curve has its input curve alongside. Touch mode
+              # records the raw px stream back (points × dpr), matching
+              # the native MotionEvent capture's coordinate space.
+              if ScrollRecorder.kind == :touch
+                scale = input_scale
+                due_replay.each do |ev|
+                  p = ev.pos.not_nil!
+                  action = if ev.type.pointer_button_pressed?
+                             ScrollRecorder::TOUCH_DOWN
+                           elsif ev.type.pointer_button_released?
+                             ScrollRecorder::TOUCH_UP
+                           else
+                             ScrollRecorder::TOUCH_MOVE
+                           end
+                  ScrollRecorder.record_touch_event(p.x * scale, p.y * scale,
+                    action, injected: true)
+                end
+              else
+                due_replay.each do |ev|
+                  ScrollRecorder.record_event(-ev.scroll.y, ev.scroll.x,
+                    ev.scroll_precise?, ev.scroll_momentum?, ev.scroll_gesture?,
+                    injected: true)
+                end
               end
               @@events.concat(due_replay)
               events_n += due_replay.size
@@ -2635,7 +2669,7 @@ module Egui
             # area, so every injected delta would be dropped. Park the
             # pointer at the window center (inside the area) for the
             # duration, restoring live behavior when the replay ends.
-            if ScrollRecorder.replaying?
+            if ScrollRecorder.replaying? && ScrollRecorder.kind != :touch
               unless @@replay_pinned
                 @@replay_pinned = true
                 ppp = Egui::Display.dpr || dpi_scale.to_f64
@@ -3731,6 +3765,15 @@ module Egui
         {% end %}
       end
 
+      # The event bus's px→points scale — exactly what the event
+      # delivery path divides by (see on_event). Touch-replay
+      # injections (ScrollRecorder touch_pos, and the pump's
+      # record-back) must use this, NOT Display.dpr: on android dpr is
+      # nil and raw px would land outside the points UI.
+      def self.input_scale : Float64
+        dpi_scale.to_f64
+      end
+
       # Platform safe-area insets in points for this frame — the
       # backend/sokol_shim.c detector (UIKit safeAreaInsets on iOS,
       # WindowInsets via JNI on Android). nil on desktops: the no-op
@@ -3803,6 +3846,23 @@ module Egui
         {% if flag?(:ios) %}
           LibEguiCr.ios_pause(0)
         {% end %}
+        # Live touch recording (scroll-oracle): capture the finger
+        # stream in RAW screen px — the native MotionEvent capture's
+        # coordinate space — BEFORE the points division below. Only
+        # finger events (the SH_EVENT_TOUCH_BASE marker); the injected
+        # replay events are recorded by the A-loop pump instead.
+        if ScrollRecorder.recording? && ScrollRecorder.kind == :touch &&
+           type >= 200
+          action = case type - 200
+                   when MOUSE_DOWN then ScrollRecorder::TOUCH_DOWN
+                   when MOUSE_UP   then ScrollRecorder::TOUCH_UP
+                   when MOUSE_MOVE then ScrollRecorder::TOUCH_MOVE
+                   else                 -1
+                   end
+          if action >= 0
+            ScrollRecorder.record_touch_event(mx.to_f64, my.to_f64, action)
+          end
+        end
         # sokol reports pointer positions in framebuffer pixels (macOS
         # multiplies by the backing scale); the UI works in points
         # (sapp_width), like upstream egui's pixels_per_point conversion.

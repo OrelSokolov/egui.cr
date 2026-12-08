@@ -1,10 +1,12 @@
 # Composited scroll (plans/COMPOSITED_SCROLL.md): the ScrollArea
 # `composited: true` bracket emission, the overscan band culling, the
-# mesh3d fallback, the gesture gate over the kinetic scroller, and the
-# legacy no-driver gate. Headless: a stub Driver::Base with
-# `composited_scroll? true` stands in for the detached render thread —
-# the wheel interception itself lives in backend/sokol_shim.c and is
-# covered by the twinshot A/B (stage-1 identity) instead.
+# mesh3d fallback, the gesture gate over the kinetic scroller, the
+# A→R fling handoff (Driver#scroll_fling), and the legacy no-driver
+# gate. Headless: a stub Driver::Base with `composited_scroll? true`
+# stands in for the detached render thread (recording the fling seeds
+# it gets) — the wheel interception and the R-side tail advance live
+# in backend/sokol_shim.c and are covered by the twinshot A/B
+# (stage-1 identity) instead.
 
 require "spec"
 require "../src/egui"
@@ -16,6 +18,10 @@ CS_ID = Egui::Id.from("cs-spec")
 # A detached-render-thread stand-in: only the capability flag matters
 # headlessly (run/wake are never called — no window is opened).
 class CS::FakeDriver < Egui::Driver::Base
+  # The A→R fling handoffs seen so far (id, ox, oy, vx, vy) — the
+  # headless stand-in for the compositor's seeded applied offsets.
+  getter flings = [] of {UInt64, Float64, Float64, Float64, Float64}
+
   def run : Nil
   end
 
@@ -35,13 +41,19 @@ class CS::FakeDriver < Egui::Driver::Base
   def composited_scroll? : Bool
     true
   end
+
+  def scroll_fling(id : UInt64, ox : Float64, oy : Float64,
+                   vx : Float64, vy : Float64) : Nil
+    @flings << {id, ox, oy, vx, vy}
+  end
 end
 
 private def cs_with_driver
   old = Egui::Driver::Base.current
-  Egui::Driver::Base.current = CS::FakeDriver.new
+  driver = CS::FakeDriver.new
+  Egui::Driver::Base.current = driver
   begin
-    yield
+    yield driver
   ensure
     Egui::Driver::Base.current = old
   end
@@ -89,7 +101,7 @@ end
 
 describe "composited scroll" do
   it "emits a bracket pair with the window and rides the painter's id list" do
-    cs_with_driver do
+    cs_with_driver do |_drv|
       ctx = Egui::Context.new
       cmds = cs_frame(ctx)
       brs = cs_brackets(cmds)
@@ -114,7 +126,7 @@ describe "composited scroll" do
   end
 
   it "overscan band keeps below-the-fold rows painted, beyond-band culled" do
-    cs_with_driver do
+    cs_with_driver do |_drv|
       ctx = Egui::Context.new
       3.times { cs_frame(ctx) }
       cmds = cs_frame(ctx)
@@ -131,7 +143,7 @@ describe "composited scroll" do
   end
 
   it "a mesh3d inside the band demotes the bracket (fallback, re-clipped)" do
-    cs_with_driver do
+    cs_with_driver do |_drv|
       ctx = Egui::Context.new
       cmds = cs_frame(ctx, mesh3d: true)
       cs_brackets(cmds).should be_empty
@@ -142,13 +154,13 @@ describe "composited scroll" do
     end
   end
   it "an active gesture stands the kinetic scroller down (no glide)" do
-    cs_with_driver do
+    cs_with_driver do |drv|
       ctx = Egui::Context.new
       2.times { cs_frame(ctx) }
       # A stale Crystal-side velocity (as if a glide were mid-flight)
       # plus a live gesture: the render thread owns the offset — the
       # next frame must not move it (takeover), while WITHOUT the
-      # gesture the same velocity glides on.
+      # gesture the same velocity is handed off or glides on.
       ctx.memory.data.set_vec2(CS_ID, Egui::Vec2.new(0.0, 100.0))
       ctx.memory.data.set_f64(CS_ID.child(3), 600.0)
 
@@ -157,10 +169,30 @@ describe "composited scroll" do
       offset.should eq(100.0)
       ctx.memory.data.get_f64(CS_ID.child(3), 0.0).should eq(0.0)
 
-      # Same stale velocity without a gesture: the glide moves it.
+      # Same stale velocity without a gesture: above the stop
+      # threshold the composited-fling branch HANDS OFF the tail —
+      # Driver#scroll_fling seeds the compositor with the release
+      # point + velocity, takeover stands A down (the offset no
+      # longer moves locally; R advances it per presented tick).
       ctx.memory.data.set_vec2(CS_ID, Egui::Vec2.new(0.0, 100.0))
       ctx.memory.data.set_f64(CS_ID.child(3), 600.0)
       cs_frame(ctx, gesture: false)
+      drv.flings.size.should eq(1)
+      fling_id, ox, oy, vx, vy = drv.flings.last
+      fling_id.should eq(CS_ID.value)
+      ox.should eq(0.0)    # no hbar — the x seed is the h offset alone
+      oy.should eq(100.0)  # release point
+      vx.should eq(0.0)
+      vy.should eq(600.0)  # release velocity
+      ctx.memory.data.get_vec2(CS_ID, Egui::Vec2.zero).y.should eq(100.0)
+      ctx.memory.data.get_f64(CS_ID.child(3), 0.0).should eq(0.0)
+
+      # Below the stop threshold there is no tail worth handing off —
+      # the area keeps gliding locally (A-side #glide).
+      ctx.memory.data.set_vec2(CS_ID, Egui::Vec2.new(0.0, 100.0))
+      ctx.memory.data.set_f64(CS_ID.child(3), 10.0)
+      cs_frame(ctx, gesture: false)
+      drv.flings.size.should eq(1) # unchanged — no second handoff
       ctx.memory.data.get_vec2(CS_ID, Egui::Vec2.zero).y.should be > 100.0
     end
   end

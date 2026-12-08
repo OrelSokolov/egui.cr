@@ -60,6 +60,22 @@ module Egui
         current.try(&.composited_scroll?) || false
       end
 
+      # A-side fling handoff (touch, plans/COMPOSITED_SCROLL.md):
+      # передать хвост тач-флинга композитору драйвера — оффсет
+      # докручивается на presented-тиках, без полного A-кадра на тик.
+      # Базовая реализация — no-op: ядро (scroll_area.cr) не знает о
+      # LibEguiCr напрямую, FFI живёт только в драйвере. Гейт вызова —
+      # #composited_scroll? (выше).
+      def scroll_fling(id : UInt64, ox : Float64, oy : Float64,
+                       vx : Float64, vy : Float64) : Nil
+      end
+
+      # То же через локатор (nil-безопасно).
+      def self.scroll_fling(id : UInt64, ox : Float64, oy : Float64,
+                            vx : Float64, vy : Float64) : Nil
+        current.try(&.scroll_fling(id, ox, oy, vx, vy))
+      end
+
       # Legacy-костыль однопоточного цикла: один ограниченный проход
       # планировщика на кадр, чтобы файберы событийного IO (PTY-сессии)
       # двигались внутри блокирующего C-цикла sapp_run. Ставится

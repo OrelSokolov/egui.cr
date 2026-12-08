@@ -108,10 +108,22 @@ module Egui
     STOP_VELOCITY = 15.0  # px/s — below this the glide ends
     HALF_LIFE = 0.12      # s — velocity halves every HALF_LIFE seconds
     # Touch profile (Android/iOS): a finger flick is faster than any
-    # wheel and coasts ~2.5× longer (half-life 0.30s ≈ the UIScrollView
+    # wheel and coasts ~2.5× longer (half-life 0.34s ≈ the UIScrollView
     # normal decelerationRate), so one swipe pages much further.
+    #
+    # Both constants are MEASURED on the android scroll oracle (POCO
+    # marble, oracle/android/scroll-oracle + scripts/compare_touch.py):
+    # the native ScrollView fling tail decays exponentially with
+    # half-life ≈ 0.338 s (the exp model predicts the measured 4059 px
+    # coast to within 3%), and releases at v0 ≈ 8.6k px/s where the
+    # frame-quantized History estimate sees ~6.2k — the 0.1 s window
+    # regression smears the ease-out flick's peak. RELEASE_K
+    # compensates that 28% (the mac precedent: MOMENTUM_K below, and
+    # PRECISE_SCALE in sokol.cr — calibration constants fit on oracle
+    # recordings, not magic numbers).
     TOUCH_MAX_VELOCITY = 6000.0
-    TOUCH_HALF_LIFE    = 0.30
+    TOUCH_HALF_LIFE    = 0.34
+    TOUCH_RELEASE_K    = 1.38
     # Compile-time seed (same flag family as InputState::TOUCH_FIRST):
     # Android/iOS builds start in the touch profile.
     MOBILE_TARGET = {{ flag?(:android) || flag?(:ios) }}
@@ -352,7 +364,8 @@ module Egui
       end
       @history.add(time, @offset)
       @velocity = if @history.size >= 2
-                    v = @history.velocity || 0.0
+                    v = (@history.velocity || 0.0) *
+                        (KineticScroller.touch_profile? ? TOUCH_RELEASE_K : 1.0)
                     v.clamp(-fling_max, fling_max)
                   else
                     0.0

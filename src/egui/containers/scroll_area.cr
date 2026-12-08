@@ -578,7 +578,43 @@ module Egui
           # fling has no anchor and glides on untouched; so does a
           # momentum-release glide (anchor nil'ed, velocity px/s).
           v_kin.grid_stop if ScrollArea.grid_scroll? && !v_kin.x_raw.nil?
-          v_kin.glide(input.dt, max_v_prev, ui.ctx)
+          hk_offset = h_kin.try(&.offset) || 0.0
+          # Composited fling handoff (touch): the release tail runs
+          # R-side — sh_scroll_fling_tick advances it per presented tick
+          # (waking A for catch-up frames) and the replay translates the
+          # last packet, a uniform whole-pixel shift at the full vsync
+          # rate instead of a full A re-render per tick. Only a real
+          # glide hands off (velocity above stop); a rubber-band
+          # spring-back stays local — its excursion rides A's band
+          # geometry, the C-side clamp would truncate it. Takeover is
+          # kept alive by the composited-gesture set (adopt back); when
+          # the fling decays below the C stop threshold the applied
+          # entry goes stale and A's recorded offset leads again —
+          # handback is automatic.
+          #
+          # The gate is the AREA's composited flag, not just the
+          # driver's: the handoff rides the packet's scroll bracket
+          # (ScrollBracketCmd → pkt_scroll_begin), which only exists
+          # for areas opened with composited: true (the emission below,
+          # `composited = @composited && ...`). A plain area handing off
+          # would register an applied entry whose id R can't find in
+          # the packet — sh_scroll_fling_tick zeroes the velocity on
+          # the FIRST tick and the fling silently dies (observed on
+          # Android: offset froze at the release frame exactly). A
+          # non-composited area flings LOCALLY instead — A-side #glide,
+          # no packet, no TTL.
+          # The handoff itself goes through the driver contract
+          # (Driver::Base#scroll_fling), never LibEguiCr directly: the
+          # headless core (`require "egui"`) compiles driver-free.
+          if @composited && Egui::Driver::Base.composited_scroll? &&
+             v_kin.velocity.abs >= KineticScroller::STOP_VELOCITY &&
+             v_kin.offset >= 0.0 && v_kin.offset <= max_v_prev
+            Egui::Driver::Base.scroll_fling(id.value, hk_offset,
+              v_kin.offset, 0.0, v_kin.velocity)
+            v_kin.takeover
+          else
+            v_kin.glide(input.dt, max_v_prev, ui.ctx)
+          end
         end
       end
       if (hk = h_kin)
