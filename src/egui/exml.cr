@@ -5061,16 +5061,27 @@ module Egui
 
         rt.rows?(over).not_nil!.each_with_index do |row, i|
           Egui::Bench.count("exml.row")
-          scope = ScopedRuntime.new(rt)
-          row.each { |k, v| scope.strings["#{as_name}.#{k}"] = v }
-          scope.strings["_i"] = i.to_s
-          if (alias_name = node.repeat_index_alias)
-            scope.strings[alias_name] = i.to_s
-          end
-          scope.repeat_index = i
           seg = (key_field.try { |kf| row[kf]? } || "i#{i}")
-          node.children_under("#{node.path}/#{seg}").each do |child|
-            render(child, ui, ctx, scope)
+          # Row virtualization (Ui#virtual_row): inside a `virtual:`
+          # scroll a row entirely outside the visible band is not built
+          # at all — its cached extent is replayed into the flow, so a
+          # long feed (logs, chats) costs O(visible) per frame. The key
+          # carries the repeat's node path: two repeats in one scroll
+          # must not share extent-cache entries. Outside a virtual
+          # scroll the call is a plain block — every existing screen
+          # renders exactly as before. The scope is built inside the
+          # block: skipped rows don't pay for it either.
+          ui.virtual_row("#{node.path}/#{seg}") do
+            scope = ScopedRuntime.new(rt)
+            row.each { |k, v| scope.strings["#{as_name}.#{k}"] = v }
+            scope.strings["_i"] = i.to_s
+            if (alias_name = node.repeat_index_alias)
+              scope.strings[alias_name] = i.to_s
+            end
+            scope.repeat_index = i
+            node.children_under("#{node.path}/#{seg}").each do |child|
+              render(child, ui, ctx, scope)
+            end
           end
         end
       end

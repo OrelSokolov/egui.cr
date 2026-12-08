@@ -346,6 +346,24 @@ module Egui
       ctx.request_repaint
     end
 
+    # The vertical scrollable extent: content − viewport (0 while
+    # unmeasured, or when everything fits). The y twin of `max_offset`.
+    def self.max_offset_y(ctx : Context, id : Id) : Float64
+      return 0.0 unless (c = content_size(ctx, id)) &&
+                        (v = viewport_size(ctx, id))
+      {c.y - v.y, 0.0}.max
+    end
+
+    # Jump to `y` (vertical) with no animation; kills the vertical
+    # glide. The y twin of `set_offset` — the follow-tail contract
+    # (log/chat auto-scroll): the host drives the axis itself, frame
+    # by frame.
+    def self.set_offset_y(ctx : Context, id : Id, y : Float64) : Nil
+      ctx.memory.data.set_vec2(id, Vec2.new(offset(ctx, id).x, y))
+      ctx.memory.data.set_f64(id.child(VKIN_SALT), 0.0)
+      ctx.request_repaint
+    end
+
     # Programmatic smooth scroll (the arrows' scrollBy): eases from
     # the current offset over SCROLL_SETTLE seconds. Clamped to the
     # scrollable range as the animation runs (#render).

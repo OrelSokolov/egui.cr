@@ -157,7 +157,12 @@ widget :screen do |node, ui, ctx, rt, r|
   # pinned nav/FAB/toast must sit above the body content).
   if b = body
     body_h = {ui.available_height - nav_h, 1.0}.max
-    ui.scroll_area(max_height: body_h) { |inner|
+    # `id=` на screen-body — стабильный id скролла (host-API
+    # ScrollArea.offset/set_offset_y): страницы с автопрокруткой
+    # (логи, чат) ведут смещение из кода приложения.
+    scroll_id = Egui::ExmlMobile.attr_s(b, rt, "id")
+    ui.scroll_area(max_height: body_h,
+      id: scroll_id ? Egui::Id.from(scroll_id) : nil) { |inner|
       r.render_each(b, inner, ctx, rt) }
   end
   rest.each { |c| r.render(c, ui, ctx, rt) }
@@ -171,7 +176,13 @@ widget "screen-body" do |node, ui, ctx, rt, r|
   # rendering them into the outer one leaves the scroller empty: no
   # content size, no overflow, no scrolling (the page paints past the
   # fold, clipped by the viewport).
-  ui.scroll_area { |inner| r.render_each(node, inner, ctx, rt) }
+  #
+  # `virtual="true"`: row-virtualized scroll (Ui#virtual_row) — repeat
+  # rows outside the visible band skip building entirely (extent
+  # replayed from cache), for long feeds (logs, chats). Plain content
+  # is unaffected: rows that fit the band render exactly as before.
+  virtual = Egui::ExmlMobile.attr_b(node, rt, "virtual", false)
+  ui.scroll_area(virtual: virtual) { |inner| r.render_each(node, inner, ctx, rt) }
 end
 
 # ── bars and floaters ────────────────────────────────────────────────

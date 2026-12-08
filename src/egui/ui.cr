@@ -1468,11 +1468,15 @@ module Egui
     # overlaying the edge. Bar placement per axis: `vbar: :left` moves
     # the vertical bar to the left edge; `hbar: :bottom`/`:top` turns
     # on horizontal scrolling with the bar on that edge (see ScrollArea).
+    # `id:` — стабильный идентификатор скролла (контракт host-API
+    # `ScrollArea.offset`/`set_offset_y`…): приложение достаёт/ведёт
+    # смещение без рендера; без него — auto-id пути (как раньше).
     def scroll_area(max_height : Float64? = nil, scrollbar : Symbol = :overlay,
                     vbar : Symbol = :right, hbar : Symbol? = nil,
-                    virtual : Bool = false, show_bars : Bool = true,
+                    id : Id? = nil, virtual : Bool = false,
+                    show_bars : Bool = true,
                     &block : Ui ->) : Rect
-      ScrollArea.new(max_height, scrollbar, vbar, hbar, nil, virtual,
+      ScrollArea.new(max_height, scrollbar, vbar, hbar, id, virtual,
         show_bars: show_bars).show(self, &block)
     end
 
