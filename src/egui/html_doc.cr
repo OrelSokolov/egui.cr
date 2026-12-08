@@ -135,6 +135,15 @@ module Egui
       record FontFace, family : String, src : String
       @font_faces = [] of FontFace
 
+      # The wrapped-run line-box pass: pass 1 records every run item's
+      # visual-line origin and the band after it (a measure bracket
+      # re-runs #emit_row), pass 2 bakes the per-line paint shifts and
+      # bumps the row band to each line's union height at the line's
+      # last item — the wrap then advances by the union (the CSS line
+      # stacking) instead of the tallest allocation.
+      @line_measure_rec : Array({Float64, Float64, Float64})? = nil
+      @pending_line_bumps : Hash(Int32, Float64)? = nil
+
       # The resolved declarations of the ancestors being walked
       # (innermost last) — the `inherit` keyword and the
       # default-inherited properties (`color`) resolve against it.
@@ -2183,22 +2192,29 @@ module Egui
         # ── phase 2: everything after the first block descendant
         # renders inside the relative bracket — the blocks and the
         # middle fragment lines take the offset from the bracket's
-        # affine
+        # affine. The split element's decls OWN the bracket (CSS 9.2.1.1
+        # anonymous blocks inherit through the inline's chain: a block
+        # child inside `span.inline` inherits the SPAN's color/font,
+        # not the enclosing block container's — the block-in-inline-001
+        # corpus: `div {color: black}` inside `td {color: red}
+        # span.inline {color: black}` paints black, not red)
         run = [] of RunItem
         inline_rel_bracket(ui, node) do
-          while i < kids.size
-            c = kids[i]
-            i += 1
-            d = display_of(c)
-            next if d == "none"
-            if d == "block" || TABLE_DISPLAYS.includes?(d)
-              flush_inline(ui, run, s, paint)
-              render_block(ui, c)
-            elsif d == "inline" && block_in_inline?(c)
-              flush_inline(ui, run, s, paint)
-              split_block_in_inline(ui, c, run, s)
-            else
-              run << {c, s} unless inline_phantom?(c)
+          with_decls(node) do
+            while i < kids.size
+              c = kids[i]
+              i += 1
+              d = display_of(c)
+              next if d == "none"
+              if d == "block" || TABLE_DISPLAYS.includes?(d)
+                flush_inline(ui, run, s, paint)
+                render_block(ui, c)
+              elsif d == "inline" && block_in_inline?(c)
+                flush_inline(ui, run, s, paint)
+                split_block_in_inline(ui, c, run, s)
+              else
+                run << {c, s} unless inline_phantom?(c)
+              end
             end
           end
         end
@@ -2344,6 +2360,30 @@ module Egui
           line_est = base > isz.y ? base : isz.y
           line_w = {line_w, isz.x}.max
         end
+        # CSS 10.8.1: the line-box union and the baseline slot — the
+        # pre-pass classifies the run's inline boxes and votes the
+        # baseline union. A SINGLE-line run bakes per-item paint_dy and
+        # seeds the row band with the union height; a run that WRAPS
+        # takes the two-pass per-line path (pass 1 after #emit_row is
+        # built, pass 2 = the real row below — the line unions ride the
+        # #pending_line_bumps advance).
+        st = line_strut_terms(ui, strut)
+        recs = classify_line_items(ui, items, strut, st)
+        # the two-pass per-line union is staged behind this flag: its
+        # line structure matches the browser only once a run-edge
+        # trailing space is trimmed BEFORE the row wrap decision (the
+        # attached space widens the first label past the line, the
+        # galley folds it internally and the whole wrap structure
+        # shifts — the c44 corpus). Until that trim lands the
+        # wrapped runs keep the legacy geometry: net-positive single
+        # line boxes, no c414-flt-fit regressions.
+        wrapped = !ENV["EGUI_LINE_WRAPPED"]?.nil? &&
+                  !recs.empty? && line_wraps?(ui, recs)
+        if wrapped
+          union_h = 0.0 # per-line unions ride the bumps
+        else
+          items, union_h = bake_line_vertical(ui, items, recs, st, strut)
+        end
         # A leading flow margin reserved before the run (the mixed-
         # content `p` frame) is pending on THIS Ui while its content
         # lays out on the row's child Ui — flush it as direct space,
@@ -2372,7 +2412,7 @@ module Egui
         row_floats = [] of RunItem
         collect_row_floats(items, row_floats)
         emit_row = ->(row : Ui) do
-          row.seed_row_height(strut) if strut
+          row.seed_row_height(union_h) if union_h > 0
           row.allocate_space(Vec2.new(text_indent || 0.0, 0.0))
           if row_floats.any?
             @row_float_phase = :floats
@@ -2571,13 +2611,582 @@ module Egui
               0.0, chrome.brc, nil, 0.0)) if chrome.br > 0
           end
         else
+          # the wrapped run's pass 1: the row layout re-runs in a
+          # measure bracket with the per-item recording on — the line
+          # unions and paint shifts plan off it, pass 2 (the real row
+          # below) bakes them and bumps each line's band to its union
+          run_wrapped_line_pass(ui, items, recs, st, strut, emit_row) if wrapped
           ui.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
             place_line_beside_floats(ui, row, line_est, line_w)
             emit_row.call(row)
           end
+          @pending_line_bumps = nil
         end
         @after_closes_line = false
         ui.painter.layer = prev_layer
+      end
+
+      # ── CSS 10.8.1: the line-box union, the baseline slot and the
+      # vertical-align anchors (the flush's pre-pass) ──────────────
+      #
+      # The line box is the UNION of its inline boxes' extents; every
+      # baseline-aligned box shares ONE baseline (the strut's); the
+      # rest pins per `vertical-align`. Immediate-mode rows can't know
+      # any of that while placing items, so the pass runs up front:
+      # measure each item's box, vote the baseline union, then bake a
+      # per-item paint_dy (the #render_inline_items transform) so the
+      # PAINT lands on the CSS slots. The row band still centers every
+      # allocation — but against the UNION height (the return value
+      # pre-seeds row_h), which also makes the row advance by the
+      # union height: `min_rect.bottom` reads row_h, so a line whose
+      # boxes hang ABOVE the slot (a `vertical-align: text-bottom`
+      # img taller than the strut) advances by the full union, the
+      # hang repainting over the previous line — the CSS stacking.
+      #
+      # The strut decomposes by its line-height box: a DECLARED
+      # `line-height` pitches the css box ((pitch − em)/2 leading
+      # each side); an undeclared one contests with the em box only
+      # (the Chrome `normal` strut — asc above the baseline, desc
+      # below), while the ink keeps the galley's own 1.3 leading (the
+      # engine's default line pitch — a strut-only line must keep its
+      # glyphs EXACTLY where they are today, so the css slot and the
+      # galley leading deliberately disagree there and cancel: the
+      # slot arithmetic returns 0 dy for every strut-only line).
+      #
+      # The paint shift is exact for single-row runs; a label that
+      # wraps internally is its own line stack (its galley spans
+      # several rows) and is approximated by its first-row metrics.
+      # The strut's line-box terms for the flush's walk cascade: the
+      # vote ascent/descent, the css/galley leading pair and the anchor
+      # set (`text-top` aligns to THIS em box, `middle` to half ITS
+      # x-height). A DECLARED line-height pitches the css box at the
+      # declared pitch ((pitch − em)/2 leading each side); an
+      # undeclared one decomposes by the GALLEY box — the engine's 1.3
+      # pitch is the engine's `normal`, so the slot arithmetic folds
+      # into an identity: every strut-only line is an exact no-op (the
+      # ink keeps the galley position it has today).
+      private def line_strut_terms(ui : Ui, strut : Float64?)
+        size = computed_font_size(ui, nil)
+        fam = inherited("font-family").try { |f| css_family(f) }
+        fw = inherited("font-weight").try(&.strip.downcase) || ""
+        fs = inherited("font-style").try(&.strip.downcase) || ""
+        fonts = ui.ctx.fonts_for(fam, RUN_BOLD_WEIGHTS.includes?(fw),
+          {"italic", "oblique"}.includes?(fs))
+        asc, desc = fonts.metrics_at(size)
+        gal_h = strut || size * 1.3
+        gal_lead = (gal_h - asc + desc) / 2.0
+        vote_a, vote_d, css_lead = if strut
+          lead = (strut - asc + desc) / 2.0
+          {lead + asc, strut - lead - asc, lead}
+        else
+          va_ = (gal_h + asc + desc) / 2.0
+          {va_, gal_h - va_, gal_lead}
+        end
+        {size: size, fam: fam, fonts: fonts, asc: asc, desc: desc,
+         gal_h: gal_h, gal_lead: gal_lead, vote_a: vote_a,
+         vote_d: vote_d, css_lead: css_lead}
+      end
+
+      # The run items' line-box records, INDEX-ALIGNED with `items`:
+      # kind (:text/:boxed/:replaced/:pinned/:skip), the galley height
+      # (band pitch), the baseline vote ascent (nil = doesn't vote),
+      # the vote's descent, the vertical-align value and the
+      # ink/galley leading pair for the slot mapping. Non-participants
+      # (floats, br, out-of-flow, atomic inlays, whitespace) ride as
+      # :skip — they allocate but never vote or shift.
+      private def classify_line_items(ui : Ui, items : Array(RunItem),
+                                      strut : Float64?, st)
+        recs = [] of {RunItem, Symbol, Float64, Float64?, Float64,
+                      String?, Float64, Float64, Float64, Float64}
+        items.each do |(n, is)|
+          pair = {n, is}
+          if skip_node?(n)
+            recs << {pair, :skip, 0.0, nil, 0.0, nil, 0.0, 0.0, 0.0, 0.0}
+            next
+          end
+          if n.text? || n.type.cdata_section_node?
+            if n.text? && n.content.gsub(/[ \t\r\n\f\v]/, "").empty? &&
+               !preserved_whitespace?(ui)
+              recs << {pair, :skip, 0.0, nil, 0.0, nil, 0.0, 0.0, 0.0, 0.0}
+              next
+            end
+            recs << { {n, is}, :text, st[:gal_h], st[:vote_a],
+                     st[:vote_d], nil, st[:css_lead], st[:gal_lead],
+                     st[:gal_h], 0.0 }
+            next
+          end
+          d = display_of(n)
+          if d == "none" || floated?(n) ||
+             {"absolute", "fixed"}.includes?(
+               css_prop(n, "position").try(&.strip.downcase)) ||
+             n.name.downcase == "br"
+            # display:none / a float / an out-of-flow box (the line
+            # loses the slot) / a line break — no vote, no extent
+            recs << {pair, :skip, 0.0, nil, 0.0, nil, 0.0, 0.0, 0.0, 0.0}
+            next
+          end
+          if n.name.downcase == "img"
+            # the STAGED replaced line model works in MARGIN boxes (CSS
+            # 10.8.1: vertical-align anchors the margin edges — the union
+            # votes the margin box, the paint targets the border box
+            # inside it). The legacy single-line union keeps the css box:
+            # its arithmetic was tuned on it (bb = h, mt = 0 collapse the
+            # paint math to the legacy form).
+            staged = !ENV["EGUI_LINE_WRAPPED"]?.nil?
+            mb_h, bb_h, mt = line_img_boxes(ui, n)
+            h = staged ? mb_h : line_img_height(ui, n)
+            bb = staged ? bb_h : h
+            mtop = staged ? mt : 0.0
+            va = decl_map(n)["vertical-align"]?.try(&.strip.downcase)
+            if va == "top" || va == "bottom"
+              # the band-edge pins ride the allocation (#cross_align —
+              # top = the union's top edge, bottom = its bottom edge)
+              recs << { {n, is}, :pinned, h, nil, 0.0, va, 0.0, 0.0,
+                bb, mtop }
+            else
+              recs << { {n, is}, :replaced, h, h, 0.0, va, 0.0, 0.0,
+                bb, mtop }
+            end
+            next
+          end
+          if d == "inline-block" || d == "inline-table" ||
+             TABLE_DISPLAYS.includes?(d)
+            # atomic inlays: their own box vocabulary, untouched
+            recs << {pair, :skip, 0.0, nil, 0.0, nil, 0.0, 0.0, 0.0, 0.0}
+            next
+          end
+          # a span-like inline: its own cascade deepens the strut's —
+          # resolved UNDER the node's decls (the draw path: the em
+          # font-size reads the element's own chain, `.b > span
+          # {font-size: 3.75em}` = 60px, not the walk 16px)
+          s2 = html_run_style(ui, n, is)
+          size = 0.0
+          fam : String? = nil
+          asc = 0.0
+          desc = 0.0
+          gal_mult = 1.3
+          pitch : Float64? = nil
+          with_decls(n) do
+            size = s2.size || computed_font_size(ui, s2.family)
+            fam = s2.family || st[:fam]
+            asc, desc = ui.ctx.fonts_for(fam, s2.bold || false,
+              s2.italic || false).metrics_at(size)
+            gal_mult = s2.line_height || strut_line_mult(ui, n)
+            pitch = strut_item_pitch(ui, n, size)
+          end
+          em = asc - desc
+          gal_h = size * gal_mult
+          gal_lead = (gal_h - em) / 2.0
+          css_lead = pitch.try { |p| (p - em) / 2.0 } || gal_lead
+          vote_a = pitch ? css_lead.not_nil! + asc
+                         : (gal_h + asc + desc) / 2.0
+          vote_d = pitch ? pitch - vote_a : gal_h - vote_a
+          boxed = inline_box_paint?(n) && !inline_box_splits?(n)
+          va = decl_map(n)["vertical-align"]?.try(&.strip.downcase)
+          recs << { {n, is}, boxed ? :boxed : :text, gal_h, vote_a,
+            vote_d, va, css_lead || 0.0, gal_lead, gal_h, 0.0 }
+        end
+        recs
+      end
+
+      # The line's baseline union and height off its records: strut +
+      # baseline-aligned votes; the vertical-align-relative boxes don't
+      # vote for the baseline — but their extents still shape the
+      # union, so their offsets from the baseline join the same max.
+      # The STRAT's own desc never extends the band (the line pitch
+      # stays the tallest allocation / the declared pitch).
+      private def line_union_of(ui : Ui, recs, st, strut : Float64?,
+                                from : Int32, to : Int32)
+        s_asc, s_desc = st[:asc], st[:desc]
+        textish = false
+        b_offset = 0.0
+        b_bottom = 0.0
+        pitch = strut || 0.0
+        # the strut's own vote (the undeclared text's css box = the
+        # galley-pitch artifact — vote/vote_d equal the strut terms) and
+        # the tallest baseline-aligned replaced margin box: the strut
+        # YIELDS the B contest to it. A browser's default-font strut
+        # (Times: asc 0.891em + half-lead ≈ 0.91em) sits below a 15px
+        # img, so va:top pins ON the img's top edge (the c43 corpus);
+        # the engine's Noto-primary strut (asc 1.069em, galley pitch
+        # 1.3em ⇒ vote 1.04em) would push the line top above the
+        # replaced box. The replaced margin box is exact geometry, the
+        # strut's box an engine default — the baseline defers to it.
+        strut_vote = 0.0
+        r_base = 0.0
+        (from..to).each do |i|
+          _, kind, h, vote, vote_d, va, _, _, _, _ = recs[i]
+          next if kind == :skip || kind == :pinned
+          case kind
+          when :text, :boxed
+            textish = true
+            if vote == st[:vote_a] && vote_d == st[:vote_d]
+              strut_vote = {strut_vote, vote.not_nil!}.max
+            else
+              b_offset = {b_offset, vote.not_nil!}.max
+            end
+            b_bottom = {b_bottom, vote_d}.max
+            pitch = {pitch, h}.max
+          when :replaced
+            pitch = {pitch, h}.max
+            case va
+            when nil, "baseline"
+              b_offset = {b_offset, h}.max # bottom margin edge on B
+              r_base = {r_base, h}.max
+            when "text-top"
+              b_offset = {b_offset, s_asc}.max
+              b_bottom = {b_bottom, h - s_asc}.max
+            when "text-bottom"
+              b_offset = {b_offset, h + s_desc}.max
+              b_bottom = {b_bottom, -s_desc}.max
+            when "middle"
+              xh = st[:fonts].x_height_at(st[:size])
+              b_offset = {b_offset, h / 2.0 + xh / 2.0}.max
+              b_bottom = {b_bottom, h / 2.0 - xh / 2.0}.max
+            else
+              # <length> raises above the baseline, <percentage> of the
+              # strut's line box (the element's inherited line-height)
+              len = strut_va_length(ui, va, strut, st[:gal_h])
+              b_offset = {b_offset, h + len}.max
+              b_bottom = {b_bottom, -len}.max
+            end
+          end
+        end
+        strut_vote = r_base if r_base > 0.0 && strut_vote > r_base
+        b_offset = {b_offset, strut_vote}.max
+        b_offset = st[:vote_a] if textish && b_offset == 0.0
+        union = {pitch, b_offset + b_bottom}.max
+        {b_offset, b_bottom, union, textish}
+      end
+
+      # The single-line bake: per-item paint_dy off the line's union
+      # and baseline slot; the row band pre-seeds the union (the row
+      # advances by it — min_rect.bottom reads row_h).
+      private def bake_line_vertical(ui : Ui, items : Array(RunItem),
+                                     recs, st, strut : Float64?) : {Array(RunItem), Float64}
+        return {items, strut || 0.0} if recs.empty?
+        b_offset, _, union_h, _ = line_union_of(ui, recs, st, strut, 0,
+          recs.size - 1)
+        if ENV["EGUI_DEBUG_LINE"]?
+          STDERR.puts "LINE single items=#{recs.size} " \
+            "b_off=#{b_offset.round(2)} union=#{union_h.round(2)} " \
+            "strut=#{strut.inspect} strut_va=#{st[:vote_a].round(2)} " \
+            "sasc=#{st[:asc].round(2)} sdesc=#{st[:desc].round(2)}"
+        end
+
+        # bake the paint shifts
+        out = items.map_with_index do |pair, i|
+          _, kind, h, vote, _, va, ink_lead, gal_lead, bb_h, mt = recs[i]
+          dy = 0.0
+          case kind
+          when :text, :boxed
+            slot_css = b_offset - vote.not_nil!
+            slot_eng = slot_css + ink_lead - gal_lead
+            if kind == :boxed
+              # the box hug sits at the cursor (top-aligned); its css
+              # slot rides the baseline union, `top` pins to the union's
+              # top edge (the c43 corpus: the va:top span == the img)
+              dy = va == "top" ? 0.0 : slot_css
+            else
+              dy = slot_eng - (union_h - h) / 2.0
+            end
+          when :replaced
+            target = case va
+                     when "text-top"    then b_offset - st[:asc]
+                     when "text-bottom" then b_offset - st[:desc] - h
+                     when "middle"
+                       b_offset - st[:fonts].x_height_at(st[:size]) / 2.0 - h / 2.0
+                     else
+                      len = strut_va_length(ui, va, strut, st[:gal_h])
+                      b_offset - len - h
+                     end
+            # the paint box is the border box inside the margin box: the
+            # target names the margin box top, the margin-top insets the
+            # border box, and the row centered the BORDER-box allocation
+            dy = target + mt - (union_h - bb_h) / 2.0
+          end
+          if ENV["EGUI_DEBUG_LINE"]?
+            STDERR.puts "  item#{i} kind=#{kind} h=#{h.round(2)} " \
+              "va=#{va.inspect} dy=#{dy.round(3)} " \
+              "node=#{pair[0].name}/#{pair[0].text? ? pair[0].content[0, 12].inspect : "-"}"
+          end
+          next pair if dy == 0.0
+          {pair[0], pair[1].copy_with(paint_dy: pair[1].paint_dy + dy)}
+        end
+        {out, union_h}
+      end
+
+      # The WRAPPED run's two-pass per-line union: pass 1 re-runs the
+      # row in a measure bracket with #line_measure_rec on (every item
+      # logs its visual-line origin and the band before/after itself),
+      # then each visual line votes its own union and bakes its items'
+      # paint shifts; pass 2 (the caller's real row) bumps the band to
+      # the line's union at the line's last item (#pending_line_bumps)
+      # — the wrap advances by the union height, the CSS line stacking
+      # (a `text-bottom` img hanging above the slot repaints over the
+      # previous line's area, the c44 corpus).
+      private def run_wrapped_line_pass(ui : Ui, items : Array(RunItem),
+                                        recs, st, strut : Float64?,
+                                        emit_row) : Nil
+        rec = Array({Float64, Float64, Float64}).new(items.size) do
+          {0.0, 0.0, 0.0}
+        end
+        @line_measure_rec = rec
+        bands0 = @float_bands.dup
+        painted0 = @float_painted.dup
+        counters0 = @counters.dup
+        cur0 = ui.cursor
+        min0 = ui.min_rect
+        row_h0 = ui.row_h
+        flow0 = ui.flow_started
+        ui.ctx.measure do
+          mrow = ui.child_ui(Rect.new(
+            Pos2.new(ui.max_rect.min.x,
+              ui.cursor.y + ui.row_h + ui.flow_spacing.y),
+            Pos2.new(ui.max_rect.right, ui.max_rect.bottom)),
+            layout: Layout.left_to_right)
+          mrow.wrap_x = true
+          mrow.tight_flow = true
+          emit_row.call(mrow)
+        end
+        ui.cursor = cur0
+        ui.min_rect = min0
+        ui.row_h = row_h0
+        ui.flow_started = flow0
+        @float_bands = bands0
+        @float_painted = painted0
+        @counters = counters0
+        @line_measure_rec = nil
+
+        # per visual line: the votes, the union and the paint shifts
+        bumps = Hash(Int32, Float64).new
+        dy = Array(Float64).new(items.size, 0.0)
+        line_from = 0
+        while line_from < items.size
+          y0 = rec[line_from][0]
+          line_to = line_from
+          while line_to + 1 < items.size && rec[line_to + 1][0] == y0
+            line_to += 1
+          end
+          b_offset, _, union_h, _ = line_union_of(ui, recs, st, strut,
+            line_from, line_to)
+          (line_from..line_to).each do |i|
+            _, kind, h, vote, _, va, ink_lead, gal_lead, bb_h, mt = recs[i]
+            # the item's pass-1 natural slot inside its line band (the
+            # band height after the item itself allocated)
+            # replaced/pinned items allocate their BORDER box (the paint
+            # wrapper's box), text/boxed their galley box — the natural
+            # centering reads the box the row actually saw
+            natural = (rec[i][2] - (kind == :text || kind == :boxed ? h : bb_h)) / 2.0
+            case kind
+            when :text
+              slot_css = b_offset - vote.not_nil!
+              dy[i] = slot_css + ink_lead - gal_lead - natural
+            when :boxed
+              # the box hug sits at the cursor (top-aligned); its css
+              # slot rides the line's baseline union, `top` pins to the
+              # union's top edge
+              dy[i] = va == "top" ? 0.0 - natural : b_offset -
+                vote.not_nil!
+            when :replaced
+              target = case va
+                       when "text-top"    then b_offset - st[:asc]
+                       when "text-bottom" then b_offset - st[:desc] - h
+                       when "middle"
+                         b_offset - st[:fonts].x_height_at(st[:size]) / 2.0 - h / 2.0
+                       else
+                         len = strut_va_length(ui, va, strut, st[:gal_h])
+                         b_offset - len - h
+                       end
+              dy[i] = target + mt - natural
+            when :pinned
+              # the band-edge pins (CSS 'top'/'bottom' anchor the MARGIN
+              # box edges to the union's edges — the border box rides
+              # inside, inset by the margin-top)
+              dy[i] = va == "bottom" ? union_h - h + mt - natural : mt - natural
+            end
+          end
+          bumps[line_to] = union_h
+          line_from = line_to + 1
+        end
+        if ENV["EGUI_DEBUG_LINE"]?
+          STDERR.puts "LINE wrapped lines=#{bumps.size} " \
+            "unions=#{bumps.values.map { |u| u.round(2) }.inspect}"
+        end
+        # bake the paint shifts
+        @pending_line_bumps = bumps
+        items.map_with_index! do |pair, i|
+          next pair if dy[i] == 0.0
+          {pair[0], pair[1].copy_with(paint_dy: pair[1].paint_dy + dy[i])}
+        end
+        nil
+      end
+
+      # The strut cascade's line-height multiplier at the flush context
+      # (the walk chain's declaration; nil = the engine default 1.3).
+      private def strut_line_mult(ui : Ui, node : XML::Node) : Float64
+        if (v = decl_map(node)["line-height"]?)
+          t = v.strip
+          return t.to_f64? || 1.3 if t.matches?(/\A[\d.]+\z/)
+          if (px = font_len_px(t, ui)) &&
+             (base = computed_font_size(ui, nil)) > 0
+            return px / base
+          end
+          return 1.3
+        end
+        # the `font` shorthand's line-height slot (`font: 15px/1 Ahem`)
+        if (f = decl_map(node)["font"]?) &&
+           (slot = Html.font_shorthand(f)["line-height"]?)
+          t = slot.strip
+          return t.to_f64? || 1.3 if t.matches?(/\A[\d.]+\z/)
+          px = font_len_px(t, ui)
+          base = computed_font_size(ui, nil)
+          if px && base && base > 0
+            return px / base
+          end
+        end
+        if (lh = declared_line_height(ui))
+          base = computed_font_size(ui, nil)
+          return lh[:unitless] ? lh[:value] : base && base > 0 ? lh[:value] / base : 1.3
+        end
+        1.3
+      end
+
+      # The item's declared css line-height pitch in px (nil =
+      # undeclared — the em box contests). The element's own
+      # declaration wins; the walk chain's declared one inherits.
+      private def strut_item_pitch(ui : Ui, node : XML::Node,
+                                   size : Float64) : Float64?
+        own = decl_map(node)["line-height"]?
+        if own.nil?
+          if (f = decl_map(node)["font"]?) &&
+             (slot = Html.font_shorthand(f)["line-height"]?)
+            own = slot
+          end
+        end
+        if own.nil?
+          lh = declared_line_height(ui)
+          return nil unless lh
+          return lh[:unitless] ? lh[:value] * size : lh[:value]
+        end
+        t = own.strip
+        return t.to_f64?.try { |m| m * size } if t.matches?(/\A[\d.]+\z/)
+        px = nil : Float64?
+        with_decls(node) do
+          px = font_len_px(t, ui) || resolve_px(t, ui, :y)
+        end
+        px
+      end
+
+      # The replaced element's css box height for the line model: the
+      # css declaration (font-relative lengths resolve on the walk
+      # chain), then the HTML attribute, then the image's natural size.
+      private def line_img_height(ui : Ui, node : XML::Node) : Float64
+        if (hv = css_prop(node, "height"))
+          # with_decls returns Nil — capture the resolution through the
+          # outer variable (the em base reads the img's own chain)
+          v = nil : Float64?
+          with_decls(node) do
+            v = font_len_px(hv, ui) || resolve_px(hv, ui, :y)
+          end
+          return v if v
+        end
+        if (attr = node["height"]?) && (v = html_img_length(attr, ui.available_height))
+          return v
+        end
+        src = node["src"]?
+        path = src.try { |s| resolve_src(s) }
+        (path && ui.ctx.image_size(path)).try(&.y) || 15.0
+      end
+
+      # The replaced element's three vertical boxes for the line model
+      # (CSS 10.8.1 anchors MARGIN edges): {margin box, border box,
+      # margin-top}. The border box = the paint wrapper's allocation
+      # (content + vertical padding + vertical borders); the margin box
+      # adds the vertical margins — the union's vote, while the border
+      # box is what the row centers.
+      private def line_img_boxes(ui : Ui, node : XML::Node) : {Float64, Float64, Float64}
+        content = line_img_height(ui, node)
+        bb = content
+        mt = 0.0
+        mv = 0.0
+        with_decls(node) do
+          md = decl_map(node)
+          bb += pad_side(md, "top", node) + pad_side(md, "bottom", node)
+          sb = RunStyle.new
+          bb += inline_border_side(md, "top", ui, sb)[0] +
+                inline_border_side(md, "bottom", ui, sb)[0]
+          mt = md["margin-top"]?.try { |v| font_len_px(v, ui) } ||
+               md["margin"]?.try do |v|
+                 Html.margin_box(v, ui, computed_font_size(ui, nil)).try(&.top)
+               end || 0.0
+          mb = md["margin-bottom"]?.try { |v| font_len_px(v, ui) } ||
+               md["margin"]?.try do |v|
+                 Html.margin_box(v, ui, computed_font_size(ui, nil)).try(&.bottom)
+               end || 0.0
+          mv = mt + mb
+        end
+        {bb + mv, bb, mt}
+      end
+
+      # The single-line gate: the union model computes ONE line box
+      # per flush, so a run that wraps into several visual lines must
+      # keep the legacy geometry (its per-line unions differ). Rough
+      # widths — collapsed text through the strut stack, css/attribute
+      # widths for replaced, text-content widths for span-likes — and
+      # one collapsed space between the items.
+      private def line_wraps?(ui : Ui, recs) : Bool
+        return false if recs.size < 2
+        available = ui.max_rect.width
+        return true unless available > 0.0
+        strut_size = computed_font_size(ui, nil)
+        strut_fam = inherited("font-family").try { |f| css_family(f) }
+        fonts = ui.ctx.fonts_for(strut_fam, false, false)
+        space_w = fonts.measure(" ", strut_size).x
+        total = 0.0
+        recs.each do |(item, kind, h, _, _, _, _, _, _, _)|
+          n = item[0]
+          if n.text?
+            total += fonts.measure(norm(n.content), strut_size).x
+          elsif kind == :replaced || kind == :pinned
+            total += line_img_width(ui, n)
+          else
+            total += fonts.measure(only_text(n) || "", strut_size).x
+          end
+          total += space_w
+        end
+        total > available
+      end
+
+      # The replaced element's css box width for the wrap gate (the
+      # height twin of #line_img_height).
+      private def line_img_width(ui : Ui, node : XML::Node) : Float64
+        if (wv = css_prop(node, "width")) &&
+           (v = font_len_px(wv, ui) || resolve_px(wv, ui, :x))
+          return v
+        end
+        if (attr = node["width"]?) && (v = html_img_length(attr, ui.available_width))
+          return v
+        end
+        src = node["src"]?
+        path = src.try { |s| resolve_src(s) }
+        (path && ui.ctx.image_size(path)).try(&.x) || 32.0
+      end
+
+      # A `<length>` / `<percentage>` vertical-align value in px
+      # (keyword input → 0): percentages read against the strut's line
+      # box (the element's inherited line-height).
+      private def strut_va_length(ui : Ui, va : String?,
+                                  strut : Float64?,
+                                  strut_gal : Float64) : Float64
+        return 0.0 unless va
+        if (px = font_len_px(va, ui) || resolve_px(va, ui, :y))
+          return px
+        end
+        if va.ends_with?("%") && (pct = va.rchop("%").to_f64?)
+          return pct / 100.0 * (strut || strut_gal)
+        end
+        0.0
       end
 
       # CSS §9.5: the line box flows BESIDE the floats it overlaps —
@@ -4941,8 +5550,10 @@ module Egui
           return 0.0
         when "img"
           w = html_img_length(node["width"]?, ui.available_width) ||
-              html_img_length(css_prop(node, "width"), ui.available_width)
-          return w || 0.0
+              font_len_px(css_prop(node, "width") || "", ui) ||
+              html_img_length(css_prop(node, "width"), ui.available_width) ||
+              line_img_width(ui, node)
+          return w
         end
         d = display_of(node)
         if d == "table" || d == "inline-table"
@@ -5314,7 +5925,23 @@ module Egui
       # subtree). The whitespace gates mirror #render_inline_nodes.
       private def render_inline_items(ui : Ui, items : Array(RunItem),
                                       bidi_reverse : Bool = false) : Nil
-        items.each do |n, item_s|
+        # the wrapped-run line-box pass hooks: pass 1 records every
+        # item's visual-line origin and the band before/after itself,
+        # pass 2 bumps the band to the line's union at the line's last
+        # item (the wrap then advances by the union — see
+        # #run_wrapped_line_pass)
+        rec = @line_measure_rec
+        bumps = @pending_line_bumps
+        items.each_with_index do |(n, item_s), i|
+          if (r = rec)
+            r[i] = {ui.cursor.y, ui.row_h, ui.row_h}
+          end
+          if (b = bumps) && (u = b[i]?)
+            # the line is complete: its union height takes the band
+            # over (the next allocation's wrap advances by it)
+            ui.row_h = {ui.row_h, u}.max
+            b.delete(i)
+          end
           if n.text? && n.content.gsub(/[ \t\r\n\f\v]/, "").empty? &&
              !preserved_whitespace?(ui)
             @inline_glue = false
@@ -5338,6 +5965,15 @@ module Egui
           else
             render_inline(ui, n, item_s, bidi_reverse)
           end
+          if (r = rec)
+            r[i] = {r[i][0], r[i][1], ui.row_h}
+          end
+        end
+        if (b = bumps) && !b.empty?
+          # the last line has no wrappee to consume its bump — the
+          # final band takes its union (the row's frame bottom reads it)
+          ui.row_h = {ui.row_h, b.values.max}.max
+          b.clear
         end
       end
 
@@ -5874,6 +6510,11 @@ module Egui
               rect = ui.div(style: zst) do |d|
                 render_inline_nodes(d, node.children, s_box,
                   bidi_reverse || @bidi_override)
+              end
+              if ENV["EGUI_DEBUG_LINE"]? && (r = rect)
+                STDERR.puts "  BOXED #{node.name} rect #{r.min.x.round(2)}," \
+                  "#{r.min.y.round(2)}..#{r.max.x.round(2)},#{r.max.y.round(2)} " \
+                  "row_h=#{ui.row_h.round(2)}"
               end
             end
             @no_leading_space_attach = false
@@ -6803,42 +7444,101 @@ module Egui
                      end) : nil
         if mar_l_px && mar_l_px > 0
           ui.allocate_space(Vec2.new(mar_l_px, 0.0))
+        elsif mar_l_px && mar_l_px < 0
+          # a negative left margin pulls the box over the preceding
+          # content (CSS 8.3) — a direct cursor shift before the
+          # allocation (the line's manual model)
+          ui.cursor = Pos2.new(ui.cursor.x + mar_l_px, ui.cursor.y)
         end
-        # CSS padding on the inline replaced element: the left side
-        # shifts the img along the line (the neighbors push out — the
-        # inline box grows), `padding-right` reserves the trailing gap
-        pad_l = md["padding-left"]? || md["padding"]?
-        if pad_l && (n = font_len_px(pad_l, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
+        staged = !ENV["EGUI_LINE_WRAPPED"]?.nil?
+        img_widget = ->(u : Ui) do
+          if path && File.file?(path)
+            # font-relative CSS extents resolve HERE (css_lengths_px) —
+            # against the img's computed font (the walk chain): `height:
+            # 1em` under `.b { font-size: 3.75em }` is 60px, not the raw
+            # `1em` misread by the widget style parser against the
+            # ambient font (the c43-rpl-bbx-002 corpus)
+            u.img(path, width: w, height: h, alt: node["alt"]?,
+              style: css_lengths_px(css_105_height(css_style(node)), ui))
+          else
+            # a missing/remote src still occupies its box (the alt text
+            # would go here in the image pipeline phase)
+            u.allocate_space(Vec2.new(w || 32.0, h || 32.0))
+          end
         end
-        # CSS `vertical-align` on the inline replaced element: `bottom`
-        # pins the img to the line band's bottom edge, `top` to its top
-        # edge (see Ui#cross_align — the strut row makes the band the
-        # line box; the default centers within the band, which a
-        # baseline-aligned img is not). Set AFTER the padding
-        # allocations — the pending alignment is consumed by the img's
-        # own placement
-        case md["vertical-align"]?.try(&.strip.downcase)
-        when "bottom" then ui.cross_align(:bottom)
-        when "top"    then ui.cross_align(:top)
-        end
-        if path && File.file?(path)
-          # font-relative CSS extents resolve HERE (css_lengths_px) —
-          # against the img's computed font (the walk chain): `height:
-          # 1em` under `.b { font-size: 3.75em }` is 60px, not the raw
-          # `1em` misread by the widget style parser against the
-          # ambient font (the c43-rpl-bbx-002 corpus)
-          ui.img(path, width: w, height: h, alt: node["alt"]?,
-            style: css_lengths_px(css_105_height(css_style(node)), ui))
+        va_kw = md["vertical-align"]?.try(&.strip.downcase)
+        if !staged
+          # the legacy line path: the padding sides ride manual line
+          # allocations, the img widget allocates bare (the single-line
+          # union's arithmetic was tuned on this shape). The cross-align
+          # pin reads AFTER the leading allocations — the pending
+          # alignment is consumed by the img's own placement.
+          pad_l = md["padding-left"]? || md["padding"]?
+          if pad_l && (n = font_len_px(pad_l, ui)) && n > 0
+            ui.allocate_space(Vec2.new(n, 0.0))
+          end
+          case va_kw
+          when "bottom" then ui.cross_align(:bottom)
+          when "top"    then ui.cross_align(:top)
+          end
+          img_widget.call(ui)
+          pad_r = md["padding-right"]?
+          if pad_r && (n = font_len_px(pad_r, ui)) && n > 0
+            ui.allocate_space(Vec2.new(n, 0.0))
+          end
         else
-          # a missing/remote src still occupies its box (the alt text
-          # would go here in the image pipeline phase)
-          ui.allocate_space(Vec2.new(w || 32.0, h || 32.0))
+          # The staged paint wrapper: the img's chrome (CSS 8.4
+          # padding/border) paints around the picture and the row's
+          # allocation reads the BORDER box — the line model's vote is
+          # the margin box (#line_img_boxes), the paint_dy places the
+          # border box inside it. The border color falls back to
+          # currentColor (the walk chain's ink — the c44 corpus: the
+          # div's `color: white` paints the img's white border).
+          case va_kw
+          when "bottom" then ui.cross_align(:bottom)
+          when "top"    then ui.cross_align(:top)
+          end
+          chrome = {"padding", "padding-top", "padding-right",
+                    "padding-bottom", "padding-left", "border",
+                    "border-width", "border-style", "border-color",
+                    "border-top", "border-right", "border-bottom",
+                    "border-left"}.select { |k| md[k]? }
+            .map { |k| "#{k}: #{md[k]}" }.join("; ")
+          if !chrome.empty? && !md.has_key?("border-color") &&
+             !md.has_key?("border") && (cc = inherited("color"))
+            chrome = append_decl(chrome, "border-color", cc)
+          end
+          # The wrapper's definite height (the border box): a hug box in
+          # a row fills the whole band, which would eat the pending
+          # cross-align pin (#cross_align — va:top/bottom pins the img to
+          # the band edge, the bg-position corpus) and strand the
+          # picture at the band's other edge. The css height pins the
+          # box to its border box, the pin then places it like the bare
+          # img was.
+          if !chrome.empty?
+            chrome = append_decl(chrome, "height", px(line_img_height(ui, node)))
+          end
+          if chrome.empty?
+            img_widget.call(ui)
+          else
+            ui.div(style: chrome) { |d| img_widget.call(d) }
+          end
+          # a negative right margin pulls the following content INTO the
+          # box (CSS 8.3 — the inline box's advance shrinks): a direct
+          # cursor shift, the same shape #nested_inline's right chrome
+          # uses
+          mar_r_px = inline_margins ?
+                     (md["margin-right"]?.try { |v| font_len_px(v, ui) } ||
+                       md["margin"]?.try do |v|
+                         Html.margin_box(v, ui, computed_font_size(ui, nil))
+                           .try(&.right)
+                       end) : nil
+          if mar_r_px && mar_r_px < 0
+            ui.cursor = Pos2.new(ui.cursor.x + mar_r_px, ui.cursor.y)
+          end
         end
-        pad_r = md["padding-right"]?
-        if pad_r && (n = font_len_px(pad_r, ui)) && n > 0
-          ui.allocate_space(Vec2.new(n, 0.0))
-        end
+        # The trailing margin: positive reserves the gap after the box
+        # (CSS 8.3 — the inline box's advance grows)
         mar_r_px = inline_margins ?
                    (md["margin-right"]?.try { |v| font_len_px(v, ui) } ||
                      md["margin"]?.try do |v|
@@ -6847,6 +7547,8 @@ module Egui
                      end) : nil
         if mar_r_px && mar_r_px > 0
           ui.allocate_space(Vec2.new(mar_r_px, 0.0))
+        elsif staged && mar_r_px && mar_r_px < 0
+          ui.cursor = Pos2.new(ui.cursor.x + mar_r_px, ui.cursor.y)
         end
       end
 
