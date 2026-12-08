@@ -18,6 +18,9 @@ shard.lock
 
 egui-upstream/
 
+# Raven (markdown renderer reference — its own git repo, on-disk clone)
+Raven/
+
 # CSS-art reference clone (oracle for CSS-only behaviour), kept on disk only
 You-Dont-Need-JavaScript/
 
@@ -171,3 +174,10 @@ build/
 .widgets_gallery_scroll
 .win_properties_demo_scroll
 .wizard_scroll
+.empty_scroll
+.gc_and_fps_counter_scroll
+.grad_probe_scroll
+.unlock_slider_scroll
+.us_live_scroll
+# crystal build temp files from interrupted runs
+.crystal-run-*
