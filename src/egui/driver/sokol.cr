@@ -162,6 +162,21 @@ lib LibEguiCr
   # it.
   fun bench_set = egui_cr_bench_set(on : Int32)
 
+  # FRAME_OVERLAY's data source (shim): the REAL screen frame counter —
+  # frames the compositor actually took, not loop ticks. On Android one
+  # increment per accepted eglSwapBuffers (vsync-paced at swap-interval
+  # 1; the idle path's skipped swaps don't advance it), elsewhere one
+  # per loop tick = one per present (uint64 → Int64). Read by
+  # FrameBench's frame-count overlay every shown frame.
+  fun frame_count = egui_cr_frame_count : Int64
+
+  # FRAME_OVERLAY's big number (shim): frames sokol drew with NEW data —
+  # a fresh packet on the detached path, a live app paint on the direct
+  # path. The second buffer-refresh replay, the 1 s unfocused-cadence
+  # replay and the boot clear passes redraw the same content and don't
+  # count: the number is the content frame rate, not the sg-commit rate.
+  fun new_frame_count = egui_cr_new_frame_count : Int64
+
   # --logfps silent sampling (shim): turn the GPU timer query on for
   # the app's own pass (the DIRECT path — macOS legacy loop; on the
   # detached path the tick sampler already covers it), and fetch the
@@ -579,6 +594,7 @@ module Egui
     module Sokol
       class_getter app : Egui::App?
       @@events = [] of Egui::Event
+
       # Detached-loop fact for the Driver::Base contract: true while
       # this thread owns the Crystal scheduler (fibers run on their
       # own between frames — no per-frame scheduler crutches needed).
@@ -710,6 +726,15 @@ module Egui
           {% else %}
             false
           {% end %}
+        end
+
+        # The A→R fling handoff behind the capability flag above: the
+        # core's composited-fling branch (scroll_area.cr) routes here
+        # through the Driver::Base contract — the headless core never
+        # touches LibEguiCr (see the fun declaration up top).
+        def scroll_fling(id : UInt64, ox : Float64, oy : Float64,
+                         vx : Float64, vy : Float64) : Nil
+          LibEguiCr.scroll_fling(id, ox, oy, vx, vy)
         end
       end
 
@@ -910,6 +935,7 @@ module Egui
       def self.paused? : Bool
         @@pause
       end
+
       # SDF batch accumulation: instance buffer (40 floats × 2048, the
       # shim's per-batch cap — see SH_SDF_INST_FLOATS for the layout).
       # The CLIP and the atlas UV ride each instance, so batches merge
@@ -927,10 +953,10 @@ module Egui
       SDF_RAMP_W    = 256
       SDF_RAMP_ROWS =  64
       @@ramp_pixels = Slice(UInt8).new(SDF_RAMP_W * SDF_RAMP_ROWS * 4, 255_u8)
-      @@ramp_rows   = 1 # row 0 = white, reserved
-      @@ramp_cache  = {} of String => Int32
-      @@ramp_view   : UInt32? = nil
-      @@ramp_dirty  = false
+      @@ramp_rows = 1 # row 0 = white, reserved
+      @@ramp_cache = {} of String => Int32
+      @@ramp_view : UInt32? = nil
+      @@ramp_dirty = false
       # Glyph-quad staging for #paint_text's one-FFI-per-run batches
       # (12 floats per glyph: corners, uv, rgba — see sh_text_run).
       TEXT_BUF_GLYPHS = 8192
@@ -1002,6 +1028,22 @@ module Egui
       #     segment — "is the GPU the bottleneck"). Its OWN flag:
       #     EGUI_BENCH_GRAPH=<any non-"0"> (or FrameBench.graph= at
       #     runtime); EGUI_BENCH does NOT enable it.
+      #   * FRAME_OVERLAY — a single LARGE frame counter pill
+      #     (EGUI_FRAME_OVERLAY=<any non-"0">, or FrameBench.overlay=
+      #     at runtime): the new-frame count (#new_frame_count — frames
+      #     sokol drew with fresh data; same-content replays don't
+      #     count), space-grouped ("999 999"), with the present/tick
+      #     count as a small line under it. Dumb on purpose — no
+      #     phases, no ms; a number big enough to read in a screen
+      #     recording, for frame-by-frame video analysis (dropped/
+      #     repeated frames show up directly).
+      #   * REAL_FPS overlay — a pill with the live content frame rate
+      #     (EGUI_REAL_FPS=<any non-"0">, or FrameBench.realfps= at
+      #     runtime): Δ of the new-frame counter ÷ wall clock over
+      #     REAL_WINDOW_S (#real_fps) — how many frames with new data
+      #     actually reached the screen, not the loop tick rate and
+      #     not the Crystal-side frame count (R can drop packets the
+      #     A loop produced, e.g. the unfocused 1 Hz throttle).
       # Phase spans are captured unconditionally (two clock reads each)
       # so the loop code stays single-path.
       module FrameBench
@@ -1036,19 +1078,38 @@ module Egui
         # EGUI_BENCH_GRAPH / #graph= at runtime; EGUI_BENCH doesn't
         # enable it.
         @@graph : Bool = ENV["EGUI_BENCH_GRAPH"]? ? ENV["EGUI_BENCH_GRAPH"] != "0" : false
+        # FRAME_OVERLAY: the large frame-counter pill (the new-frame count,
+        # #new_frame_count — frames sokol drew with fresh data, present
+        # count under it). Its OWN flag like the graph —
+        # showing just the counter costs one FFI read + one text op per
+        # shown frame, none of the HUD's bookkeeping. An app-level
+        # settings toggle (quick-sync's «счётчик кадров») flips it at
+        # runtime through #overlay=.
+        @@overlay : Bool = ENV["EGUI_FRAME_OVERLAY"]? ? ENV["EGUI_FRAME_OVERLAY"] != "0" : false
+        # REAL_FPS overlay: the live content frame rate pill (Δ new-frame
+        # counter ÷ wall clock, see #real_fps). Its OWN flag like the
+        # graph/counter — the pill paints one FFI-backed number per shown
+        # frame; #realfps= flips it at runtime.
+        @@realfps : Bool = ENV["EGUI_REAL_FPS"]? ? ENV["EGUI_REAL_FPS"] != "0" : false
         @@ns = {} of String => Array(Int64)
-        # All-time per-phase max — @@ns rings are capped at HISTORY, but
-        # the max column must survive spikes older than the window (it
-        # holds for the whole process lifetime, never scrolls out).
-        @@peak = {} of String => Int64
+        # Per-phase max over the LAST PEAK_WINDOW_S seconds: samples
+        # are (stamp, ns) pairs, pruned on every record — a spike ages
+        # out of the window and the max column falls back to the
+        # current steady state instead of holding the process's worst
+        # moment forever.
+        PEAK_WINDOW_S = 10.0
+        @@peaks = {} of String => Array({Time::Instant, Int64})
         @@frames = 0
-        # The REAL average, over the LAST AVG_WINDOW_S seconds of
-        # drawing: frames recorded in the window ÷ the wall span they
-        # actually filled (plain float division). Unlike the
-        # p50-based "≈ N fps CPU" estimate it includes everything
-        # real drawing costs between frames — vsync, swap, idle gaps.
-        AVG_WINDOW_S = 5.0
-        @@avg_stamps = [] of Time::Instant
+        # The REAL average, over the LAST REAL_WINDOW_S seconds: Δ of
+        # the C-side new-frame counter (LibEguiCr.new_frame_count —
+        # frames sokol actually drew with fresh data) ÷ the wall span it
+        # filled. The old loop-stamp average overcounted: the Crystal
+        # side records a full frame even when R drops the packet (the
+        # unfocused 1 Hz throttle) — this metric is what hit the screen.
+        # Sampled from #show (the overlay/HUD repaint chain), read by
+        # the table's avg line, the --logfps dump and the REAL_FPS pill.
+        REAL_WINDOW_S = 5.0
+        @@real_win = [] of {Time::Instant, Int64}
 
         # Cache hit/miss counters: the framework's Bench.count calls
         # (paintcache.*, fonts.layout.*, style.resolve.*, svg.raster.*,
@@ -1062,9 +1123,97 @@ module Egui
         @@cache_win = {} of String => Int32
         @@cache_frames = 0
 
+        # GC attribution: frames whose span contained Boehm collections
+        # (produce_frame/on_frame_inner pass the gc_no delta). A slow
+        # frame in the ring is a GC pause, not layout cost — the same
+        # evidence as the "GC×N" markers in the [A-frame] log lines.
+        @@gc_ms = [] of Float64
+        @@gc_total = 0
+
+        # GC-бюджет (точный): bdwgc событийные колбэки — длительность
+        # КАЖДОЙ STW-паузы, из них «вызовов/с» и «мс/с». Колбэк исполняется
+        # ВНУТРИ коллекции: любой GC.malloc там — реэнтрантная сборка
+        # (крэш), поэтому только предвыделенная Pointer-память и
+        # арифметика, никаких Crystal-значений (Time.instant / boxing).
+        # Биндинг — штатный LibGC (boehm.cr); прежний обработчик чейним,
+        # как это делает сам Crystal под flag?(:tracing).
+        private GC_T0  = Pointer(Int64).malloc(1)
+        private GC_NS  = Pointer(Int64).malloc(1) # Σ пауз, ns
+        private GC_CNT = Pointer(Int64).malloc(1) # число сборок
+        private GC_MAX = Pointer(Int64).malloc(1) # худшая пауза, ns (all-time)
+        private GC_TS  = Pointer(LibC::Timespec).malloc(1)
+        private GC_ON  = Pointer(Int32).malloc(1)
+        @@gc_prev_event : LibGC::OnCollectionEventProc? = nil
+
+        private def self.now_ns : Int64
+          LibC.clock_gettime(LibC::CLOCK_MONOTONIC, GC_TS)
+          GC_TS.value.tv_sec.to_i64 &* 1_000_000_000 &+ GC_TS.value.tv_nsec.to_i64
+        end
+
+        # Идемпотентная установка колбэка (первый полный кадр).
+        private def self.install_gc_counter : Nil
+          return if GC_ON.value == 1
+          GC_ON.value = 1
+          @@gc_prev_event = LibGC.get_on_collection_event
+          LibGC.set_on_collection_event ->(event : LibGC::EventType) do
+            if event.start?
+              GC_T0.value = now_ns
+            elsif event.end?
+              pause = now_ns - GC_T0.value
+              GC_NS.value += pause
+              GC_CNT.value += 1
+              GC_MAX.value = pause if pause > GC_MAX.value
+            end
+            @@gc_prev_event.try(&.call(event))
+          end
+        end
+
+        # Скользящее окно монотонных значений счётчиков (PEAK_WINDOW_S):
+        # «вызовов/с» и «мс/с» — дельты по краям окна ÷ стены окна.
+        @@gc_budget = [] of {Time::Instant, Int64, Int64}
+
+        # Строка бюджета HUD/dump: "gc 2.0/s · 41.3 ms/s (STW) · max 18 ms ·
+        # heap 92 MiB · mk 3" — сколько кадрового времени в секунду съедает
+        # сборщик, худшая ЕДИНИЧНАЯ пауза (all-time — отделяет «много мелких»
+        # от «мало больших») и число маркер-потоков bdwgc (GC_parallel+1:
+        # mk 1 = mark однопоточный — на телефонах без посторонних потоков
+        # bdwgc их не поднимает вовсе, см. m2-gc.tasks.md). nil, пока данных
+        # не набралось.
+        def self.gc_budget_line : String?
+          return nil unless @@gc_budget.size > 1
+          first = @@gc_budget.first
+          last = @@gc_budget.last
+          wall = (last[0] - first[0]).total_seconds
+          return nil if wall <= 0.0
+          calls = (last[1] - first[1]).to_f64 / wall
+          ms = (last[2] - first[2]).to_f64 / 1_000_000.0 / wall
+          "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d" %
+            {calls, ms, GC_MAX.value / 1_000_000.0,
+             GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel}
+        end
+
+        # bdwgc-чтение поверх stdlib LibGC: число маркер-потоков bdwgc
+        # (GC_parallel = маркер-потоки минус инициирующий; 0 — mark идёт
+        # однопоточно, телефонный диагноз).
+        private lib LibGCExtra
+          fun gc_parallel = GC_get_parallel : Int32
+        end
+
         private def self.record_peak(name : String, v : Int64) : Nil
-          cur = @@peak[name]?
-          @@peak[name] = v if !cur || v > cur
+          now = Time.instant
+          a = (@@peaks[name] ||= [] of {Time::Instant, Int64})
+          a << {now, v}
+          while (now - a.first[0]).total_seconds > PEAK_WINDOW_S
+            a.shift
+          end
+        end
+
+        # The window's max — nil when nothing was sampled in it yet
+        # (the caller falls back to the HISTORY ring's own max).
+        private def self.peak(name : String) : Int64?
+          a = @@peaks[name]?
+          return nil if a.nil? || a.empty?
+          a.map(&.[1]).max
         end
 
         def self.on? : Bool
@@ -1081,12 +1230,14 @@ module Egui
           return @@on if on == @@on
           @@on = on
           @@ns.clear
-          @@peak.clear
+          @@peaks.clear
           @@frames = 0
-          @@avg_stamps.clear
+          @@real_win.clear
           @@cache_snap.clear
           @@cache_win.clear
           @@cache_frames = 0
+          @@gc_ms.clear
+          @@gc_budget.clear
           @@on
         end
 
@@ -1117,12 +1268,14 @@ module Egui
             self.on = false # also resets the history rings
           else
             @@ns.clear
-            @@peak.clear
+            @@peaks.clear
             @@frames = 0
-            @@avg_stamps.clear
+            @@real_win.clear
             @@cache_snap.clear
             @@cache_win.clear
             @@cache_frames = 0
+            @@gc_ms.clear
+            @@gc_budget.clear
             self.full = true
             # The HUD paints from recorded frames (show's @@frames > 0
             # guard) — kick one so an idle app shows it immediately;
@@ -1144,6 +1297,29 @@ module Egui
           @@graph
         end
 
+        # FRAME_OVERLAY's runtime switch (an app settings toggle; the
+        # env boots the default, this overrides it either way). Pure
+        # Crystal — one flag, nothing to reset: the pill holds no
+        # history.
+        def self.overlay=(overlay : Bool) : Bool
+          @@overlay = overlay
+        end
+
+        def self.overlay? : Bool
+          @@overlay
+        end
+
+        # REAL_FPS overlay's runtime switch (the env boots the default,
+        # this overrides it either way). Pure Crystal — the pill reads
+        # the shared #real_fps window, nothing to reset on flip.
+        def self.realfps=(on : Bool) : Bool
+          @@realfps = on
+        end
+
+        def self.realfps? : Bool
+          @@realfps
+        end
+
         # Record one phase sample, t0 → now (a no-op when off — the
         # spans in the loop still run their two clock reads).
         def self.span(name : String, t0 : Time::Instant) : Nil
@@ -1160,7 +1336,24 @@ module Egui
         # always measured) feeds the --logfps all-time stats when that
         # flag is on — one class-var read and a handful of adds when
         # it's not.
-        def self.frame_done(commands : Int32, frame_ns : Int64? = nil) : Nil
+        def self.frame_done(commands : Int32, frame_ns : Int64? = nil,
+                            gc_hits : Int32 = 0) : Nil
+          install_gc_counter
+          if gc_hits > 0
+            ms_v = (frame_ns || 0_i64) / 1_000_000.0
+            @@gc_ms << ms_v
+            @@gc_ms.shift if @@gc_ms.size > HISTORY
+            @@gc_total += gc_hits
+          end
+          if @@on
+            # Окно бюджета (см. gc_budget_line): дельты монотонных
+            # счётчиков по краям окна ÷ стены окна.
+            now = Time.instant
+            @@gc_budget << {now, GC_CNT.value, GC_NS.value}
+            while (now - @@gc_budget.first[0]).total_seconds > PEAK_WINDOW_S
+              @@gc_budget.shift
+            end
+          end
           record_frame(frame_ns) if frame_ns
           return unless @@on
           a = (@@ns["cmds"] ||= [] of Int64)
@@ -1168,13 +1361,8 @@ module Egui
           a.shift if a.size > HISTORY
           record_peak("cmds", commands.to_i64)
           @@frames &+= 1
-          # Real-average bookkeeping: stamp this frame, drop the
-          # stamps that fell out of the window (see AVG_WINDOW_S).
-          now = Time.instant
-          @@avg_stamps << now
-          while (now - @@avg_stamps.first).total_seconds > AVG_WINDOW_S
-            @@avg_stamps.shift
-          end
+          # (The real-average bookkeeping moved to #show: it samples the
+          # C-side new-frame counter, not the loop's own stamps.)
           # Cache-rate window (see CACHE_WINDOW): snapshot the
           # monotonic counters once per window, keep the deltas.
           @@cache_frames += 1
@@ -1250,7 +1438,15 @@ module Egui
         # `path` = the explicit report file; nil picks the default
         # `.<program>_fps` dotfile. Called from Sokol#run's CLI/env
         # wiring.
+        #
+        # ВРЕМЕННО выключен целиком: #write_report переписывает файл
+        # каждые FT_FLUSH_S (1.0 c) прямо на кадровом потоке
+        # (record_frame) — String.build + Slice + File.write + rename
+        # дают ритмичный спайк ~раз в секунду (на Android FS это >10 мс),
+        # читаемый в бенче как GC-глюк. Вернуть, когда флаж переедет с
+        # кадрового потока (фоновый fiber + channel).
         def self.logfps_enable(path : String? = nil) : Nil
+          return
           return if @@logfps
           @@logfps = true
           @@logfps_path = path
@@ -1387,25 +1583,106 @@ module Egui
         # outline/buttons. @@full picks the form: the phase table or the
         # counter pill.
         def self.show(ctx : Context) : Nil
-          return unless @@on && @@frames > 0
-          # Keep full frames coming while the HUD is up — an idle
+          hud = @@on && @@frames > 0
+          return unless hud || @@overlay || @@realfps
+          # Keep full frames coming while an overlay is up — an idle
           # on-demand app would freeze the numbers at the frame that
           # enabled it (same contract as PerfOverlay.frame).
           ctx.request_repaint
+          # Sample the real-FPS window FIRST — every metric below reads
+          # it (the table's avg line, the REAL_FPS pill).
+          real_fps_sample
           painter = ctx.painter
           saved_family = painter.text_family
           painter.text_family = FONT_FAMILY
           begin
             if Egui::NoopFonts.selected? && (hf = hud_fonts)
               ctx.with_fonts(hf) do
-                @@full ? show_table(ctx) : show_fps(ctx)
+                hud ? (@@full ? show_table(ctx) : show_fps(ctx)) : nil
+                show_frame_count(ctx) if @@overlay
+                show_real_fps(ctx) if @@realfps
               end
             else
-              @@full ? show_table(ctx) : show_fps(ctx)
+              hud ? (@@full ? show_table(ctx) : show_fps(ctx)) : nil
+              show_frame_count(ctx) if @@overlay
+              show_real_fps(ctx) if @@realfps
             end
           ensure
             painter.text_family = saved_family
           end
+        end
+
+        # FRAME_OVERLAY: the large frame-counter pill, big enough to read in
+        # a screen recording played back frame by frame. The BIG number is
+        # the new-frame count (#new_frame_count — frames sokol drew with
+        # fresh data: a new packet from the app, not the same-content
+        # buffer-refresh/cadence replays), with the compositor-present
+        # count (#frame_count) as a small line underneath: the big number
+        # is the content frame rate, the small one the present/tick rate.
+        # Space-grouped ("999 999"). Painted top-left like the other
+        # overlays, above everything (POPUP_LAYER_Z − 1); the FFI reads
+        # are trivial global fetches on the C side.
+        FRAME_PT = 64.0 # counter font size — video-recording grade
+        FRAME_SUB_PT = 18.0 # the presented-count line under it
+
+        private def self.show_frame_count(ctx : Context) : Nil
+          screen = ctx.input.screen_rect
+          painter = ctx.painter
+          painter.layer = POPUP_LAYER_Z - 1
+          painter.clip = screen
+          frames = group_digits(LibEguiCr.new_frame_count)
+          sub = "presented #{group_digits(LibEguiCr.frame_count)}"
+          w = {ctx.fonts.measure_cached(frames, FRAME_PT).x,
+               ctx.fonts.measure_cached(sub, FRAME_SUB_PT).x}.max
+          insets = ctx.safe_area
+          x0 = screen.min.x + 8.0 + insets.left
+          y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
+          pad_x = 20.0
+          pad_y = 14.0
+          pill_h = pad_y + FRAME_PT + 6.0 + FRAME_SUB_PT + pad_y
+          painter.rect(Rect.from_min_size(Pos2.new(x0, y0),
+            Vec2.new(w + pad_x * 2, pill_h)), 10.0,
+            Color32.rgba(16, 16, 24, 208), Color32.rgba(90, 90, 110, 255), 1.0)
+          painter.text(Pos2.new(x0 + pad_x, y0 + pad_y + FRAME_PT * 0.8),
+            frames, FRAME_PT, Color32.rgba(120, 220, 160, 255), bold: true)
+          painter.text(Pos2.new(x0 + pad_x, y0 + pad_y + FRAME_PT + 6.0 + FRAME_SUB_PT * 0.8),
+            sub, FRAME_SUB_PT, Color32.rgba(150, 150, 165, 255))
+        end
+
+        # REAL_FPS — the live content frame rate pill: Δ of the C-side
+        # new-frame counter ÷ wall clock over REAL_WINDOW_S (see
+        # #real_fps). Blue to tell it from the CPU estimate (white,
+        # show_fps) and the frame counter (green). Drawn under the
+        # FRAME_OVERLAY pill when both are up, alone at its anchor
+        # otherwise.
+        REAL_PT = 26.0
+
+        private def self.show_real_fps(ctx : Context) : Nil
+          screen = ctx.input.screen_rect
+          painter = ctx.painter
+          painter.layer = POPUP_LAYER_Z - 1
+          painter.clip = screen
+          fps = real_fps
+          text = fps ? "#{fps.round(1)} real fps" : "… real fps"
+          w = ctx.fonts.measure_cached(text, REAL_PT).x
+          insets = ctx.safe_area
+          x0 = screen.min.x + 8.0 + insets.left
+          y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
+          # Under the frame pill: its height (pad 14 + 64 + 6 + 18 +
+          # pad 14) plus a 6 gap — see show_frame_count.
+          y0 += 122.0 if @@overlay
+          pad_x = 16.0
+          pad_y = 10.0
+          painter.rect(Rect.from_min_size(Pos2.new(x0, y0),
+            Vec2.new(w + pad_x * 2, REAL_PT + pad_y * 2)), 8.0,
+            Color32.rgba(16, 16, 24, 208), Color32.rgba(90, 90, 110, 255), 1.0)
+          painter.text(Pos2.new(x0 + pad_x, y0 + pad_y + REAL_PT * 0.8),
+            text, REAL_PT, Color32.rgba(90, 200, 250, 255), bold: true)
+        end
+
+        # "999 999" — a space every three digits, left to right.
+        private def self.group_digits(n : Int64) : String
+          n.to_s.gsub(/(\d)(?=(\d{3})+$)/, "\\1 ")
         end
 
         # The counter pill — the level the runtime #on= toggle shows
@@ -1449,6 +1726,8 @@ module Egui
           panel_h = LINE + 22.0 + LINE + rows.size * LINE + LINE + 8.0
           panel_h += LINE + caches.size * LINE unless caches.empty?
           panel_h += LINE if avg
+          panel_h += LINE unless @@gc_ms.empty?
+          panel_h += LINE if @@on && @@gc_budget.size > 1
           # The raw canvas starts at the glass: on Android/iOS the status
           # bar / notch covers the top strip. The app's own panels get
           # the inset through VisibleScreen; this HUD anchors to the RAW
@@ -1491,7 +1770,7 @@ module Egui
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), name, PT,
               name == "frame" ? accent : white)
             if a && !a.empty?
-              {a.last, pct(a, 0.5), pct(a, 0.95), @@peak[name]? || a.max}.each_with_index do |v, i|
+              {a.last, pct(a, 0.5), pct(a, 0.95), peak(name) || a.max}.each_with_index do |v, i|
                 text = "%6.2f" % (v / 1_000_000.0)
                 painter.text(Pos2.new(right.call(text, PT, col_x[i]),
                   y + LINE / 2), text, PT, white)
@@ -1503,7 +1782,7 @@ module Egui
           if cmds = @@ns["cmds"]?
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
               "paint cmds/frame mean #{(cmds.sum / cmds.size).round.to_i}" \
-              " · max #{@@peak["cmds"]? || cmds.max}", 11.0, dim)
+              " · max #{peak("cmds") || cmds.max}", 11.0, dim)
           end
 
           # Cache hit rates over the last completed window — hot
@@ -1526,6 +1805,25 @@ module Egui
             end
           end
 
+          # GC attribution (see @@gc_ms): a hit ring entry is a frame
+          # that contained a Boehm collection — the pause candidate.
+          unless @@gc_ms.empty?
+            y += LINE
+            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
+            text = "×#{@@gc_total} · last %.1f ms · max %.1f ms (of #{HISTORY})" %
+                   {@@gc_ms.last, @@gc_ms.max}
+            painter.text(Pos2.new(right.call(text, PT, x0 + panel_w - 10.0),
+              y + LINE / 2), text, PT, hot)
+          end
+
+          # GC-бюджет: точные вызовы/с и STW-мс/с (см. gc_budget_line).
+          if @@on && (budget = gc_budget_line)
+            y += LINE
+            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
+            painter.text(Pos2.new(right.call(budget, 11.0, x0 + panel_w - 10.0),
+              y + LINE / 2), budget, 11.0, hot)
+          end
+
           # The last line of the table: the honest all-time average.
           if avg
             y += LINE
@@ -1538,18 +1836,39 @@ module Egui
           pct(a, q) / 1_000_000.0
         end
 
-        # The REAL average line for the table/dump: frames recorded in
-        # the last AVG_WINDOW_S seconds ÷ the wall span they filled
-        # (plain float division — vsync, swap and idle gaps between
-        # frames are inside, unlike the p50-based "≈ N fps CPU"
-        # estimate). nil until two frames exist in the window.
+        # Sample the C-side new-frame counter into the #real_fps window
+        # (called from #show each frame an overlay/HUD is on — the sample
+        # chain is the repaint loop the overlays themselves keep going).
+        private def self.real_fps_sample : Nil
+          now = Time.instant
+          @@real_win << {now, LibEguiCr.new_frame_count}
+          while (now - @@real_win.first[0]).total_seconds > REAL_WINDOW_S
+            @@real_win.shift
+          end
+        end
+
+        # The real content frame rate: Δ new-frame counter ÷ Δ wall over
+        # the REAL_WINDOW_S window. nil until the window spans time.
+        private def self.real_fps : Float64?
+          w = @@real_win
+          return nil unless w.size > 1
+          dt = (w.last[0] - w.first[0]).total_seconds
+          return nil if dt <= 0.0
+          (w.last[1] - w.first[1]).to_f / dt
+        end
+
+        # The REAL average line for the table/dump: Δ new-frame counter ÷
+        # Δ wall over the last REAL_WINDOW_S seconds — frames sokol
+        # actually drew with fresh data, not the loop's own full frames.
+        # nil until the window spans time.
         private def self.avg_fps_line : String?
-          s = @@avg_stamps
-          return nil unless s.size > 1
-          wall = (s.last - s.first).total_seconds
-          return nil if wall <= 0.0
-          "real %.1f fps avg (last #{AVG_WINDOW_S.to_i}s) — %d frames / %.1f s" %
-            {s.size / wall, s.size, wall}
+          w = @@real_win
+          return nil unless w.size > 1
+          dt = (w.last[0] - w.first[0]).total_seconds
+          return nil if dt <= 0.0
+          frames = w.last[1] - w.first[1]
+          "real %.1f fps avg (last #{REAL_WINDOW_S.to_i}s) — %d new frames / %.1f s" %
+            {frames.to_f / dt, frames, dt}
         end
 
         # The same phase table as show_table, but to an IO — for devices
@@ -1571,7 +1890,7 @@ module Egui
               last = a.last
               p50 = pct(a, 0.5)
               p95 = pct(a, 0.95)
-              peak = (@@peak[name]? || a.max)
+              peak = (peak(name) || a.max)
               io << " last %.2f p50 %.2f p95 %.2f max %.2f" %
                     {last / 1_000_000.0, p50 / 1_000_000.0,
                      p95 / 1_000_000.0, peak / 1_000_000.0}
@@ -1592,6 +1911,14 @@ module Egui
               io << "bench:   %-24s %5.1f%% hit · %4.1f misses/frame\n" %
                     {base, pct, misses.to_f64 / CACHE_WINDOW}
             end
+          end
+          unless @@gc_ms.empty?
+            io << "bench: gc — ×#{@@gc_total} all-time · last %.1f ms · max %.1f ms" %
+                  {@@gc_ms.last, @@gc_ms.max}
+            io << " (of last #{@@gc_ms.size} gc frames)\n"
+          end
+          if @@on && (budget = gc_budget_line)
+            io << "bench: " << budget << '\n'
           end
           if (avg = avg_fps_line)
             io << "bench: " << avg << '\n'
@@ -2397,6 +2724,10 @@ module Egui
         # frames — legacy #on_frame / detached #produce_frame).
         spawn_frame_watchdog
 
+        # Parallel mark (GC readout "mk N"): на Android/iOS bdwgc иначе
+        # никогда не поднимет маркер-потоки — см. #start_gc_mark_threads.
+        start_gc_mark_threads
+
         # Linux/Win32: the detached render loop (loop_redesign.md) —
         # sokol's window/GL/swap cycle runs on a C thread while THIS
         # thread keeps the Crystal scheduler, producing FramePackets.
@@ -3026,6 +3357,7 @@ module Egui
           dbg_frame("full", "events=#{@@events.size} moves=#{@@dbg_moves}")
           frame_t0 = Time.instant if @@frame_debug
           bt0 = Time.instant # FrameBench "frame" span (see on_frame_inner)
+          gc0 = GC.prof_stats.gc_no
 
           # MVC-транспорт: доставки, припаркованные до старта петли
           # (запросы из конструкторов приложений), переспавниваются
@@ -3203,14 +3535,15 @@ module Egui
 
           Egui::Phase.set "paint_frame"
           paint_frame(app.ctx, fb_w, fb_h, commands, touch_fonts: true)
+          gc_hits = (GC.prof_stats.gc_no - gc0).to_i32!
           FrameBench.span("frame", bt0)
           FrameBench.frame_done(commands.size,
-            (Time.instant - bt0).total_nanoseconds.to_i64)
+            (Time.instant - bt0).total_nanoseconds.to_i64, gc_hits)
           Egui::Phase.clear
 
           if (t0 = frame_t0) &&
              (slow_ms = (Time.instant - t0).total_milliseconds) > 100.0
-            STDERR.puts "[frame] %8.3f SLOW full frame: %.0fms" %
+            STDERR.puts "[frame] %8.3f SLOW full frame: %.0fms#{gc_hits > 0 ? " GC×#{gc_hits}" : ""}" %
               {dbg_now, slow_ms}
           elsif @@frame_debug && (t1 = frame_t0) &&
                 (wheel_ms = (Time.instant - t1).total_milliseconds) >= 2.0 &&
@@ -3221,12 +3554,14 @@ module Egui
             # wheel-driven frames log — mouse-move frames would flood.
             # Over-budget frames print red (missed 60 Hz), near-budget
             # yellow, so bad stretches are visible while scrolling.
+            # GC×N — Boehm collections fired inside this frame's span:
+            # a slow frame marked with it is a GC pause, not layout cost.
             if wheel_ms > 16.6
-              Log.red "[A-frame] %8.3f full: %.1fms" % {dbg_now, wheel_ms}
+              Log.red "[A-frame] %8.3f full: %.1fms#{gc_hits > 0 ? " GC×#{gc_hits}" : ""}" % {dbg_now, wheel_ms}
             elsif wheel_ms > 8.0
-              Log.yellow "[A-frame] %8.3f full: %.1fms" % {dbg_now, wheel_ms}
+              Log.yellow "[A-frame] %8.3f full: %.1fms#{gc_hits > 0 ? " GC×#{gc_hits}" : ""}" % {dbg_now, wheel_ms}
             else
-              STDERR.puts "[A-frame] %8.3f full: %.1fms" % {dbg_now, wheel_ms}
+              STDERR.puts "[A-frame] %8.3f full: %.1fms#{gc_hits > 0 ? " GC×#{gc_hits}" : ""}" % {dbg_now, wheel_ms}
             end
           end
         end
@@ -4276,6 +4611,23 @@ module Egui
         {% end %}
       end
 
+      # bdwgc parallel-mark (m2-gc.tasks.md): PARALLEL_MARK вшит во все
+      # libgc тулчейна (etc/*/libgc.a), но bdwgc заводит маркер-потоки сам
+      # только при старте первого постороннего потока ОС — а Android/iOS
+      # сборки (без_mt, вотчдог вырезан) таких не порождают вовсе, mark
+      # шёл однопоточно на маленьком ядре (телефонные STW-паузы).
+      # Идемпотентно: на десктопе потоки уже есть, вызов — no-op. Число
+      # маркеров решает bdwgc по числу ядер (env GC_MARKERS до инициализации
+      # переопределяет). Вызов ПОСЛЕ GC.init — до run все аллокации
+      # рантайма уже прошли. Читалка состояния — в FrameBench (#LibGCExtra).
+      private lib LibGCStart
+        fun start_mark_threads = GC_start_mark_threads : Nil
+      end
+
+      private def self.start_gc_mark_threads : Nil
+        LibGCStart.start_mark_threads
+      end
+
       # --screenshot delivery: the shim stashed the back buffer after a
       # commit (≥1 s of runtime — fonts baked). Encode, write, quit.
       # True = shot taken, the caller should skip the rest of the frame.
@@ -4543,6 +4895,7 @@ module Egui
         dbg_frame("full", "events=#{@@events.size} moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?} delivered=#{delivered}")
         frame_t0 = Time.instant if @@frame_debug
         bt0 = Time.instant # FrameBench "frame" span (see produce_frame)
+        gc0 = GC.prof_stats.gc_no
 
         time = frame_clock
         # PAUSE=1: константное время — все анимации (mesh, vis, appear)
@@ -4619,9 +4972,10 @@ module Egui
         @@last_fb_h = fb_h
 
         paint_frame(app.ctx, fb_w, fb_h, commands, touch_fonts: true)
+        gc_hits = (GC.prof_stats.gc_no - gc0).to_i32!
         FrameBench.span("frame", bt0)
         FrameBench.frame_done(commands.size,
-          (Time.instant - bt0).total_nanoseconds.to_i64)
+          (Time.instant - bt0).total_nanoseconds.to_i64, gc_hits)
 
         # Focus sits on / left a text widget → show/hide the Android soft
         # keyboard (debounced against the last request). After the frame:

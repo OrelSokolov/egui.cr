@@ -525,6 +525,15 @@ void egui_cr_android_ime_hide(void) { egui_cr_android_ime_set_state(0, 0, 0); }
 void egui_cr_android_back_note(void) { g_back_count++; }
 int egui_cr_android_back_count(void) { return g_back_count; }
 
+// Presented-frame counter (Android): incremented only when eglSwapBuffers
+// actually queued a buffer to the compositor (sokol_app.h patch calls this
+// right after an accepted swap; the idle path's skipped swaps don't count).
+// Swap-interval 1 paces every accepted swap to a display vsync, so this
+// moves once per screen frame, never per loop tick. FRAME_OVERLAY's data
+// source via egui_cr_frame_count — the REAL screen frame counter.
+static unsigned long long g_present_count;
+void egui_cr_present_note(void) { g_present_count++; }
+
 // Idle-swap skip (Android): on an idle frame (nothing painted) sokol_app
 // still eglSwapBuffers's the stale back buffer every vsync. Compositors
 // that keep the recycled buffer's contents make that invisible (MIUI);
@@ -1950,6 +1959,21 @@ static int g_msaa = 1;
 // layer's displaySyncEnabled instead (see egui_cr_sapp_run).
 static bool g_mtl_no_vsync;
 #endif
+
+// New-frame counter: sg_commits that drew FRESH data — a fresh packet
+// on the detached path (R replayed a packet A just published), a live
+// app paint on the direct path. The second buffer-refresh replay, the
+// 1 s unfocused-cadence replay and the boot clear passes draw the SAME
+// content and don't count. This is FRAME_OVERLAY's big number: it
+// answers "how many frames of new content did sokol draw". Callers arm
+// the flag before the draw's commit path; sh_draw_note consumes it.
+static unsigned long long g_new_count;
+static int g_new_frame;
+static void sh_new_frame_arm(int v) { g_new_frame = v; }
+static void sh_draw_note(void) {
+    if (g_new_frame) g_new_count++;
+    g_new_frame = 0;
+}
 
 // ---- runtime frame pacing (floating_fps.md) -------------------------------------
 // Runtime swap-interval ("frame divisor") + monitor refresh-rate query.
@@ -4041,7 +4065,8 @@ void egui_cr_begin_pass(int w, int h) {
     // abandoned pass from an earlier frame stays open; close it when
     // drawing becomes possible again, not now.
     if (!sh_gl_ok()) return;
-    if (g_pass_open) { sg_end_pass(); sg_commit(); g_pass_open = false; }
+    if (g_pass_open) { sg_end_pass(); sg_commit(); sh_draw_note(); g_pass_open = false; }
+    sh_new_frame_arm(1); // the direct frame carries the app's live output
     sh_sdf_reset(); // deferred SDF batches from the abandoned frame die
 #if defined(SH_VIDEO_UPLOAD)
     // VideoToolbox plane upload / Metal zero-copy wrap — must run OUTSIDE
@@ -4131,6 +4156,7 @@ void egui_cr_end_pass(void) {
     sh_sdf_frame((float)g_fb_w / d, (float)g_fb_h / d);
     sg_end_pass();
     sg_commit();
+    sh_draw_note();
     g_pass_open = false;
     // --logfps: close this frame's GPU timer query (opened in
     // begin_pass). Result retires on a later frame — sh_gpu_poll.
@@ -4144,6 +4170,7 @@ void egui_cr_end_pass(void) {
 // has produced any draw ops (font parsing and the first app update +
 // glyph bake are the visible part of a second on large apps).
 static void sh_clear_pass(void) {
+    sh_new_frame_arm(0); // backdrop clear — no app data yet, not a new frame
     sg_begin_pass(&(sg_pass){
         .swapchain = sglue_swapchain(),
         .action = {
@@ -4155,6 +4182,7 @@ static void sh_clear_pass(void) {
     });
     sg_end_pass();
     sg_commit();
+    sh_draw_note();
 }
 
 // --- per-pixel window transparency -----------------------------------------
@@ -13426,6 +13454,32 @@ void egui_cr_bench_set(int on) {
     sh_b_req = on ? 1 : 0;
 }
 
+// FRAME_OVERLAY: the REAL screen frame counter — frames the compositor
+// actually took, not loop ticks. On Android that's the presented-frame
+// counter (egui_cr_present_note: one increment per accepted
+// eglSwapBuffers; swap-interval 1 paces each to a display vsync; the
+// idle path's skipped swaps don't advance it). Elsewhere every loop
+// tick presents, so sapp_frame_count (one increment per _sapp_frame)
+// already equals the presented count. uint64 → Int64; a trivial global
+// read, no locking (sokol keeps it in plain static memory).
+long long egui_cr_frame_count(void) {
+#if defined(__ANDROID__)
+    return (long long)g_present_count;
+#else
+    return (long long)sapp_frame_count();
+#endif
+}
+
+// FRAME_OVERLAY's big number: frames sokol drew with NEW data (see
+// sh_draw_note / g_new_count) — a fresh packet on the detached path, a
+// live app paint on the direct path. The buffer-refresh replay, the
+// 1 s unfocused-cadence replay and the boot clear passes draw the same
+// content and don't advance it: the number is the content frame rate,
+// not the sg-commit rate.
+long long egui_cr_new_frame_count(void) {
+    return (long long)g_new_count;
+}
+
 // Boost the CALLING thread to USER_INTERACTIVE QoS. The detached A
 // worker (Crystal's Concurrent EC thread) inherits whatever QoS the
 // creating context had — under the Metal loop that lands it on
@@ -14214,6 +14268,7 @@ static void sh_replay(sh_packet_t* p) {
     sh_sdf_frame((float)p->fb_w / p->ppp, (float)p->fb_h / p->ppp);
     sg_end_pass();
     sg_commit();
+    sh_draw_note();
     if (sh_bench_sampling()) sh_gpu_end();
     sh_resize_dbg_check(p);
 }
@@ -14615,6 +14670,8 @@ static void sh_rt_frame(void) {
                        (now - g_rt_last_draw) >= 1.0;
         if (draw_now) {
             double bt = sh_now();
+            sh_new_frame_arm(fresh != NULL); // count only frames with new data —
+            // the buffer-refresh and 1 s-cadence replays redraw the same packet
             sh_replay(g_pkt_last); // replay every tick: sokol swaps after us
             if (sh_b_on > 0) sh_b_rep_acc += sh_now() - bt;
             g_rt_last_draw = now;

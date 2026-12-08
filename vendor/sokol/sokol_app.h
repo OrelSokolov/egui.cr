@@ -11292,7 +11292,16 @@ _SOKOL_PRIVATE void _sapp_android_frame(double external_now) {
     {
         extern int egui_cr_android_skip_swap_poll(void);
         if (!egui_cr_android_skip_swap_poll()) {
-            eglSwapBuffers(_sapp.android.display, _sapp.android.surface);
+            if (eglSwapBuffers(_sapp.android.display, _sapp.android.surface)) {
+                /* egui-cr patch (real screen frame counter): FRAME_OVERLAY
+                   counts only frames the compositor actually took. A swap
+                   accepted at swap-interval 1 has been paced to a display
+                   vsync; the idle path's skipped swaps don't advance the
+                   counter, so it moves once per screen frame, never per
+                   loop tick. */
+                extern void egui_cr_present_note(void);
+                egui_cr_present_note();
+            }
         }
     }
     /* egui-cr patch (Android quit): sapp_quit() only raises quit_ordered,

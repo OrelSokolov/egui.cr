@@ -60,6 +60,7 @@ BIN_APPS   = %w[
   folder_gallery scroll_anim appicon_gallery style_tag_demo
   unlock_slider very_long_scroll empty
   tasksdown cosmic_planet
+  gc_and_fps_counter
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase
