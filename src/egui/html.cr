@@ -592,6 +592,12 @@ module Egui
       # which behaves as padding. Resolved px per side; forwarded to
       # `Ui#box`'s `css_margin` (the flow-gap mechanism).
       property css_margin : StyleBox?
+      # The `auto` keyword per horizontal side (`margin-left: auto`,
+      # `margin: 0 auto`): `Ui#box` splits the containing block's free
+      # space between them (CSS 10.3.3 — the centering/right-align
+      # spelling). The px value stays 0 here.
+      property margin_left_auto : Bool = false
+      property margin_right_auto : Bool = false
       # CSS `direction` (`rtl`/`ltr`, inherited): the out-of-flow
       # static-position resolution reads it — a `left/top: auto`
       # absolute child of an rtl block pins its RIGHT margin edge at
@@ -1053,6 +1059,21 @@ module Egui
           if (b = margin_box(val, ui, font_size, fonts))
             base.css_margin = b
           end
+          # the auto sides ride separately (CSS 10.3.3 — see
+          # `Ui#box`'s free-space split): TRBL expansion of the
+          # 1-4 value shorthand
+          toks = val.split
+          auto = ->(i : Int32) { toks[i]?.try(&.strip.downcase) == "auto" }
+          case toks.size
+          when 1 then base.margin_left_auto = base.margin_right_auto = auto.call(0)
+          when 2
+            base.margin_left_auto = base.margin_right_auto = auto.call(1)
+          when 3
+            base.margin_left_auto = base.margin_right_auto = auto.call(1)
+          else
+            base.margin_left_auto = auto.call(3)
+            base.margin_right_auto = auto.call(1)
+          end
         when "margin-top", "margin-right", "margin-bottom", "margin-left"
           if (n = css_margin_len(val, ui, font_size, fonts))
             b = base.css_margin || StyleBox.new
@@ -1063,6 +1084,10 @@ module Egui
               else                      StyleBox.new(b.top, b.right, b.bottom, n)
               end
           end
+          base.margin_left_auto = true if key == "margin-left" &&
+                                          val.strip.downcase == "auto"
+          base.margin_right_auto = true if key == "margin-right" &&
+                                           val.strip.downcase == "auto"
         when "direction"
           # CSS §10 text direction — `ltr`/`rtl` only, whitespace
           # tolerated; any other value drops the declaration (CSS
@@ -1433,6 +1458,10 @@ module Egui
             # declaration vocabulary), reserves/collapses through the
             # flow-gap mechanism
             css_margin: params.css_margin,
+            # the `auto` horizontal sides (`margin: 0 auto` centering
+            # — CSS 10.3.3, see #box's free-space split)
+            margin_left_auto: params.margin_left_auto,
+            margin_right_auto: params.margin_right_auto,
             # CSS `direction: rtl` — the static-position side for the
             # box's out-of-flow children (see #placed_box)
             css_direction: params.css_direction,
@@ -1813,6 +1842,11 @@ module Egui
         end
         html_block(attrs, scoped: false) do |ui|
           rect = ui.box(margin: margin,
+            # CSS block flow: lists stack contiguously like divs —
+            # margins only, no engine gap to the next sibling (the
+            # c32-cascading corpus: `body * { margin: 0 }` must leave
+            # the list flush with the following block)
+            flow_gap: 0.0,
             style_class: html_class_path(attrs)) do |inner|
             block.call(inner)
           end
@@ -1843,7 +1877,14 @@ module Egui
       end
       html_scope(html_class_path(attrs)) do |ui|
         ui.horizontal(wrap: false) do |row|
-          row.label(marker) unless marker.empty?
+          if marker.empty?
+            # CSS `list-style: none` strips the marker: the content
+            # opens flush at the LINE start (no marker, no gap — the
+            # c32-cascading corpus: `body * { list-style: none }`)
+            block.call(row)
+            next
+          end
+          row.label(marker)
           # The label already advanced the cursor by item_spacing.x —
           # pull it back so the net gap is exactly LI_MARKER_GAP.
           row.cursor = row.layout.advance(row.cursor, Vec2.zero,

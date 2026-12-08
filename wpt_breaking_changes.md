@@ -3,6 +3,115 @@
 Движковые изменения под браузерную совместимость (WPT), которые меняют
 существующее поведение/визуал не-WPT сцен. Новые записи сверху.
 
+## 2026-12-08 — сессия «12 красных»: float-карман, inline shrink-to-fit, decl-stack, пробел перед boxed-инлайном (`ui.cr`, `html_doc.cr`)
+
+- **CSS 10.3.5: margin-left ребёнка кормит shrink-to-fit extent**
+  (`Ui#box`, флаг `shrink_ctx` на child Ui инлайн-строки): раньше
+  `margin.left` был paint-only для всех предков (контракт
+  анимированного margin-slide индикатора) — inline-block колонка с
+  indented-ребёнком (`margin-left: 3.25em`) обнимала контент на
+  3.25em уже, чем в браузере, и следующий inline сиблинг наезжал
+  (c414-flt-fit-003/006 ref-страницы). Теперь внутри инлайн-объятий
+  (inline_row) сдвиг `margin-left` входит в extent. Не-WPT риск:
+  блок с анимированным отрицательным `margin-left` внутри
+  shrink-обёртки теперь двигает обёртку каждый кадр (раньше — только
+  красил).
+- **CSS 9.5.1: правый float тонет под левыми** (`render_img_float`):
+  правый float не проверял горизонтальную вместимость рядом с более
+  ранними левыми float'ами (239px свободно < 240px нужно — падал на
+  канву), и его CSS `height: 7em` не резолвил `em` — высота 0 не
+  пересекалась ни с одной полосой. Теперь правый float проверяет
+  floor левых полос и тонит top до их низа; em-размеры резолвятся
+  через `font_len_px`, settled-высота прошлого кадра участвует в
+  placement (c414-flt-wrap-001). Не-WPT риск: компоновки «иконка
+  слева + широкий float справа» сдвигаются на высоту левого float'а
+  (браузерное поведение).
+- **CSS em-размеры `<img>` резолвятся по вычисленному шрифту**
+  (`render_img_inline` → `css_lengths_px` для стиля виджета):
+  `height: 1em` под `font-size: 3.75em` — 60px, а не сырой `1em`
+  против ambient-шрифта (c43-rpl-bbx-002).
+- **CSS 10.8: font-size элемента применяется ОДИН раз** (decl-stack,
+  `html_doc.cr`): `nested_inline` пушил декларации элемента и затем
+  `inline_rel_bracket` пушил их же второй раз — `computed_font_size`
+  применял `font-size: 3.75em` дважды (56px → 225px глифы,
+  c43-rpl-ibx-000). Теперь декларации на цепи один раз;
+  `computed_font_size` дедупит шаги по владельцу узла. Не-WPT риск:
+  consumers, читавшие двойной размер инлайнов с собственным em
+  font-size, увидят одинарный.
+- **CSS white-space: пробел перед boxed-инлайном рендерится ВНЕ его
+  бокса** (`nested_inline`, one-shot `@no_leading_space_attach`):
+  дропнутый whitespace-текст приклеивался к первому run'у ВНУТРИ
+  бокса — красил его фон (красная полоса на
+  `<span style="background: red">` после `<img>`, c43-rpl-ibx-000) и
+  сдвигал глифы. Теперь пробел — отдельный one-space label ПЕРЕД
+  боксом (механизм `#inline_atomic_gap`), внутренний ре-аттач
+  подавлен. Не-WPT риск: `<span style="background">x</span>` после
+  дропнутого пробела — фон начинается сразу после пробела, а не
+  включает его.
+
+- **CSS 16.6 `white-space: nowrap` для run-лейблов** (`label_run` →
+  `label.wrap = false`): run не фолдит, а уходит в overflow continuation
+  за край line box (таблицы с nowrap-текстом при переполнении
+  контейнера — table-anonymous-objects-079/080/085/086). Вместе с этим
+  auto-таблица с nowrap-контентом не сжимается в контейнер: колонки
+  остаются max-content, таблица переполняет (unshrinkable-ветка
+  fit-бюджета), и ширина табличного бокса больше не округляется до
+  целых px (`px()` → дробная строка — фазы глифов красной таблицы и
+  зелёного оверлея в mono-grid артефактах).
+- **`renders_nothing?` + гейт PHANTOM_INLINE_TAGS**: пустые прозрачные
+  контейнеры (`<span> </span>`) пропускаются в #leading_space? — их
+  пробел сливается с собственным collapsible space соседнего текста,
+  а НАЧАЛО строки триммится (c16-descendant-001: `<li><span> </span>
+  text`). Баг-регресс первой версии: vacuous `all?` на детяхless-элементах
+  (`<img>`) делал «невидимыми» атомарные боксы — пробелы перед
+  `<img>` исчезали (borders/border-top-width-* × 16). Починено гейтом.
+
+## 2026-12-08 — сессия «чини css1 по отдельности»: mono-стек на LiberationMono, флоаты
+margin-box, CSS 10.3.3 auto-марджины, тайбл-бюджет fixed-лейаута, ws-drop между блоками,
+комментарии вне потока (`html_doc.cr`, `html.cr`, `ui.cr`, `painter.cr`, `label.cr`,
+`capybara/fonts.cr`)
+
+css1-срез: 96 → 86 красных (11 фиксa: c14-classes, c16-descendant-001,
+c32-cascading, c412-blockw, c414-flt-fit-000/001/002/004/005,
+c5502-mrgn-r-000, c5525-fltwidth-001; 1 новый красный: c5505-mrgn-000 —
+inline-пробелы при `img x img`, см. ниже). Полный корпус: 1989 → 1983,
+несмотрен (сессия прервана на флоатах).
+
+- **CSS generic `monospace` → настоящий mono-face**
+  (`capybara/fonts.cr`): стек «monospace» резолвился в пропорциональный
+  NotoSans (nbsp ýже цифры — перенос строк на nbsp-цепочках ломался).
+  Теперь дефолтный install! ставит бандловый LiberationMono + тот же
+  фолбэк-хвост. ЛОМАЕТ метрики всех pixel-art тестов на monospace
+  (css1/c54x/c55x — были красными и до смены, см. wpt_fails_css1_base.txt).
+- **Флоаты в margin-box семантике** (`render_float`/`render_img_float`):
+  band = [margin-top .. margin-bottom] × margin box (кламп к border box
+  НЕТ — отрицательные марджины честно дают вырожденную band-у, строки
+  перестают укорачиваться и идут под флоатом — stack-floats-001).
+  Правые флоаты: кэп по правым band-ам + очистка левых (раньше кэп по
+  ЛЕВОМУ краю левых band-ов выкидывал бокс за канвас). Look-ahead rule 3
+  (взаимное непересечение противоположных флоатов + one-step sink) —
+  c414-flt-fit-002/003. НЕ доведено: 003 (правые флоаты на 52px левее
+  арта — нужен точный look-ahead порядок), zindex/stack-floats-001/002,
+  floats/float-avoids-* (новые красные).
+- **CSS 10.3.3 auto-марджины блока** (`Ui#box margin_left_auto/`+
+  `margin_right_auto`): `margin: 0 auto` центрирует блок с definite
+  width (раньше auto = 0).
+- **Тайбл-бюджет**: real `<table>` — width = border-box (бюджет колонок
+  и бокс минус собственные padding/border/spacing, авторский комментарий
+  c414-flt-fit: «16.375em = 14em + 2em + 6px»); `display: table` на
+  прочих элементах — content-box (background-position-applies-to).
+  Hinted колонки в fixed-лейауте больше НЕ масштабируются пропорционально
+  при сумме меньше ширины (остаток — slack справа).
+- **ws-drop + комментарии вне потока** (`skip_node?`, walk_children):
+  XML-комментарии и whitespace-only текстовые узлы между блоками не
+  создают пустых line-box (комментарий раньше открывал фантомную строку —
+  c412-blockw; ws между флоатами — девять фантомных строк —
+  c414-flt-fit-002). Пробел переносится через #leading_space? (:ws_node).
+- **CSS §9.5 float-очистка строк**: place_line_beside_floats + хук
+  `Ui#wrap_line_left` (перенесённая строка стартует правее band-а) и
+  `Label#float_indent` → `paint_galley(row_indent)` (завёрнутые строки
+  галеи чистят band-ы на своём y) — c414-flt-fit-000/001.
+
 ## 2026-12-06 — партия C: пофрагментный chrome инлайна, margin-шортхенды инлайна, наследование в псевдо (`html_doc.cr`)
 
 Срез box/*: ltr-basic/ltr-ib/ltr-span-only/ltr-span-only-ib +

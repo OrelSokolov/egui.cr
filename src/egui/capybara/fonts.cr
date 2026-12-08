@@ -89,6 +89,16 @@ module Egui
         if mono_paths
           mono = Egui::Driver::CrystalFonts.from_system(mono_paths)
           ctx.mono_fonts = mono if mono
+        elsif paths == default
+          # CSS `monospace` resolves to a MONOSPACE face (the browser's
+          # UA sheet): the bundled LiberationMono over the same
+          # fallback tail — a proportional Noto chain made every nbsp
+          # narrower than a digit (the c414-flt-fit corpus wraps on the
+          # uniform mono advance). `mono_paths` still wins when given.
+          dir = File.expand_path("../../../assets/fonts", __DIR__)
+          mono = Egui::Driver::CrystalFonts.from_system(
+            ["#{dir}/LiberationMono-Regular.ttf"] + paths[1..])
+          ctx.mono_fonts = mono if mono
         end
 
         install_renderer!(ctx)

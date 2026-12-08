@@ -139,6 +139,9 @@ module Egui
       # (innermost last) — the `inherit` keyword and the
       # default-inherited properties (`color`) resolve against it.
       @decl_stack = [] of Hash(String, String)
+      # The element each stack entry belongs to (see #push_decls — the
+      # duplicate push of the SAME element flattens to one entry).
+      @decl_stack_nodes = [] of XML::Node?
 
       # CSS soft wrap opportunities across inline runs (see
       # #render_inline): true while the inline run on the current line
@@ -148,6 +151,15 @@ module Egui
       # node, at every atomic inline, and at every fresh inline row
       # (#flush_inline).
       @inline_glue = false
+
+      # One-shot suppression of the leading-space re-attach (see
+      # #render_inline's text branch): a dropped space BEFORE a boxed
+      # inline renders OUTSIDE its box — allocated by #nested_inline's
+      # boxed branch at the OUTER run's font, never glued inside the
+      # box's own run where it would paint the box's background (the
+      # c43-rpl-ibx-000 corpus: the space between the img and the red
+      # span showed a red strip). Consumed by the box's first text run.
+      @no_leading_space_attach = false
 
       # The row's float hoist phase (see #flush_inline): :normal —
       # items render in place; :floats — the hoisted-float front pass
@@ -180,7 +192,12 @@ module Egui
       # (#show).
       private record FloatBand,
         left : Float64, right : Float64, top : Float64,
-        bottom : Float64, side : Symbol
+        bottom : Float64, side : Symbol,
+        # the BORDER box inside the margin box: floats may not
+        # OVERLAP borders (margins between floats may — CSS 9.5.1),
+        # the hit tests run on these
+        bord_left : Float64, bord_right : Float64,
+        bord_top : Float64, bord_bottom : Float64
 
       @float_bands = [] of FloatBand
       # The active ::first-letter declarations (the block chain's
@@ -199,7 +216,11 @@ module Egui
       @walk_ui : Ui? = nil
       # The float box widths as painted last frame (the settle cache —
       # an auto-width float's band takes its true shrink-wrap width).
-      @float_painted = {} of UInt64 => Float64
+      @float_painted = {} of UInt64 => Vec2
+      # The float-body nesting depth: line boxes INSIDE a float clear
+      # no bands (the float's own band must not indent its content —
+      # see #place_line_beside_floats).
+      @float_depth = 0
       # The generated-content state: the quote depth (CSS 12.3.1 —
       # open-quote deepens, close-quote pops), the counter table
       # (counter-reset/increment on the walk), and the pending
@@ -823,7 +844,7 @@ module Egui
         merged = {} of String => String
         decls_list.each { |h| merged.merge!(h) }
         ui.div(style: style.empty? ? nil : style) do |d|
-          @decl_stack.push(merged)
+          push_decls_raw(merged)
           s0 = RunStyle.new
           if (c = inherited("color"))
             s0 = s0.copy_with(color: Html.color(c) || Html.rgba_color?(c))
@@ -834,7 +855,7 @@ module Egui
           s0 = s0.copy_with(size: computed_font_size(d, s0.family))
           d.add(label_run(text, style_from_decls(d, s0, decls_list),
             d.style.font_size))
-          @decl_stack.pop
+          pop_decls_raw
         end
       end
 
@@ -1203,10 +1224,43 @@ module Egui
 
       # Walk children with the element's resolved declarations on the
       # inherit chain (see #resolve_inherit, #inherited).
-      private def with_decls(node : XML::Node, &) : Nil
+      # The element's declarations join the walk chain, WITH the owner
+      # node tracked: the same element can sit on the chain twice
+      # (nested_inline pushes before its padding/margin allocations,
+      # the rel-bracket pushes again, the block-in-inline-001 corpus
+      # needs the entry through the whole bracket) — readers that
+      # must not double-count an element's own declaration
+      # (#computed_font_size's font-size steps) dedup by the owner.
+      private def push_decls(node : XML::Node) : Nil
         @decl_stack.push(decl_map(node))
-        yield
+        @decl_stack_nodes.push(node)
+      end
+
+      private def pop_decls(node : XML::Node) : Nil
+        return if @decl_stack_nodes.last? != node
         @decl_stack.pop
+        @decl_stack_nodes.pop
+      end
+
+      # A non-element entry (the pseudo merge, the embedded-page
+      # height): rides the chain without an owner, popped by pair.
+      private def push_decls_raw(h : Hash(String, String)) : Nil
+        @decl_stack.push(h)
+        @decl_stack_nodes.push(nil)
+      end
+
+      private def pop_decls_raw : Nil
+        @decl_stack.pop
+        @decl_stack_nodes.pop
+      end
+
+      private def with_decls(node : XML::Node, &) : Nil
+        push_decls(node)
+        begin
+          yield
+        ensure
+          pop_decls(node)
+        end
       end
 
       # `inherit` keyword substitution: the nearest enclosing declared
@@ -1307,6 +1361,31 @@ module Egui
         @after_closes_line
       end
 
+      # Does this inline element render NOTHING? Every text descendant
+      # is collapsible whitespace and every element descendant is empty
+      # the same way — the dropped `<span> </span>` sibling must not
+      # anchor a line-start space (see #leading_space?). Atomic boxes
+      # (`inline-block`, floats, replaced content) render a box even
+      # with no text — they anchor.
+      private def renders_nothing?(node : XML::Node) : Bool
+        return false unless node.element?
+        return false if display_of(node) != "inline" || floated?(node)
+        # only the transparent CONTAINER tags can render nothing — a
+        # children-less replaced element (`<img>`) renders its box and
+        # anchors the line (the vacuous `all?` below would lie)
+        return false unless PHANTOM_INLINE_TAGS.includes?(node.name.downcase)
+        node.children.all? do |c|
+          next true if skip_node?(c)
+          if c.text?
+            c.content.gsub(/[ \t\r\n\f\v]/, "").empty?
+          elsif c.element?
+            renders_nothing?(c)
+          else
+            false
+          end
+        end
+      end
+
       # What collapsible space precedes this node on the line box:
       # :none (a line edge, or no whitespace in the source), :ws_node
       # (a whitespace-only text node the walk drops — its collapsed
@@ -1336,6 +1415,18 @@ module Egui
               d = display_of(sib)
               return :none if d == "none" || d == "block" ||
                               TABLE_DISPLAYS.includes?(d)
+              # an inline sibling that renders NOTHING (a
+              # whitespace-only subtree — the dropped
+              # `<span> </span>`): its space merges with this run's
+              # own collapsible space — keep walking past it (one
+              # space total; at a LINE START the merged space trims,
+              # CSS white-space processing — the c16-descendant-001
+              # corpus: `<li><span> </span> text` opens flush)
+              if renders_nothing?(sib)
+                passed_ws = true
+                sib = sib.previous_sibling
+                next
+              end
               # a carrier found ABOVE a floated ancestor belongs to the
               # OUTER line — the float's content doesn't inherit it
               # (the float box itself is out of flow; the floats-036
@@ -1554,7 +1645,7 @@ module Egui
             {fill.r, fill.g, fill.b}
         end
         ui.div(style: style) do |oui|
-          @decl_stack.push({"height" => px(height)} of String => String)
+          push_decls_raw({"height" => px(height)} of String => String)
           saved_tight = oui.tight_flow?
           oui.tight_flow = true
           with_decls(root) do
@@ -1564,7 +1655,7 @@ module Egui
             end
           end
           oui.tight_flow = saved_tight
-          @decl_stack.pop
+          pop_decls_raw
         end
       end
 
@@ -1933,10 +2024,6 @@ module Egui
             # TRAILING one returns here for the same reason.
             split_block_in_inline(ui, n, run, plain)
           else
-            # a content-free inline box paints no line box (the CSS
-            # phantom line box) — dropping it keeps the enclosing
-            # block from inflating and lets margins collapse through
-            # it (the trailing `<span></span>` case)
             run << {n, plain} unless inline_phantom?(n)
           end
         end
@@ -2241,6 +2328,22 @@ module Egui
         # a line is at least its block's line-height tall even when the
         # only inline content is shorter).
         strut = inline_strut(ui)
+        # CSS §9.5: the line box's height for the float-clear overlap
+        # window — the strut ALONE lies for a `line-height: 0` block
+        # carrying tall replaced content (the c414-flt-fit corpus: the
+        # 100px img's line must clear the 100px float bands). The
+        # pending run's replaced items contribute their natural height.
+        line_est = strut || 0.0
+        line_w = 0.0
+        items.each do |(n, _)|
+          next unless n.element? && n.name.downcase == "img"
+          src = n["src"]?
+          path = src ? resolve_src(src) : nil
+          next unless path && (isz = ui.ctx.image_size(path))
+          base = line_est || 0.0
+          line_est = base > isz.y ? base : isz.y
+          line_w = {line_w, isz.x}.max
+        end
         # A leading flow margin reserved before the run (the mixed-
         # content `p` frame) is pending on THIS Ui while its content
         # lays out on the row's child Ui — flush it as direct space,
@@ -2469,11 +2572,92 @@ module Egui
           end
         else
           ui.horizontal(wrap: true, seed: 0.0, tight: true) do |row|
+            place_line_beside_floats(ui, row, line_est, line_w)
             emit_row.call(row)
           end
         end
         @after_closes_line = false
         ui.painter.layer = prev_layer
+      end
+
+      # CSS §9.5: the line box flows BESIDE the floats it overlaps —
+      # its inline content starts at the facing band edge (a left
+      # float pushes the line right). The line's height estimate
+      # `est` windows the overlap test; WRAPPED lines re-query the
+      # bands at their own y through the row's #wrap_line_left hook.
+      # Suppressed inside a FLOAT's body: the float's own band (and
+      # its siblings') must not indent the float's own line boxes —
+      # they lay out inside its border box.
+      private def place_line_beside_floats(ui : Ui, row : Ui,
+                                           est : Float64?,
+                                           content_w : Float64 = 0.0) : Nil
+        return if @float_bands.empty? || @float_depth > 0
+        h = est && est > 0.0 ? est : ui.style.font_size * 1.3
+        outer_left = row.max_rect.min.x
+        row.wrap_line_floor = outer_left
+        bound = ->(y : Float64) do
+          left = outer_left
+          @float_bands.each do |band|
+            next unless band.side == :left
+            left = {left, band.right}.max if band.top < y + h && band.bottom > y
+          end
+          left
+        end
+        # the wrap hook: the fresh line's (x, y) — the line SINKS
+        # below the bands its content cannot fit beside (CSS §9.5.1:
+        # no horizontal room → move down until it fits; the est-height
+        # window keeps the overlap test honest for tall replaced
+        # content)
+        bound_and_sink = ->(y : Float64, w : Float64) do
+          cy = y
+          while true
+            left = bound.call(cy)
+            break if w <= row.max_rect.right - left
+            sink = cy
+            @float_bands.each do |band|
+              next unless band.side == :left
+              sink = {sink, band.bottom}.max if cy < band.bottom &&
+                                                 band.top < cy + h
+            end
+            break if sink <= cy
+            cy = sink
+          end
+          {bound.call(cy), cy}
+        end
+        row.wrap_line_left = bound_and_sink
+        left, ly = bound_and_sink.call(row.cursor.y, content_w)
+        row.cursor = Pos2.new(left, ly)
+        # The band window IS the line box: the row's region shrinks to
+        # it, so the wrap-capable runs wrap against the window (the
+        # label's wrap decision reads the region width — a run wider
+        # than the window must wrap, not extend)
+        if left > row.max_rect.min.x
+          row.max_rect = Rect.from_min_size(
+            Pos2.new(left, row.max_rect.min.y),
+            Vec2.new(row.max_rect.right - left, row.max_rect.height))
+        end
+      end
+
+      # CSS §9.5 float clearing for a wrap-capable run label: the
+      # galley's wrapped rows shift to the facing band edge at their
+      # own y (the line-box level lives in #place_line_beside_floats;
+      # this is the INSIDE-the-label continuation). Suppressed inside
+      # a float body.
+      private def float_row_indent(ui : Ui, est : Float64) : Proc(Float64, Float64)?
+        return nil if @float_bands.empty? || @float_depth > 0
+        floor = ui.wrap_line_floor || ui.max_rect.min.x
+        # the strict NEXT-TO interval (see #place_line_beside_floats):
+        # a degenerate margin box clears nothing
+        ->(row_top : Float64) do
+          left = floor
+          @float_bands.each do |band|
+            next unless band.side == :left
+            next unless {band.top, row_top}.max <
+                        {band.bottom, row_top + est}.min
+            left = {left, band.right}.max
+          end
+          left
+        end
       end
 
       # The ::before/::after text run in the line box (the pseudo's
@@ -2601,6 +2785,10 @@ module Egui
         # browser renders it — see #norm's non-collapsible NBSP).
         return true if node.text? &&
                        node.content.gsub(/[ \t\r\n\f\v]/, "").empty?
+        # A comment renders nothing (HTML: comments are not content) —
+        # walked as a run item it would open an empty line box (the
+        # c412-blockw corpus: `<!-- … -->` before the first `p`).
+        return true if node.comment?
         node.element? && SKIP_TAGS.includes?(node.name)
       end
 
@@ -2795,7 +2983,18 @@ module Egui
             ui.li(text, style: st)
           elsif block_in_inline?(node)
             ui.li(style: st) do |li|
-              with_decls(node) { walk_children(li, node) }
+              with_decls(node) do
+                # The li's content rides a nested BLOCK container: the
+                # marker row is horizontal, but block descendants (the
+                # nested `ul`) must stack BELOW the first line box —
+                # walked straight in the marker row they bent the line
+                # boxes (the run flushed one row down, the nested
+                # list's flow reserve padded the li line — the
+                # c32-cascading corpus). `flow_gap: 0` — the same
+                # contiguous block flow a `div` walks in (CSS: the li
+                # is a block box like any other).
+                li.box(flow_gap: 0.0) { |inner| walk_children(inner, node) }
+              end
             end
           else
             # inline-only content renders as RUNS (the span cascade —
@@ -3043,6 +3242,21 @@ module Egui
           .try { |s| resolve_px(s, ui, :x) }
         th_px = (css_prop(node, "height") || node["height"]?)
           .try { |s| resolve_px(s, ui, :y) }
+        # CSS 17.5.2: the table's `width` spans the BORDER box (HTML
+        # tables size border-box) — the column distribution and the
+        # table box's content width run INSIDE the table's own padding
+        # and border (the c414-flt-fit ref: `width: 16.375em` +
+        # `padding: 1em` + `border: solid blue` leaves the grid exactly
+        # the hinted 5em+5em+4em)
+        tbl_params = Html::BoxParams.new
+        Html.box_style(css_style(node) || "", tbl_params, ui)
+        tbl_pad_h = tbl_params.css_padding.try { |p| p.left + p.right } || 0.0
+        tbl_border_on = tbl_params.style_on ||
+                        tbl_params.side_styles.any? { |_, v| v }
+        tbl_border_h = {"left", "right"}.sum do |sd|
+          tbl_params.side_widths[sd]? ||
+            (tbl_border_on ? (tbl_params.stroke_width || 3.0) : 0.0)
+        end
         # the cell spacing (CSS separate-borders model): the table's
         # border-spacing — the engine hosts it as the table box's
         # padding (the spacing edges belong to the table box, the
@@ -3060,7 +3274,20 @@ module Egui
         band_l, band_r, band_t, band_b =
           collapse ? collapse_edge_bands(cols) : {0.0, 0.0, 0.0, 0.0}
         colw = hints.map { |h| h.try { |s| resolve_px(s, ui, :x) } }
-        distribute_columns(colw, tw_px, ui.available_width, spacing)
+        # The table's specified width: a REAL <table> element spans its
+        # BORDER box (the HTML table model — the c414-flt-fit ref: the
+        # author's own math spells `16.375em = 14em content + 2em
+        # padding + 6px borders`); a `display: table` on other elements
+        # keeps the plain content-box reading (the
+        # background-position-applies-to corpus: `width: 1in` + medium
+        # borders hugs the 1in+2×medium div ref).
+        real_table = node.name.downcase == "table"
+        col_budget = if real_table
+          tw_px.try { |w| {w - tbl_pad_h - tbl_border_h - 2 * spacing, 0.0}.max }
+        else
+          tw_px
+        end
+        distribute_columns(colw, col_budget, ui.available_width, spacing)
         # empty-table shrink-wrap: cells with no content give the CSS
         # table no min width — an all-auto table (width auto, no
         # column hints) shrinks around its BORDER-BOXES instead of
@@ -3143,7 +3370,14 @@ module Egui
           end
           pref = maxs.sum + spacing * (ncols - 1) + gaps_sum
           pref += band_l + band_r if collapse
-          if pref > 0.0 && pref <= ui.available_width
+          # `white-space: nowrap` content cannot fold: the max-content
+          # columns are also the minimums — the table keeps them and
+          # overflows the container (the table-anonymous-objects
+          # mono-grid corpus; body nowrap + a wide table must not
+          # squeeze the cells into wrapped text)
+          unshrinkable = inherited("white-space").try(&.strip.downcase) ==
+                         "nowrap"
+          if pref > 0.0 && (pref <= ui.available_width || unshrinkable)
             maxs.each_with_index { |w, i| colw[i] = w }
             fit = true
           end
@@ -3186,15 +3420,27 @@ module Egui
           # the grid line centers live half a border inside the box
           # edges, the full bands hang outside the grid)
           style = append_decl(st, "width",
-            px(colw.compact.sum + inner + gaps_sum + band_l + band_r))
+            "#{colw.compact.sum + inner + gaps_sum + band_l + band_r}px")
           if band_l + band_r + band_t + band_b > 0.0
             style = append_decl(style, "padding",
               "#{px(band_t)} #{px(band_r)} #{px(band_b)} #{px(band_l)}")
           end
         elsif shrink
-          style = append_decl(st, "width", px(colw.compact.sum + inner))
+          style = append_decl(st, "width",
+            "#{colw.compact.sum + inner}px")
         elsif tw_px.nil? && hints.any? { |h| h }
-          style = append_decl(st, "width", px(colw.compact.sum + inner))
+          style = append_decl(st, "width",
+            "#{colw.compact.sum + inner}px")
+        elsif tw_px && real_table && (tbl_pad_h + tbl_border_h > 0.0)
+          # the border-box width: the box's content extent subtracts
+          # the table's own padding and border (see the column budget
+          # above)
+          w = if spacing > 0.0
+            tw_px - tbl_pad_h - tbl_border_h - 2 * spacing
+          else
+            tw_px - tbl_pad_h - tbl_border_h
+          end
+          style = append_decl(st, "width", px(w))
         elsif tw_px && spacing > 0.0
           style = append_decl(st, "width", px(tw_px - 2 * spacing))
         else
@@ -3997,8 +4243,8 @@ module Egui
 
       # CSS parent-first-child top margin collapse: the declared
       # margin-top of the first in-flow BLOCK child (plain blocks only
-      # — tables collapse no margins, and a `p` frame carries the UA
-      # `1em` through its own reserve, not a declaration). nil when
+      # — tables collapse no margins; `p`/`pre` carry the UA `1em`
+      # through their own reserve, not a declaration). nil when
       # the box opens with inline content or a non-collapsible child.
       # `Ui#box(first_margin_top:)` folds it into the box's leading
       # margin (the max), so nothing applies inside the border box.
@@ -4017,8 +4263,8 @@ module Egui
           # block child — the scan continues past it)
           next if decl_map(c)["float"]?.try { |v| v.strip.downcase != "none" }
           decls = decl_map(c)
-          own = if c.name.downcase == "p"
-            # the UA `1em` paragraph margin-top survives an author
+          own = if {"p", "pre"}.includes?(c.name.downcase)
+            # the UA `1em` paragraph/pre margin survives an author
             # margin that doesn't spell the top side (`p { margin-
             # bottom: … }` — the top reserve still collapses with the
             # parent's own, CSS: the UA sheet under the author cascade)
@@ -4219,6 +4465,11 @@ module Egui
         decls = decl_map(node)
         ui.flush_flow_gap
         top = ui.cursor.y
+        # the settle pass: the band needs the width the float's box
+        # actually painted last frame (the shrink-wrap truth — text
+        # estimates miss replaced content, the img-body floats) BEFORE
+        # the placement decisions below
+        painted = @float_painted[node.object_id]?
         # the float's own leading margin rides its static position
         # (CSS §9.5.1: a negative margin-top lifts the border box
         # above the would-be flow slot — the stack-floats trick). The
@@ -4226,14 +4477,22 @@ module Egui
         # the longhand both feed it.
         mt = decls["margin-top"]? ||
              margin_shorthand_side(decls["margin"]?, 0)
-        top += mt.try { |v| font_len_px(v, ui) } || 0.0
+        mt_v = mt.try { |v| font_len_px(v, ui) } || 0.0
+        mb_v = (decls["margin-bottom"]? ||
+                margin_shorthand_side(decls["margin"]?, 2))
+          .try { |v| font_len_px(v, ui) } || 0.0
+        top += mt_v
         # the float's own extents resolve against the element's
         # COMPUTED font (the walk chain — `5em` inside a `font: 20px
         # Ahem` container is 100px, not the root default)
         w = font_len_px(css_prop(node, "width") || "", ui) || 0.0
         h = font_len_px(css_prop(node, "height") || "", ui) || 0.0
-        ml = decls["margin-left"]?.try { |v| font_len_px(v, ui) } || 0.0
-        mr = decls["margin-right"]?.try { |v| font_len_px(v, ui) } || 0.0
+        ml = decls["margin-left"]?.try { |v| font_len_px(v, ui) } ||
+             margin_shorthand_side(decls["margin"]?, 3)
+               .try { |v| font_len_px(v, ui) } || 0.0
+        mr = decls["margin-right"]?.try { |v| font_len_px(v, ui) } ||
+             margin_shorthand_side(decls["margin"]?, 1)
+               .try { |v| font_len_px(v, ui) } || 0.0
         # CSS 10.3.5: an auto-width float SHRINK-WRAPS its content —
         # the unwrapped text run measured at the float's computed font
         # (the band stack needs the box width before the paint; the
@@ -4247,13 +4506,35 @@ module Egui
           end
           unless txt.empty?
             w = ui.fonts.measure_cached(txt, size).x
-            h = size * 1.3
             {"padding-left", "padding-right", "border-left-width",
              "border-right-width"}.each do |k|
               w += decls[k]?.try { |v| font_len_px(v, ui) } || 0.0
             end
           end
         end
+        # CSS 10.6.2: an auto-HEIGHT float shrink-wraps its content —
+        # the one-line estimate at the computed font (the band stack
+        # needs a real height: a 0-height band overlaps nothing, so
+        # the next same-side float stacks ON the last one instead of
+        # beside it — the c414-flt-fit corpus). The settled painted
+        # width wins over the estimate (the img-body floats: the text
+        # measure sees nothing).
+        if h <= 0.0
+          size = font_len_px(css_prop(node, "font-size") || "", ui) ||
+                 computed_font_size(ui, css_family(css_prop(node,
+                   "font-family") || ""))
+          h = size * 1.3
+          {"padding-top", "padding-bottom", "border-top-width",
+           "border-bottom-width"}.each do |k|
+            h += decls[k]?.try { |v| font_len_px(v, ui) } || 0.0
+          end
+        end
+        w = painted.try(&.x) || w
+        # the band height rides the settled painted height too (an
+        # img-body float is 100px tall — the text estimate sees one
+        # 1.3em line, the band would end 80px early and the sunk
+        # floats' rows would mis-clear)
+        painted_h = painted.try(&.y)
         # the float's outer box pins to its side of the containing
         # block (CSS §9.5.1), stacked against earlier SAME-side floats
         # it would overlap (floats may not overlap each other)
@@ -4265,22 +4546,77 @@ module Egui
           w = 300.0 if w <= 0.0
           h = 150.0 if h <= 0.0
         end
+        # the band/placement run on the float's OUTER boxes: a declared
+        # `width` is the CONTENT extent — padding and border ride
+        # outside it (`div p {width: 7em; padding: 0.25em; border}` —
+        # the band needs the full margin-box footprint, CSS 10.3.5)
+        bp = Html::BoxParams.new
+        Html.box_style(css_style(node) || "", bp, ui)
+        pad_h = bp.css_padding.try { |p| p.left + p.right } || 0.0
+        border_on = bp.style_on || bp.side_styles.any? { |_, v| v }
+        border_h = {"left", "right"}.sum do |sd|
+          bp.side_widths[sd]? ||
+            (border_on ? (bp.stroke_width || 3.0) : 0.0)
+        end
+        declared_w = font_len_px(css_prop(node, "width") || "", ui) || 0.0
+        w = if declared_w > 0.0
+          declared_w + pad_h + border_h
+        else
+          painted.try(&.x) || w # the shrink-wrap estimate carries pad+border
+        end
         fleft = 0.0
         fright = 0.0
         if side == :right
+          # the right edge caps at earlier RIGHT floats' left edge —
+          # LEFT floats bound the right float from BELOW its right
+          # edge (its left edge must clear their right edge, CSS
+          # §9.5.1 — capping at a left band's left edge pushed the box
+          # off-canvas, the c414-flt-fit-002 corpus)
           outer_right = ui.max_rect.right
           @float_bands.each do |band|
-            next unless band.side == :left || band.side == :right
-            if top < band.bottom && (top + h) > band.top
+            next unless band.side == :right
+            if top - mt_v < band.bottom && (top + h + mb_v) > band.top
               outer_right = {outer_right, band.left}.min
             end
           end
-          fleft = outer_right - w - ml
+          # `fleft` — the float's MARGIN-box left edge (the style pins
+          # the margin box, placed_box insets the element's margins)
+          fleft = outer_right - w - ml - mr
+          # the LEFT floats it would overlap bound it from the left:
+          # no horizontal room beside them → the float sinks below
+          # (its top only sinks, like the left-branch rule)
+          if !pen_x
+            while true
+              floor = ui.max_rect.left
+              @float_bands.each do |band|
+                next unless band.side == :left
+                if top - mt_v < band.bottom && (top + h + mb_v) > band.top
+                  floor = {floor, band.right}.max
+                end
+              end
+              break if fleft + ml >= floor
+              sink = top
+              @float_bands.each do |band|
+                sink = {sink, band.bottom}.max if top - mt_v < band.bottom &&
+                                              band.top < top + h + mb_v
+              end
+              break if sink <= top
+              top = sink + mt_v
+              outer_right = ui.max_rect.right
+              @float_bands.each do |band|
+                next unless band.side == :right
+                if top - mt_v < band.bottom && (top + h + mb_v) > band.top
+                  outer_right = {outer_right, band.left}.min
+                end
+              end
+              fleft = outer_right - w - ml - mr
+            end
+          end
         else
           outer_left = ui.max_rect.left
           @float_bands.each do |band|
             next unless band.side == :left
-            if top < band.bottom && (top + h) > band.top
+            if top - mt_v < band.bottom && (top + h + mb_v) > band.top
               outer_left = {outer_left, band.right}.max
             end
           end
@@ -4290,14 +4626,84 @@ module Egui
           # would-be flow slot), never left of it; an earlier float it
           # would overlap pushes it further right.
           fleft = pen_x ? {pen_x, outer_left}.max : outer_left
+          # CSS §9.5.1 placement (block floats): the candidate may not
+          # overlap ANY earlier float's border box (left AND right
+          # floats — the c414-flt-fit-002 corpus: A3 beside A1 would
+          # cross the B2 right float's band → row 2) and must fit the
+          # containing block's width (the c414-flt-fit corpus: three
+          # 5em floats in a 14em container — the third lands one line
+          # down). Each violation sinks the float ONE row step (the
+          # nearest band bottom); the re-tests repeat — sinking can
+          # open neither room nor new overlaps until a clear row.
+          if !pen_x
+            while true
+              changed = false
+              while fleft + w + ml + mr > ui.max_rect.right
+                sink = nil
+                @float_bands.each do |band|
+                  next unless band.side == :left
+                  b = band.bottom
+                  next unless top - mt_v < b && b > top
+                  sink = b if sink.nil? || b < sink
+                end
+                break if sink.nil?
+                top = sink + mt_v
+                outer_left = ui.max_rect.left
+                @float_bands.each do |band|
+                  next unless band.side == :left
+                  if top - mt_v < band.bottom && (top + h + mb_v) > band.top
+                    outer_left = {outer_left, band.right}.max
+                  end
+                end
+                fleft = outer_left
+                changed = true
+              end
+              hit = false
+              @float_bands.each do |band|
+                next unless top < band.bord_bottom &&
+                            (top + h) > band.bord_top
+                next unless fleft + ml < band.bord_right &&
+                            fleft + ml + w > band.bord_left
+                hit = true
+                break
+              end
+              if hit
+                sink = nil
+                @float_bands.each do |band|
+                  next unless top - mt_v < band.bottom &&
+                              (top + h + mb_v) > band.top
+                  b = band.bottom
+                  next unless b > top
+                  sink = b if sink.nil? || b < sink
+                end
+                unless sink.nil?
+                  top = sink + mt_v
+                  outer_left = ui.max_rect.left
+                  @float_bands.each do |band|
+                    next unless band.side == :left
+                    if top - mt_v < band.bottom &&
+                       (top + h + mb_v) > band.top
+                      outer_left = {outer_left, band.right}.max
+                    end
+                  end
+                  fleft = outer_left
+                  changed = true
+                end
+              end
+              break unless changed
+            end
+          end
         end
-        # The settle pass: frame 1 measures blind, the band takes the
-        # width the float's box actually painted last frame (the
-        # shrink-wrap truth — the engines' steady-state contract, the
-        # raster comes from the settled frame)
-        w = @float_painted[node.object_id]? || w
-        @float_bands << FloatBand.new(fleft, fleft + w + ml + mr, top,
-          top + h, side)
+        band_h = painted_h || h
+        # the band spans the MARGIN box as-is — a negative vertical
+        # margin folds the outer edge INSIDE the border box (the
+        # stack-floats trick, `margin-bottom: -5em`), the band goes
+        # degenerate and the line boxes beside the float STOP
+        # shortening: the in-flow content flows UNDER the float and
+        # paints above it (CSS 9.5 + App E, the stack-floats corpus)
+        @float_bands << FloatBand.new(fleft, fleft + w + ml + mr,
+          top - mt_v, top + band_h + mb_v, side,
+          fleft + ml, fleft + ml + w, top, top + band_h)
         # The style pins the float's MARGIN box (placed_box insets the
         # anchored sides by the element's own margins — the same CSS
         # 10.3.7 contract as every out-of-flow box): `fleft` is the
@@ -4337,9 +4743,12 @@ module Egui
         # line box's y is often fractional (the ~1.2 line-height pitch)
         # and the row text renders at that fraction — a rounded float
         # top would drop its content a whole px below the line's
-        # glyphs (floats-036/float-applies-to-008). The block path
-        # keeps the whole-px form.
-        place = pen_x ? ->(v : Float64) { "#{v}px" } : ->(v : Float64) { px(v) }
+        # glyphs (floats-036/float-applies-to-008). The BLOCK path
+        # keeps the same fraction now too: the flow slot itself is
+        # fractional (the border/padding stack), and rounding it moved
+        # the float's line a sub-pixel off the neighboring table row
+        # (the c414-flt-fit corpus).
+        place = ->(v : Float64) { "#{v}px" }
         style = append_decl(style, "left",
           place.call(cb_rel ? fleft - ui.max_rect.left : fleft))
         style = append_decl(style, "top",
@@ -4351,23 +4760,37 @@ module Egui
             # (a positive value lifts past the positioned band, a
             # negative one sinks per its stacking context)
             z_style(node, style, force_positioned: true) do |zst|
-              rect = ui.div(style: zst) do |f|
-                render_float_body(f, node, st, body)
+              rect = nil
+              @float_depth += 1
+              begin
+                rect = ui.div(style: zst) do |f|
+                  render_float_body(f, node, st, body)
+                end
+              ensure
+                @float_depth -= 1
               end
-              @float_painted[node.object_id] = rect.width if rect
+              @float_painted[node.object_id] = Vec2.new(rect.width,
+                rect.height) if rect
             end
           else
             # the float band: one above the flow's block backgrounds,
             # under the positioned band and the inline bracket (CSS
             # paint order, Appendix E)
             style = append_decl(style, "z-index", DOC_BASE_Z.to_s)
-            rect = ui.div(style: style) do |f|
-              render_float_body(f, node, st, body)
+            rect = nil
+            @float_depth += 1
+            begin
+              rect = ui.div(style: style) do |f|
+                render_float_body(f, node, st, body)
+              end
+            ensure
+              @float_depth -= 1
             end
             if ENV["EGUI_DBG"]?
               Egui::Log.warn("FLOATRECT node=#{node.name} style=#{style.inspect} rect=#{rect.inspect}")
             end
-            @float_painted[node.object_id] = rect.width if rect
+            @float_painted[node.object_id] = Vec2.new(rect.width,
+              rect.height) if rect
           end
         end
         # The line box flows BESIDE the float (CSS §9.5): a left float
@@ -4787,7 +5210,12 @@ module Egui
         fixed = colw.compact.sum
         free_idx = (0...colw.size).select { |i| colw[i].nil? }
         if free_idx.empty?
-          return unless tw && fixed > 0
+          # CSS 17.5.2.1 fixed layout: hinted columns KEEP their widths
+          # — the leftover table width stays as slack at the right (the
+          # c414-flt-fit corpus: 5em+5em+4em inside 16.375em - 2em
+          # padding = exactly the hint sum; scaling the hints up moved
+          # every column). Only a SQUEEZE (sum over the budget) scales.
+          return unless tw && fixed > tw && fixed > 0
           scale = tw / fixed
           colw.map! { |w| w ? w * scale : nil }
         elsif tw
@@ -4983,7 +5411,17 @@ module Egui
           # CSS white-space processing: the dropped whitespace-only
           # text node's collapsed space attaches to the FOLLOWING run
           # (see #leading_space? — the `</div> <div>` boundary).
-          text = " " + text if !pre && leading_space?(node) != :none
+          # CSS white-space processing: the dropped whitespace-only
+          # text node's collapsed space attaches to the FOLLOWING run
+          # (see #leading_space? — the `</div> <div>` boundary) —
+          # unless a boxed inline already allocated the space OUTSIDE
+          # its box (#nested_inline's boxed branch sets the one-shot
+          # flag; the space must not paint the box's own background).
+          if @no_leading_space_attach
+            @no_leading_space_attach = false
+          elsif !pre && leading_space?(node) != :none
+            text = " " + text
+          end
           text += " " if !pre && trailing_space?(node)
           if bidi_reverse && !pre
             # `bidi-override` (see @bidi_override): white space
@@ -4998,6 +5436,13 @@ module Egui
             text = text.reverse
           end
           label = label_run(text, s, ui.style.font_size)
+          # CSS §9.5: the run's WRAPPED galley rows clear the float
+          # bands at their own y (the label's internal wrap places
+          # every row at the galley origin — the per-row shift is the
+          # float-clearing line placement)
+          lh = s.line_height || 1.3
+          label.float_indent = float_row_indent(ui,
+            lh * (s.size || ui.style.font_size))
           # CSS `letter-spacing`/`word-spacing` inherit down the chain
           # like the other text properties (`normal` = 0).
           if (ls = inherited("letter-spacing")) &&
@@ -5107,17 +5552,17 @@ module Egui
         end
 
         case node.name
-        when "b", "strong"     then nested_inline(ui, node, s.copy_with(bold: true), bidi_reverse)
+        when "b", "strong"     then nested_inline(ui, node, s.copy_with(bold: true), bidi_reverse, parent_s)
         when "i", "em", "cite", "var", "dfn"
-          nested_inline(ui, node, s.copy_with(italic: true), bidi_reverse)
-        when "u"               then nested_inline(ui, node, s.copy_with(underline: true), bidi_reverse)
+          nested_inline(ui, node, s.copy_with(italic: true), bidi_reverse, parent_s)
+        when "u"               then nested_inline(ui, node, s.copy_with(underline: true), bidi_reverse, parent_s)
         when "s", "del", "strike"
-          nested_inline(ui, node, s.copy_with(strike: true), bidi_reverse)
+          nested_inline(ui, node, s.copy_with(strike: true), bidi_reverse, parent_s)
         when "tt", "code", "kbd", "samp"
-          nested_inline(ui, node, s.copy_with(code: true), bidi_reverse)
+          nested_inline(ui, node, s.copy_with(code: true), bidi_reverse, parent_s)
         when "small", "sub", "sup"
-          nested_inline(ui, node, s.copy_with(script: 0.75), bidi_reverse)
-        when "big"             then nested_inline(ui, node, s.copy_with(script: 1.2), bidi_reverse)
+          nested_inline(ui, node, s.copy_with(script: 0.75), bidi_reverse, parent_s)
+        when "big"             then nested_inline(ui, node, s.copy_with(script: 1.2), bidi_reverse, parent_s)
         when "mark"
           text = only_text(node)
           return unless text
@@ -5132,7 +5577,11 @@ module Egui
         when "img"
           # CSS `position: relative` on the replaced element shifts it
           # bodily (paint-only — the flow slot stays; the ref pairs'
-          # `img + img {left: 2px}` fine-shift lives here)
+          # `img + img {left: 2px}` fine-shift lives here). No decl push
+          # here: #render_img's own render paths push (the float path
+          # included — see #render_img_float), and a caller-side push
+          # on top of those doubled the element's em font-size (the
+          # c43-rpl-ibx-000 corpus: height: 1em resolved 225px).
           inline_atomic_gap(ui, node, parent_s)
           inline_rel_bracket(ui, node) { render_img(ui, node) }
           @inline_glue = false
@@ -5152,13 +5601,13 @@ module Egui
           @inline_glue = false
         when "span", "abbr", "bdo", "label", "ruby", "rt", "rp",
              "q", "time", "data", "ins", "nobr"
-          nested_inline(ui, node, s, bidi_reverse)
+          nested_inline(ui, node, s, bidi_reverse, parent_s)
         when "object"
           render_object(ui, node, s, bidi_reverse)
         else
           # unknown inline spelling (HTML's default for unknown
           # tags): transparent, children inline
-          nested_inline(ui, node, s, bidi_reverse)
+          nested_inline(ui, node, s, bidi_reverse, parent_s)
         end
       end
 
@@ -5210,44 +5659,48 @@ module Egui
       # {left - right, top - bottom} (CSS §relative). A no-op bracket
       # when the element declares no relative positioning.
       private def inline_rel_bracket(ui : Ui, node : XML::Node, &) : Nil
-        with_decls(node) do
-          d = decl_map(node)
-          pos = d["position"]?.try(&.strip.downcase)
-          unless pos == "relative"
-            next yield
-          end
-          # the offset resolves on the walk chain's computed font (the
-          # inherited `font: 20px/1` sizes `left: 2em` — the same base
-          # the box-model lengths use, #font_len_px)
-          dx = (font_len_px(d["left"]? || "", ui) ||
-                resolve_px(d["left"]? || "", ui, :x) || 0.0) -
-               (font_len_px(d["right"]? || "", ui) ||
-                resolve_px(d["right"]? || "", ui, :x) || 0.0)
-          dy = (font_len_px(d["top"]? || "", ui) ||
-                resolve_px(d["top"]? || "", ui, :y) || 0.0) -
-               (font_len_px(d["bottom"]? || "", ui) ||
-                resolve_px(d["bottom"]? || "", ui, :y) || 0.0)
-          zarg, ctx = z_overlays(node)
-          painter = ui.painter
-          prev_layer = painter.layer
-          painter.layer = (zarg.not_nil!.to_i64 + 1)
-            .clamp(Int32::MIN, Int32::MAX).to_i32 if zarg
-          @z_ctx.push(ctx) if ctx
-          if dx != 0.0 || dy != 0.0
-            # a DEFERRED frame (pivot at the pop): the row labels
-            # reserve noop slots and back-patch their real commands —
-            # an immediate frame transforms at BOTH emit and back-patch
-            # (the shift lands twice), a deferred one writes raw and
-            # transforms the whole bracket once at the pop
-            painter.push_transform(nil, 1.0, 1.0, dx, dy, 1.0)
-            yield
-            painter.pop_transform(Pos2.zero)
-          else
-            yield
-          end
-          @z_ctx.pop if ctx
-          painter.layer = prev_layer if zarg
+        # NO decl push here: the callers own it (nested_inline pushes
+        # before its padding/margin allocations; the split paths wrap
+        # their fragments in #with_decls). A bracket-side push put the
+        # element's declarations on the chain TWICE — an em font-size
+        # applied twice (3.75em → 225px glyphs, the c43-rpl-ibx-000
+        # corpus) — while the #computed_font_size per-owner dedup that
+        # masks that also shifted the block-in-inline split fragments
+        # (218px → 1954px). One push, one owner.
+        d = decl_map(node)
+        pos = d["position"]?.try(&.strip.downcase)
+        return yield unless pos == "relative"
+        # the offset resolves on the walk chain's computed font (the
+        # inherited `font: 20px/1` sizes `left: 2em` — the same base
+        # the box-model lengths use, #font_len_px)
+        dx = (font_len_px(d["left"]? || "", ui) ||
+              resolve_px(d["left"]? || "", ui, :x) || 0.0) -
+             (font_len_px(d["right"]? || "", ui) ||
+              resolve_px(d["right"]? || "", ui, :x) || 0.0)
+        dy = (font_len_px(d["top"]? || "", ui) ||
+              resolve_px(d["top"]? || "", ui, :y) || 0.0) -
+             (font_len_px(d["bottom"]? || "", ui) ||
+              resolve_px(d["bottom"]? || "", ui, :y) || 0.0)
+        zarg, ctx = z_overlays(node)
+        painter = ui.painter
+        prev_layer = painter.layer
+        painter.layer = (zarg.not_nil!.to_i64 + 1)
+          .clamp(Int32::MIN, Int32::MAX).to_i32 if zarg
+        @z_ctx.push(ctx) if ctx
+        if dx != 0.0 || dy != 0.0
+          # a DEFERRED frame (pivot at the pop): the row labels
+          # reserve noop slots and back-patch their real commands —
+          # an immediate frame transforms at BOTH emit and back-patch
+          # (the shift lands twice), a deferred one writes raw and
+          # transforms the whole bracket once at the pop
+          painter.push_transform(nil, 1.0, 1.0, dx, dy, 1.0)
+          yield
+          painter.pop_transform(Pos2.zero)
+        else
+          yield
         end
+        @z_ctx.pop if ctx
+        painter.layer = prev_layer if zarg
       end
 
       # The collapsed space between the previous inline content and an
@@ -5266,7 +5719,8 @@ module Egui
       end
 
       private def nested_inline(ui : Ui, node : XML::Node,
-                                s : RunStyle, bidi_reverse : Bool = false) : Nil
+                                s : RunStyle, bidi_reverse : Bool = false,
+                                outer_s : RunStyle? = nil) : Nil
         # CSS blockification: an absolutely positioned (or fixed)
         # inline element is OUT OF FLOW — a placed box at its
         # hypothetical static position (the current cursor), the
@@ -5288,9 +5742,26 @@ module Egui
         # right reserves the trailing gap — the same allocation the
         # inline replaced element makes (see #render_img_inline).
         # Top/bottom paint outside the line box and don't affect flow.
+        # The enclosing flow's computed font — resolved BEFORE this
+        # element's own declarations join the chain (the dropped-space
+        # label of the boxed branch renders at the PARENT's font, the
+        # c42-ibx-ht corpus: the div's `font: 10px/12px Ahem` makes
+        # the gap a 10px Ahem advance, not the root 16px sans one).
+        outer_size = computed_font_size(ui, nil)
+        outer_family = nil : String?
+        @decl_stack.reverse_each do |m|
+          if (f = m["font-family"]?)
+            outer_family = css_family(f)
+          elsif (v = m["font"]?)
+            outer_family = Html.font_shorthand(v)["font-family"]?
+          end
+          break if outer_family
+        end
+        outer_font = RunStyle.new.copy_with(size: outer_size,
+          family: outer_family)
         # The decls sit on the chain first so font-relative padding
         # (`padding-left: 2em`) reads the element's own font-size.
-        @decl_stack.push(decl_map(node))
+        push_decls(node)
         # CSS 12.1: the inline element's ::before/::after content —
         # the pseudo's cascade resolves on the element's chain (the
         # quotes cascade reads here), the labels join the same line
@@ -5373,13 +5844,39 @@ module Egui
             left_slot = painter.add_noop
             right_slot = painter.add_noop
             rect : Rect? = nil
+            # The run style carries the span's COMPUTED size into the
+            # box: fill_style re-applies the element's font-size on the
+            # div's own font (3.75em → 60px), and the children's text
+            # would re-walk the same declaration on the decl stack
+            # (computed_font_size) — 3.75em twice → 225px glyphs (the
+            # c43-rpl-ibx-000 corpus). Resolving the size here pins the
+            # run style; the children skip the re-resolution.
+            s_box = s.size ? s : s.copy_with(
+              size: computed_font_size(ui, s.family))
+            # A dropped space BEFORE this box renders OUTSIDE it, at
+            # the OUTER run's font — the box's background must not
+            # paint behind it (the c43-rpl-ibx-000 corpus). The gap
+            # rides the same one-space label the atomic gap uses
+            # (#inline_atomic_gap — identical advance, the ref pages'
+            # `img <img>` pairs render through it too); :own (the
+            # box's own text starts with space) stays inside.
+            if leading_space?(node) == :ws_node
+              # the OUTER run's font — the element's own deepened style
+              # here is 60px in the c43 .b paragraph and the gap would
+              # eat a whole em; the space belongs to the enclosing
+              # flow, its font is the parent's
+              ui.add(label_run(" ", outer_font, outer_size))
+              @inline_glue = true
+              @no_leading_space_attach = true
+            end
             z_style(node, css_lengths_px(
               fill_style.empty? ? nil : fill_style, ui)) do |zst|
               rect = ui.div(style: zst) do |d|
-                render_inline_nodes(d, node.children, s,
+                render_inline_nodes(d, node.children, s_box,
                   bidi_reverse || @bidi_override)
               end
             end
+            @no_leading_space_attach = false
             # the border strips: OUTSIDE the box's rect (the box =
             # the padding box; the margin band carried them), painted
             # over the neighboring flow like a browser's bordered span
@@ -5440,7 +5937,7 @@ module Egui
             ui.allocate_space(Vec2.new(n, 0.0))
           end
         end
-        @decl_stack.pop
+        pop_decls(node)
       end
 
       # One horizontal/vertical side of an INLINE box's border: the
@@ -5814,13 +6311,27 @@ module Egui
       private def computed_font_size(ui : Ui, fam : String?) : Float64
         cur = ui.style.font_size
         family : String? = nil
+        # one font-size step per ELEMENT: the same node's declarations
+        # can sit on the chain twice (nested_inline's push + the
+        # rel-bracket's, the block-in-inline-001 corpus needs the
+        # entry present through the bracket) — a font-size on them
+        # applies ONCE, the CSS computed-value walk is per element
+        prev_owner : XML::Node? = nil
+        idx = 0
         @decl_stack.each do |m|
+          owner = @decl_stack_nodes[idx]?
+          idx += 1
           unless family
             if (f = m["font-family"]?)
               family = css_family(f)
             end
           end
           next unless (v = m["font-size"]?)
+          if owner && owner == prev_owner
+            prev_owner = owner
+            next
+          end
+          prev_owner = owner
           cur = computed_size_step(v, cur, family || fam, ui)
         end
         cur
@@ -6051,6 +6562,13 @@ module Egui
         # CSS line-height (the `font: 50px/1 …` shorthand slot): a
         # multiplier over the run size (nil = the engine default).
         label.line_height = s.line_height if s.line_height
+        # CSS 16.6 `white-space: nowrap`: the run never wraps — it
+        # rides the line's overflow continuation past the box edge
+        # (the table-anonymous-objects mono-grid corpus: nowrap cell
+        # text must not fold when the table outgrows the container)
+        if inherited("white-space").try(&.strip.downcase) == "nowrap"
+          label.wrap = false
+        end
         label
       end
 
@@ -6087,40 +6605,112 @@ module Egui
                                    side : Symbol) : Nil
         decls = decl_map(node)
         ui.flush_flow_gap
+        # the img's own declarations ride the walk chain for the
+        # em-length resolutions below (the margin/extent spellings —
+        # the other #render_img paths push; the float path owns it here
+        # since the rel bracket no longer does)
+        with_decls(node) do
+          render_img_float_inner(ui, node, side, decls)
+        end
+      end
+
+      private def render_img_float_inner(ui : Ui, node : XML::Node,
+                                         side : Symbol,
+                                         decls : Hash(String, String)) : Nil
         top = ui.cursor.y
         mt = decls["margin-top"]? ||
              margin_shorthand_side(decls["margin"]?, 0)
         top += mt.try { |v| font_len_px(v, ui) } || 0.0
+        # CSS extents resolve against the computed font first (`height:
+        # 7em` under a 16px font is 112 — html_img_length only knows
+        # px/%/attr numbers), the attribute spellings fall through
         w = html_img_length(node["width"]?, ui.available_width) ||
+            font_len_px(css_prop(node, "width") || "", ui) ||
             html_img_length(css_prop(node, "width"), ui.available_width) ||
             0.0
         h = html_img_length(node["height"]?, ui.available_height) ||
+            font_len_px(css_prop(node, "height") || "", ui) ||
             html_img_length(css_prop(node, "height"), ui.available_height) ||
             0.0
         ml = decls["margin-left"]?.try { |v| font_len_px(v, ui) } || 0.0
         mr = decls["margin-right"]?.try { |v| font_len_px(v, ui) } || 0.0
+        # the settle pass (see #render_float): the band takes the size
+        # the float's box painted last frame; an attribute-less img
+        # floats at its INTRINSIC size (CSS 10.3.2 — auto extents use
+        # the replaced element's intrinsic size)
+        painted = @float_painted[node.object_id]?
+        w = painted.try(&.x) || w
+        painted_h = painted.try(&.y)
+        # the settled height rides the placement math too — the CSS
+        # `height: 7em` em-resolution can leave the estimate 0 (the
+        # c414-flt-wrap-001 corpus: a 0-height extent overlaps no band,
+        # the right float never sinks below the 1px left float)
+        h = painted_h if painted_h && painted_h > 0.0
+        if w <= 0.0 || h <= 0.0
+          if (src = node["src"]?) && (isz = ui.ctx.image_size(src))
+            w = isz.x if w <= 0.0
+            h = isz.y if h <= 0.0
+          end
+        end
         fleft = 0.0
         if side == :right
           outer_right = ui.max_rect.right
           @float_bands.each do |band|
-            next unless band.side == :left || band.side == :right
-            if top < band.bottom && (top + h) > band.top
+            next unless band.side == :right
+            if top < band.bord_bottom && (top + h) > band.bord_top
               outer_right = {outer_right, band.left}.min
             end
           end
           fleft = outer_right - w - ml
+          # LEFT floats bound the right float from the left: its left
+          # edge must clear their right edge, or the float sinks below
+          # (CSS §9.5.1 rules 2-4 — the c414-flt-wrap-001 corpus: a 1px
+          # left float leaves 239px of a 240px line, the 15em right
+          # float drops one line down, top = the left float's bottom).
+          while true
+            floor = ui.max_rect.left
+            @float_bands.each do |band|
+              next unless band.side == :left
+              if top < band.bord_bottom && (top + h) > band.bord_top
+                floor = {floor, band.bord_right}.max
+              end
+            end
+            break if fleft + ml >= floor
+            sink = top
+            @float_bands.each do |band|
+              if top < band.bord_bottom && band.bord_top < top + h
+                sink = {sink, band.bord_bottom}.max
+              end
+            end
+            break if sink <= top
+            top = sink
+            outer_right = ui.max_rect.right
+            @float_bands.each do |band|
+              next unless band.side == :right
+              if top < band.bord_bottom && (top + h) > band.bord_top
+                outer_right = {outer_right, band.left}.min
+              end
+            end
+            fleft = outer_right - w - ml
+          end
         else
           outer_left = ui.max_rect.left
           @float_bands.each do |band|
             next unless band.side == :left
-            if top < band.bottom && (top + h) > band.top
-              outer_left = {outer_left, band.right}.max
+            if top < band.bord_bottom && (top + h) > band.bord_top
+              outer_left = {outer_left, band.bord_right}.max
             end
           end
           fleft = outer_left
         end
-        @float_bands << FloatBand.new(fleft, fleft + w + ml + mr, top,
-          top + h, side)
+        band_h = painted_h || h
+        img_mt = mt.try { |v| font_len_px(v, ui) } || 0.0
+        img_mb = (decls["margin-bottom"]? ||
+                  margin_shorthand_side(decls["margin"]?, 2))
+          .try { |v| font_len_px(v, ui) } || 0.0
+        @float_bands << FloatBand.new(fleft, fleft + w + ml + mr,
+          top - img_mt, top + band_h + img_mb, side,
+          fleft + ml, fleft + ml + w, top, top + band_h)
         # The style pins the float's MARGIN box (placed_box insets the
         # anchored sides by the element's own margins — the same CSS
         # 10.3.7 contract as every out-of-flow box): `fleft` is the
@@ -6139,11 +6729,13 @@ module Egui
           px(top - (mt.try { |v| font_len_px(v, ui) } || 0.0) -
             (cb_rel ? ui.max_rect.top : 0.0)))
         style = append_decl(style, "z-index", DOC_BASE_Z.to_s)
-        ui.div(style: style) do |d|
+        rect = ui.div(style: style) do |d|
           with_decls(node) do
             render_img_inline(d, node, inline_margins: false)
           end
         end
+        @float_painted[node.object_id] = Vec2.new(rect.width,
+          rect.height) if rect
       end
 
       private def render_img(ui : Ui, node : XML::Node) : Nil
@@ -6231,8 +6823,13 @@ module Egui
         when "top"    then ui.cross_align(:top)
         end
         if path && File.file?(path)
+          # font-relative CSS extents resolve HERE (css_lengths_px) —
+          # against the img's computed font (the walk chain): `height:
+          # 1em` under `.b { font-size: 3.75em }` is 60px, not the raw
+          # `1em` misread by the widget style parser against the
+          # ambient font (the c43-rpl-bbx-002 corpus)
           ui.img(path, width: w, height: h, alt: node["alt"]?,
-            style: css_105_height(css_style(node)))
+            style: css_lengths_px(css_105_height(css_style(node)), ui))
         else
           # a missing/remote src still occupies its box (the alt text
           # would go here in the image pipeline phase)

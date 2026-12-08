@@ -404,6 +404,19 @@
 # машинерия построчных маргинов отсутствует. Возврат: per-line
 # offsets в row-модели (wpt_not_possible.md).
 - box/negative-margin-inline-001.html
+# 002 отличается от siblings: его ref тоже «проекция за границы»
+# (::before/::after inline-block с отрицательными краевыми
+# маргинами), но reftest СЛОМАН UPSTREAM — эталонного рендера не
+# существует ни у одного консистентного движка: Chrome рендерит
+# test (2 строки) ≠ ref (1 строка) с Δ1241px, Firefox — Δ1121px,
+# оба замерены headless на этом корпусе (2026-12-08). Чтобы тест
+# прошёл, движок должен рисовать test ОДНОЙ строкой (обе
+# отрицательные маргины расширяют первую строку) одновременно с
+# Firefox-моделью многострочности — ни Chrome, ни Firefox так не
+# умеют. Возврат: если тест починят upstream (или появится
+# движение, для которого он зелёный) — убрать запись вместе с
+# остальной семьёй.
+- box/negative-margin-inline-002.html
 - box/negative-margin-inline-003.html
 - box/negative-margin-inline-004.html
 - box/negative-margin-inline-005.html

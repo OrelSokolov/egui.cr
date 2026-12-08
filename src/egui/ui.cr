@@ -31,6 +31,14 @@ module Egui
     getter ctx : Context
     getter id : Id
     getter max_rect : Rect
+
+    # The region narrowing for a band-clamped line box (see
+    # #place_line_beside_floats): the html walk shrinks the line's
+    # region to the float window BEFORE its runs allocate, so the
+    # runs' wrap decisions read the window width.
+    def max_rect=(r : Rect) : Nil
+      @max_rect = r
+    end
     getter min_rect : Rect
     getter layout : Layout
     property cursor : Pos2
@@ -200,6 +208,15 @@ module Egui
     # the real-pass cells stretch into their slots as before.
     property flex_item_measure : Bool = false
 
+    # This Ui lays out INSIDE a shrink-to-fit box (the inline_row hug
+    # of `Ui#box` — an inline-block/atomic inline): a flow child's
+    # `margin-left` shift then feeds the hug extent (CSS 10.3.5 — the
+    # preferred width is the widest child MARGIN box), instead of the
+    # paint-only shift the plain block flow sees (the animated-margin
+    # contract of the #box flow tail). Set on the child Ui of every
+    # inline_row box; the #box flow tail consults it.
+    property shrink_ctx : Bool = false
+
     # This Ui is a flex item's REAL cell (Flex pass 2) whose slot is
     # BIGGER than the measured natural size — i.e. the item actually
     # grew or stretched. CSS: the slot IS the item's definite extent,
@@ -292,6 +309,18 @@ module Egui
     def margin_absorb=(v : Float64) : Nil
       @margin_absorb = {v, 0.0}.max
     end
+
+    # CSS §9.5 float clearing for WRAPPED lines: the hook takes the
+    # fresh line's y and the pending widget's width, returns the
+    # line's (x, y) — the left bound at a y where the content fits
+    # beside the float bands (the line sinks below the blocking
+    # bands, CSS §9.5.1). The html walk sets it on a wrap-capable
+    # line box; nil = wrapped lines reset to the region's left edge.
+    # #wrap_line_floor keeps the UN-clamped line left — the band-clear
+    # bound floors there, while the region itself may shrink to the
+    # first line's band edge.
+    property wrap_line_left : Proc(Float64, Float64, Tuple(Float64, Float64))? = nil
+    property wrap_line_floor : Float64? = nil
 
     # The current row band's cross extent — the tallest widget seen on
     # the line so far (seeded at `interact_size.y`). A cross-axis
@@ -433,8 +462,17 @@ module Egui
         if @cursor.x > @max_rect.min.x && size.x > remaining + LAYOUT_EPSILON &&
            size.x <= @max_rect.width + style.spacing.item_spacing.x
           step = @row_h + flow_spacing.y
-          @cursor = Pos2.new(@max_rect.min.x,
-            @cursor.y + (@cross_up ? -step : step))
+          # CSS §9.5: a wrapped line box clears the float bands — the
+          # hook returns the fresh line's (x, y): the left bound at a y
+          # where the pending content fits beside the bands (the line
+          # sinks below the blocking ones).
+          new_x, new_y = if (hook = @wrap_line_left)
+            hook.call(@cursor.y + (@cross_up ? -step : step), size.x)
+          else
+            ny = @cursor.y + (@cross_up ? -step : step)
+            {@max_rect.min.x, ny}
+          end
+          @cursor = Pos2.new(new_x, new_y)
           @row_h = 0.0 # the new line's height starts fresh
           @flow_prev_h = nil # ...and its inline margins start fresh too
         end
@@ -2212,7 +2250,12 @@ module Egui
             height : Float64 | Int32 | String? = nil,
             bg_image : BackgroundLayer? = nil,
             flow_gap : Float64? = nil,
+            # CSS `margin` (the declaration vocabulary): the auto
+            # keyword per horizontal side (CSS 10.3.3 — the free-space
+            # split below; the px value itself is 0)
             css_margin : StyleBox? = nil,
+            margin_left_auto : Bool = false,
+            margin_right_auto : Bool = false,
             # CSS `direction` (`rtl`/`ltr`): sets the static-position
             # side for this box's out-of-flow children (`left/top: auto`
             # pins the right margin edge in an rtl flow — CSS 10.3.7;
@@ -2516,6 +2559,28 @@ module Egui
           reserve_flow_margin(StyleBox.new(eff_top, mar_right, mar_bottom,
             ml_margin))
         end
+        # CSS 10.3.3 (block-level, non-replaced, normal flow): a box
+        # with a DEFINITE width leaves free space in its containing
+        # block — the auto side margins split it (both auto → equal
+        # halves, the `margin: 0 auto` centering; one auto → the whole
+        # remainder, the `margin-left: auto` right-align). width:auto
+        # keeps the auto margins at 0 — the free space belongs to the
+        # width (the region computation below). Over-constrained
+        # (negative remainder) → no shift, like the browser treating
+        # the opposite-side auto as 0. Applied AFTER the flow-margin
+        # reserve above: the split shifts THIS box's slot, siblings
+        # stay untouched.
+        if definite_w && (margin_left_auto || margin_right_auto)
+          avail = {@max_rect.width - definite_w - ml - mr - ml_margin -
+                   mar_right, 0.0}.max
+          if margin_left_auto && margin_right_auto
+            ml_margin += avail / 2.0
+          elsif margin_left_auto
+            ml_margin += avail
+          else
+            mar_right += avail
+          end
+        end
       end
       # CSS `direction: rtl` — this box's flow children resolve their
       # out-of-flow static position from the RIGHT edge (CSS 10.3.7).
@@ -2736,7 +2801,12 @@ module Egui
             Vec2.new(w, h)),
             id: inline_id,
             layout: row ? Layout.left_to_right
-              : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
+              : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down)).tap do |c|
+            # The hug sizes by the children's MARGIN boxes (CSS 10.3.5):
+            # the flow tail must not un-shift a child's `margin.left`
+            # out of this box's extent (see the flow tail's shrink_ctx).
+            c.shrink_ctx = true if inline_row
+          end
         end
         # The lifted slot is this box's unit for its descendants (see
         # the lift above): explicit z opens a REAL stacking context,
@@ -2977,7 +3047,14 @@ module Egui
           # safe before). The stretch fill edge (the region's right)
           # was never shifted, so only the definite/hugged max side
           # un-shifts.
-          if ml_margin != 0.0
+          #
+          # EXCEPT inside a shrink-to-fit context (the inline_row hug —
+          # an inline-block column): CSS 10.3.5 sizes the hug by the
+          # widest child MARGIN box, so the shift rides the extent —
+          # without it an indented child (`margin-left: 3.25em`) hugs
+          # 3.25em too narrow and the following inline siblings overlap
+          # (the c414-flt-fit-003-ref corpus).
+          if ml_margin != 0.0 && !@shrink_ctx
             flow_rect = Rect.new(
               Pos2.new({outer.min.x - ml_margin, slot.x - ml_margin}.min,
                 outer.min.y),

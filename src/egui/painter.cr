@@ -1907,7 +1907,8 @@ module Egui
                      row_align : Symbol? = nil,
                      letter_spacing : Float64? = nil,
                      word_spacing : Float64? = nil,
-                     justify_width : Float64? = nil) : Nil
+                     justify_width : Float64? = nil,
+                     row_indent : Proc(Float64, Float64)? = nil) : Nil
       # Cull rows outside the clip rect: a scrolled textarea with a
       # multi-megabyte galley must not tessellate (and rasterize) every
       # row of the buffer each frame — only the visible window. Rows
@@ -1926,6 +1927,16 @@ module Egui
              when :right  then {galley.size.x - row.width, 0.0}.max
              else              0.0
              end
+        # CSS §9.5 float clearing per WRAPPED row (the run's
+        # #float_indent hook): every row BELOW the first shifts to the
+        # facing float-band edge at its own y — the galley's internal
+        # wrap places every row at the galley origin, but the wrapped
+        # line boxes beside floats each start at their own band edge
+        # (either side of the origin: a line that passes a sunk float
+        # moves LEFT of the first row's start).
+        if ri > 0 && row_indent
+          dx += row_indent.call(row_top) - pos.x
+        end
         # `text-align: justify` (CSS Text §10.2): a WRAP-broken line
         # (never the last line, never one a '\n' closed) stretches to
         # the line box — the free width splits evenly over the line's

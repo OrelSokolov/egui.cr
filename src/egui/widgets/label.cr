@@ -42,11 +42,25 @@ module Egui
 
     getter rich : RichText
     getter wrap : Bool?
+
+    # CSS 16.6 `white-space: nowrap` (the html run path): forces the
+    # tri-state to `false` — the run extends past the line box edge
+    # (the overflow continuation), never folds.
+    def wrap=(v : Bool?) : Nil
+      @wrap = v
+    end
     getter userselect : Bool?
     # Line-height multiplier for the galley (nil = Fonts::LINE_H_FACTOR).
     # Paragraph-style labels (markdown body) pass a roomier factor so
     # decorated runs (the inline-code chip) fit inside the line box.
     property line_height : Float64?
+
+    # CSS §9.5 float clearing for a wrap-capable run: the hook takes
+    # a galley row's absolute top and returns the row's absolute left
+    # bound — the facing edge of the float bands that line overlaps.
+    # paint_galley shifts each wrapped row right to it (the first row
+    # usually sits there already, the shift is a no-op for it).
+    property float_indent : Proc(Float64, Float64)? = nil
     # Preset layout runs (markdown syntax highlighting: one TextRun per
     # token). When set they replace `rich.runs` verbatim — the RichText
     # only carries the plain text (selection/measure fallback).
@@ -478,7 +492,8 @@ module Egui
         ui.painter.paint_galley(content.min, galley, fonts,
           text_color, face_family, resolve, nil, nil,
           align, tracking, word_gap,
-          align == :justify ? max_width : nil)
+          align == :justify ? max_width : nil,
+          @float_indent)
       end
 
       response
@@ -650,7 +665,7 @@ module Egui
       ui.painter.paint_galley(rect.min, galley, fonts,
         text_color || visuals.text_color,
         face_family, resolve, segs, visuals.text_selection, align, tracking,
-        word_gap, justify_width)
+        word_gap, justify_width, @float_indent)
     end
   end
 end
