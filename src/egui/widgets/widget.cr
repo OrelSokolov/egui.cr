@@ -163,12 +163,28 @@ module Egui
     # element class beats the ancestor scope for the same key.
     property element_class : String? = nil
 
+    # Интерн-кэш цепочек классов: immediate mode создаёт виджеты заново
+    # каждый кадр, но их цепочки — маленькое множество, определяемое
+    # разметкой (класс × scope × part × element_class). Кэш возвращает
+    # ОБЩИЙ массив: ни Array, ни интерполированные строки на кадр не
+    # аллоцируются (было 2–4 вызова на виджет на кадр = 8–12 Arrays +
+    # ~6 строк × N). КОНТРАКТ: возвращаемый массив иммутабелен — только
+    # чтение (все потребители: vars_for / resolve_chain / inspector
+    # meta — читают, не мутируют).
+    private CLASS_PATHS_CACHE = {} of {String?, String?, String?, String?} => Array(String)
+
     protected def class_paths(scope : String?) : Array(String)
       base = style_class
       part = @part_name || base
+      ec = element_class
+      key = {base, (scope.nil? || scope.empty?) ? nil : scope, part,
+             (ec.nil? || ec.empty?) ? nil : ec}
+      if (cached = CLASS_PATHS_CACHE[key]?)
+        return cached
+      end
       paths = [] of String
       paths << base if base
-      if scope && !scope.empty? && part
+      if (s = key[1]) && part
         # Two scoped spellings, least specific first (later chain
         # entries win per key — resolve_chain):
         #   "{nearest}.{part}" — CSS descendant semantics ("a.b" +
@@ -182,14 +198,15 @@ module Egui
         #   pass only the INHERITED keys, so deep chains cannot leak
         #   box keys from outer scopes.
         # Both stay in the chain so either rule spelling matches.
-        nearest = "#{scope.split('.').last}.#{part}"
+        nearest = "#{s.split('.').last}.#{part}"
         paths << nearest unless paths.includes?(nearest)
-        scoped = "#{scope}.#{part}"
+        scoped = "#{s}.#{part}"
         paths << scoped unless paths.includes?(scoped)
       end
-      if (ec = element_class) && !ec.empty? && !paths.includes?(ec)
-        paths << ec
+      if (e = key[3]) && !paths.includes?(e)
+        paths << e
       end
+      CLASS_PATHS_CACHE[key] = paths
       paths
     end
 

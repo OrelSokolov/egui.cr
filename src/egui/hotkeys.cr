@@ -222,9 +222,11 @@ module Egui
     # Global dispatch (Context#begin_frame): fire every action whose
     # hotkey was pressed this frame and claim the key so widgets don't
     # also react to it. Modifier-press-only frames never match (the
-    # backend emits no key events for bare modifiers).
-    def dispatch(input : InputState) : Array(HotkeyAction)
-      fired = [] of HotkeyAction
+    # backend emits no key events for bare modifiers). Заполняет
+    # ПЕРЕИСПОЛЬЗОВАННЫЙ массив вызывающего (Context#begin_frame —
+    # каждый кадр): ноль аллокаций на кадр без хоткеев.
+    def dispatch(input : InputState, fired : Array(HotkeyAction)) : Array(HotkeyAction)
+      fired.clear
       @hotkeys.each do |hotkey, action|
         if hotkey.matches?(input)
           input.consume_key(hotkey.key)

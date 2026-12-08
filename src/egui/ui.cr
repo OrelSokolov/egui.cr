@@ -24,6 +24,12 @@ module Egui
   end
 
   class Ui
+    # Пул кадровых регионов (m2-gc, Context#pool_for): Ui/панели/окна
+    # рождаются и умирают в пределах одного вызова — выдаются из пула
+    # (panel_ui, window), reset конфигурирует на месте, release после
+    # блока. Контракт: после pool.get ОБЯЗАТЕЛЬНО reset(...) — между
+    # ним и выдачей объект пуст.
+    include ReusableObject
     # The shared no-hover default of #scope_hover_ids (never mutated:
     # Ui#box dups before appending).
     SCOPE_HOVER_EMPTY = [] of Id
@@ -356,6 +362,58 @@ module Egui
       @layer = LayerId.background
       @clip = Rect.infinite
       @style_scope = nil
+    end
+
+    # Конфигурация выданного из пула региона — поле в поле повторяет
+    # initialize ПЛЮС полный сброс пер-кадрового состояния (все property-
+    # дефолты: overflow/scope/flow/css-контексты). Пропущенное поле =
+    # протечка стейта между кадрами, спек фиксирует симметрию.
+    def reset(ctx : Context, id : Id, max_rect : Rect,
+              layout : Layout = Layout.top_down) : Nil
+      @ctx = ctx
+      @id = id
+      @max_rect = max_rect
+      @layout = layout
+      Egui.finite_guard("Ui#reset: max_rect", @max_rect.size, @max_rect)
+      @cursor = @layout.bottom_up? ? Pos2.new(@max_rect.min.x, @max_rect.bottom)
+                                   : @max_rect.min
+      @min_rect = Rect.new(@cursor, @cursor)
+      @layer = LayerId.background
+      @clip = Rect.infinite
+      @style_scope = nil
+      @v_overflow = false
+      @virtual_rows = nil
+      # Общий константный массив (никогда не мутируется — #box дупит
+      # перед добавлением), не новый Array.
+      @scope_hover_ids = SCOPE_HOVER_EMPTY
+      @pending_last_child = false
+      @pending_first_child = false
+      @pos_context = nil
+      @unit_slot = DOC_PAINT_BASE_Z
+      @unit_explicit = false
+      @scroll_port = nil
+      @flow_prev_v = nil
+      @flow_prev_h = nil
+      @flow_pending = nil
+      @flow_started = false
+      @flow_gap_applied = 0.0
+      @flow_gap_prev = nil
+      @flow_trailing = nil
+      @glue_next = false
+      @child_counter = 0
+      @row_h = 0.0
+      @pending_cross_align = nil
+      @margin_absorb = 0.0
+      @exact_cell = nil
+      @wrap_x = false
+      @rtl_static = false
+      @flex_capture = nil
+    end
+
+    # ReusableObject: симметрично reset — все пер-кадровые поля в
+    # дефолт (параметры не имеют смысла без перепривязки региона).
+    def clear! : Nil
+      reset(@ctx, @id, @max_rect, @layout)
     end
 
     # rendering_direction (`:down` by default, `:up` for the bottom_up
@@ -1323,7 +1381,23 @@ module Egui
     # left).
     def label(text : String, wrap : Bool? = nil,
               userselect : Bool? = nil, align : Symbol? = nil) : Response
-      add(Label.new(text, wrap: wrap, userselect: userselect, align: align))
+      # Пул виджетов (m2-gc, Context#pool_for): Label мёртв сразу после
+      # #add — paint-кэш хранит команды, не объект, Response не ссылается
+      # на виджет — выдаём из пула, рисуем, возвращаем. Исключение — flex
+      # перехват: там виджет добавляется из замыкания ПОСЛЕ закрытия
+      # контейнера (#flex_capture), ранний release был бы
+      # use-after-release — в flex-пути обычный Label.new.
+      if @flex_capture
+        return add(Label.new(text, wrap: wrap, userselect: userselect, align: align))
+      end
+      pool = @ctx.pool_for(Label, ->{ Label.new })
+      w = pool.get
+      begin
+        w.reset(text, wrap: wrap, userselect: userselect, align: align)
+        add(w)
+      ensure
+        pool.release(w)
+      end
     end
 
     # egui `ui.label(RichText)`.
@@ -1341,11 +1415,36 @@ module Egui
     end
 
     def heading(text : String) : Response
-      rich(RichText.new(text).heading(style.font_size))
+      # Пул-путь (m2-gc): RichText#heading — это только size*1.25, т.е.
+      # heading семантически равен label с size — идём через пул без
+      # RichText.new + Label.new на кадр. Flex-исключение как в #label.
+      if @flex_capture
+        return add(Label.new(RichText.new(text).heading(style.font_size)))
+      end
+      pool = @ctx.pool_for(Label, ->{ Label.new })
+      w = pool.get
+      begin
+        w.reset(text, size: style.font_size * 1.25)
+        add(w)
+      ensure
+        pool.release(w)
+      end
     end
 
     def button(text : String, id : String? = nil) : Response
-      add(Button.new(text, id: id))
+      # Пул виджетов (m2-gc): Button мёртв сразу после #add — выдаём
+      # из пула, рисуем, возвращаем. Flex-исключение как в #label.
+      if @flex_capture
+        return add(Button.new(text, id: id))
+      end
+      pool = @ctx.pool_for(Button, ->{ Button.new("") })
+      w = pool.get
+      begin
+        w.reset(text, id)
+        add(w)
+      ensure
+        pool.release(w)
+      end
     end
 
     # egui `ui.checkbox(&mut bool, text)` — Crystal keeps the value in
@@ -1476,8 +1575,16 @@ module Egui
                     id : Id? = nil, virtual : Bool = false,
                     show_bars : Bool = true,
                     &block : Ui ->) : Rect
-      ScrollArea.new(max_height, scrollbar, vbar, hbar, id, virtual,
-        show_bars: show_bars).show(self, &block)
+      # Пул скроллов (m2-gc): конфигурация через reset, release после show.
+      sa_pool = @ctx.pool_for(ScrollArea, ->{ ScrollArea.new })
+      scroll = sa_pool.get
+      begin
+        scroll.reset(max_height, scrollbar, vbar, hbar, id, virtual,
+          show_bars: show_bars)
+        scroll.show(self, &block)
+      ensure
+        sa_pool.release(scroll)
+      end
     end
 
     # A virtualized row of a `virtual:` ScrollArea: the row's extent

@@ -39,6 +39,12 @@
 module Egui
   class Label
     include Widget
+    # Пул кадровых виджетов (m2-gc, Context#pool_for): Label рождается
+    # и умирает в пределах одного add (см. Ui#label) — выдаётся из
+    # ObjectPool и возвращается в него, new-на-кадр исчезает из
+    # стационара. Контракт: после pool.get ОБЯЗАТЕЛЬНО reset(...)
+    # (см. #pool_bootstrap ниже).
+    include ReusableObject
 
     getter rich : RichText
     getter wrap : Bool?
@@ -98,6 +104,45 @@ module Egui
       @line_height = line_height
       @preset_runs = nil
       @align = align
+    end
+
+    # Pool bootstrap (ObjectPool(T) зовёт T.new): пустой каркас, годный
+    # только после reset(...). Text пуст, настроек нет — использовать
+    # напрямую нельзя, только через пул с последующим reset.
+    def initialize
+      @rich = RichText.new("")
+      @wrap = nil
+      @userselect = nil
+      @id_name = nil
+      @line_height = nil
+      @preset_runs = nil
+      @align = nil
+    end
+
+    # Конфигурация выданного из пула экземпляра — поле в поле повторяет
+    # initialize(text, ...). RichText переиспользуется на месте
+    # (RichText#clear!), а не пересоздаётся.
+    def reset(text : String, size : Float64? = nil, wrap : Bool? = nil,
+              userselect : Bool? = nil, id : String? = nil,
+              line_height : Float64? = nil, align : Symbol? = nil) : Nil
+      @rich.clear!(text)
+      @rich.size(size) if size
+      @wrap = wrap
+      @userselect = userselect
+      @id_name = id
+      @line_height = line_height
+      @preset_runs = nil
+      @align = align
+      @baseline_shift = 0.0
+      @word_spacing = nil
+      @letter_spacing = nil
+    end
+
+    # ReusableObject: полная реинициализация к состоянию .new —
+    # симметрична reset (все поля, включая установленные мимо
+    # параметров: baseline_shift, word/letter_spacing).
+    def clear! : Nil
+      reset("", nil, nil, nil, nil, nil, nil)
     end
 
     def initialize(@rich : RichText, wrap : Bool? = nil,

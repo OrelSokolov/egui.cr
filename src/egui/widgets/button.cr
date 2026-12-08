@@ -17,6 +17,11 @@
 module Egui
   class Button
     include Widget
+    # Пул кадровых виджетов (m2-gc, Context#pool_for): Button рождается
+    # и умирает в пределах одного Ui#button — выдаётся из ObjectPool,
+    # reset конфигурирует на месте, release после отрисовки. Контракт:
+    # после pool.get ОБЯЗАТЕЛЬНО reset(...).
+    include ReusableObject
 
     getter text : String
 
@@ -31,6 +36,29 @@ module Egui
 
     def initialize(@text : String, id : String? = nil)
       @id_name = id
+    end
+
+    # Конфигурация выданного из пула экземпляра — поле в поле повторяет
+    # initialize ПЛЮС полный сброс fluent-хвостов (gradient/icon/cursor/
+    # min_size/rounding/vertical/icon_trailing/icon_size/image_texture).
+    def reset(text : String, id : String? = nil) : Nil
+      @text = text
+      @id_name = id
+      @gradient = nil
+      @icon = nil
+      @icon_svg = nil
+      @image_texture = nil
+      @cursor = nil
+      @vertical = false
+      @icon_trailing = false
+      @icon_size = nil
+      @min_size = nil
+      @rounding = nil
+    end
+
+    # ReusableObject: симметрично reset — все поля в дефолт.
+    def clear! : Nil
+      reset("", nil)
     end
 
     # egui `Button::min_size` — the button never shrinks below this

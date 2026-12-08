@@ -58,6 +58,11 @@ module Egui
     # Per-frame bump allocator, reset in #end_frame (frame_arena.cr —
     # FPS_OPTIMIZATION.md §3; stage-1 Memory slots build on it).
     getter frame_arena : FrameArena
+    # Per-class widget pools (m2-gc): Reference-виджеты кадра, выдаваемые
+    # через Ui-конвертирующие пути (Ui#label), после отрисовки
+    # возвращаются в ObjectPool — new-на-кадр уходит из стационара.
+    # Ключ — имя класса: Class запрещён как generic-аргумент в Crystal.
+    getter widget_pools : Hash(String, PoolBase)
     # Retained paint cache (paint_cache.cr — FPS_OPTIMIZATION.md §1,
     # stage 2): memoized widget paint output replayed by Ui#add.
     getter paint_cache : PaintCache
@@ -566,6 +571,8 @@ module Egui
       # Per-frame bump allocator, reset in #end_frame (see
       # frame_arena.cr — FPS_OPTIMIZATION.md §3, stage-1 foundation).
       @frame_arena = FrameArena.new
+      # Per-class widget pools (см. #widget_pools).
+      @widget_pools = {} of String => PoolBase
       # Retained paint output of widgets (see paint_cache.cr).
       @paint_cache = PaintCache.new
       @theme = Theme.dark
@@ -667,6 +674,12 @@ module Egui
         @memory.animations.any_running?(time)
     end
 
+    # Typed pool accessor: `ctx.pool_for(Label)` → ObjectPool(Label).
+    # Каст на боксе (дженерики инвариантны, см. PoolBox в object_pool.cr).
+    def pool_for(klass : T.class, factory : Proc(T)) : ObjectPool(T) forall T
+      (@widget_pools[klass.name] ||= PoolBox(T).new(factory)).as(PoolBox(T)).pool
+    end
+
     def begin_frame(raw : RawInput) : Nil
       @in_frame = true
       # Реестр strip-прямоугольников полос — собирается заново каждый
@@ -765,13 +778,13 @@ module Egui
       # widget reacts to it as well. Skipped while a HotkeyEdit is
       # capturing (the flag is set during the previous update —
       # #hotkey_capture_active!), so the combo being recorded cannot
-      # fire an action. The fresh list replaces the old one: an
-      # unconsumed action expires after one frame.
+      # fire an action. Список переиспользуется кадр в кадр (clear +
+      # dispatch_into): не потреблённое действие живёт один кадр.
       if @hotkey_capture
-        @fired_actions = [] of HotkeyAction
+        @fired_actions.clear
         @hotkey_capture = false
       else
-        @fired_actions = @hotkeys.dispatch(@input)
+        @hotkeys.dispatch(@input, @fired_actions)
       end
 
       @memory.begin_frame(@input)
@@ -1826,19 +1839,27 @@ module Egui
       @painter.layer = Order::Middle
       bg_index = @painter.add_noop
       @painter.clip = clip
-      ui = Ui.new(self, win_id,
-        Rect.from_min_size(content_min, content_size))
+      # Пул регионов (m2-gc): Ui окна живёт только блок + расчёт внешнего
+      # габарита (min_rect после блока) — release сразу после чтения.
+      win_pool = pool_for(Ui, ->{ Ui.new(self, Id.from("pool"), Rect.zero) })
+      ui = win_pool.get
+      ui.reset(self, win_id, Rect.from_min_size(content_min, content_size))
       ui.layer = layer
       # Interaction stays inside the window's horizontal extent while
       # auto-fitting (the height caps at the screen bottom — see the
       # clip above); a fixed-size window clips to its rect on both axes.
       ui.clip = clip
-      yield ui
-
-      outer = fixed ? Rect.from_min_size(pos, size) : Rect.new(
-        pos,
-        Pos2.new({ui.min_rect.right + pad.x, pos.x + size.x}.max,
-          ui.min_rect.bottom + pad.y))
+      outer = nil
+      begin
+        yield ui
+        outer = fixed ? Rect.from_min_size(pos, size) : Rect.new(
+          pos,
+          Pos2.new({ui.min_rect.right + pad.x, pos.x + size.x}.max,
+            ui.min_rect.bottom + pad.y))
+      ensure
+        win_pool.release(ui)
+      end
+      outer = outer.not_nil!
 
       # Resize grip: drag the bottom-right corner (upstream `Resize`
       # wired into `Window`); size persists in Memory#layer_sizes, and
@@ -2416,16 +2437,25 @@ module Egui
       end
 
       content_min = pos + Vec2.new(pad.x, title_h + pad.y)
-      ui = Ui.new(self, win_id,
+      # Пул регионов (m2-gc): как у первого window-сайта — release
+      # сразу после чтения min_rect.
+      win_pool = pool_for(Ui, ->{ Ui.new(self, Id.from("pool"), Rect.zero) })
+      ui = win_pool.get
+      ui.reset(self, win_id,
         Rect.from_min_size(content_min, Vec2.new(size.x - 2 * pad.x, 1e6)))
       ui.layer = layer
       ui.clip = clip
-      yield ui
-
-      outer = Rect.new(
-        pos,
-        Pos2.new({ui.min_rect.right + pad.x, pos.x + size.x}.max,
-          ui.min_rect.bottom + pad.y))
+      outer = nil
+      begin
+        yield ui
+        outer = Rect.new(
+          pos,
+          Pos2.new({ui.min_rect.right + pad.x, pos.x + size.x}.max,
+            ui.min_rect.bottom + pad.y))
+      ensure
+        win_pool.release(ui)
+      end
+      outer = outer.not_nil!
       @memory.layer_sizes[win_id] = outer.size
       @painter.clip = outer
       # Shell: the Win11 frame is the app window's own look scaled
@@ -2643,8 +2673,12 @@ module Egui
       inner_rect = Rect.new(
         Pos2.new(rect.min.x + pad.x, rect.min.y + pad.y),
         Pos2.new(rect.max.x - pad.x, rect.max.y - pad.y))
-      ui = Ui.new(self, Id.from("panel/#{id}"),
-        inner_rect, layout)
+      # Пул регионов (m2-gc): Ui панели живёт только этот блок —
+      # выдаём из пула, рисуем, возвращаем (release в ensure — после
+      # блока объект мёртв).
+      pool = pool_for(Ui, ->{ Ui.new(self, Id.from("pool"), Rect.zero) })
+      ui = pool.get
+      ui.reset(self, Id.from("panel/#{id}"), inner_rect, layout)
       ui.clip = rect
       ui.layer = layer if layer
       # Horizontal strips (top/bottom panels) wrap like #horizontal
@@ -2666,12 +2700,25 @@ module Egui
       # content coordinates, so region-pinned widgets (BottomNav,
       # Overlay, Snackbar) would ride the scroll. The app scrolls its
       # own body instead (`ui.scroll_area` around the tab content).
-      if layout.horizontal? || !scroll
-        block.call(ui)
-      else
-        ScrollArea.new.show(ui, &block)
+      begin
+        if layout.horizontal? || !scroll
+          block.call(ui)
+        else
+          # Пул скроллов (m2-gc): дефолтный ScrollArea панели выдаётся
+          # из пула, конфигурируется reset'ом, возвращается после рендера.
+          sa_pool = pool_for(ScrollArea, ->{ ScrollArea.new })
+          scroll = sa_pool.get
+          scroll.reset
+          begin
+            scroll.show(ui, &block)
+          ensure
+            sa_pool.release(scroll)
+          end
+        end
+        panel_resize_grip(Id.from("panel/#{id}"), rect, edge, size, layer) if resizable && edge
+      ensure
+        pool.release(ui)
       end
-      panel_resize_grip(Id.from("panel/#{id}"), rect, edge, size, layer) if resizable && edge
 
       @painter.layer = prev_layer
       @painter.clip = prev_clip

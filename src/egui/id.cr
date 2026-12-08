@@ -31,8 +31,52 @@ module Egui
 
     # A child id: used by `Ui` to mint per-widget ids from the parent
     # id + an incrementing counter (egui: `Id.with` / `ui.next_auto_id`).
+    #
+    # Byte-identical to Id.from("#{@value}:#{salt}") — FNV-1a is a
+    # streaming hash, so the same byte sequence (decimal digits of
+    # @value, ':', decimal digits of salt) is hashed arithmetically
+    # over a stack StaticArray: ZERO heap allocations. This is the
+    # hottest id path — minted per widget per frame (resolve_id,
+    # cache_id, the replay path), it was minting 2–4 short Strings per
+    # widget per frame. The byte identity keeps ids stable across the
+    # change (auto ids must address the same widget after a restart —
+    # see Id.from's deterministic-FNV note).
     def child(salt : UInt64) : Id
-      Id.from("#{@value}:#{salt}")
+      buf = StaticArray(UInt8, 41).new(0_u8)
+      pos = 41
+      # salt digits (reverse into the tail)
+      if salt.zero?
+        pos &-= 1
+        buf[pos] = 48_u8
+      else
+        v = salt
+        while v > 0
+          pos &-= 1
+          buf[pos] = 48_u8 &+ (v % 10).to_u8!
+          v //= 10
+        end
+      end
+      # ':'
+      pos &-= 1
+      buf[pos] = 58_u8
+      # @value digits
+      if @value.zero?
+        pos &-= 1
+        buf[pos] = 48_u8
+      else
+        v = @value
+        while v > 0
+          pos &-= 1
+          buf[pos] = 48_u8 &+ (v % 10).to_u8!
+          v //= 10
+        end
+      end
+      h = FNV_OFFSET
+      while pos < 41
+        h = (h ^ buf[pos]) &* FNV_PRIME
+        pos &+= 1
+      end
+      Id.new(h)
     end
 
     def inspect(io : IO) : Nil

@@ -594,6 +594,33 @@ module Egui
     module Sokol
       class_getter app : Egui::App?
       @@events = [] of Egui::Event
+      # Постоянный RawInput кадра + ротация двух массивов событий (m2-gc):
+      # handoff — накопленный массив уезжает в raw (begin_frame его
+      # потребляет через InputState#rebuild!), запасной очищается и
+      # становится новым аккумулятором; отданный очищается на СЛЕДУЮЩЕМ
+      # handoff — строго после потребления. Остальные поля — properties,
+      # перезаписываются каждый кадр (nil-сброс в #take_raw_input гасит
+      # стейл с прошлого кадра).
+      @@spare_events = [] of Egui::Event
+      @@raw_input = Egui::RawInput.new
+
+      private def self.take_raw_input(screen_rect : Egui::Rect,
+                                      time : Float64) : Egui::RawInput
+        raw = @@raw_input
+        raw.screen_rect = screen_rect
+        raw.time = time
+        raw.safe_area = nil
+        raw.font_scale = nil
+        raw.reduced_motion = nil
+        raw.keyboard_height = nil
+        raw.system_gesture_nav = nil
+        raw.events = @@events
+        acc = @@spare_events
+        acc.clear
+        @@events = acc
+        @@spare_events = raw.events
+        raw
+      end
 
       # Detached-loop fact for the Driver::Base contract: true while
       # this thread owns the Crystal scheduler (fibers run on their
@@ -3409,11 +3436,14 @@ module Egui
             # raw input is built so typing always drives a full frame.
             drain_android_ime
           {% end %}
-          raw = Egui::RawInput.new(
+          # Постоянный RawInput + ротация массивов (m2-gc, см.
+          # #take_raw_input): массив уезжает в raw, spare очищается под
+          # новый аккумулятор — new-на-кадр нет ни у объекта, ни у
+          # массивов.
+          raw = take_raw_input(
             Egui::Rect.from_min_size(Egui::Pos2.zero,
               Egui::Vec2.new(fb_w.to_f64 / @@pixels_per_point,
-                fb_h.to_f64 / @@pixels_per_point)),
-            @@events, time)
+                fb_h.to_f64 / @@pixels_per_point)), time)
           raw.safe_area = poll_safe_area
           raw.keyboard_height = poll_keyboard_height
           raw.system_gesture_nav = poll_system_gesture_nav
@@ -3421,7 +3451,6 @@ module Egui
             raw.font_scale = prefs[0]
             raw.reduced_motion = prefs[1]
           end
-          @@events = [] of Egui::Event
 
           # Fullscreen state sync — same slot as in #on_frame_inner: before
           # begin_frame, so the frame the mode changed in already reads the
@@ -4901,11 +4930,12 @@ module Egui
         # PAUSE=1: константное время — все анимации (mesh, vis, appear)
         # замирают на воспроизводимой фазе, кадр не зависит от момента
         # запуска (5 с — appear-волны карточек уже закончились).
-        raw = Egui::RawInput.new(
+        # Постоянный RawInput + ротация массивов (m2-gc) — twin
+        # produce_frame (см. #take_raw_input).
+        raw = take_raw_input(
           Egui::Rect.from_min_size(Egui::Pos2.zero,
             Egui::Vec2.new(fb_w.to_f64 / @@pixels_per_point,
-              fb_h.to_f64 / @@pixels_per_point)),
-          @@events, time)
+              fb_h.to_f64 / @@pixels_per_point)), time)
         raw.safe_area = poll_safe_area
         raw.keyboard_height = poll_keyboard_height
         raw.system_gesture_nav = poll_system_gesture_nav
@@ -4913,7 +4943,6 @@ module Egui
           raw.font_scale = prefs[0]
           raw.reduced_motion = prefs[1]
         end
-        @@events = [] of Egui::Event
 
         bt = Time.instant
         app.ctx.begin_frame(raw)

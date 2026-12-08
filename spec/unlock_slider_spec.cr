@@ -5,11 +5,13 @@
 require "spec"
 require "../src/egui"
 
-SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
+# File-prefixed on purpose — see exml_mobile_spec.cr: the whole spec
+# directory compiles as one program, bare top-level names collide.
+UNLOCK_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
 
 def us_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event,
              time : Float64 = 0.016, &)
-  ctx.begin_frame(Egui::RawInput.new(SCREEN, events, time))
+  ctx.begin_frame(Egui::RawInput.new(UNLOCK_SCREEN, events, time))
   yield ctx
   ctx.end_frame
 end

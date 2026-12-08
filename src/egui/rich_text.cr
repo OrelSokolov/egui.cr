@@ -32,6 +32,23 @@ module Egui
                    @family : String? = nil)
     end
 
+    # Пул-реинициализация на месте (m2-gc, ReusableObject-контракт
+    # Label#clear!): та же память, новое содержимое. Строка заменяется —
+    # String неизменяем и живёт ключом layout-кэша. link_spans очищается
+    # без переаллокации массива (capacity переиспользуется).
+    def clear!(text : String) : Nil
+      @text = text
+      @size = nil
+      @color = nil
+      @underline = false
+      @bold = false
+      @italic = false
+      @code = false
+      @strikethrough = false
+      @family = nil
+      @link_spans.clear
+    end
+
     def family(f : String) : RichText
       @family = f
       self
@@ -90,12 +107,30 @@ module Egui
       color(visuals.fade_color(visuals.text_color, 0.6))
     end
 
+    # Кэш runs (m2-gc): в стационаре ключ (контент + стили + параметры
+    # вызова) не меняется — массив переиспользуется, new-на-кадр нет.
+    # Инвалидация — сравнением ключа: сеттеры не могут изменить поле
+    # мимо него. Контракт: возвращённый массив КАЛЛЕРЫ НЕ МУТИРУЮТ
+    # (проверено: apply_text_css / fade_code_runs строят map-копии,
+    # fonts.layout читает).
+    @runs_cache : Array(TextRun)? = nil
+    @runs_key : {String, Float64?, Color32?, Bool, Bool, Bool, Bool, Bool,
+                 String?, Float64, Color32, Float64?, Bool?}? = nil
+
     def runs(default_size : Float64, default_color : Color32,
              override_size : Float64? = nil,
              override_bold : Bool? = nil) : Array(TextRun)
-      [TextRun.new(@text, override_size || @size || default_size,
+      key = {@text, @size, @color, @underline, @bold, @italic, @code,
+             @strikethrough, @family, default_size, default_color,
+             override_size, override_bold}
+      cache = @runs_cache
+      return cache if cache && @runs_key == key
+      runs = [TextRun.new(@text, override_size || @size || default_size,
         @color || default_color, @underline, @code ? "monospace" : @family,
         override_bold.nil? ? @bold : override_bold, @italic, @strikethrough)]
+      @runs_key = key
+      @runs_cache = runs
+      runs
     end
 
     # A link span parsed out of the markup: CHAR range within the

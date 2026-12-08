@@ -158,6 +158,28 @@ module Egui
                    @x_raw : Float64? = nil, @grid_s : Float64? = nil)
     end
 
+    # Пул скролл-обёрток (m2-gc): KineticScroller — транзитная обёртка
+    # над Memory-состоянием (offset/velocity/History живут в Memory по
+    # id; direct/glide мутируют объект на месте), объект выдаётся из
+    # пула и возвращается в конце render. Жизненный цикл прозрачен:
+    # создание → render → ensure-release.
+    include ReusableObject
+
+    # Конфигурация выданного из пула экземпляра — параметры повторяют
+    # initialize.
+    def reset(@offset : Float64, @velocity : Float64,
+              @history : History, @overscroll : Bool = false,
+              @rubber_depth : Float64 = 100.0,
+              @x_raw : Float64? = nil, @grid_s : Float64? = nil) : Nil
+    end
+
+    # ReusableObject: к дефолтам (history не трогаем — чужой объект,
+    # перепривязывается следующим reset).
+    def clear! : Nil
+      reset(0.0, 0.0, @history)
+    end
+
+
     def offset : Float64
       @offset
     end

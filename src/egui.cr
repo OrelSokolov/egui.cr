@@ -13,6 +13,7 @@ require "set"
 require "./egui/math"
 require "./egui/log"
 require "./egui/phase"
+require "./egui/object_pool"
 
 require "./egui/display"
 require "./egui/math3d"

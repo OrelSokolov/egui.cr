@@ -336,6 +336,8 @@ module Egui
       # previous-frame geometry pattern #interaction_state uses.
       @box_hovers = {} of Id => Bool
       @box_hovers_next = {} of Id => Bool
+      # Union-буфер hover-окклюзии begin_frame (переиспользуется)
+      @hover_layer_rects = {} of LayerId => Rect
       @rects_view = {} of Id => Rect
       @rects_view_at = 0
       @prev_rects_view = {} of Id => Rect
@@ -422,7 +424,9 @@ module Egui
       # block what's under them.
       @hover_top_z = nil
       if pos = input.pointer_pos
-        layer_rects = {} of LayerId => Rect
+        # Переиспользуемый union-буфер (кадр в кадр, clear вместо нового {})
+        @hover_layer_rects.clear
+        layer_rects = @hover_layer_rects
         @prv_order.each do |i|
           sense = @prv_senses[i]
           next if sense.none?
@@ -598,8 +602,9 @@ module Egui
       # frame's tails becomes what the descendants read next frame.
       # Boxes with a `:hover` rule rewrite their entry every frame
       # they render, so the swap also prunes boxes that vanished.
-      @box_hovers = @box_hovers_next
-      @box_hovers_next = {} of Id => Bool
+      # Оба хэша переиспользуются (swap + clear, не новые {}). 
+      @box_hovers, @box_hovers_next = @box_hovers_next, @box_hovers
+      @box_hovers_next.clear
       # Prune per-widget state of widgets that no longer exist (egui
       # `Memory::end_pass(used_ids)`).
       @data.keep_only(@used_ids)

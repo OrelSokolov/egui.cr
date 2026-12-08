@@ -471,29 +471,47 @@ module Egui
     # frame's InputState** (upstream `PointerState` persistence): pointer
     # position and button state survive frames without move/press events.
     # Without this, hover/active flicker on eventless frames.
+    #
+    # m2-gc: с постоянным экземпляром (Context держит один InputState
+    # навсегда) сборка идёт НА МЕСТЕ — коллекции (keys_down / pressed /
+    # released / counts / dropped_files / consumed) переиспользуются с
+    # capacity до high-water, сам объект не пересоздаётся. Скаляры prev
+    # — это собственные поля объекта: читаем их в локали ДО перезаписи.
     def self.build(raw : RawInput, prev : InputState?, prev_time : Float64?) : InputState
-      pos : Pos2? = prev.try &.pointer_pos
-      down = prev.try(&.pointer_down?) || false
-      pressed = released = false
+      state = prev || InputState.new(Rect.zero, nil, false, false, false,
+        Vec2.zero, 0.0, 0.0)
+      state.rebuild!(raw, prev_time)
+      state
+    end
+
+    def rebuild!(raw : RawInput, prev_time : Float64?) : Nil
+      pos = @pointer_pos
+      down = @pointer_down
+      pressed = false
+      released = false
       scroll = Vec2.zero
 
-      keys_down = prev.try(&.keys_down) || Set(KeyCode).new
-      keys_down = keys_down.dup
-      keys_pressed = Set(KeyCode).new
-      keys_released = Set(KeyCode).new
-      key_press_counts = Hash(KeyCode, Int32).new
+      # keys_down — носимое состояние, живёт в объекте: не очищается,
+      # события мутируют его на месте (то, ради чего build делал dup).
+      keys_pressed = @keys_pressed
+      keys_pressed.clear
+      keys_released = @keys_released
+      keys_released.clear
+      key_press_counts = @key_press_counts
+      key_press_counts.clear
       text = ""
-      modifiers = prev.try(&.modifiers) || Modifiers.new
+      modifiers = @modifiers
       secondary_pressed = false
       secondary_pos : Pos2? = nil
-      secondary_down = prev.try(&.secondary_down?) || false
+      secondary_down = @secondary_down
       secondary_released = false
       extra1_pressed = false
       extra2_pressed = false
-      dropped_files = [] of String
+      dropped_files = @dropped_files
+      dropped_files.clear
       zoom_delta = 1.0
       zoom_pos : Pos2? = nil
-      touch_pointer = prev.try(&.touch_pointer?) || TOUCH_FIRST
+      touch_pointer = @touch_pointer
       scroll_precise = false
       scroll_gesture = false
       scroll_momentum = false
@@ -547,11 +565,11 @@ module Egui
           modifiers = e.modifiers
           keys_pressed.add(e.key)
           key_press_counts[e.key] = (key_press_counts[e.key]? || 0) + 1
-          keys_down.add(e.key)
+          @keys_down.add(e.key)
         in .key_released?
           modifiers = e.modifiers
           keys_released.add(e.key)
-          keys_down.delete(e.key)
+          @keys_down.delete(e.key)
         in .text_input?
           text += e.text
         in .dropped_files?
@@ -565,12 +583,12 @@ module Egui
       # Per-frame motion delta and smoothed velocity (egui PointerState:
       # drag deltas, kinetic scrolling, momentum all read these).
       dt = prev_time ? (raw.time - prev_time).clamp(0.0, 1.0) : 0.016
-      prev_pos = prev.try &.pointer_pos
+      prev_pos = @pointer_pos
       delta = (pos && prev_pos) ? pos.not_nil! - prev_pos : Vec2.zero
       velocity = Vec2.zero
-      if prev && dt > 0.0
+      if dt > 0.0
         v_inst = delta / dt
-        velocity = prev.pointer_velocity * 0.8 + v_inst * 0.2
+        velocity = @pointer_velocity * 0.8 + v_inst * 0.2
       end
 
       # The idle counter: any user activity resets to 0, idle frames
@@ -579,7 +597,7 @@ module Egui
       # revealing gestures. A POINTER_MOVED EVENT is the activity
       # signal — not the pos-vs-prev delta, which is zero for the very
       # first move of a session (no prev position yet).
-      age = prev.try(&.seconds_since_activity) || 0.0
+      age = @seconds_since_activity
       active = moved || pressed || released ||
                secondary_pressed || secondary_released || extra1_pressed ||
                extra2_pressed ||
@@ -587,15 +605,39 @@ module Egui
                !keys_released.empty? || !text.empty? || zoom_delta != 1.0
       seconds_since_activity = active ? 0.0 : age + dt
 
-      new(raw.screen_rect, pos, down, pressed, released, scroll, raw.time, dt,
-        delta, velocity, keys_down, keys_pressed, keys_released,
-        key_press_counts, text, modifiers,
-        secondary_pressed, secondary_pos, secondary_down, secondary_released,
-        extra1_pressed, extra2_pressed,
-        dropped_files, zoom_delta, zoom_pos, touch_pointer,
-        seconds_since_activity, scroll_precise,
-        scroll_gesture, scroll_momentum, scroll_end, scroll_began,
-        momentum_scroll)
+      @screen_rect = raw.screen_rect
+      @pointer_pos = pos
+      @pointer_down = down
+      @pointer_pressed = pressed
+      @pointer_released = released
+      @scroll = scroll
+      @time = raw.time
+      @dt = dt
+      @pointer_delta = delta
+      @pointer_velocity = velocity
+      @key_press_counts = key_press_counts
+      @text = text
+      @modifiers = modifiers
+      @secondary_pressed = secondary_pressed
+      @secondary_pos = secondary_pos
+      @secondary_down = secondary_down
+      @secondary_released = secondary_released
+      @extra1_pressed = extra1_pressed
+      @extra2_pressed = extra2_pressed
+      @dropped_files = dropped_files
+      @zoom_delta = zoom_delta
+      @zoom_pos = zoom_pos
+      @touch_pointer = touch_pointer
+      @seconds_since_activity = seconds_since_activity
+      @scroll_precise = scroll_precise
+      @scroll_gesture = scroll_gesture
+      @scroll_momentum = scroll_momentum
+      @scroll_end = scroll_end
+      @scroll_began = scroll_began
+      @momentum_scroll = momentum_scroll
+      # Eaten by widgets last frame — new frame, fresh budget (build
+      # раньше создавала Set заново).
+      @consumed_keys.clear
     end
   end
 end

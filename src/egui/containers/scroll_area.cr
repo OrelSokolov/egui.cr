@@ -28,6 +28,10 @@
 module Egui
   class ScrollArea
     include Widget
+    # Пул кадровых скроллов (m2-gc, Context#pool_for): экземпляр живёт
+    # ровно один #show — выдаётся, конфигурируется reset'ом (поле в
+    # поле повторяет initialize), возвращается после рендера.
+    include ReusableObject
 
     # The Widget-protocol content: `ScrollArea.new(...).content { … }`
     # + `ui.add(scroll_area)` — the block form of `#show` (which
@@ -261,6 +265,23 @@ module Egui
                    @show_bars : Bool = true)
     end
 
+    # Конфигурация выданного из пула экземпляра — параметры повторяют
+    # initialize, per-render состояние (content/resp_id) сбрасывается.
+    def reset(@max_height : Float64? = nil, @scrollbar : Symbol = :overlay,
+              @vbar : Symbol = :right, @hbar : Symbol? = nil,
+              @id : Id? = nil, @virtual : Bool = false,
+              @composited : Bool = false, @snap_step : Float64? = nil,
+              @show_bars : Bool = true) : Nil
+      @content = nil
+      @resp_id = nil
+    end
+
+    # ReusableObject: к дефолтам initialize (все параметры имеют
+    # дефолты — reset без аргументов и есть полная реинициализация).
+    def clear! : Nil
+      reset
+    end
+
     def classic? : Bool
       @scrollbar == :classic
     end
@@ -459,7 +480,15 @@ module Egui
       # half the axis's viewport, like UIScrollView's band.
       max_v_prev = {prev_content.y - kbd_view_h, 0.0}.max
       max_h_prev = {prev_content.x - viewport.width, 0.0}.max
-      v_kin = KineticScroller.new(offset.y,
+      # Пул скролл-обёрток (m2-gc): KineticScroller выдаётся из пула,
+      # конфигурируется reset'ом, возвращается в конце render (ensure —
+      # до самого конца метода обёртки живы: offset/velocity пишутся в
+      # Memory на хвосте). Мест .new ровно два — пересозданий мимо пула
+      # нет, direct/glide мутируют на месте.
+      kin_pool = ui.ctx.pool_for(KineticScroller,
+        ->{ KineticScroller.new(0.0, 0.0, History.new(2..128, 0.1)) })
+      v_kin = kin_pool.get
+      v_kin.reset(offset.y,
         memory.data.get_f64(kin_id, 0.0), memory.scroll_history(id),
         overscroll: ScrollArea.overscroll?,
         rubber_depth: {viewport.height * 0.5, 50.0}.max,
@@ -471,10 +500,15 @@ module Egui
           gs = memory.data.get_f64(id.child(SMOOTH_S2_SALT), Float64::NAN)
           gs.nan? ? nil : gs
         end)
-      h_kin = @hbar ? KineticScroller.new(offset.x,
-        memory.data.get_f64(h_kin_id, 0.0), memory.scroll_history(h_kin_id),
-        overscroll: ScrollArea.overscroll?,
-        rubber_depth: {viewport.width * 0.5, 50.0}.max) : nil
+      h_kin = nil
+      if @hbar
+        h_kin = kin_pool.get
+        h_kin.reset(offset.x,
+          memory.data.get_f64(h_kin_id, 0.0), memory.scroll_history(h_kin_id),
+          overscroll: ScrollArea.overscroll?,
+          rubber_depth: {viewport.width * 0.5, 50.0}.max)
+      end
+      begin
 
 
       # Wheel scroll — only if this viewport owns the delta. The raw
@@ -985,7 +1019,11 @@ module Egui
       # немедленно, в моменте обнаружения (см. log_flag!).
       ui.min_rect = ui.min_rect.union(covering)
       ui.cursor = ui.cursor + Vec2.new(0.0, height + style.spacing.item_spacing.y)
-      viewport
+        viewport
+      ensure
+        kin_pool.release(v_kin)
+        kin_pool.release(h_kin) if h_kin
+      end
     end
 
     private def vbar_left? : Bool

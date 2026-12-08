@@ -5,13 +5,17 @@ require "../src/egui/exml_mobile"
 
 include Egui
 
-SCREEN = Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(400.0, 600.0))
+# Top-level constants are file-prefixed on purpose: `crystal spec`
+# compiles the whole directory as ONE program (the generated driver
+# requires every `spec/**/*_spec.cr`), so a bare `SCREEN` collides
+# with the other specs' screens.
+EXML_MOB_SCREEN = Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(400.0, 600.0))
 
 def mobile_frame(doc : Exml::Document, rt : Exml::Runtime,
                  events : Array(Event) = [] of Event,
                  ctx : Context = Context.new, time : Float64 = 0.016,
                  renderer : Exml::Renderer = Exml::Renderer.new)
-  ctx.begin_frame(RawInput.new(SCREEN, events, time))
+  ctx.begin_frame(RawInput.new(EXML_MOB_SCREEN, events, time))
   ctx.window("w") do |ui|
     doc.pages.each { |p| renderer.render(p, ui, ctx, rt) }
   end
@@ -113,8 +117,8 @@ describe "exml_mobile" do
     ctx = mobile_frame(doc, rt, renderer: rend)
     # after settle the FAB circle sits at margin+radius from the
     # region bottom_right corner
-    tap(ctx, rend, doc, rt, Pos2.new(SCREEN.max.x - 16.0 - 28.0,
-      SCREEN.max.y - 16.0 - 28.0))
+    tap(ctx, rend, doc, rt, Pos2.new(EXML_MOB_SCREEN.max.x - 16.0 - 28.0,
+      EXML_MOB_SCREEN.max.y - 16.0 - 28.0))
     fired.should be_true
   end
 

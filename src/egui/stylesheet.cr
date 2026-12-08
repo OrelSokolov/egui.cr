@@ -834,6 +834,15 @@ module Egui
       # resolve_scoped() bags (the inheritance-filtered chain layer),
       # cleared wherever @resolved is.
       @resolved_scoped = {} of String => StyleVars
+      # Chain/state caches (zero-alloc hot path): keyed by the SHARED
+      # paths Array — Widget#class_paths interns one Array per chain,
+      # so a hash lookup needs no join String, no Tuple with a heap key,
+      # no split — unlike @resolved's joined-string keys. Cleared
+      # wherever @resolved is.
+      @resolved_chain = {} of {Array(String), String?} => StyleVars
+      @resolved_chain_hover = {} of {Array(String), String?} => StyleVars
+      @resolved_state = {} of {String, String} => StyleVars
+      @resolved_chain_state = {} of {Array(String), String} => StyleVars
       # Style epoch: bumps wherever the resolve caches drop (a rule
       # change, a touch, a media flip) — the exml subtree-key
       # memoization folds it, so a re-styled tree always re-folds.
@@ -883,6 +892,10 @@ module Egui
       @version &+= 1u64
       @resolved.clear
       @resolved_scoped.clear
+      @resolved_chain.clear
+      @resolved_chain_hover.clear
+      @resolved_state.clear
+      @resolved_chain_state.clear
       @shared_styles.clear
       @shared_inline_styles.clear
     end
@@ -987,8 +1000,9 @@ module Egui
 
     def resolve_chain(paths : Array(String), state : String? = nil) : StyleVars
       return resolve(paths.first, state) if paths.size == 1
-      key = paths.join('\u0000')
-      if (cached = @resolved[{key, state}]?)
+      # Ключ — общая Array из интерна class_paths: lookup без аллокаций
+      # (раньше здесь был paths.join на КАЖДЫЙ вызов, включая hit).
+      if (cached = @resolved_chain[{paths, state}]?)
         Egui::Bench.count("style.resolve.hit")
         return cached
       end
@@ -1003,7 +1017,7 @@ module Egui
       if state
         paths.each { |path| bag.merge!(resolve_state_layer(path, state)) }
       end
-      @resolved[{key, state}] = bag
+      @resolved_chain[{paths, state}] = bag
       bag
     end
 
@@ -1024,13 +1038,16 @@ module Egui
                         text_align text_transform text_overflow cursor]
 
     private def resolve_scoped(path : String) : StyleVars
-      parts = path.split('.')
-      return resolve(path) if parts.size == 1
+      # Cache first, THEN split — the hit path (every widget × every
+      # frame) pays no `split` Array: dot presence is a scan, not an
+      # allocation.
       if (cached = @resolved_scoped[path]?)
         Egui::Bench.count("style.resolve.hit")
         return cached
       end
+      return resolve(path) unless path.includes?('.')
       Egui::Bench.count("style.resolve.miss")
+      parts = path.split('.')
       bag = StyleVars.new
       # prefixes root→leaf: inherited keys only, the leaf wins per key
       parts.each_with_index do |_, i|
@@ -1054,7 +1071,12 @@ module Egui
     # resolve_chain needs to keep a pseudo-class rule above the class
     # layer of a more specific chain path. Includes the media state
     # entries on top (media gating never trumps pseudo-class rules).
+    # Cached (it sat bare before — a fresh StyleVars Hash + ancestors
+    # split/join per call per stateful widget per frame); the shared
+    # bag is read-only by the cascade's contract.
     def resolve_state_layer(path : String, state : String) : StyleVars
+      key = {path, state}
+      return @resolved_state[key] if (cached = @resolved_state[key]?)
       bag = StyleVars.new
       ancestors(path).each do |ancestor|
         if (cls = @classes[ancestor]?) && (overlay = cls.states[state]?)
@@ -1062,6 +1084,7 @@ module Egui
         end
       end
       merge_media_state(bag, path, state)
+      @resolved_state[key] = bag
       bag
     end
 
@@ -1071,26 +1094,27 @@ module Egui
     # style scope — a label two boxes deep under a hovered `.tile` box
     # picks up the `tile:hover` rule although its class path only
     # pairs with the NEAREST scope segment (see Widget#class_paths).
-    # Cached like #resolve_chain (the joined paths + scope form the
-    # key), so steady hover costs one hash read per widget.
+    # Cached like #resolve_chain (the shared paths array + scope form
+    # the key — no join String per call), so steady hover costs one
+    # hash read per widget.
     def resolve_chain_hover(paths : Array(String), scope : String?) : StyleVars
-      key = {paths.join('\u0000') + '\u0000' + (scope || ""), "hover"}
-      if (cached = @resolved[key]?)
+      key = {paths, (scope.nil? || scope.empty?) ? nil : scope}
+      if (cached = @resolved_chain_hover[key]?)
         Egui::Bench.count("style.resolve.hit")
         return cached
       end
       Egui::Bench.count("style.resolve.miss")
       bag = StyleVars.new
       paths.each { |path| bag.merge!(resolve(path, "hover")) }
-      if scope && !scope.empty?
-        ancestors(scope).each do |prefix|
+      if (s = key[1])
+        ancestors(s).each do |prefix|
           if (cls = @classes[prefix]?) && (overlay = cls.states["hover"]?)
             bag.merge!(overlay)
           end
         end
-        merge_media_state(bag, scope, "hover")
+        merge_media_state(bag, s, "hover")
       end
-      @resolved[key] = bag
+      @resolved_chain_hover[key] = bag
       bag
     end
 
@@ -1098,10 +1122,14 @@ module Egui
     # `:state` overlays, media-gated states included, NO class
     # values) — the "did any state rule set this key" query behind
     # the derived state fills (see Widget#background_color /
-    # Visuals#state_fill).
+    # Visuals#state_fill). Cached like resolve_state_layer — it sat
+    # bare before, minting a fresh StyleVars per call.
     def chain_state_vars(paths : Array(String), state : String) : StyleVars
+      key = {paths, state}
+      return @resolved_chain_state[key] if (cached = @resolved_chain_state[key]?)
       bag = StyleVars.new
       paths.each { |path| bag.merge!(resolve_state_layer(path, state)) }
+      @resolved_chain_state[key] = bag
       bag
     end
 
