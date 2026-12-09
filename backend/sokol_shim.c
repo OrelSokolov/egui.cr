@@ -2233,7 +2233,9 @@ void egui_cr_pkt_scroll_begin(uint64_t id, float wx, float wy,
                               float ww, float wh, float ox, float oy,
                               float mx, float my, float band_x,
                               float band_y, float speed, float z,
-                              int vertical, int horizontal);
+                              int vertical, int horizontal,
+                              float cw, float ch, unsigned gen,
+                              int texture);
 void egui_cr_pkt_scroll_end(void);
 // A non-composited scroll sink under this packet's layers (rect in
 // points, layer z): the render thread forwards wheel events over it
@@ -2353,10 +2355,13 @@ void egui_cr_pkt_scroll_begin(uint64_t id, float wx, float wy,
                               float ww, float wh, float ox, float oy,
                               float mx, float my, float band_x,
                               float band_y, float speed, float z,
-                              int vertical, int horizontal) {
+                              int vertical, int horizontal,
+                              float cw, float ch, unsigned gen,
+                              int texture) {
     (void)id; (void)wx; (void)wy; (void)ww; (void)wh; (void)ox; (void)oy;
     (void)mx; (void)my; (void)band_x; (void)band_y; (void)speed; (void)z;
-    (void)vertical; (void)horizontal;
+    (void)vertical; (void)horizontal; (void)cw; (void)ch; (void)gen;
+    (void)texture;
 }
 void egui_cr_pkt_scroll_end(void) {}
 void egui_cr_pkt_blocker(float x, float y, float w, float h, float z,
@@ -3601,6 +3606,11 @@ void egui_cr_gfx_init(void) {
         .buffer_pool_size = 1024,
         .image_pool_size = 4096,
         .view_pool_size = 4096,
+        // The default 64 was already near-exhaustion (each sgl pipeline
+        // is ~5 sg pipelines across primitive types; the 2D set + SDF/
+        // mask/kawase/video + one pipeline per context) — the GPU-scroll
+        // twins tipped it over (PIPELINE_POOL_EXHAUSTED). Slots are cheap.
+        .pipeline_pool_size = 256,
         .logger.func = slog_func,
     });
     sgl_setup(&(sgl_desc_t){
@@ -12246,7 +12256,7 @@ enum {
     SH_OP_MESH3D, SH_OP_SDF, SH_OP_CLIP_MASK, SH_OP_CLIP_UNMASK,
     SH_OP_XFORM, SH_OP_XFORM_POP, SH_OP_TEXT,
     SH_OP_SCROLL_BEGIN, SH_OP_SCROLL_END, SH_OP_VIDEO, SH_OP_BLUR,
-    SH_OP_SHADER,
+    SH_OP_SHADER, SH_OP_SCROLL_TEX,
 };
 
 // One composited scroll layer: rides the packet, indexed by
@@ -12256,6 +12266,10 @@ enum {
 // geometry bakes in, `m*` the scroll range, `band_*` the overscan
 // margin the content stays rasterized for (the applied offset may
 // not leave [o - band, o + m + band]).
+// GPU scroll (`texture`): `c*` is the FULL content size (points) and
+// `gen` its version — the render thread rasterizes the bracket's ops
+// ONCE into a persistent offscreen texture and presents a single
+// quad whose uv window follows the live offset (see sh_scrtex_*).
 typedef struct {
     uint64_t id;
     float wx, wy, ww, wh;
@@ -12268,6 +12282,9 @@ typedef struct {
     int blocker;           // 1 = non-composited sink (textarea, …):
                            // never scrolled on R, only hit-tested so
                            // the wheel forwards to A instead
+    float cw, ch;          // content extent, points (texture mode)
+    unsigned gen;          // content version: rasterize on change
+    int texture;           // 1 = GPU-scroll texture mode requested
 } sh_scroll_t;
 
 typedef struct {
@@ -13077,7 +13094,9 @@ void egui_cr_pkt_scroll_begin(uint64_t id, float wx, float wy,
                              float ww, float wh, float ox, float oy,
                              float mx, float my, float band_x,
                              float band_y, float speed, float z,
-                             int vertical, int horizontal) {
+                             int vertical, int horizontal,
+                             float cw, float ch, unsigned gen,
+                             int texture) {
     sh_build_ensure();
     sh_grow((void**)&g_build->scrolls, &g_build->scrolls_cap,
             g_build->scrolls_n + 1, sizeof(sh_scroll_t));
@@ -13092,6 +13111,9 @@ void egui_cr_pkt_scroll_begin(uint64_t id, float wx, float wy,
     s->z = z;
     s->vertical = vertical;
     s->horizontal = horizontal;
+    s->cw = cw; s->ch = ch;
+    s->gen = gen;
+    s->texture = texture;
     uint32_t o[2] = { SH_OP_SCROLL_BEGIN,
                       (uint32_t)(g_build->scrolls_n - 1) };
     sh_push_words(o, 2);
@@ -13117,6 +13139,149 @@ void egui_cr_pkt_blocker(float x, float y, float w, float h, float z,
     s->blocker = 1;
 }
 #endif // _SAPP_LINUX || _SAPP_WIN32
+
+// ---- GPU scroll: offscreen-texture scroll layers -----------------------------
+// (plans/completed/GPU_SCROLL.md). A texture-mode scroll bracket's content
+// ops are rasterized ONCE into a persistent offscreen render target sized
+// to the FULL content, then spliced out of the packet — every later tick
+// presents ONE textured quad whose uv window follows the live applied
+// offset. Scrolling costs no op replay and no A frame: a uv shift on the
+// GPU, the browser compositor's layer model. The wheel/fling/adoption
+// protocol is the composited-scroll one (sh_scroll_t/g_applied) unchanged;
+// the band is the whole content, so the clamp range IS [0, max].
+//
+// Fallbacks keep the existing translate path (bracket ops stay inline):
+// unbakeable content (Mesh3D/SDF/rounded-clip/video/blur/custom shaders/
+// transforms/nested scrolls), MSAA != 1 (the stock 2D sgl pipelines were
+// created under the swapchain's sample count), an RT past the device's
+// max image size, or EGUI_GPU_SCROLL=0.
+#define SH_SCRTEX_MAX 16
+typedef struct {
+    uint64_t id;
+    unsigned gen;   // content version at bake time
+    int w, h;       // RT size, px
+    float ppp;      // packet ppp at bake time
+    sg_image img;
+    sg_view att;    // color-attachment view (the rasterize pass target)
+    sg_view tex;    // texture view (the present-time quad samples it)
+    uint64_t tick;  // LRU stamp
+} sh_scrtex_t;
+static sh_scrtex_t g_scrtex[SH_SCRTEX_MAX];
+static uint64_t g_scrtex_tick;
+static sgl_context g_scrtex_ctx;
+static int g_scrtex_ctx_ok;
+// 1 while a rasterization replay runs: the PIPE ops and sh_text_run pick
+// the depth-less scrtex pipeline twins (the stock 2D pipelines declare the
+// swapchain's depth format — an offscreen pass without a depth attachment
+// would fail Metal validation).
+static int g_scrtex_pip_on;
+static sgl_pipeline g_scrtex_alpha_pip, g_scrtex_text_pip,
+                    g_scrtex_replace_pip;
+static int g_scrtex_env = -1; // EGUI_GPU_SCROLL gate (default on)
+
+static int sh_scrtex_on(void) {
+    if (g_scrtex_env < 0) {
+        const char* e = getenv("EGUI_GPU_SCROLL");
+        g_scrtex_env = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return g_scrtex_env; // MSAA checked by the caller (needs sapp state)
+}
+
+static sg_pixel_format sh_scrtex_fmt(void) {
+    sg_pixel_format f = sglue_environment().defaults.color_format;
+    return f != SG_PIXELFORMAT_NONE ? f : SG_PIXELFORMAT_RGBA8;
+}
+
+static sh_scrtex_t* sh_scrtex_find(uint64_t id) {
+    for (int i = 0; i < SH_SCRTEX_MAX; i++)
+        if (g_scrtex[i].id == id && g_scrtex[i].img.id) return &g_scrtex[i];
+    return NULL;
+}
+
+static void sh_scrtex_free(sh_scrtex_t* L) {
+    if (L->att.id) sg_destroy_view(L->att);
+    if (L->tex.id) sg_destroy_view(L->tex);
+    if (L->img.id) sg_destroy_image(L->img);
+    memset(L, 0, sizeof *L);
+}
+
+// The layer slot for `id` — the existing one, or the least-recently-used
+// recycled one (free slots carry tick 0, so the plain min-tick pick
+// prefers them).
+static sh_scrtex_t* sh_scrtex_slot(uint64_t id) {
+    sh_scrtex_t* L = sh_scrtex_find(id);
+    if (L) { L->tick = ++g_scrtex_tick; return L; }
+    int slot = 0;
+    for (int i = 1; i < SH_SCRTEX_MAX; i++)
+        if (g_scrtex[i].tick < g_scrtex[slot].tick) slot = i;
+    sh_scrtex_free(&g_scrtex[slot]);
+    L = &g_scrtex[slot];
+    L->id = id;
+    L->tick = ++g_scrtex_tick;
+    return L;
+}
+
+// The raster sgl context + its pipeline twins. The context isolates the
+// rasterization's recorded commands from the default context's pending
+// frame (its buffers would otherwise interleave with the replay's), and
+// its depth-less desc is what the twins are created under.
+static int sh_scrtex_ctx_ensure(void) {
+    if (g_scrtex_ctx_ok) return g_scrtex_ctx.id != 0;
+    g_scrtex_ctx_ok = 1;
+    if (!sh_gl_ok()) return 0;
+    g_scrtex_ctx = sgl_make_context(&(sgl_context_desc_t){
+        .max_vertices = g_sgl_vertex_cap, // same budget as the default ctx
+        .max_commands = 1 << 16,
+        .color_format = sh_scrtex_fmt(),  // == the RT's pixel format
+        .depth_format = SG_PIXELFORMAT_NONE,
+        .sample_count = 1,
+    });
+    if (!g_scrtex_ctx.id) return 0;
+    sgl_set_context(g_scrtex_ctx);
+    if (!g_scrtex_alpha_pip.id) {
+        g_scrtex_alpha_pip = sgl_make_pipeline(&(sg_pipeline_desc){
+            .colors[0] = {
+                .write_mask = SG_COLORMASK_RGBA,
+                .blend = {
+                    .enabled = true,
+                    .src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA,
+                    .dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                    .src_factor_alpha = SG_BLENDFACTOR_ONE,
+                    .dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                },
+            },
+            .label = "egui-cr-scrtex-alpha-pip",
+        });
+    }
+    if (!g_scrtex_text_pip.id) {
+        g_scrtex_text_pip = sgl_make_pipeline(&(sg_pipeline_desc){
+            .colors[0] = {
+                .write_mask = SG_COLORMASK_RGBA,
+                .blend = {
+                    .enabled = true,
+                    .src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA,
+                    .dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                    .src_factor_alpha = SG_BLENDFACTOR_ONE,
+                    .dst_factor_alpha = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                },
+            },
+            .shader = sh_text_pipeline_shader(),
+            .label = "egui-cr-scrtex-text-pip",
+        });
+    }
+    if (!g_scrtex_replace_pip.id) {
+        g_scrtex_replace_pip = sgl_make_pipeline(&(sg_pipeline_desc){
+            .colors[0] = {
+                .write_mask = SG_COLORMASK_RGBA,
+                .blend = { .enabled = false },
+            },
+            .label = "egui-cr-scrtex-replace-pip",
+        });
+    }
+    sgl_set_context(sgl_default_context());
+    return g_scrtex_alpha_pip.id && g_scrtex_text_pip.id &&
+           g_scrtex_replace_pip.id;
+}
 
 // ---- R-side texture table -----------------------------------------------------
 // id → (sg_image, sg_view). Ids are allocated on A (atomic counter) and
@@ -13179,8 +13344,9 @@ static void sh_text_run(uint32_t view_id, const float* v, int count,
     sgl_enable_texture();
     sh_ensure_pipelines();
     sgl_push_pipeline();
-    sgl_load_pipeline(stencil && sh_stencil_ok() ? g_text_pip_st
-                                                 : g_text_pip);
+    sgl_load_pipeline(g_scrtex_pip_on ? g_scrtex_text_pip
+                    : (stencil && sh_stencil_ok() ? g_text_pip_st
+                                                  : g_text_pip));
     sgl_begin_quads();
     for (int i = 0; i < count; i++) {
         const float* g = v + i * SH_TEXT_FLOATS;
@@ -13906,9 +14072,20 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
         }
         case SH_OP_PIPE: {
             int st = clip_on && sh_stencil_ok();
-            sgl_pipeline pip = op[0] == 1 ? (st ? g_replace_pip_st : g_replace_pip)
-                            : op[0] == 2 ? (st ? g_text_pip_st : g_text_pip)
-                                         : (st ? g_alpha_pip_st : g_alpha_pip);
+            sgl_pipeline pip;
+            if (g_scrtex_pip_on) {
+                // Rasterizing into the GPU-scroll RT: the depth-less twins
+                // (see sh_scrtex_ctx_ensure). Rounded clips never run here
+                // (CLIP_MASK ops make a bracket fall back to the translate
+                // path), so the stencil variants are never picked.
+                pip = op[0] == 1 ? g_scrtex_replace_pip
+                     : op[0] == 2 ? g_scrtex_text_pip
+                                  : g_scrtex_alpha_pip;
+            } else {
+                pip = op[0] == 1 ? (st ? g_replace_pip_st : g_replace_pip)
+                     : op[0] == 2 ? (st ? g_text_pip_st : g_text_pip)
+                                  : (st ? g_alpha_pip_st : g_alpha_pip);
+            }
             sgl_push_pipeline();
             sgl_load_pipeline(pip);
             op += 1;
@@ -14184,10 +14361,371 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
                 sgl_pop_matrix();
             }
             break;
+        case SH_OP_SCROLL_TEX: {
+            // GPU scroll present (plans/completed/GPU_SCROLL.md): ONE
+            // textured quad from the bracket's offscreen texture — the
+            // uv window follows the live applied offset, the scissor is
+            // the bracket window clipped by the enclosing brackets. The
+            // recorded ops are gone from this stream (spliced at intake,
+            // rasterized once per content generation).
+            uint32_t idx = op[0];
+            op += 1;
+            if (strip) break; // strip passes re-present 1:1 content only
+            if (idx >= (uint32_t)p->scrolls_n) break;
+            sh_scroll_t* s = &p->scrolls[idx];
+            sh_scrtex_t* L = sh_scrtex_find(s->id);
+            if (!L || !L->tex.id || s->cw <= 0.0f || s->ch <= 0.0f) break;
+            // Offset authority — the same rules as sh_scroll_delta: the
+            // applied table while the gesture is live, else the packet's
+            // recorded offset (A leads: programmatic scrolls, thumbs).
+            double ax = s->ox, ay = s->oy;
+            sh_applied_t* a = sh_applied_find(s->id);
+            if (a && sh_applied_live(a)) {
+                ax = a->ox; ay = a->oy;
+            } else if (a) {
+                a->ox = ax; a->oy = ay;
+                a->vx = a->vy = 0.0;
+            }
+            float ppp = p->ppp > 0.0f ? p->ppp : 1.0f;
+            // Whole-device-pixel rounding: the baked glyph quads are
+            // device-grid-snapped — a fractional uv would shimmer text
+            // (the same reason sh_scroll_delta rounds its translate).
+            ax = floor(ax * ppp + 0.5) / ppp;
+            ay = floor(ay * ppp + 0.5) / ppp;
+            // Effective window: ours shifted by the ENCLOSING brackets'
+            // cumulative delta and clipped by their windows — the recipe
+            // of a content scissor (see SH_OP_SCISSOR).
+            float q = ppp;
+            float x = (s->wx - scr_dx) * q, y = (s->wy - scr_dy) * q;
+            float w2 = s->ww * q, h2 = s->wh * q;
+            for (int k = 0; k < scr_n; k++) {
+                float kx0 = scr[k].ex * q, ky0 = scr[k].ey * q;
+                float kx1 = kx0 + scr[k].ew * q, ky1 = ky0 + scr[k].eh * q;
+                if (x < kx0) { w2 -= kx0 - x; x = kx0; }
+                if (y < ky0) { h2 -= ky0 - y; y = ky0; }
+                if (x + w2 > kx1) w2 = kx1 - x;
+                if (y + h2 > ky1) h2 = ky1 - y;
+            }
+            if (w2 < 0.0f) w2 = 0.0f;
+            if (h2 < 0.0f) h2 = 0.0f;
+            sgl_scissor_rectf(x * sx, y * sy, w2 * sx, h2 * sy, true);
+            // uv: the RT covers the WHOLE content in content-local coords
+            // (independent of the baked offset); the window's top-left
+            // shows local (ax, ay).
+            float u0 = (float)(ax / (double)s->cw);
+            float u1 = (float)((ax + s->ww) / (double)s->cw);
+            float v0 = (float)(ay / (double)s->ch);
+            float v1 = (float)((ay + s->wh) / (double)s->ch);
+            u0 = fmaxf(0.0f, fminf(1.0f, u0));
+            u1 = fmaxf(0.0f, fminf(1.0f, u1));
+            v0 = fmaxf(0.0f, fminf(1.0f, v0));
+            v1 = fmaxf(0.0f, fminf(1.0f, v1));
+            if (!g_linear_sampler.id) sh_sampler_ensure();
+            sgl_push_pipeline();
+            sgl_load_pipeline(clip_on && sh_stencil_ok() ? g_alpha_pip_st
+                                                         : g_alpha_pip);
+            sgl_texture(L->tex, g_linear_sampler);
+            sgl_enable_texture();
+            sgl_begin_quads();
+            float wx0 = s->wx, wy0 = s->wy;
+            float wx1 = s->wx + s->ww, wy1 = s->wy + s->wh;
+            // tl, tr, br, bl — the quad vertex order of every other path
+            sgl_v2f_t2f_c4b(wx0, wy0, u0, v0, 255, 255, 255, 255);
+            sgl_v2f_t2f_c4b(wx1, wy0, u1, v0, 255, 255, 255, 255);
+            sgl_v2f_t2f_c4b(wx1, wy1, u1, v1, 255, 255, 255, 255);
+            sgl_v2f_t2f_c4b(wx0, wy1, u0, v1, 255, 255, 255, 255);
+            sgl_end();
+            sgl_disable_texture();
+            sgl_pop_pipeline();
+            // leave clean state for the ops that follow
+            sgl_scissor_rectf(0.0f, 0.0f, (float)vp_w, (float)vp_h, true);
+            break;
+        }
         default: // corrupted stream — drop the rest of the frame
             op = end;
             break;
         }
+    }
+}
+
+// ---- GPU scroll: bake, splice, prune ------------------------------------------
+// (the sh_scrtex_t table lives with the applied-offset section above)
+
+// Total word size of one op (opcode included) — the walk the replay switch
+// performs implicitly, made explicit so the intake splice can find brackets.
+// 0 = unknown/corrupted. MUST stay in sync with sh_replay_pass's switch.
+static int sh_op_words(const uint32_t* op) {
+    switch (op[0]) {
+    case SH_OP_SCISSOR: return 5;
+    case SH_OP_PIPE: return 2;
+    case SH_OP_PIPE_POP: case SH_OP_TEX_ON: case SH_OP_TEX_OFF:
+    case SH_OP_BEGIN: case SH_OP_END: case SH_OP_XFORM_POP:
+    case SH_OP_SCROLL_END:
+        return 1;
+    case SH_OP_TEX: return 3;
+    case SH_OP_V: return 4;
+    case SH_OP_VT: return 6;
+    case SH_OP_XFORM: return 17;
+    case SH_OP_TEXT: {
+        int count = (int)op[2];
+        return 4 + count * SH_TEXT_FLOATS;
+    }
+    case SH_OP_SCROLL_BEGIN: return 2;
+    case SH_OP_SCROLL_TEX: return 2;
+    case SH_OP_MESH3D: {
+        int count = (int)op[22];
+        return 23 + count * 4;
+    }
+    case SH_OP_SDF: {
+        int count = (int)op[5];
+        return 8 + count * SH_SDF_INST_FLOATS;
+    }
+    case SH_OP_CLIP_MASK: return 10;
+    case SH_OP_CLIP_UNMASK: return 6;
+    case SH_OP_VIDEO: return 11;
+    case SH_OP_BLUR: return 15;
+    case SH_OP_SHADER: return 10 + SH_CSH_UFLOATS;
+    default: return 0;
+    }
+}
+
+// Can this op be baked into a GPU-scroll texture? The rasterization replays
+// the op stream through the plain sgl 2D path; everything that draws through
+// its own pipeline/state machinery (Mesh3D, SDF instances, rounded-clip
+// stencils, video quads, kawase blur, custom shaders), absolute-matrix
+// XFORMs (they would discard the content-origin translate) and NESTED
+// scroll brackets (their live offsets would freeze into the texture)
+// cannot — those brackets keep the translate path.
+static int sh_scrtex_op_ok(const uint32_t* op) {
+    switch (op[0]) {
+    case SH_OP_SCISSOR: case SH_OP_PIPE: case SH_OP_PIPE_POP:
+    case SH_OP_TEX: case SH_OP_TEX_ON: case SH_OP_TEX_OFF:
+    case SH_OP_BEGIN: case SH_OP_END: case SH_OP_V: case SH_OP_VT:
+    case SH_OP_TEXT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// Bake `ops[0..ops_n)` (the bracket's content ops, screen-point space with
+// the recorded offset baked in) into L's offscreen texture. Returns 1 when
+// the layer is presentable. Runs at packet intake on R: no pass is open
+// (image create/destroy is legal), the pre-ops (glyph atlas textures)
+// already ran, and the raster sgl context isolates the recorded commands
+// from the default context.
+//
+// The bake re-plays the ops through sh_replay_pass itself on a FAKE packet
+// whose framebuffer IS the RT: the pass's own ortho/viewport setup maps
+// content-local points onto RT pixels, a synthetic XFORM head supplies the
+// content-origin translate, and the captured SCISSOR ops are rewritten to
+// RT-local pixels (the bracket-window intersection, precomputed).
+static int sh_scrtex_bake(sh_packet_t* p, sh_scroll_t* s, sh_scrtex_t* L,
+                          const uint32_t* ops, int ops_n) {
+    float ppp = p->ppp > 0.0f ? p->ppp : 1.0f;
+    int w = (int)ceilf(s->cw * ppp);
+    int h = (int)ceilf(s->ch * ppp);
+    if (w < 1 || h < 1) return 0;
+    sg_limits lim = sg_query_limits();
+    if (w > lim.max_image_size_2d || h > lim.max_image_size_2d) {
+        if (getenv("EGUI_FRAME_DEBUG"))
+            fprintf(stderr, "[scrtex] fallback id=%llu rt=%dx%d > limit\n",
+                    (unsigned long long)s->id, w, h);
+        return 0;
+    }
+    // fresh? (same content generation, same RT geometry)
+    if (L->img.id && L->tex.id && L->att.id && L->gen == s->gen &&
+        L->w == w && L->h == h && L->ppp == ppp)
+        return 1;
+    if (!sh_scrtex_ctx_ensure()) return 0;
+    if (L->w != w || L->h != h || !L->img.id) {
+        // (re)create the RT — persistent like the kawase chains, but the
+        // GPU-scroll layer covers the WHOLE content, no band
+        if (L->img.id) { // size change: destroy outside any pass
+            if (L->att.id) sg_destroy_view(L->att);
+            if (L->tex.id) sg_destroy_view(L->tex);
+            if (L->img.id) sg_destroy_image(L->img);
+            memset(L, 0, sizeof *L);
+            L->id = s->id;
+            L->tick = ++g_scrtex_tick;
+        }
+        L->img = sg_make_image(&(sg_image_desc){
+            .usage = {.color_attachment = true},
+            .width = w, .height = h,
+            .pixel_format = sh_scrtex_fmt(),
+            .sample_count = 1,
+            .label = "egui-cr-scrtex"});
+        if (!L->img.id) return 0;
+        L->att = sg_make_view(&(sg_view_desc){
+            .color_attachment = {.image = L->img},
+            .label = "egui-cr-scrtex-att"});
+        L->tex = sg_make_view(&(sg_view_desc){
+            .texture = {.image = L->img},
+            .label = "egui-cr-scrtex-tex"});
+        if (!L->att.id || !L->tex.id) {
+            sh_scrtex_free(L);
+            return 0;
+        }
+        L->w = w; L->h = h;
+    }
+    // capture: [XFORM translate(-x0,-y0)] + content (scissors rewritten
+    // to RT-local px) + [XFORM_POP]
+    float x0 = s->wx - s->ox, y0 = s->wy - s->oy;
+    uint32_t* buf = (uint32_t*)malloc(
+        (size_t)(ops_n + 18) * sizeof(uint32_t));
+    if (!buf) return 0;
+    int n = 0;
+    buf[n++] = SH_OP_XFORM;
+    {
+        float m[16];
+        memset(m, 0, sizeof m);
+        m[0] = 1.0f; m[5] = 1.0f; m[10] = 1.0f; m[15] = 1.0f;
+        m[12] = -x0; m[13] = -y0;
+        for (int i = 0; i < 16; i++) buf[n++] = sh_f2u(m[i]);
+    }
+    memcpy(buf + n, ops, (size_t)ops_n * sizeof(uint32_t));
+    // rewrite the content scissors into RT-local px (packet-fb px minus
+    // the content origin, clamped to the RT — what the bracket window
+    // intersection would clip away)
+    {
+        int i = n;
+        while (i < n + ops_n) {
+            if (buf[i] == SH_OP_SCISSOR) {
+                float x = sh_u2f(buf[i + 1]), y = sh_u2f(buf[i + 2]);
+                float sw = sh_u2f(buf[i + 3]), shh = sh_u2f(buf[i + 4]);
+                x -= x0 * ppp;
+                y -= y0 * ppp;
+                if (x < 0.0f) { sw += x; x = 0.0f; }
+                if (y < 0.0f) { shh += y; y = 0.0f; }
+                if (x + sw > (float)w) sw = (float)w - x;
+                if (y + shh > (float)h) shh = (float)h - y;
+                if (sw < 0.0f) sw = 0.0f;
+                if (shh < 0.0f) shh = 0.0f;
+                buf[i + 1] = sh_f2u(x);
+                buf[i + 2] = sh_f2u(y);
+                buf[i + 3] = sh_f2u(sw);
+                buf[i + 4] = sh_f2u(shh);
+                i += 5;
+            } else {
+                i += sh_op_words(&buf[i]);
+            }
+        }
+    }
+    n += ops_n;
+    buf[n++] = SH_OP_XFORM_POP;
+    // rasterize: the offscreen pass, the raster sgl context, the fake
+    // packet (fb == RT → the pass's own scale/ortho setup maps
+    // content-local points onto RT px)
+    sg_begin_pass(&(sg_pass){
+        .attachments = {.colors[0] = L->att},
+        .action = {.colors[0] = {.load_action = SG_LOADACTION_CLEAR,
+                                 .clear_value = {0.0f, 0.0f, 0.0f, 0.0f}}},
+    });
+    sgl_set_context(g_scrtex_ctx);
+    g_scrtex_pip_on = 1;
+    sh_packet_t fake;
+    memset(&fake, 0, sizeof fake);
+    fake.fb_w = w;
+    fake.fb_h = h;
+    fake.ppp = ppp;
+    fake.ops = buf;
+    fake.ops_len = n;
+    sh_replay_pass(&fake, w, h, 0);
+    // draw every layer the pass setup may have bumped (plain sgl_draw
+    // covers layer 0 only — see sh_sdf_frame)
+    for (int l = 0; l <= g_sdf_layer; l++) sgl_draw_layer(l);
+    g_scrtex_pip_on = 0;
+    sgl_set_context(sgl_default_context());
+    sg_end_pass();
+    free(buf);
+    L->gen = s->gen;
+    L->ppp = ppp;
+    if (getenv("EGUI_FRAME_DEBUG"))
+        fprintf(stderr, "[scrtex] rasterize id=%llu gen=%u %dx%d ops=%d\n",
+                (unsigned long long)s->id, s->gen, w, h, ops_n);
+    return 1;
+}
+
+// GPU-scroll intake: walk the fresh packet's opstream, bake every
+// texture-mode bracket into its offscreen layer and SPLICE the bracket's
+// ops out of the stream (replaced by SH_OP_SCROLL_TEX — the replay then
+// presents one quad). Brackets with unbakeable content keep their ops
+// inline: the existing translate path, unchanged semantics. Also mirrors
+// the SH_OP_SCROLL_BEGIN replay handler's applied-entry registration
+// (that handler no longer runs for spliced brackets).
+static void sh_scrtex_splice(sh_packet_t* p) {
+    if (!p || p->ops_len <= 0 || p->scrolls_n <= 0) return;
+    if (!sh_scrtex_on()) return;
+    // NOTE: no MSAA gate — the rasterization runs entirely on the scrtex
+    // twins (sample 1, depth NONE) into a sample-1 RT; the present-time
+    // quad draws on the DEFAULT context/pipelines (whatever the swapchain
+    // sample count is), sampling the resolved texture. MSAA and non-MSAA
+    // never meet in one pass.
+    uint32_t* ops = p->ops;
+    int n = p->ops_len;
+    int i = 0;
+    while (i < n) {
+        int sz = sh_op_words(&ops[i]);
+        if (sz <= 0) return; // corrupted: leave the rest unspliced
+        if (ops[i] != SH_OP_SCROLL_BEGIN) { i += sz; continue; }
+        uint32_t idx = ops[i + 1];
+        if (idx >= (uint32_t)p->scrolls_n) return;
+        sh_scroll_t* s = &p->scrolls[idx];
+        // applied-entry registration (the BEGIN replay handler's job)
+        sh_applied_t* a = sh_applied_find(s->id);
+        if (!a && g_applied_n < SH_APPLIED_MAX) {
+            a = &g_applied[g_applied_n++];
+            a->id = s->id;
+            a->ox = s->ox;
+            a->oy = s->oy;
+            a->last_wheel = -1e9;
+        }
+        if (!s->texture || s->cw <= 0.0f || s->ch <= 0.0f) { i += sz; continue; }
+        // find the matching END; any nested scroll or unbakeable op inside
+        // → this bracket keeps the translate path
+        int j = i + sz;
+        int ok = 1;
+        while (j < n && ops[j] != SH_OP_SCROLL_END) {
+            int sz2 = sh_op_words(&ops[j]);
+            if (sz2 <= 0 || !sh_scrtex_op_ok(&ops[j])) { ok = 0; break; }
+            j += sz2;
+        }
+        if (!ok || j >= n) {
+            if (getenv("EGUI_FRAME_DEBUG"))
+                fprintf(stderr, "[scrtex] fallback id=%llu unbakeable ops\n",
+                        (unsigned long long)s->id);
+            i += sz;
+            continue;
+        }
+        sh_scrtex_t* L = sh_scrtex_slot(s->id);
+        if (!sh_scrtex_bake(p, s, L, &ops[i + 2], j - (i + 2))) {
+            i += sz;
+            continue;
+        }
+        // splice: [BEGIN idx][content…][END] → [SCROLL_TEX idx]
+        ops[i] = SH_OP_SCROLL_TEX;
+        ops[i + 1] = idx;
+        int range = j + 1 - i;
+        if (range > 2) {
+            memmove(&ops[i + 2], &ops[j + 1],
+                    (size_t)(n - j - 1) * sizeof(uint32_t));
+            n = p->ops_len = n - (range - 2);
+        }
+        i += 2;
+    }
+}
+
+// Layer lifetime follows the applied table: an id the fresh packet no
+// longer carries is dead (its SH_OP_SCROLL_TEX op went with it). Runs at
+// intake — no pass open, image destruction is legal.
+static void sh_scrtex_prune(sh_packet_t* fresh) {
+    for (int i = 0; i < SH_SCRTEX_MAX; i++) {
+        if (!g_scrtex[i].img.id) continue;
+        int keep = 0;
+        if (fresh)
+            for (int k = 0; k < fresh->scrolls_n; k++)
+                if (fresh->scrolls[k].id == g_scrtex[i].id) { keep = 1; break; }
+        if (!keep) sh_scrtex_free(&g_scrtex[i]);
     }
 }
 
@@ -14628,6 +15166,11 @@ static void sh_rt_frame(void) {
             fresh->pre[i].data = NULL;
         }
         if (sh_b_on > 0) sh_b_tex_acc += sh_now() - bt;
+        // GPU scroll: bake the texture brackets BEFORE the packet becomes
+        // the replay source — the pre-ops (textures) already ran, no pass
+        // is open (image create/destroy legal), and the spliced stream is
+        // what every later tick replays.
+        sh_scrtex_splice(fresh);
         sh_packet_free(g_pkt_last); // replaced content
         g_pkt_last = fresh;
         // Composited scroll: a new generation of descriptors — prune
@@ -14645,6 +15188,9 @@ static void sh_rt_frame(void) {
             }
             g_applied_n = n;
         }
+        // GPU-scroll layers: same lifetime rule (an id the packet no
+        // longer carries is dead)
+        sh_scrtex_prune(fresh);
         // this packet's destroys run before the NEXT packet's draws
         g_post_pending = fresh->post;
         g_post_pending_n = fresh->post_n;

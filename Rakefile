@@ -61,6 +61,7 @@ BIN_APPS   = %w[
   unlock_slider very_long_scroll empty
   tasksdown cosmic_planet
   gc_and_fps_counter
+  gpu_scroll
 ]
 BIN_HTML   = %w[
   html_gallery html_positions box_shadow box_shadow_showcase

@@ -247,6 +247,15 @@ module Egui
     # The overscan band (how far past the window the content stays
     # rasterized, in viewports) bounds how long the compositor can
     # scroll before the main thread's catch-up frame arrives.
+    # `texture: true` (GPU scroll, implies composited): the whole
+    # content is rasterized ONCE into a persistent offscreen texture
+    # and scrolling is one textured quad per tick on the render
+    # thread — no op replay, no band, no length limit. Static content
+    # only (a content change re-rasterizes; interactive widgets inside
+    # still work through the normal A-frame path). Ignored without
+    # detached render thread support; the render thread falls back to
+    # the translate path when the content carries ops it cannot bake
+    # (Mesh3D/shaders/video/blur) — see plans/completed/GPU_SCROLL.md.
     OVERSCAN_VIEWPORTS = 2.0
 
     def initialize(@max_height : Float64? = nil,
@@ -262,7 +271,8 @@ module Egui
                    @snap_step : Float64? = nil,
                    # `scrollbar-width: none`: no reserved strips, no bars —
                    # the viewport takes the full extent (Swiper-style bands).
-                   @show_bars : Bool = true)
+                   @show_bars : Bool = true,
+                   @texture : Bool = false)
     end
 
     # Конфигурация выданного из пула экземпляра — параметры повторяют
@@ -271,7 +281,7 @@ module Egui
               @vbar : Symbol = :right, @hbar : Symbol? = nil,
               @id : Id? = nil, @virtual : Bool = false,
               @composited : Bool = false, @snap_step : Float64? = nil,
-              @show_bars : Bool = true) : Nil
+              @show_bars : Bool = true, @texture : Bool = false) : Nil
       @content = nil
       @resp_id = nil
     end
@@ -309,6 +319,20 @@ module Egui
     SMOOTH_SALT    = 13_u64
     SMOOTH_T_SALT  = 14_u64
     SMOOTH_S2_SALT = 15_u64
+    # GPU-scroll content generation: bumped whenever the measured
+    # content size changes (the render thread re-rasterizes the
+    # offscreen texture only then; offset changes do NOT bump it —
+    # the texture covers the whole content regardless of the baked
+    # offset). STABLE_SALT keeps the size the current gen was baked
+    # for; PENDING_SALT/PENDING_N_SALT debounce: a drifted size must
+    # HOLD two consecutive frames before bumping (bistable layout
+    # dust — a label wrap flipping between two widths every frame —
+    # must not re-rasterize the RT per tick; an interactive resize
+    # re-bakes once, on settle, instead of per drag frame).
+    GEN_SALT = 16_u64
+    STABLE_SALT = 17_u64
+    PENDING_N_SALT = 18_u64
+    PENDING_SALT = 19_u64
     GRID_STREAM_MS = 80.0
     # Programmatic settle duration (Swiper speed default: 300ms).
     SCROLL_SETTLE = 0.3
@@ -882,14 +906,48 @@ module Egui
       # translates them by the live scroll offset — the classic path's
       # semantics with delta = 0, so output is pixel-identical until
       # the render thread actually scrolls.
-      composited = @composited && Egui::Driver::Base.composited_scroll?
-      band = Vec2.new(
-        @hbar ? viewport.width * OVERSCAN_VIEWPORTS : 0.0,
-        viewport.height * OVERSCAN_VIEWPORTS)
+      #
+      # GPU scroll (`texture: true`, plans/completed/GPU_SCROLL.md):
+      # the band is the WHOLE content (no overscan math, no length
+      # limit) — everything is recorded so the render thread can bake
+      # it into one offscreen texture and present it as a single quad.
+      # Row virtualization is disabled for the same reason: it cuts
+      # content below the fold, which the texture path must keep.
+      texture = @texture && Egui::Driver::Base.composited_scroll?
+      if texture # the gen/debounce slots survive the end-frame prune
+        memory.use_id(id.child(GEN_SALT))
+        memory.use_id(id.child(STABLE_SALT))
+        memory.use_id(id.child(PENDING_N_SALT))
+        memory.use_id(id.child(PENDING_SALT))
+      end
+      composited = (@composited || texture) &&
+                   Egui::Driver::Base.composited_scroll?
+      prev_content = memory.data.get_vec2(id.child(CONTENT_SALT),
+        Vec2.new(-1.0, -1.0))
+      band = texture ?
+        Vec2.new({prev_content.x, viewport.width}.max + viewport.width,
+          {prev_content.y, viewport.height}.max + viewport.height) :
+        Vec2.new(
+          @hbar ? viewport.width * OVERSCAN_VIEWPORTS : 0.0,
+          viewport.height * OVERSCAN_VIEWPORTS)
       if composited
+        # GPU-scroll descriptor payload: the PREVIOUS frame's content
+        # size and its generation (content changes bump it — see the
+        # post-yield check below). The first frame carries none (the
+        # render thread skips the texture until a real size exists);
+        # a size change re-rasterizes on the next frame's packet.
+        tex_cw, tex_ch, tex_gen = 0.0, 0.0, 0_u32
+        if texture && prev_content.x > 0.0 && prev_content.y > 0.0
+          tex_cw = prev_content.x
+          tex_ch = prev_content.y
+          tex_gen = memory.data.get_int(id.child(GEN_SALT), 0).to_u32
+        end
         ui.painter.scroll_begin(id.value, window, draw_offset,
           Vec2.new(max_h_prev, max_v_prev), band,
-          style.scroll_speed, can_v, can_h)
+          style.scroll_speed, can_v, can_h,
+          content_size: Vec2.new(tex_cw, tex_ch),
+          generation: tex_gen,
+          texture: texture)
         band_rect = Rect.new(
           Pos2.new(window.min.x - band.x, window.min.y - band.y),
           Pos2.new(window.max.x + band.x, window.max.y + band.y))
@@ -917,7 +975,9 @@ module Egui
       # against it.
       inner.scroll_port = ScrollPort.new(viewport, draw_offset)
       inner.clip = composited ? band_rect.not_nil! : window
-      if @virtual
+      # Row virtualization is off in texture mode (it cuts content
+      # below the fold — the offscreen texture must record everything).
+      if @virtual && !texture
         # Row virtualization state (Ui#virtual_row): the extent cache
         # lives in Memory (survives frames), keyed by this scroll's
         # id; the visible band is padded by VIRTUAL_MARGIN so a row
@@ -941,6 +1001,35 @@ module Egui
       content_size = inner.min_rect.size
       max_v = {content_size.y - kbd_view_h, 0.0}.max
       max_h = {content_size.x - viewport.width, 0.0}.max
+      # GPU-scroll generation (see the salt block): a drifted size must
+      # hold two consecutive frames before bumping the gen.
+      if texture
+        stable = memory.data.get_vec2(id.child(STABLE_SALT),
+          Vec2.new(-1.0, -1.0))
+        pending = memory.data.get_vec2(id.child(PENDING_SALT), Vec2.zero)
+        count = memory.data.get_int(id.child(PENDING_N_SALT), 0)
+        drifted = (content_size.x - stable.x).abs > 0.5 ||
+                  (content_size.y - stable.y).abs > 0.5
+        if !drifted
+          count = 0
+          pending = Vec2.zero
+        elsif (content_size.x - pending.x).abs <= 0.5 &&
+              (content_size.y - pending.y).abs <= 0.5
+          count &+= 1
+        else
+          pending = content_size
+          count = 1
+        end
+        if count >= 2
+          memory.data.set_int(id.child(GEN_SALT),
+            memory.data.get_int(id.child(GEN_SALT), 0) &+ 1)
+          memory.data.set_vec2(id.child(STABLE_SALT), pending)
+          count = 0
+          pending = Vec2.zero
+        end
+        memory.data.set_vec2(id.child(PENDING_SALT), pending)
+        memory.data.set_int(id.child(PENDING_N_SALT), count)
+      end
       # The stored offset keeps a rubber-band overshoot (mobile) so the
       # return spring can run on the next frames; anything further out
       # than the band could have stretched is content shrinkage — hard

@@ -929,6 +929,16 @@ module Egui
   # compositor). `offset` is what the recorded geometry already
   # bakes in; `max_offset`/`vertical`/`horizontal`/`speed` ride along
   # for the render thread's wheel handling (stage 2).
+  #
+  # `texture: true` (GPU scroll): the render thread rasterizes the
+  # bracket's content ONCE into a persistent offscreen render target
+  # sized to `content_size`, splices the content ops out of the
+  # packet and presents a single textured quad with the uv window
+  # shifted by the live offset — scrolling costs one quad per tick,
+  # no op replay at all. `generation` is the content version: the
+  # rasterization refreshes only when it changes (offset changes do
+  # not bump it — the texture covers the whole content, independent
+  # of the baked offset). See plans/completed/GPU_SCROLL.md.
   struct ScrollBracketCmd
     getter clip : Rect
     getter id : UInt64
@@ -943,11 +953,17 @@ module Egui
     getter? end : Bool
     getter clip_corners : CornerRadii?
     getter xform : Affine2?
+    getter content_size : Vec2
+    getter generation : UInt32
+    getter? texture : Bool
 
     def initialize(@clip : Rect, @id : UInt64, @window : Rect,
                    @offset : Vec2, @max_offset : Vec2, @band : Vec2,
                    @scroll_speed : Float64, @z : Int32,
-                   @vertical : Bool, @horizontal : Bool, @end : Bool)
+                   @vertical : Bool, @horizontal : Bool, @end : Bool,
+                   @content_size : Vec2 = Vec2.zero,
+                   @generation : UInt32 = 0_u32,
+                   @texture : Bool = false)
     end
 
     # Brackets keep their identity through re-clip passes: the window
@@ -1625,11 +1641,16 @@ module Egui
     # band so culling keeps overscan content alive. `offset` is the
     # scroll offset baked into the recorded geometry (what the content
     # was laid out against); the render thread's replay translates by
-    # the delta from it.
+    # the delta from it. `texture: true` additionally passes the whole
+    # content to the GPU-scroll path (one-time rasterization — see
+    # ScrollBracketCmd).
     def scroll_begin(id : UInt64, window : Rect, offset : Vec2,
                      max_offset : Vec2, band : Vec2,
                      scroll_speed : Float64, vertical : Bool,
-                     horizontal : Bool) : Nil
+                     horizontal : Bool,
+                     content_size : Vec2 = Vec2.zero,
+                     generation : UInt32 = 0_u32,
+                     texture : Bool = false) : Nil
       return if @scroll_bracket >= 0 # nesting inside one widget is a bug
       @scroll_mesh3d = false
       @scroll_window = window
@@ -1637,7 +1658,7 @@ module Egui
       @scroll_layer_ids << id
       @scroll_bracket = add(ScrollBracketCmd.new(@clip, id, window, offset,
         max_offset, band, scroll_speed, @layer, vertical, horizontal,
-        false))
+        false, content_size, generation, texture))
     end
 
     def scroll_end : Nil

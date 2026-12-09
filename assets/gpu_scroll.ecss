@@ -1,0 +1,50 @@
+/* gpu_scroll.ecss — стили демо GPU-прокрутки (плоская тёмная страница,
+   тот же тон, что appicon_gallery: #14161b). Селекторы — скоупы
+   «box-class.widget». Абзацы — 15px, приглушённый передний план;
+   заголовки экранов — акцент, чтобы позиция в текстуре читалась при
+   прокрутке. */
+
+body {
+  padding.top: 40;
+  padding.bottom: 80;
+  padding.left: 32;
+  padding.right: 32;
+}
+
+/* h1: 26px/700 */
+body.heading {
+  font_size: 26;
+  font_weight: 700;
+  letter_spacing: -0.5;
+  text_color: #e8eaf0;
+}
+
+/* подзаголовок: 14px muted */
+sub {
+  margin.top: 8;
+}
+sub.label {
+  font_size: 14;
+  text_color: #8a8f9c;
+}
+
+/* один «экран» lorem: заголовок + 5 абзацев ≈ высота вьюпорта */
+screen {
+  margin.top: 28;
+}
+screen-title {
+  margin.bottom: 14;
+}
+screen-title.label {
+  font_size: 18;
+  font_weight: 700;
+  text_color: #7ab8ff;
+}
+
+para {
+  margin.bottom: 12;
+}
+para.label {
+  font_size: 15;
+  text_color: #b8bdc7;
+}
