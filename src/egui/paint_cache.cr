@@ -137,17 +137,25 @@ module Egui
 
     def store(key : UInt64, entry : Entry) : Nil
       @entries.clear if @entries.size >= BUDGET_COMMANDS
+      # Свежесть от рождения: call sites исторически передают 0 (якобы
+      # «инициализация»), а always-on sweep (см. #tick) выметает такую
+      # запись на первом же тике — записи жили один кадр, каждый видимый
+      # виджет ре-рендерился каждый кадр. Штампуем текущий ген здесь —
+      # единственная точка, через которую проходят все сторы.
+      entry.last_gen = @gen
       @entries[key] = entry
     end
 
     # Frame clock (Context#end_frame): stale entries (unused for
-    # STALE frames) are evicted first, so a scrolled-away screen
-    # doesn't pin memory.
+    # STALE frames) are evicted every frame, so a scrolled-away
+    # screen doesn't pin memory. Sweeps run unconditionally — свежесть
+    # записи штампуется в #store (last_gen = @gen), иначе всегда-включённый
+    # sweep выметал бы свежие записи (записи жили один кадр — регрессия,
+    # ловилась лестницей alloc_bench ALLOC_FLY 0/5/40: 21/82/90 KiB).
     STALE = 3
 
     def tick : Nil
       @gen += 1
-      return if @entries.size < BUDGET_COMMANDS // 2
       @entries.reject! { |_, e| @gen - e.last_gen > STALE }
     end
 
