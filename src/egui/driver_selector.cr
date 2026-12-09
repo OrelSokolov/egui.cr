@@ -15,6 +15,17 @@ require "./driver/scroll_recorder"
 require "./driver/loop_guard"
 require "./driver/sokol"
 
+# Allocation profiling (the allocations_tracer.cr shard): compiled in
+# ONLY under
+# `-Dalloc_tracer` (ALLOC_TRACER=1 rake build:dev[<name>]). The shard
+# redefines GC.malloc/malloc_atomic/realloc — every allocation, from
+# runtime init on, logs kind/size/backtrace to stderr. Flag off — the
+# default, including library consumers — the shard isn't even
+# resolved, dev-dependency or not.
+{% if flag?(:alloc_tracer) %}
+  require "allocations_tracer"
+{% end %}
+
 module Egui
   # Run an app under the compiled-in driver. All options forward to
   # the driver (`Driver::Sokol.run` stays public for sokol-specific

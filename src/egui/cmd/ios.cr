@@ -72,6 +72,13 @@ module Egui
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{target}"]
         args << "-Dwithout_openssl" unless config.openssl
+        # ALLOC_TRACER=1: GC allocation tracer (dev profiling, the
+        # allocations_tracer.cr shard; on a simulator the log lands on
+        # the app's stderr — capture with `simctl launch --console-std`).
+        # Same env as the desktop rake build:dev / android build.
+        # NOTE: ENV#[] RAISES on a missing key — the nil-safe `?` is
+        # what keeps builds without the env working.
+        args << "-Dalloc_tracer" if ENV["ALLOC_TRACER"]?
         # The detached iOS loop (FULL_DETACHED phase 1) runs its A loop in
         # a Fiber::ExecutionContext::Concurrent on a worker thread while
         # main is parked in UIApplicationMain — the iOS Crystal (1.20)

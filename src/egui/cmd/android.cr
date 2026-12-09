@@ -87,6 +87,13 @@ module Egui
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{TRIPLE}",
                 "-Duse_pcre2", "-Dexecution_context"]
+        # ALLOC_TRACER=1: GC allocation tracer (dev profiling, the
+        # allocations_tracer.cr shard; gate/log on the device — system
+        # property debug.alloc_tracer + files/alloc.log, see the
+        # shard's README). Same env as the desktop rake build:dev.
+        # NOTE: ENV#[] RAISES on a missing key — the nil-safe `?` is
+        # what keeps builds without the env working.
+        args << "-Dalloc_tracer" if ENV["ALLOC_TRACER"]?
         # NO -Dwithout_openssl: the stdlib OpenSSL bindings compile
         # everywhere now — the .so links the static libssl/libcrypto
         # (see provision_statics), so pg/digest/SSL apps work by

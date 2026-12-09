@@ -62,6 +62,13 @@ dependencies:
 development_dependencies:
   sysinfo:
     github: OrelSokolov/sysinfo.cr
+  # Dev profiling: the GC allocation tracer (one require, включается
+  # сборкой ALLOC_TRACER=1 rake build:dev[<name>] → -Dalloc_tracer в
+  # src/egui/driver_selector.cr; разбор лога — resolve.rb этого же
+  # шарда). Dev-only: library consumers никогда не компилируют require
+  # (флаг выключен), им шар не нужен.
+  allocations_tracer:
+    github: OrelSokolov/allocations_tracer.cr
   # Demos only: examples/formulas.cr typesets TeX through the MathJax
   # core port and renders the SVG output via NanoSVG.
   mathjax:

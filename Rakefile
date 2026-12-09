@@ -614,6 +614,11 @@ def build_examples(names, opt_flags, label)
         # through build_examples.)
         dflags = %w[search1m logs_viewer].include?(name) || DARWIN ?
                  " -Dexecution_context " : ""
+        # ALLOC_TRACER=1: compile the GC allocation tracer in
+        # (-Dalloc_tracer → require "allocations_tracer" in
+        # src/egui/driver_selector.cr; разбор лога — resolve.rb
+        # шарда allocations_tracer.cr). Без env — стоковая сборка.
+        dflags += " -Dalloc_tracer " if ENV["ALLOC_TRACER"]
         cmd = "crystal build examples/#{name}.cr -o #{out} #{opt_flags}#{dflags}--link-flags \"#{flags}\""
         # Вывод компилятора буферизуется: параллельные сборки не
         # перемешивают строки, а результат красится целиком (зелёный
