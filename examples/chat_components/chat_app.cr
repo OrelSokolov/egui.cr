@@ -44,25 +44,31 @@ class ChatApp < Egui::App
   C_SUCCESS = Egui::Color32.rgb(0x5F, 0xD7, 0x87) # 78 success
 
   # One finalized line of the LOG zone, rendered once by role.
-  # `rows`/`wrap_width` are the SCROLL GEOMETRY: the entry's row
-  # count under the log's current width — kept in sync for the WHOLE
-  # log by #rewrap_all on every width change, so the scrollbar and the
-  # painted rows never disagree. `lines`/`lines_width` are the cheaper
-  # per-entry text cache: the actual wrapped text, laid out only for
-  # the visible entries (a layout row count that disagrees with the
-  # greedy estimate patches the tree on the spot — mono fonts make
-  # that a no-op in practice).
-  class Entry
-    getter role : Symbol
-    getter text : String
-    property lines : String
-    property rows : Int32
-    property wrap_width : Float64 = -1.0
-    property lines_width : Float64 = -1.0
+  #
+  # Хранится ВНЕ графа GC (Egui::NoHeap, m2-gc.tasks.md M2-T10):
+  # примитивы — байтами в буфере записей, String — текст-регион; весь
+  # 100k-лог для сборщика — два атомик-блока вместо 200k объектов
+  # (замер M2-T9: mark живого набора = 15-20 мс паузы на телефоне).
+  # rows — геометрия записи, живёт параллельным Array(Int32) (тоже
+  # атомик) и Фенвик @rows; кэша обёрнутого текста на запись больше
+  # нет — раскладку держит Fonts#layout (кэш по контенту).
+  enum Role
+    User
+    Assistant
+    ToolRun
+    ToolResult
+    Think
+    CI
+    Blank # the TUI separator line after a message
+  end
 
-    def initialize(@role : Symbol, @text : String)
-      @lines = @text
-      @rows = 1
+  class ChatMessage
+    include Egui::NoHeap
+
+    getter role : Role
+    getter text : String
+
+    def initialize(@role : Role, @text : String)
     end
   end
 
@@ -88,8 +94,11 @@ class ChatApp < Egui::App
     "Дальше по пьесе — вызов инструмента и ожидание CI: следи за пульсирующим кружком над полем ввода.",
   ]
 
-  getter log : Array(Entry)
-  @log = [] of Entry
+  getter log : Egui::NoHeapStore(ChatMessage)
+  @log = Egui::NoHeapStore(ChatMessage).new
+  # Rows per log entry, parallel to #log — the scroll geometry the
+  # Fenwick tree sums (Array(Int32) — атомик, GC не сканирует).
+  @entry_rows = [] of Int32
   @zones = {} of String => Zone   # insertion order = render order
   @draft = ""
   @play = 0                       # play counter → unique zone keys
@@ -98,7 +107,7 @@ class ChatApp < Egui::App
   # and a rewrap patches a delta O(log n) — the log's pixel geometry
   # stays queryable without walking 100k entries per frame.
   @rows = RowIndex.new
-  # The width the geometry (entry.rows) is currently wrapped under;
+  # The width the geometry (@entry_rows) is currently wrapped under;
   # nil until the first frame positions the log.
   @log_wrap_width : Float64? = nil
   # word → pixel width (the greedy row counter's cache; the vocabulary
@@ -161,7 +170,8 @@ class ChatApp < Egui::App
 
   def initialize
     super
-    @log = [] of Entry
+    @log = Egui::NoHeapStore(ChatMessage).new
+    @entry_rows = [] of Int32
     ctx.theme = Egui::Theme.dark
   end
 
@@ -175,23 +185,37 @@ class ChatApp < Egui::App
   # --- LOG zone ----------------------------------------------------------
 
   private def append(role : Symbol, text : String) : Nil
-    entry = Entry.new(role, text)
+    r = role_of(role)
     # New entries join the log with geometry already consistent with
     # the current width (after the first frame fixed @log_wrap_width).
-    if (w = @log_wrap_width) && role != :blank
-      entry.rows = greedy_rows(entry.text, w)
-      entry.wrap_width = w
-    end
-    @log << entry
-    @rows.push(entry.rows)
+    rows = (w = @log_wrap_width) && r != Role::Blank ?
+           greedy_rows(text, w) : 1
+    @log << ChatMessage.new(r, text)
+    @entry_rows << rows
+    @rows.push(rows)
     if role.in?(:user, :assistant) # the TUI blank line after a message
-      @log << Entry.new(:blank, "")
+      @log << ChatMessage.new(Role::Blank, "")
+      @entry_rows << 1
       @rows.push(1)
     end
     # Stick the log to the bottom: a huge offset clamps to max on the
     # next frame's layout (ScrollArea clamps after laying content out).
     ctx.memory.data.set_vec2(LOG_SCROLL, Egui::Vec2.new(0.0, 1e9))
     ctx.request_repaint
+  end
+
+  private def role_of(role : Symbol) : Role
+    case role
+    when :user        then Role::User
+    when :assistant   then Role::Assistant
+    when :tool_run    then Role::ToolRun
+    when :tool_result then Role::ToolResult
+    when :think       then Role::Think
+    when :ci          then Role::CI
+    when :blank       then Role::Blank
+    else
+      raise ArgumentError.new("unknown chat role: #{role}")
+    end
   end
 
   # --- wrap geometry ------------------------------------------------------
@@ -306,19 +330,19 @@ class ChatApp < Egui::App
   # on the very frame the width changed, so the scrollbar, the offsets
   # and the painted rows always agree (the greedy counter keeps this
   # at ~tens of ms for 100k entries instead of the seconds a full
-  # Fonts#layout pass would take).
+  # Fonts#layout pass would take). Распаковка записей здесь рождает
+  # короткоживущие String — только на самом resize, не в кадре.
   private def rewrap_all(wrap_w : Float64,
                          fonts : Egui::Fonts,
                          fs : Float64) : Nil
-    @log.each_with_index do |entry, i|
-      new_rows = entry.role == :blank ? 1 : greedy_rows(entry.text, wrap_w,
+    @log.each_with_index do |msg, i|
+      new_rows = msg.role.blank? ? 1 : greedy_rows(msg.text, wrap_w,
         fonts, fs)
-      if new_rows != entry.rows
-        @rows.add(i + 1, new_rows - entry.rows)
-        entry.rows = new_rows
+      old = @entry_rows.unsafe_fetch(i)
+      if new_rows != old
+        @rows.add(i + 1, new_rows - old)
+        @entry_rows.unsafe_put(i, new_rows)
       end
-      entry.wrap_width = wrap_w
-      entry.lines_width = -1.0 # laid-out text is stale; visible only
     end
     @log_wrap_width = wrap_w
   end
@@ -448,7 +472,7 @@ class ChatApp < Egui::App
       top = ->(i : Int32) do
         base + @rows.prefix(i) * line_h + i * gap
       end
-      height = ->(i : Int32) { @log.unsafe_fetch(i).rows * line_h }
+      height = ->(i : Int32) { @entry_rows.unsafe_fetch(i) * line_h }
 
       # First entry whose bottom edge crosses into the clip. The bulk
       # skip lands the cursor ON entry lo's top edge: the advance after
@@ -470,39 +494,39 @@ class ChatApp < Egui::App
       idx = lo
       while idx < n
         break if scroll.cursor.y > clip.max.y
-        entry = @log.unsafe_fetch(idx)
-        unless entry.role == :blank # blanks are always one empty row
-          if entry.lines_width != wrap_w # lay the visible text out
-            galley = fonts.layout(
-              [Egui::TextRun.new(entry.text, fs)], max_width: wrap_w)
-            lines = galley.rows.map(&.text)
-            entry.lines = lines.join('\n')
-            entry.lines_width = wrap_w
-            unless lines.size == entry.rows # greedy/layout disagreement
-              @rows.add(idx + 1, lines.size - entry.rows)
-              entry.rows = lines.size
-            end
+        msg = @log[idx]
+        unless msg.role.blank? # blanks are always one empty row
+          # Lay the visible text out: Fonts#layout кэшируется по
+          # контенту, свежий String из NoHeapStore попадает в хит;
+          # per-entry кэша обёрнутого текста больше нет (он держал
+          # живую копию на каждую прокрученную запись).
+          galley = fonts.layout(
+            [Egui::TextRun.new(msg.text, fs)], max_width: wrap_w)
+          lines = galley.rows.map(&.text)
+          text = lines.join('\n')
+          unless lines.size == @entry_rows.unsafe_fetch(idx) # greedy/layout disagreement
+            @rows.add(idx + 1, lines.size - @entry_rows.unsafe_fetch(idx))
+            @entry_rows.unsafe_put(idx, lines.size)
           end
-          text = entry.lines
-          case entry.role
-          when :user
+          case msg.role
+          when .user?
             scroll.rich(
               Egui::RichText.new("● #{text}").bold.color(C_USER),
               wrap: false)
-          when :assistant
+          when .assistant?
             scroll.rich(Egui::RichText.new("● #{text}").color(C_TEXT),
               wrap: false)
-          when :tool_run
+          when .tool_run?
             scroll.rich(
               Egui::RichText.new("● #{text}").bold.color(C_PRIMARY),
               wrap: false)
-          when :tool_result
+          when .tool_result?
             scroll.rich(Egui::RichText.new("→ #{text}").color(C_DIM),
               wrap: false)
-          when :think
+          when .think?
             scroll.rich(Egui::RichText.new("● #{text}").color(C_DIM),
               wrap: false)
-          when :ci
+          when .ci?
             scroll.rich(Egui::RichText.new("● #{text}").color(C_TELEM),
               wrap: false)
           end
