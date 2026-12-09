@@ -40,7 +40,7 @@ widget :subtr_leaf, cache: true do |node, ui, ctx, rt, r|
   ui.painter.rect(rect, 0.0, fill: Egui::Color32.rgba(0, 0, 0, 0))
 end
 
-widget :subtr_bad do |node, ui, ctx, rt, r|
+widget :subtr_bad, stateful: true do |node, ui, ctx, rt, r|
   SUBTR_RUNS << "bad"
   ui.allocate_space(Egui::Vec2.new(10.0, 10.0))
 end
@@ -127,7 +127,7 @@ describe "exml retained subtrees" do
     SUBTR_RUNS.size.should be > shown_runs
   end
 
-  it "an impure subtree (a non-cache tag inside) never caches" do
+  it "an impure subtree (a stateful tag inside) never caches" do
     SUBTR_RUNS.clear
     ctx = Egui::Context.new
     rt = Egui::Exml::Runtime.new

@@ -167,6 +167,10 @@ module Egui
     # long-press never also clicks); the widget under the pointer keeps
     # seeing plain down/hover.
     LONG_PRESS_TIME = 0.5
+
+    # Interaction epoch (m2-gc, #begin_frame): сетка квантования позиции
+    # указателя в фолде — см. комментарий в #begin_frame.
+    EPOCH_POS_QUANT = 4.0
     @long_press_done : Bool = false
     @long_press_fired : Bool = false
     @long_press_pos : Pos2? = nil
@@ -289,6 +293,11 @@ module Egui
       @transform_anims = TransformAnims.new
       @keyframe_anims = KeyframeAnims.new
       @open_popups = Set(Id).new
+      # Interaction epoch (m2-gc, #begin_frame): растёт при любом
+      # изменении ввода/вердикт-входов — сворачивается в subtree-ключи
+      # (см. комментарий в #begin_frame).
+      @interact_epoch = 1_u64
+      @interact_fold = 0_u64
     @popups_opened_this_frame = Set(Id).new
     @tooltip_starts = {} of Id => Float64
     @menu_open = nil
@@ -568,6 +577,51 @@ module Egui
       # rule, upstream egui behavior).
       @focus_press_pos = input.pointer_pos if input.pointer_pressed?
 
+      # --- interaction epoch (m2-gc, subtree-ключи) -----------------------
+      # Всё, от чего зависит #interaction_state КАКОГО УГОДНО id (позиция
+      # и кнопки указателя, окклюзия hover_top_z, модальность, зажатый
+      # клик-кандидат, drag, глубина disabled/force_state), сворачивается
+      # в один UInt64; изменение ЛЮБОГО входа = эпоха выросла. Свернув
+      # эпоху в ключи subtree-кэша, получаем: хендлер, минтящий СВОИ id
+      # (слайдер, степпер — id вне зоны видимости key-машины), после
+      # любого изменения ввода прогоняется заново, кадр оседает. На
+      # статичном кадре без ввода эпоха стабильна → реплей. Over-
+      # инвалидация (один лишний полный кадр) дёшево; under-инвалидация
+      # (замороженный кадр) — единственная настоящая опасность дефолтного
+      # кэширования, её эта эпоха и закрывает.
+      #
+      # ПОЗИЦИЯ КВАНТУЕТСЯ (сетка EPOCH_POS_QUANT пт): точная позиция в
+      # фолде делала каждый кадр движения мыши новым ключом КАЖДОГО
+      # subtree → лавина записей под меняющимися ключами → периодический
+      # clear-по-бюджету paint-кэша → визуальный фликер и потерянные
+      # клики (живое приложение). Сетка ограничивает живой набор записей
+      # (STALE=3 кадра выметает хвост), hover-лаг bounded ≤4 пт
+      # движения — незаметен; жёсткие гейты (нажатие/драг/фокус) точны
+      # покадрово. (Константа сетки — EPOCH_POS_QUANT, на уровне класса.)
+      #
+      # hover_top_z СОЗНАТЕЛЬНО НЕ В ФОЛДЕ: он вычисляется из прошлого
+      # кадра и зависит от того, ЧТО реплеилось — fold→ключ→entry→
+      # регистрации→hz→fold замыкалось в петлю (припаркованный указатель:
+      # hz осциллировал nil↔0, эпоха росла каждый кадр, курсор мерцал
+      # Pointer/Default, промахи +10/кадр). Его вердикт-следствия видны
+      # ключам через fold_hover_states (hover-вердикты узлов) и через
+      # pointer/press-входы; новый слой-окклюдер меняет hover-вердикты →
+      # фолд → ключ — той же петли не возникает, вердикт первичен.
+      fold = 0xcbf29ce484222325_u64
+      if (pos = @pointer_pos)
+        fold = (fold &* 31 &+
+          ((pos.x / EPOCH_POS_QUANT).floor.to_i64.unsafe_as(UInt64))) &* 31 &+
+          ((pos.y / EPOCH_POS_QUANT).floor.to_i64.unsafe_as(UInt64))
+      end
+      fold = fold &* 31 &+ @pointer_down.unsafe_as(UInt64)
+      fold = fold &* 31 &+ @modal_open.unsafe_as(UInt64)
+      fold = fold &* 31 &+ (@potential_click_id.try(&.value) || UInt64::MAX)
+      fold = fold &* 31 &+ (@dragging_id.try(&.value) || UInt64::MAX)
+      fold = fold &* 31 &+ @disabled_depth.to_u64!
+      fold = fold &* 31 &+ @forced_state.size.to_u64!
+      @interact_epoch += 1 if fold != @interact_fold
+      @interact_fold = fold
+
       navigate_focus(input)
     end
 
@@ -650,6 +704,26 @@ module Egui
     # readable map at the next #end_frame.
     def set_box_hover(id : Id, hovered : Bool) : Nil
       @box_hovers_next[id] = hovered
+    end
+
+    # Interaction epoch (m2-gc, сворачивается в subtree-ключи): растёт
+    # в #begin_frame при любом изменении вердикт-входов.
+    getter interact_epoch : UInt64
+
+    # Debug (EGUI_HOVERDBG): строковое представление входов epoch-фолда
+    # для диагностики нестабильных входов.
+    def interact_fold_debug : String
+      pos = @pointer_pos
+      String.build do |io|
+        io << "q=" << (pos ? "#{(pos.x / EPOCH_POS_QUANT).floor},#{(pos.y / EPOCH_POS_QUANT).floor}" : "nil")
+        io << " hz=" << @hover_top_z.inspect
+        io << " click=" << @potential_click_id.inspect
+        io << " drag=" << @dragging_id.inspect
+        io << " modal=" << @modal_open
+        io << " dis=" << @disabled_depth
+        io << " fs=" << @forced_state.size
+        io << " fold=" << @interact_fold.to_s(16)
+      end
     end
 
     # The state string ("hover"/"active"/nil) a widget's cascade will

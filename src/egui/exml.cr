@@ -3593,7 +3593,8 @@ module Egui
           @key_names.clear
           @state_tree_memo.clear
           @row_cacheable.clear
-          @row_dep_names.clear
+          @row_deps.clear
+          @page_blocks.clear
         end
         # The markup-edge scan runs on the FIRST frame too (a fresh
         # document's version is 0 — same as @doc_version's start, so
@@ -3636,20 +3637,34 @@ module Egui
                 rt.strings["_modal_button"] = label
                 rt.fire(on_act.not_nil!) if on_act
               }
+              # Мемо-блок страницы (m2-gc): env замыкания r.page
+              # захватывает стабильные (page/ctx/rt/self) ссылки —
+              # создавался заново каждую страницу каждый кадр. Копия
+              # page в локал обязательна: переменная цикла живёт в
+              # слоте блока each и мутирует между итерациями.
+              p = page
+              mblock = (@page_blocks[p]? || begin
+                b = ->(ui : Egui::Ui) {
+                  record_state_debug(p, ctx, rt)
+                  render_children(p, ui, ctx, rt)
+                }
+                @page_blocks[p] = b
+                b
+              end)
               r.modal(id, title: interp(page.title_attr, rt),
                 buttons: page.buttons_list,
-                on_button: on_act ? on_button : nil) do |ui|
-                # The router draws ONLY the current route's block: the
-                # registry describes the page(s) actually on screen,
-                # not every registered one.
-                record_state_debug(page, ctx, rt)
-                render_children(page, ui, ctx, rt)
-              end
+                on_button: on_act ? on_button : nil, &mblock)
             else
-              r.page(id, title: interp(page.title_attr, rt)) do |ui|
-                record_state_debug(page, ctx, rt)
-                render_children(page, ui, ctx, rt)
-              end
+              p = page
+              pblock = (@page_blocks[p]? || begin
+                b = ->(ui : Egui::Ui) {
+                  record_state_debug(p, ctx, rt)
+                  render_children(p, ui, ctx, rt)
+                }
+                @page_blocks[p] = b
+                b
+              end)
+              r.page(id, title: interp(page.title_attr, rt), &pblock)
             end
           end
         end
@@ -4922,6 +4937,8 @@ module Egui
         style_ver = ctx.stylesheet.version
         if (memo = key_memo_hit?(node, rt, cls, style_ver))
           Egui::Bench.count("exml.key.memo")
+          # HOVERFLICKER-BISECT: interact_epoch убран из ключа. Вернуть:
+          # дописать ctx.memory.interact_epoch в оба tuple ниже.
           return {node.path, memo.fold, memo.resolve_id,
                   memo.resolve_hover_id, fold_hover_states(node, ctx),
                   subtree_generation(node)}.hash
@@ -4997,6 +5014,15 @@ module Egui
         node.attrs.each_value do |v|
           v.scan(INTERP_NAME) { |m| names << m[1] }
         end
+        # if=/unless= читают слоты напрямую (голое имя или {шаблон}) —
+        # их имена тоже в мемо, иначе флип слота не бастнет key-memo и
+        # фолд вердикта опоздает бы на кадр (см. #fold_subtree).
+        {% for cond in %w[if_cond unless_cond] %}
+          if (c = node.{{ cond.id }})
+            c.scan(INTERP_NAME) { |m| names << m[1] }
+            names << c unless c.includes?('{')
+          end
+        {% end %}
         node.children.each { |c| walk_dep_names(c, names) }
       end
 
@@ -5010,13 +5036,22 @@ module Egui
       # nil forever (Memory#interaction_state mirrors the verdict
       # deterministically), so pure children cost two hash lookups
       # each and nothing else. Inert row/column containers recurse
-      # through (they never interact themselves).
+      # through (they never interact themselves). The "#{path}/hover"
+      # Id is MEMOIZED (see @@row_hover_ids) — composing and hashing
+      # it per node per frame was a per-row string churn.
       private def fold_hover_states(node : Node, ctx : Context) : UInt64
         path = node.path
         id = node.id
+        hover_id = if (hid = @@row_hover_ids[path]?)
+          hid
+        else
+          @@row_hover_ids.clear if @@row_hover_ids.size >= 8192
+          hid = Id.from("#{path}/hover")
+          @@row_hover_ids[path] = hid
+          hid
+        end
         h = ctx.memory.interaction_state(id).hash &
-            ctx.memory.interaction_state(
-              Egui::Id.from("#{path}/hover")).hash
+            ctx.memory.interaction_state(hover_id).hash
         node.children.each do |c|
           case c.kind
           when .custom?, .row?, .column?
@@ -5048,6 +5083,10 @@ module Egui
       # Fold one node's name + attrs (dynamic ones re-interpolated),
       # then its children recursively. UInt64 overflow wraps — the
       # chain is a plain rolling hash, same trade as the paint cache.
+      # An if=/unless= node folds its RESOLVED verdict (the branch it
+      # shows): a flip changes the fold, the key, the capture — with
+      # the cond's slot in the dep-name memo (#walk_dep_names), the
+      # memo busts the same frame the slot flips.
       private def fold_subtree(node : Node, rt : Runtime) : UInt64
         h = node.name.hash
         node.attrs.each do |k, v|
@@ -5055,14 +5094,26 @@ module Egui
           h = h &* 1_000_003 &+
               (v.includes?('{') ? rt.interpolate(v) : v).hash
         end
+        if node.if_cond || node.unless_cond
+          h = h &* 1_000_003 &+ (visible?(node, rt) ? 1_u64 : 0_u64)
+        end
         node.children.each { |c| h = h &* 1_000_003 &+ fold_subtree(c, rt) }
         h
       end
 
-      # The subtree may only hold `cache:`-marked custom tags and inert
-      # row/column builtins, with no conditionals anywhere inside.
+      # The subtree may only hold cacheable custom tags and inert
+      # builtins (row/column/box), with no state-gates inside (an
+      # appear run is fine: the generation fold + the global animation
+      # gate cover the entrance; a `scroll` attr is gated earlier, in
+      # #custom_subtree_key).
       private def subtree_pure?(node : Node) : Bool
-        return false if node.if_cond || node.unless_cond
+        # HOVERFLICKER-BISECT: if=/unless= снова запрещены в чистых
+        # поддеревьях (старое поведение), box убран из инертных
+        # встроенных; state_gate оставлен в запрете (как в
+        # #row_children_cacheable?) — меньше реплеев, безопаснее.
+        # Вернуть: `return false if node.state_gate`, `.row?, .column?,
+        # .box?`.
+        return false if node.if_cond || node.unless_cond || node.state_gate
         node.children.all? do |c|
           case c.kind
           when .row?, .column?
@@ -5182,7 +5233,10 @@ module Egui
       # stateful widgets (sliders, inputs) or nested repeats render
       # uncached.
       @row_cacheable = {} of String => Bool
-      @row_dep_names = {} of String => Array(String)
+      @row_deps = {} of String => Array(RowDep)
+      # Мемо-блоки страниц роутера (m2-gc, #render_routes_body): env
+      # r.page/r.modal-замыканий создаётся один раз на страницу.
+      @page_blocks = {} of Egui::Exml::Node => Proc(Egui::Ui, Nil)
 
       private def row_children_cacheable?(node : Node) : Bool
         if (c = @row_cacheable[node.path]?)
@@ -5219,20 +5273,16 @@ module Egui
                                   ctx : Context) : UInt64?
         return nil if Egui.pull_diff?
         return nil unless row_children_cacheable?(node)
-        names = (@row_dep_names[node.path]? ||
-                 begin
-                   extracted = [] of String
-                   node.children.each { |c| walk_dep_names(c, extracted) }
-                   extracted.uniq!
-                   @row_dep_names.clear if @row_dep_names.size >= 4096
-                   @row_dep_names[node.path] = extracted
-                   extracted
-                 end)
+        names = row_deps(node, as_name)
         h = row_key.hash &* 1_000_003 &+ i.hash
         h = h &* 1_000_003 &+ ctx.stylesheet.version
         h = h &* 1_000_003 &+ @doc_version
+        # HOVERFLICKER-BISECT: interact_epoch из строк-ключей убран —
+        # любое движение указателя (квант 4 пт) переключало ВСЕ строки
+        # live↔replay, курсор мерцал. Вернуть:
+        # h = h &* 1_000_003 &+ ctx.memory.interact_epoch
         names.each do |n|
-          h = h &* 1_000_003 &+ row_dep_value(n, as_name, row, i, rt).hash
+          h = h &* 1_000_003 &+ row_dep_value(n, row, i, rt).hash
         end
         node.children_under(row_key).each do |child|
           h = h &* 1_000_003 &+ row_fold_hover(child, ctx)
@@ -5240,17 +5290,50 @@ module Egui
         h
       end
 
-      # One dependency name resolved the way the row's ScopedRuntime
-      # would answer it: the row's own field (under as_name), the row
-      # index, or the parent store's slot (the scope's fallthrough).
-      private def row_dep_value(name : String, as_name : String,
+      # One dependency of a repeat-row template, PRE-RESOLVED against
+      # the row scope (m2-gc): the name set is static per repeat node,
+      # so the "#{as_name}." prefix test and the field suffix are paid
+      # once, not per row per frame. :index = the row index, :field =
+      # the row's own field under `suffix`, :parent = the parent
+      # store's slot under `name` (the scope's fallthrough).
+      private record RowDep, name : String, kind : Symbol, suffix : String
+
+      # The row-scope view of #subtree_dep_names for one repeat node
+      # (see RowDep): names walked once, kinds resolved against the
+      # repeat's `as_name` (stable per node).
+      @row_deps = {} of String => Array(RowDep)
+
+      private def row_deps(node : Node, as_name : String) : Array(RowDep)
+        if (deps = @row_deps[node.path]?)
+          return deps
+        end
+        names = [] of String
+        node.children.each { |c| walk_dep_names(c, names) }
+        names.uniq!
+        prefix = "#{as_name}."
+        deps = names.map do |n|
+          if n == "_i"
+            RowDep.new(n, :index, "")
+          elsif n.starts_with?(prefix)
+            RowDep.new(n, :field, n[(as_name.size + 1)..])
+          else
+            RowDep.new(n, :parent, "")
+          end
+        end
+        @row_deps.clear if @row_deps.size >= 4096
+        @row_deps[node.path] = deps
+        deps
+      end
+
+      # One dependency resolved the way the row's ScopedRuntime would
+      # answer it — allocation-free on the hot path (see RowDep).
+      private def row_dep_value(dep : RowDep,
                                 row : Hash(String, String), i : Int32,
                                 parent : Runtime) : String
-        return index_str(i) if name == "_i"
-        if name.starts_with?("#{as_name}.")
-          row[name[(as_name.size + 1)..]]? || ""
-        else
-          parent.lookup(name) || ""
+        case dep.kind
+        when :index  then index_str(i)
+        when :field  then row[dep.suffix]? || ""
+        else               parent.lookup(dep.name) || ""
         end
       end
 
@@ -5701,15 +5784,34 @@ end
 #   end
 #                                  # NOT cache: — Time-relative
 #
-# `cache: true` ALSO promises the handler is a pure function of
-# (attrs, store, style, region) — no time-driven output, no edit or
-# popup state — letting the renderer replay its subtree from the
-# paint cache (see Renderer#custom_subtree_key). A pure container
-# (panel) keeps the mark even when its CHILDREN render through the
-# regular dispatch: the purity walk checks the children's tags.
-def widget(name : String | Symbol, cache : Bool = false,
+# `cache: true` promises the handler is a pure function of (attrs,
+# store, style, region, interaction epoch) — the renderer replays its
+# subtree from the paint cache (see Renderer#custom_subtree_key). A
+# pure container (panel) keeps the mark even when its CHILDREN render
+# through the regular dispatch: the purity walk checks the children's
+# tags.
+#
+# INVERTED DEFAULT (браузерная семантика): кэшируемо ПО УМОЛЧАНИЮ —
+# retained paint под immediate API для любого тега без явного
+# opt-out. Correctness несёт interaction-epoch в ключах (любое
+# изменение ввода → ключи → полный прогон → кадр оседает; статичный
+# кадр реплеится) плюс существующие гейты: hover/active-fold,
+# generation (ре-появления), глобальный animation-gate,
+# subtree_hit_ok? (фокус/нажатие внутри поддерева = прогон без
+# записи). Опция `stateful: true` — ВЫКЛЮЧАЕТ кэш для хендлеров,
+# чей вывод зависит от того, что эпоха не видит: время (живые часы,
+# RND), фоновые фиберы/таймеры, edit-стейт вне Memory-interact.
+# `cache: false` — синоним (обратная совместимость); `cache: true`
+# теперь ничего не меняет (дефолт).
+def widget(name : String | Symbol, cache : Bool? = nil,
+            stateful : Bool = false,
             &handler : Egui::Exml::Renderer::CustomHandler) : Nil
   tag = name.to_s
+  # HOVERFLICKER-BISECT: инвертированный дефолт ВЫКЛЮЧЕН — старое
+  # поведение, кэш только явным `cache: true` (stateful: теперь
+  # неважно, тег без `cache: true` не кэшируется). Вернуть:
+  # cacheable = cache.nil? ? !stateful : cache
+  cacheable = cache == true
   # Per-tag bench span: the span table answers "which block renders
   # worst" without hand-written spans per widget. Self time excludes
   # nested tags, so a panel's row excludes the cards it walks inside.
@@ -5720,5 +5822,5 @@ def widget(name : String | Symbol, cache : Bool = false,
     Egui::Bench.span("exml.tag.#{tag}") { inner.call(node, ui, ctx, rt, r) }
   end
   Egui::Exml.widgets[tag] = wrapped
-  Egui::Exml.cacheable_tags << tag if cache
+  Egui::Exml.cacheable_tags << tag if cacheable
 end

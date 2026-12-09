@@ -359,7 +359,9 @@ end
 
 # `<search-bar bind="q" hint/>` — the rounded search field; typing
 # writes the buffer into the string slot (the input contract).
-widget "search-bar" do |node, ui, ctx, rt, r|
+# stateful: edit/IME-стейт живёт в Memory виджета — фокус-гейт
+# подсобит, но состав текста вне слотов до write-back (m2-gc).
+widget "search-bar", stateful: true do |node, ui, ctx, rt, r|
   key = Egui::ExmlMobile.attr_s(node, rt, "bind")
   text = key ? rt.string(key) :
            Egui::ExmlMobile.attr_s(node, rt, "text") || ""
@@ -374,7 +376,8 @@ end
 
 # `<pin-input bind="code" count on_filled/>` — the digit cells; typing
 # writes the buffer into the string slot, completion fires on_filled.
-widget "pin-input" do |node, ui, ctx, rt, r|
+# stateful: edit-стейт (m2-gc), см. search-bar.
+widget "pin-input", stateful: true do |node, ui, ctx, rt, r|
   key = Egui::ExmlMobile.attr_s(node, rt, "bind")
   text = key ? rt.string(key) :
            Egui::ExmlMobile.attr_s(node, rt, "text") || ""
@@ -568,7 +571,8 @@ end
 
 # `<pull-to-refresh refreshing="{b}" label/>` — the spinner strip
 # shown while the (app-driven) refresh runs.
-widget "pull-to-refresh" do |node, ui, ctx, rt, r|
+# stateful: жест + спиннер (m2-gc).
+widget "pull-to-refresh", stateful: true do |node, ui, ctx, rt, r|
   key = Egui::ExmlMobile.attr_s(node, rt, "bind")
   refreshing = key ? rt.bool(key) :
                Egui::ExmlMobile.attr_b(node, rt, "refreshing", false)
@@ -595,7 +599,8 @@ widget "badge" do |node, ui, ctx, rt, r|
 end
 
 # `<skeleton rows height/>` — the loading placeholder column.
-widget "skeleton" do |node, ui, ctx, rt, r|
+# stateful: shimmer-анимация — время не входит ни в один ключ (m2-gc).
+widget "skeleton", stateful: true do |node, ui, ctx, rt, r|
   rows = Egui::ExmlMobile.attr_i(node, rt, "rows", 3)
   height = node.attrs["height"]? ?
              Egui::ExmlMobile.attr_f(node, rt, "height", 64.0) : nil
@@ -604,7 +609,8 @@ widget "skeleton" do |node, ui, ctx, rt, r|
 end
 
 # `<circular-progress value text/>` — the ring gauge (value 0..1).
-widget "circular-progress" do |node, ui, ctx, rt, r|
+# stateful: indeterminate-спин — время (m2-gc).
+widget "circular-progress", stateful: true do |node, ui, ctx, rt, r|
   value = Egui::ExmlMobile.attr_f(node, rt, "value", 0.0).clamp(0.0, 1.0)
   text = Egui::ExmlMobile.attr_s(node, rt, "text")
   id = Egui::ExmlMobile.attr_s(node, rt, "id") || node.path
