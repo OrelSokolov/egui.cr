@@ -1875,26 +1875,88 @@ module Egui
           getter cap : Int32
 
           def initialize(@cap : Int32)
-            # String.build, NOT " " * cap: the multiplication CACHES the
-            # char count at creation (16 spaces → size 16); after the
-            # byte mutations the real count differs (multi-byte UTF-8
-            # separators), and the stale size walks readers past the
-            # string's end — every byte of a '·'/'—' rendered as its
-            # own .notdef diamond (the HUD artifact). A built String
-            # computes its size by scanning, so it stays correct.
-            @str = String.build { |io| cap.times { io << ' ' } }
+            # Two traps of mutating a Crystal String's bytes in place,
+            # both hit by this class:
+            #
+            # 1. " " * cap caches the char count at creation (@length =
+            #    cap); " " * cap vs String.build was the first .notdef
+            #    round — String.build leaves @length lazy, which only
+            #    DELAYED the poisoning (see 2).
+            #
+            # 2. String#size caches its result in @length ONCE, and
+            #    String#each_char takes the single-byte fast path when
+            #    bytesize == size — yielding U+FFFD per non-ASCII BYTE.
+            #    The HUD paints a line every frame but writes it only
+            #    at the 6 Hz tick: a frame can shape the still-unwritten
+            #    buffer (e.g. the gc line once @@gc_budget fills mid-
+            #    window), caching @length = cap, and every later '·'
+            #    renders as a PAIR of ⍰ diamonds (bytes valid, decoder
+            #    byte-wise — the "encoding mismatch" that wasn't one).
+            #
+            # The seed '·' at the tail: one multi-byte char makes
+            # @length ≠ bytesize no matter when the first .size lands,
+            # so the single-byte fast path is unreachable for this
+            # string's whole life. The first pad overwrites the seed
+            # along with the rest of the tail.
+            @str = String.build { |io|
+              (cap - 2).times { io << ' ' }
+              io << '·'
+            }
             @ptr = @str.to_unsafe
           end
 
           # Pad the tail after a snprintf return value (spaces, not
-          # NULs — a NUL byte draws .notdef). A byte loop: cap is a
-          # few dozen bytes, at a 6 Hz tick.
+          # NULs — a NUL byte draws .notdef). n is the WOULD-BE
+          # length: when the format ran past cap (the gc line's
+          # numbers regularly did), snprintf truncated to cap-1
+          # bytes and dropped its NUL exactly at byte cap-1 — where
+          # the old clamp(0, cap) fill never reached, so the NUL
+          # stayed and rendered .notdef. Fill from min(n, cap-1) so
+          # the terminator is always overwritten. A byte loop: cap
+          # is a few dozen bytes, at a 6 Hz tick.
           def pad(n : Int32) : Nil
             sp = ' '.ord.to_u8!
-            i = n.clamp(0, cap)
+            i = n.clamp(0, cap - 1)
             while i < cap
               @ptr[i] = sp
               i += 1
+            end
+            sanitize_utf8
+          end
+
+          # The same truncation can cut a multi-byte UTF-8 char
+          # ('·', '—') in half — snprintf counts bytes, not chars —
+          # and an orphaned lead byte (or a stray continuation)
+          # renders .notdef too. Blank any invalid sequence back to
+          # spaces. Whole-buffer walk: cap is a few dozen bytes at
+          # the 6 Hz tick, and everything before the cut was written
+          # whole, so this only ever fires on the tail.
+          private def sanitize_utf8 : Nil
+            sp = ' '.ord.to_u8!
+            i = 0
+            while i < cap
+              b = @ptr[i]
+              if b < 0x80
+                i += 1
+                next
+              end
+              len = case b
+                    when 0xC2..0xDF then 2
+                    when 0xE0..0xEF then 3
+                    else                 0
+                    end
+              ok = len > 0 && i + len <= cap
+              k = i + 1
+              while ok && k < i + len
+                ok = (@ptr[k] & 0xC0) == 0x80
+                k += 1
+              end
+              if ok
+                i += len
+              else
+                @ptr[i] = sp
+                i += 1
+              end
             end
           end
         end
@@ -1909,7 +1971,12 @@ module Egui
         # Live lines as FmtLines (zero-alloc, see FmtLine): the
         # formatting moved into #refresh_table_strings — the 6 Hz tick.
         @@alloc_line = FmtLine.new(48)
-        @@gc_line = FmtLine.new(64)
+        # 72: the realistic worst case ("gc 999.9/s · 999.9 ms/s (STW)
+        # · max 999 ms · heap 99999 MiB · mk 99") is 69 bytes — cap 64
+        # truncated routinely, clipping the "mk N" tail (and, before
+        # FmtLine#pad learned to overwrite the truncation NUL, drawing
+        # .notdef at the line's end every frame).
+        @@gc_line = FmtLine.new(72)
         @@fps_line = FmtLine.new(64)
         @@tbl_at = -1
         @@tbl_fps = ""
