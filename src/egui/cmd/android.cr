@@ -233,6 +233,27 @@ module Egui
         # manifest; the boot-time extractor (Egui::Assets.unpack)
         # unpacks the APK assets into the app's data dir from that list.
         if (astage = asset_stage("android"))
+          # aapt (v1) rejects non-ASCII filenames outright ("Invalid
+          # filename. Unable to add.") — e.g. assets/music/«Северный
+          # поворот».mp3 kills EVERY android build of a project whose
+          # assets carry localized names. Drop them with a log note and
+          # rewrite the ASSET_INDEX so the runtime extractor doesn't
+          # chase ghosts; the iOS/host stages keep everything (those
+          # delivery paths handle UTF-8 names fine).
+          dropped = 0
+          Dir.glob(File.join(astage, "**", "*")).sort.reverse.each do |f|
+            rel = f[(astage.size + 1)..]
+            next if rel.each_byte.all? { |b| b < 0x80 }
+            FileUtils.rm_rf(f)
+            dropped += 1
+          end
+          if dropped > 0
+            Cmd.log("android assets: dropped #{dropped} non-ASCII path(s) — aapt v1 cannot pack them")
+            files = Dir.glob(File.join(astage, "**", "*"))
+              .select { |f| File.file?(f) && File.basename(f) != ASSET_INDEX }
+              .map { |f| f[(astage.size + 1)..] }
+            File.write(File.join(astage, ASSET_INDEX), files.sort.join('\n') + "\n")
+          end
           aapt_args << "-A" << astage
         end
         aapt_args += ["-I", platform_jar, "-F", unaligned, stage]
