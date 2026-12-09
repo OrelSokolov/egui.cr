@@ -1026,6 +1026,18 @@ module Egui
     # end_frame.
     def set_cursor_icon(icon : CursorIcon) : Nil
       @cursor_icon = icon
+      # Subtree capture (Ui#cached_subtree): the call follows the
+      # widget's own #interact registration, so the LAST log entry is
+      # that registration — stamp the icon so a subtree replay can
+      # re-set it while hovered (replays don't run the widget). A
+      # replay nested inside an OUTER capture pushes its translated
+      # registration first, so the stamp lands on it and propagates
+      # into the outer entry.
+      if (log = @interact_log) && !log.empty?
+        ia = log.last
+        ia.cursor_icon = icon
+        log[-1] = ia
+      end
     end
 
     # --- two-pass layout (Flex) ------------------------------------------

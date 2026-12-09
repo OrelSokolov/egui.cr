@@ -1345,6 +1345,12 @@ module Egui
       return yield self unless key
       return yield self if @ctx.measuring?
       return yield self if PaintCache.disabled?
+      # An active text selection: the selectable cells inside must
+      # re-register and re-paint their highlight strips every frame —
+      # a replay does neither (the leaf cache has the same escape
+      # hatch, Label#paint_cache_key's any_selection? nil). Run live,
+      # no store.
+      return yield self if @ctx.text_selection.any_selection?
       # While ANY animation runs anywhere, a stored entry may not REPLAY
       # (its content can be mid-flight) — but the block still runs UNDER
       # CAPTURE below, refreshing the entry: without that, a transition's
@@ -1382,12 +1388,28 @@ module Egui
             entry.interacts.each do |ia|
               r = ia.rect
               c = ia.clip
-              @ctx.interact(ia.id,
-                Rect.new(Pos2.new(r.min.x + dx, r.min.y + dy),
-                  Pos2.new(r.max.x + dx, r.max.y + dy)),
-                ia.sense, ia.layer,
+              irect = Rect.new(Pos2.new(r.min.x + dx, r.min.y + dy),
+                Pos2.new(r.max.x + dx, r.max.y + dy))
+              resp = @ctx.interact(ia.id, irect, ia.sense, ia.layer,
                 Rect.new(Pos2.new(c.min.x + dx, c.min.y + dy),
                   Pos2.new(c.max.x + dx, c.max.y + dy)))
+              # The recorded hover cursor (see Interact#cursor_icon):
+              # replays don't run the widget, so re-set the imperative
+              # icon here — a label's Text, a slider's Grab, a button's
+              # custom cursor — instead of degrading to the generic
+              # click/Default one (#interact already set the click
+              # cursor; this overwrites it with the recorded one).
+              if (icon = ia.cursor_icon) && resp.hovered?
+                @ctx.set_cursor_icon(icon)
+              end
+              # Selectable-text keep-alive (the leaf twin is
+              # Label#cache_replay's reregister): a cell that ran live
+              # at least once stays registered across replay frames, so
+              # the global selection gesture can still hit-test it —
+              # without this, a press over a replayed row finds no cell
+              # under the pointer and the selection never starts.
+              # No-op for ids with no cell (buttons etc.).
+              @ctx.text_selection.reregister(ia.id, irect)
             end
             PaintCache.replay_subtree(entry, dx, dy, painter)
           end
@@ -1401,17 +1423,26 @@ module Egui
         return
       end
       # Miss: run the block under capture.
+      # HOVERFLICKER-BISECT: захват с открытым до infinite клипом
+      # ВЫКЛЮЧЕН (было: полный bucket для поддеревьев на краю вьюпорта
+      # + reclip на реплее) — блок работает под ambient-клипом, как
+      # до этого. Вернуть: раскомментировать строки с shadow0/clip.
       cmd0 = painter.snapshot
       counter0 = @child_counter
       epoch0 = painter.xform_epoch
       origin0 = @max_rect.min
       clip0 = painter.clip
+      # shadow0 = painter.shadow_clip
+      # painter.clip = Rect.infinite
+      # painter.shadow_clip = Rect.infinite
       log = [] of PaintCache::Interact
       outer_log = @ctx.swap_interact_log(log)
       begin
         yield self
       ensure
         @ctx.swap_interact_log(outer_log)
+        # painter.clip = clip0
+        # painter.shadow_clip = shadow0
       end
       # The subtree's key changed — its output changed.
       painter.mark_dirty(@min_rect) if min_rect = @min_rect
@@ -1423,8 +1454,6 @@ module Egui
           "xfm"
         elsif !(m2 = @min_rect)
           "nominrect"
-        elsif !(clip0.min.x <= m2.min.x && clip0.max.x >= m2.max.x && clip0.min.y <= m2.min.y && clip0.max.y >= m2.max.y)
-          "clip clip0=#{clip0.min.x.round.to_i},#{clip0.min.y.round.to_i},#{clip0.max.x.round.to_i},#{clip0.max.y.round.to_i} mr=#{m2.min.x.round.to_i},#{m2.min.y.round.to_i},#{m2.max.x.round.to_i},#{m2.max.y.round.to_i}"
         elsif !(bucket2 = painter.take_bucket(cmd0))
           "nobucket"
         elsif bucket2[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
@@ -1434,21 +1463,35 @@ module Egui
         end
         STDERR.puts "REFUSAL #{reason} key=#{key.to_s(16)[0,10]}"
       end
-      if painter.xform_epoch == epoch0 &&
-         (mr = @min_rect) &&
-         clip0.min.x <= mr.min.x && clip0.max.x >= mr.max.x &&
-         clip0.min.y <= mr.min.y && clip0.max.y >= mr.max.y &&
+      mr = @min_rect
+      # HOVERFLICKER-BISECT: хранятся только полностью clip-contained
+      # захваты — straddle/off-screen ветки (открытый bucket с
+      # sentinel, reclip_commands, truncate_to) отключены, старый
+      # гейт. Вернуть: развернуть ветки contained/degenerate/outside.
+      if mr && painter.xform_epoch == epoch0 &&
          (bucket = painter.take_bucket(cmd0)) &&
-         !bucket[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
-        # Dedupe the interactions by id, LAST registration wins (the
-        # later one carries the z-meaningful geometry).
-        dedup = {} of UInt64 => PaintCache::Interact
-        log.each { |ia| dedup[ia.id.value] = ia }
-        cache.store(full, PaintCache::Entry.new(
-          @id, (@child_counter - counter0).to_i32, mr.size, Sense.none,
-          origin0, clip0, bucket[0], bucket[1], 0,
-          interacts: dedup.values, cursor: @cursor, min_rect: mr))
+         !bucket[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) } &&
+         clip0.min.x <= mr.min.x && clip0.max.x >= mr.max.x &&
+         clip0.min.y <= mr.min.y && clip0.max.y >= mr.max.y
+        store_subtree_entry(cache, full, counter0, mr, origin0,
+          clip0, bucket, log)
       end
+    end
+
+    # The shared tail of #cached_subtree's store paths: dedupes the
+    # recorded interactions (last registration wins — the later one
+    # carries the z-meaningful geometry) and files the entry.
+    private def store_subtree_entry(cache : PaintCache, full : UInt64,
+                                    counter0 : UInt64, mr : Rect,
+                                    origin : Pos2, ambient : Rect,
+                                    bucket : Tuple(Array(PaintCmd), Array(Int32)),
+                                    log : Array(PaintCache::Interact)) : Nil
+      dedup = {} of UInt64 => PaintCache::Interact
+      log.each { |ia| dedup[ia.id.value] = ia }
+      cache.store(full, PaintCache::Entry.new(
+        @id, (@child_counter - counter0).to_i32, mr.size, Sense.none,
+        origin, ambient, bucket[0], bucket[1], 0,
+        interacts: dedup.values, cursor: @cursor, min_rect: mr))
     end
 
     # A subtree hit may replay only on a frame with no live gesture

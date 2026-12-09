@@ -3870,6 +3870,21 @@ module Egui
           FrameBench.span("end_frame", bt)
           FrameBench.alloc_report("end_frame", ab)
 
+          # EGUI_HOVERDBG=1 (диагностика фликера указателя): покадрово —
+          # позиция/кнопки указателя, эпоха, вердикт-входы, состояние
+          # кэша. Одна строка на кадр, только при включённом env.
+          if (hoverdbg = ENV["EGUI_HOVERDBG"]?) && hoverdbg != "0"
+            pc = app.ctx.paint_cache
+            pos = app.ctx.input.pointer_pos
+            mem = app.ctx.memory
+            STDERR.printf(
+              "[hoverdbg] pos=%s down=%s epoch=%d cursor=%s pcache h=%d m=%d size=%d | %s\n",
+              pos.try { |p| "#{p.x.round(1)},#{p.y.round(1)}" } || "nil",
+              app.ctx.input.pointer_down?, mem.interact_epoch,
+              app.ctx.cursor_icon, pc.hits, pc.misses, pc.size,
+              mem.interact_fold_debug)
+          end
+
           Egui::Phase.set "scroll_blockers"
           # Non-composited scroll sinks (textareas, terminals, plots)
           # ride the packet as blockers: the render thread forwards

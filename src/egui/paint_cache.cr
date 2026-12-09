@@ -51,9 +51,17 @@ module Egui
       getter sense : Sense
       getter layer : LayerId
       getter clip : Rect
+      # The hover cursor the widget declared right after this
+      # registration (Context#set_cursor_icon stamps it during a
+      # capture): a subtree replay re-sets it when the re-registered
+      # interact is hovered — replays don't run the widget, so the
+      # imperative Text/Grab/custom icons would otherwise degrade to
+      # the generic click/Default one.
+      property cursor_icon : CursorIcon? = nil
 
       def initialize(@id, @rect, @sense, @layer,
-                     @clip : Rect = Rect.infinite)
+                     @clip : Rect = Rect.infinite,
+                     @cursor_icon : CursorIcon? = nil)
       end
     end
 
