@@ -88,6 +88,11 @@ module Egui
     # HTML engine's run path (the class-chain `word_spacing` style key
     # is the other channel — see #ui). nil = unset.
     property word_spacing : Float64? = nil
+    # Ключ контекст-меню (m2-gc): "context_menu_#{id.value}" собирался
+    # на каждый кадр в #paint_cache_key. Лейбл из пула живёт кадрами —
+    # строка мемоизирована и перевычисляется только при смене id.
+    @cm_key : String? = nil
+    @cm_key_for : UInt64? = nil
     # CSS `letter-spacing` (px between glyphs) — the same two channels
     # as `word_spacing` (the class-chain `letter_spacing` key is read
     # first, see #ui). nil = unset.
@@ -136,6 +141,9 @@ module Egui
       @baseline_shift = 0.0
       @word_spacing = nil
       @letter_spacing = nil
+      # @cm_key НЕ чистится: гарант @cm_key_for == id.value перевычислит
+      # строку при смене id — очистка на каждый reset убивала мемо
+      # (пул зовёт reset каждый кадр).
     end
 
     # ReusableObject: полная реинициализация к состоянию .new —
@@ -154,6 +162,17 @@ module Egui
       @id_name = id
       @line_height = line_height
       @align = align
+    end
+
+    # Мемо "context_menu_#{id.value}" (см. @cm_key): строка та же, пока
+    # id виджета тот же (пул переиспользует объект под другие лейблы).
+    private def context_menu_key(id : Id) : String
+      if (k = @cm_key) && @cm_key_for == id.value
+        k
+      else
+        @cm_key_for = id.value
+        @cm_key = "context_menu_#{id.value}"
+      end
     end
 
     # The tri-state `userselect` resolved for THIS frame: nil (the
@@ -229,7 +248,7 @@ module Egui
         return nil if ctx.input.secondary_pressed? ||
                       ctx.input.secondary_down? ||
                       ctx.input.secondary_released?
-        return nil if ctx.popup_open?("context_menu_#{id.value}")
+        return nil if ctx.popup_open?(context_menu_key(id))
         if ctx.text_selection.any_selection?
           # This cell's slice of the selection rides the key — the
           # baked strips make the selection part of the cached paint.

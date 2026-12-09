@@ -13,7 +13,7 @@ module Egui
   # a secondary-button press over the widget opens a popup menu at the
   # pointer; built on the same popup system as `Ui#menu_button`, so
   # `menu_item` rows close it and a click elsewhere dismisses it.
-  class Response
+  struct Response
     # `long_press_if` gates the touch long-press opening: when given,
     # the menu opens on a long-press only while the callable holds
     # (text fields pass "a selection already exists" — the Android

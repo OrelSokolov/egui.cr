@@ -573,6 +573,9 @@ module Egui
       @frame_arena = FrameArena.new
       # Per-class widget pools (см. #widget_pools).
       @widget_pools = {} of String => PoolBase
+      # Id попапов по строковому имени (m2-gc, #popup_open?): Id.from
+      # на каждый вызов — две интерполяции на лейбл на кадр в реплее.
+      @popup_id_cache = {} of String => Id
       # Id панелей по строковому имени: интерполяция "panel/#{id}"
       # собиралась заново каждый кадр (47 Б/панель, m2-gc floor). Id
       # детерминирован байтами строки — кэш возвращает тот же Id без
@@ -2129,7 +2132,12 @@ module Egui
     end
 
     def popup_open?(id : String) : Bool
-      @memory.open_popups.includes?(Id.from("popup/#{id}"))
+      # Id мемоизирован по строке (m2-gc): Id.from("popup/#{id}")
+      # собирался заново на каждый вызов — Label#paint_cache_key спрашивает
+      # про контекст-меню каждый кадр (hit-путь реплея). Id детерминирован
+      # байтами строки, кэш возвращает тот же Id.
+      pid = (@popup_id_cache[id]? || (@popup_id_cache[id] = Id.from("popup/#{id}")))
+      @memory.open_popups.includes?(pid)
     end
 
     def open_popup(id : String) : Nil

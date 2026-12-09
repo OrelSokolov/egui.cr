@@ -17,7 +17,7 @@
 module Egui
   # egui `Response::context_menu` for a prebuilt `ContextMenu` — the
   # class-based twin of the block version in containers/menu.cr.
-  class Response
+  struct Response
     def context_menu(menu : ContextMenu) : self
       context_menu { |menu_ui| menu.render(menu_ui) }
       self

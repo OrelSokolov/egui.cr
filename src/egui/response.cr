@@ -3,7 +3,12 @@
 # Everything here is derived per frame; nothing is stored.
 
 module Egui
-  class Response
+  # VALUE-тип (как Response в Rust-egui): вердикты кадра, копируются по
+  # значению — интеракция больше не рождает объект на куче (m2-gc:
+  # пол виджетов, ~207 Б/виджет/кадр ушли). Хранение в ivar/замыкании
+  # боксирует как любую структуру — кросс-кадровое хранение и так было
+  # вне контракта («derived per frame; nothing is stored»).
+  struct Response
     getter ctx : Context
     getter id : Id
     getter rect : Rect

@@ -964,6 +964,16 @@ module Egui
     # the widget runs, it is the Context's `current_widget` — the
     # inspector records kind/class/properties per id from it (nil for
     # interact calls not coming from an `Ui#add`).
+    # Спан-имя реплея (m2-gc): "#{class.name} (cached)" интерполировалось
+    # на каждый хит paint-кэша (~48 Б/виджет/кадр). Имя класса стабильно —
+    # кэш по строке, lookup без аллокаций.
+    private REPLAY_SPANS = {} of String => String
+
+    def self.replay_span_name(widget : Widget) : String
+      name = widget.class.name
+      REPLAY_SPANS[name]? || (REPLAY_SPANS[name] = "#{name} (cached)")
+    end
+
     def add(widget : Widget) : Response
       # Flex interception (see #flex_capture): the widget becomes a
       # flex item, laid out in its own cell by the Flex algorithm.
@@ -1088,7 +1098,7 @@ module Egui
         # The "(cached)" suffix keeps replay cost visible as its own
         # PerfOverlay row (a hit runs no Widget#ui, so the plain
         # class-name span would show nothing for cached widgets).
-        resp = Egui::Bench.span("#{widget.class.name} (cached)") do
+        resp = Egui::Bench.span(Ui.replay_span_name(widget)) do
           Egui::Bench.span("paintcache.mint") do
             entry.ids_consumed.times { next_widget_id }
           end
