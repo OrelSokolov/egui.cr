@@ -132,7 +132,7 @@ module Egui
                       ctx.input.secondary_pressed? ||
                       ctx.input.secondary_down? ||
                       ctx.input.secondary_released?
-        return nil if ctx.popup_open?("context_menu_#{id.value}")
+        return nil if ctx.context_menu_popup_open?(id)
         if ctx.text_selection.any_selection?
           # The cell's selection slice rides the key (baked strips);
           # an unregistered cell runs for real once so it registers.

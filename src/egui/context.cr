@@ -576,6 +576,10 @@ module Egui
       # Id попапов по строковому имени (m2-gc, #popup_open?): Id.from
       # на каждый вызов — две интерполяции на лейбл на кадр в реплее.
       @popup_id_cache = {} of String => Id
+      # Id контекст-меню-попапа по ЗНАЧЕНИЮ id виджета (m2-gc,
+      # #context_menu_popup_open?): покадровый вопрос «открыто ли
+      # контекст-меню» не строит строку вообще.
+      @context_menu_popup_ids = {} of UInt64 => Id
       # Id окна и его resize-грипа по заголовку (m2-gc, #window): две
       # интерполяции "window/#{title}…" собирались заново каждый кадр.
       @window_ids = {} of String => Tuple(Id, Id)
@@ -584,6 +588,9 @@ module Egui
       # детерминирован байтами строки — кэш возвращает тот же Id без
       # аллокации; растёт до числа уникальных имён панелей приложения.
       @panel_ids = {} of String => Id
+      # Id страницы и её back-кнопки по имени (m2-gc, #page_pid):
+      # Page#show собирал "page/#{id}…" заново каждый кадр.
+      @page_ids = {} of String => Tuple(Id, Id)
       # Retained paint output of widgets (see paint_cache.cr).
       @paint_cache = PaintCache.new
       @theme = Theme.dark
@@ -2154,6 +2161,19 @@ module Egui
       @memory.open_popups.includes?(pid)
     end
 
+    # Context-menu twin of #popup_open? for the per-frame key path: the
+    # widget's own Id in, the popup Id out — no "context_menu_#{…}"
+    # string is built at all (m2-gc: pooled Label/RichLabel objects
+    # rotate between widgets, so a per-OBJECT string memo missed every
+    # frame; the Id memo lives here, keyed by the widget id value —
+    # the string is paid once per widget, on the first lookup).
+    def context_menu_popup_open?(id : Id) : Bool
+      pid = (@context_menu_popup_ids[id.value]? ||
+             (@context_menu_popup_ids[id.value] =
+               Id.from("popup/context_menu_#{id.value}")))
+      @memory.open_popups.includes?(pid)
+    end
+
     def open_popup(id : String) : Nil
       @popup_opened_this_frame = true
       @memory.open_popup(Id.from("popup/#{id}"))
@@ -2702,6 +2722,12 @@ module Egui
     # см. @panel_ids (кэш детерминирован байтами строки, тот же Id).
     private def panel_pid(id : String) : Id
       (@panel_ids[id] ||= Id.from("panel/#{id}"))
+    end
+
+    # Id страницы и её back-кнопки по строковому имени (m2-gc, Page#show):
+    # интерполяции "page/#{id}…" собирались заново каждый кадр.
+    def page_pid(id : String) : Tuple(Id, Id)
+      (@page_ids[id] ||= {Id.from("page/#{id}"), Id.from("page/#{id}/back")})
     end
 
     private def panel_ui(id : String, rect : Rect, layout : Layout,
