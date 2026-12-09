@@ -59,6 +59,7 @@ BIN_APPS   = %w[
   inputs_oracle context_menu webfonts download_folder_open file_open
   folder_gallery scroll_anim appicon_gallery style_tag_demo
   unlock_slider very_long_scroll empty
+  pingpong
   tasksdown cosmic_planet
   gc_and_fps_counter
   gpu_scroll
