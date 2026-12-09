@@ -576,6 +576,9 @@ module Egui
       # Id попапов по строковому имени (m2-gc, #popup_open?): Id.from
       # на каждый вызов — две интерполяции на лейбл на кадр в реплее.
       @popup_id_cache = {} of String => Id
+      # Id окна и его resize-грипа по заголовку (m2-gc, #window): две
+      # интерполяции "window/#{title}…" собирались заново каждый кадр.
+      @window_ids = {} of String => Tuple(Id, Id)
       # Id панелей по строковому имени: интерполяция "panel/#{id}"
       # собиралась заново каждый кадр (47 Б/панель, m2-gc floor). Id
       # детерминирован байтами строки — кэш возвращает тот же Id без
@@ -1813,7 +1816,11 @@ module Egui
 
     def window(title : String, default_pos : Pos2 = Pos2.new(24.0, 24.0),
                width : Float64 = 380.0, &block : Ui ->) : Nil
-      win_id = Id.from("window/#{title}")
+      # Id мемоизированы по заголовку (m2-gc): заголовки окон — константы
+      # приложения, Id детерминирован байтами строки.
+      win_id, grip_id = (@window_ids[title]? ||
+        (@window_ids[title] = {Id.from("window/#{title}"),
+                               Id.from("window/#{title}/resize_grip")}))
       layer = LayerId.new(Order::Middle, win_id)
       pad = style.spacing.window_padding
       title_size = style.title_font_size || (style.font_size * 1.1)
@@ -1904,7 +1911,6 @@ module Egui
       grip = Rect.from_min_size(
         Pos2.new(outer.max.x - grip_size, outer.max.y - grip_size),
         Vec2.new(grip_size, grip_size))
-      grip_id = Id.from("window/#{title}/resize_grip")
       grip_resp = interact(grip_id, grip, Sense.drag, layer)
       grip_resp.on_hover_and_drag_cursor(CursorIcon::NwseResize)
       if grip_resp.dragged?

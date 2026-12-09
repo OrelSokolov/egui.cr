@@ -1217,6 +1217,12 @@ module Egui
     def initialize
       @commands = [] of PaintCmd
       @layers = [] of Int32
+      # Сортированный вывод (m2-gc >M2-T2): переиспользуемый буфер
+      # counting-sort — раньше каждый несортированный кадр рождал
+      # Array(PaintCmd).build(n) (~448 Б × n, окно+панель = ~13 KiB).
+      # Контракт волатильности прежний: результат валиден до следующего
+      # вызова (как и быстрый путь, возвращающий @commands).
+      @sorted_commands = [] of PaintCmd
       @layer = Order::Background.z
       @clip = Rect.new(Pos2.new(-1e9, -1e9), Pos2.new(1e9, 1e9))
       @shadow_clip = Rect.new(Pos2.new(-1e9, -1e9), Pos2.new(1e9, 1e9))
@@ -2187,15 +2193,25 @@ module Egui
       end
       # Pointer pass (no bounds checks): a stable placement into the
       # prefixed buckets — for each z, ascending insertion order.
-      Array(PaintCmd).build(n) do |buffer|
-        commands = @commands.to_unsafe
-        n.times do |i|
-          z = layers[i]
-          buffer[cursors[z]] = commands[i]
-          cursors[z] += 1
-        end
-        n
+      # The output is the painter's own persistent buffer (m2-gc
+      # >M2-T2: the old Array.build(n) allocated ~448 B × n every
+      # unsorted frame — window-over-panel layouts regress layers
+      # EVERY frame): grown to high-water, truncated to n, refilled.
+      # Volatility contract: valid until the next call.
+      out = @sorted_commands
+      if out.size < n
+        (out.size...n).each { out << NoopCmd.new }
+      elsif out.size > n
+        out.truncate(0...n)
       end
+      commands = @commands.to_unsafe
+      buffer = out.to_unsafe
+      n.times do |i|
+        z = layers[i]
+        buffer[cursors[z]] = commands[i]
+        cursors[z] += 1
+      end
+      out
     end
   end
 end

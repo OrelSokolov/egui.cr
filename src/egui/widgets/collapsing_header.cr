@@ -39,14 +39,21 @@ module Egui
       if open
         indent = ui.style.spacing.indent
         origin = ui.cursor + Vec2.new(indent, 0.0)
-        body = ui.child_ui(
+        # Пул внутренних регионов (m2-gc): тело раньше рождалось через
+        # #child_ui — новый Ui каждый кадр; тот же контракт, что у
+        # ScrollArea (release в ensure).
+        body = ui.pooled_child_ui(
           Rect.from_min_size(origin,
             Vec2.new(ui.max_rect.width - indent, 1e6)),
           id.child(0xFFFF_u64))
-        yield body
-        ui.min_rect = ui.min_rect.union(body.min_rect)
-        ui.cursor = Pos2.new(ui.max_rect.min.x,
-          body.min_rect.bottom + ui.style.spacing.item_spacing.y)
+        begin
+          yield body
+          ui.min_rect = ui.min_rect.union(body.min_rect)
+          ui.cursor = Pos2.new(ui.max_rect.min.x,
+            body.min_rect.bottom + ui.style.spacing.item_spacing.y)
+        ensure
+          ui.ctx.ui_pool.release(body)
+        end
       end
 
       response

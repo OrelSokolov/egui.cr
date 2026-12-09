@@ -12,8 +12,17 @@
 Апрельский пересбор (после фиксов ниже, DEV-окружение, A/B против
 pristine в одной среде, `tmp/floor_probe.cr`): floor пустого кадра
 1137 → 163 B/frame (begin 65 / end 98), панель без скролла 114 B,
-window-сценарий 1.6 → 1.3 KiB, hello 6.0 → 5.4 KiB. Закрытые
-источники (каждый — точечный фикс, не режим рендера):
+window-сценарий 1.6 → 1.3 KiB, hello 6.0 → 5.4 KiB. Второй заход
+(путь реплея виджетов, `tmp/widget_floor_probe.cr` +
+`tmp/hello_live_probe.cr`): label 700 → 330 B, window-механика
+515 → 18 B, CollapsingHeader (Ui тела) −640 B, hello-lite
+5.5 → 3.3 KiB, живой HelloApp (routes+телеметрия) ~19 → 5.7 KiB.
+Ключевой фикс — M2-T2 (буфер): несортированный кадр (окно поверх
+панели — z-регрессия КАЖДЫЙ кадр) рождал Array(PaintCmd).build(n)
+~13 KiB/кадр; теперь переиспользуемый @sorted_commands (контракт
+волатильности прежний). Живые числа hello — через новый
+Egui::LiveText (строка 4 Гц, между обновлениями те же кэш-хиты).
+Закрытые источники (каждый — точечный фикс, не режим рендера):
 
 - `Memory#begin_frame`/`TextSelection#begin_frame`: ротационные хеши
   `scroll_rects`/`cells` — новый Hash каждый кадр → swap + clear;
@@ -21,14 +30,33 @@ window-сценарий 1.6 → 1.3 KiB, hello 6.0 → 5.4 KiB. Закрытые
   смене screen_rect/insets (объект иммутабелен);
 - `Id.from("panel/#{id}")` — интерполяция на каждый рендер панели →
   кэш `@panel_ids` (Id детерминирован байтами строки);
+- `Id.from("window/#{title}")` + `…/resize_grip` — две интерполяции
+  на окно на кадр → кэш `@window_ids`;
+- `Context#popup_open?` → мемо `@popup_id_cache` (Id.from на каждый
+  вызов); Label: мемо "context_menu_#{id}" (не чистится в reset —
+  гарант @cm_key_for);
 - `Context#pool_for(Ui, ->{…})` — фабрика боксилась на каждый вызов →
   block-параметр + lookup-first; горячий пул Ui — ленивый
   `Context#ui_pool` (фабрика материализуется один раз);
-- `ScrollArea#render`: внутренний `Ui` через `#child_ui` — новый Ui
-  каждый кадр (главный источник, ~700 B) → `#pooled_child_ui` +
-  release в ensure (тот же контракт, что у панельного пула);
+- `ScrollArea#render`/`CollapsingHeader`: внутренний `Ui` через
+  `#child_ui` — новый Ui каждый кадр (главный источник, ~700 Б) →
+  `#pooled_child_ui` + release в ensure (тот же контракт, что у
+  панельного пула);
+- `Response` — класс → struct (value-семантика, как Rust-egui):
+  интеракция не рождает объект на куче; реопены в menu.cr/
+  context_menu.cr как struct;
+- `Ui#paint_cache_add`: "#{class.name} (cached)" — интерполяция на
+  каждый хит → мемо REPLAY_SPANS;
+- `Painter#commands_in_layer_order`: несортированный путь — свежий
+  `Array(PaintCmd).build(n)` (~13 KiB/кадр при окне-поверх-панели) →
+  переиспользуемый `@sorted_commands` (>M2-T2, быстрый путь прежний);
 - `flush_central_panel`: wrapper-блок с захватом → позиционная
-  передача Proc (`&central[1]`).
+  передача Proc (`&central[1]`);
+- `Egui::LiveText` (новый, src/egui/live_text.cr): живые числа без
+  мусора — блок хранится в объекте (замыкание один раз), строка
+  перевычисляется раз в interval, repaint будится по расписанию.
+  examples/hello.cr переведён на него (плюс убран request_repaint
+  на каждый кадр).
 
 Решение по архитектуре (разговор про «full retained mode»): НЕ
 переходим — движок уже гибрид (retained страницы/paint-cache/layout-
@@ -39,8 +67,12 @@ window-сценарий 1.6 → 1.3 KiB, hello 6.0 → 5.4 KiB. Закрытые
 переписывая виджеты.
 
 Остаток пола 163 B (begin 65 / end 98) — разрез по M2-T5-методике.
-Живое окно поверх пола: HUD сам держит request_repaint (300fps полных
-кадров) и капает стрингами/перешейпом живых чисел — см. M2-T4.
+Остаток пути виджетов: label ~330 B/кадр (квантование GC.stats
+размазывает атрибуцию по interact/style/cache-механике — нужен
+инструмент точнее, чем дельты total_bytes), page-механика routes
+~1.7 KiB/кадр, burst'ы LiveText 4 Гц. Живое окно поверх пола: HUD
+сам держит request_repaint (300fps полных кадров) и капает
+стрингами/перешейпом живых чисел — см. M2-T4.
 
 Это продолжение §3 FPS_OPTIMIZATION.md («нулевая аллокация в
 стационарном кадре») на аллокационной оси: та же идея — retained
@@ -61,21 +93,22 @@ GC.stats.total_bytes по фазам begin/update/end_frame, отчёт B/frame.
 умолчанию — сейчас счётчик ставится, но строку бюджета не видно без
 EGUI_BENCH.
 
-# {todo|feature} >M2-T2< Painter: переиспользование командного буфера
+# {doing|feature} >M2-T2< Painter: переиспользование командного буфера
 
 - depends:
   - >M2-T1<
 
-`Painter#commands_in_layer_order` строит `Array(PaintCmd).build(n)`
-каждый кадр (painter.cr) — при n=22 и sizeof(PaintCmd)=448 это
-~10 KiB/frame каждому приложению. Переиспользовать буфер, как уже
-переиспользуется `@commands` (clear + refill, растёт до high-water).
-Заодно разрубить вечно-несортированный случай: deferred central panel
-флашится после верхних слоёв → layer regression → sorted fast-path
-(вернуть @commands как есть) не срабатывает никогда; починить
-порядок флаша/слоёв, чтобы стационарный кадр шёл по fast-path.
-Воли-контракт (#commands_in_layer_order, painter.cr) сохраняется.
-A/B: B/frame −10 KiB на hello, спеки painter/cascade зелёные.
+БУФЕР СДЕЛАН (переиспользуемый `@sorted_commands`, high-water +
+truncate; контракт волатильности прежний, A/B: живой hello
+−13 KiB/frame — окно-поверх-панели регрессит слои КАЖДЫЙ кадр).
+Осталась вторая половина: разрубить вечно-несортированный случай —
+deferred central panel флашится после верхних слоёв, окно (Middle)
+рендерится раньше панелей (Background) → z-регрессия → sorted
+fast-path (вернуть @commands как есть) не срабатывает. Починить
+порядок флаша/слоёв, чтобы стационарный кадр шёл по fast-path —
+тогда сортировка (и буфер) не нужны вовсе.
+A/B: B/frame и `layers.unsorted` счётчик на hello, спеки
+painter/cascade зелёные.
 
 # {todo|feature} >M2-T3< PaintCmd: ужать union
 

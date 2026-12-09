@@ -17,11 +17,37 @@ class HelloApp < Egui::App
   @opened : String? = nil
   @opened_many = [] of String
 
+  # Живые числа без мусора (m2-gc >M2-T4a, Egui::LiveText): строка
+  # перевычисляется 4 раза в секунду, между обновлениями лейбл бьёт в
+  # paint/layout-кэш — стационарный кадр без аллокаций. Раньше каждый
+  # кадр рождал новые строки + galley (промах layout-кэша).
+  @fps_text : Egui::LiveText
+  @gc_text : Egui::LiveText
+
   # GC telemetry: allocation delta per frame + collection counter
   # (GC.stats has no collection count, so detect a GC run by the
   # bytes_since_gc counter resetting between frames).
   @gc_prev = GC.stats
   @gc_collections = 0
+
+  def initialize
+    super
+    @fps_text = Egui::LiveText.new(0.25) do |ctx|
+      "FPS: #{"%.1f" % ctx.fps}  (frame #{(ctx.input.dt * 1000).round(1)} ms)"
+    end
+    @gc_text = Egui::LiveText.new(0.25) do |ctx|
+      st = GC.stats
+      alloc = st.total_bytes - @gc_prev.total_bytes
+      @gc_collections += 1 if st.bytes_since_gc < @gc_prev.bytes_since_gc
+      @gc_prev = st
+      if Egui::Driver::Sokol.paused?
+        "GC: telemetry paused"
+      else
+        "GC: #{@gc_collections} collections, #{"%.1f" % (alloc / 1024.0)} KiB/frame, " \
+          "heap #{"%.1f" % (st.heap_size / 1024.0 / 1024.0)} MiB (#{"%.0f" % (st.free_bytes / 1024.0)} KiB free)"
+      end
+    end
+  end
 
   def update(ctx : Egui::Context) : Nil
     # The routed app: hello world IS the root page (root/root) — the
@@ -71,33 +97,13 @@ class HelloApp < Egui::App
         end
 
         # FPS + GC telemetry panel pinned to the bottom of the screen.
-        # Immediate mode allocates geometry every frame; in Crystal that
-        # lands on the Boehm GC, so watch alloc/frame and collection
-        # frequency (a spike in collections mid-frame = stutter risk).
+        # LiveText обновляет строки 4 Гц; между обновлениями кадр
+        # без аллокаций (repaint будит LiveText сам, по расписанию —
+        # прежний request_repaint на каждый кадр держал полный рендер
+        # непрерывно).
         ctx.bottom_panel("fps") do |ui|
-          # A live meter needs live frames: with on-demand repaint an
-          # idle app re-emits cached commands and this label freezes —
-          # and dt measures gaps between FULL frames, so the EMA slides
-          # toward the full-frame rate, not the display rate. Request a
-          # repaint every frame while the telemetry is on screen.
-          ctx.request_repaint
-          ui.label("FPS: #{"%.1f" % ctx.fps}  (frame #{(ctx.input.dt * 1000).round(1)} ms)")
-
-          if Egui::Driver::Sokol.paused?
-            # PAUSE=1 (deterministic screenshots, tmp/sdftest): live
-            # counters differ run to run — show the frozen form so two
-            # legs draw the identical frame.
-            ui.label("GC: telemetry paused")
-          else
-            st = GC.stats
-            alloc = st.total_bytes - @gc_prev.total_bytes
-            @gc_collections += 1 if st.bytes_since_gc < @gc_prev.bytes_since_gc
-            ui.label(
-              "GC: #{@gc_collections} collections, #{"%.1f" % (alloc / 1024.0)} KiB/frame, " \
-              "heap #{"%.1f" % (st.heap_size / 1024.0 / 1024.0)} MiB (#{"%.0f" % (st.free_bytes / 1024.0)} KiB free)"
-            )
-            @gc_prev = st
-          end
+          ui.label(@fps_text.text(ctx))
+          ui.label(@gc_text.text(ctx))
         end
       end
     end
