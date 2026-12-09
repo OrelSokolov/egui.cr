@@ -203,6 +203,19 @@ module Egui
       SHAPE_CACHE_MAX      = 4096
       @shape_cache = {} of {String, Int32, Int32, Int32} => ShapeRun
 
+      # Scratch run for the UNCACHED shape path. Nobody retains a
+      # ShapeRun past its caller — #walk iterates and returns the
+      # width, #touch bakes and returns nil; the cache holds the only
+      # persistent copies — so a cache miss can fill ONE reusable run
+      # instead of birthing (and regrowing) a fresh one per miss.
+      # Without it, every uncached shape (long paragraphs, the HUD's
+      # per-frame-changing strings) re-grew ids/pens from zero each
+      # time (~2 KB/frame in the steady bench frame — caught by the
+      # alloc log); with it the capacity stabilizes and the
+      # stationary frame stops allocating. Safe because the fill loop
+      # yields nothing and #glyph never shapes (no reentry).
+      @scratch_run = ShapeRun.new
+
       # Codepoints already reported missing from this stack (see
       # #warn_missing_glyph): a label re-measured every frame must
       # not re-spam the log, so the dedupe is per codepoint per
@@ -227,7 +240,10 @@ module Egui
           run.baked = true
           return run
         end
-        run = ShapeRun.new
+        run = text.size <= SHAPE_CACHE_TEXT_MAX ? ShapeRun.new : @scratch_run
+        run.ids.clear
+        run.pens.clear
+        run.baked = false
         pen = 0.0
         prev = 0
         text.each_char_with_index do |ch, idx|

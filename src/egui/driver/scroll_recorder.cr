@@ -358,6 +358,13 @@ module Egui
       Egui::Pos2.new(x / scale, y / scale)
     end
 
+    # Shared read-only empty batch. The not-replaying case is the
+    # steady state — #replay_due runs on EVERY A-loop iteration, and a
+    # fresh `[] of Egui::Event` there was 24 B/frame of garbage in the
+    # stationary frame (caught by the alloc log). Consumers only
+    # iterate or concat FROM the returned batch, never into it.
+    REPLAY_NONE = [] of Egui::Event
+
     # Called once per A-loop iteration. Returns the events due at this
     # instant — wheel recordings as egui scroll events (the same scroll
     # deltas real input uses — precise flag and NSEvent phase bits ride
@@ -371,8 +378,8 @@ module Egui
     # 4.3–7 to compensate). Replay must enter exactly where real input
     # enters it, phases included, or the response won't compare.
     def self.replay_due : Array(Egui::Event)
+      return REPLAY_NONE unless @@replaying
       due = [] of Egui::Event
-      return due unless @@replaying
       rel = now - @@replay_t0
       if @@kind == :touch
         while @@touch_replay_i < @@touch_replay.size &&

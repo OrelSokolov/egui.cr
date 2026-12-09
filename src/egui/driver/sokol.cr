@@ -808,6 +808,16 @@ module Egui
       # the frame each stack last drew in (see #evict_stale_stacks).
       @@frame_counter = 0_u64
       @@stack_frames = {} of Egui::Driver::AtlasFonts => UInt64
+      # paint_frame's text-command grouping, REUSED frame to frame (a
+      # fresh Hash + fresh per-stack arrays every frame re-grew the
+      # text batches from zero — ~40 KB/frame of reallocs in the
+      # steady bench frame; caught by the alloc log). Values are
+      # cleared in place — capacity survives — so the stationary
+      # frame appends without allocating. Stacks that stop appearing
+      # linger as EMPTY arrays; the map is pruned wholesale past
+      # BY_STACK_PRUNE (fontbrowser-scale materialized catalogs).
+      @@by_stack = {} of Egui::Driver::AtlasFonts => Array(Egui::TextCmd)
+      BY_STACK_PRUNE = 64
       @@icon : NamedTuple(rgba: Bytes, width: Int32, height: Int32)? = nil
       # True once a Sokol loop (detached or legacy) has been entered —
       # the at_exit CrashReport launcher (driver_selector.cr) must NOT
@@ -1739,6 +1749,60 @@ module Egui
             Color32.rgba(235, 235, 245, 255))
         end
 
+        # Пересборка строк таблицы HUD — раз в TABLE_HZ кадров (~10 Гц
+        # при 60 fps, m2-gc): между пересборками контент тех же строк
+        # → layout/measure-кэши хитятся, живые числа не перешейпливаются
+        # каждый кадр (M2-T4 «HUD сам капает стрингами» — на телефоне
+        # это была измеримая доля alloc-строки). Диагностике 10 Гц
+        # достаточно; fps-пилюля и кадровые оверлеи остаются живыми.
+        TABLE_HZ = 6
+        @@tbl_at = -1
+        @@tbl_fps = ""
+        @@tbl_rows = [] of {String, String, String, String, String}
+        @@tbl_cmds = ""
+        @@tbl_gc = ""
+        @@tbl_caches = [] of {String, String, Bool} # base, текст, hot
+
+        private def self.refresh_table_strings(rows : Tuple) : Nil
+          @@tbl_at = @@frames // TABLE_HZ
+          @@tbl_fps = "≈ #{(1000.0 / [ms(@@ns["frame"]?, 0.5), 0.001].max).round.to_i} fps CPU"
+          tbl = @@tbl_rows
+          tbl.clear
+          rows.each do |name|
+            a = @@ns[name]?
+            if a && !a.empty?
+              tbl << {name,
+                "%6.2f" % (a.last / 1_000_000.0),
+                "%6.2f" % (pct(a, 0.5) / 1_000_000.0),
+                "%6.2f" % (pct(a, 0.95) / 1_000_000.0),
+                "%6.2f" % ((peak(name) || a.max) / 1_000_000.0)}
+            else
+              tbl << {name, "", "", "", ""}
+            end
+          end
+          if (cmds = @@ns["cmds"]?) && !cmds.empty?
+            @@tbl_cmds = "paint cmds/frame mean #{(cmds.sum / cmds.size).round.to_i}" \
+                         " · max #{peak("cmds") || cmds.max}"
+          else
+            @@tbl_cmds = ""
+          end
+          @@tbl_gc = @@gc_ms.empty? ? "" :
+                     "×#{@@gc_total} · last %.1f ms · max %.1f ms (of #{HISTORY})" %
+                       {@@gc_ms.last, @@gc_ms.max}
+          # Кэш-строки: значения живут окно (CACHE_WINDOW), строки
+          # форматируем здесь же — не каждый кадр.
+          tc = @@tbl_caches
+          tc.clear
+          cache_rows.first(6).each do |base, hits, misses|
+            total = hits + misses
+            hit_pct = total.zero? ? 100.0 : hits.to_f64 * 100.0 / total
+            tc << {base,
+                   "%5.1f%% hit · %4.1f m/f" %
+                     {hit_pct, misses.to_f64 / CACHE_WINDOW},
+                   hit_pct < 95.0}
+          end
+        end
+
         private def self.show_table(ctx : Context) : Nil
           screen = ctx.input.screen_rect
           painter = ctx.painter
@@ -1991,27 +2055,34 @@ module Egui
         (Time.instant - @@dbg_t0).total_seconds
       end
 
-      private def self.dbg_frame(kind : String, detail : String) : Nil
+      # The detail line is a BLOCK on purpose: the call sites
+      # interpolate ("moves=#{…} repaint=#{…}") and a plain String
+      # argument would build that string on EVERY frame with the
+      # debug log off — the alloc log caught exactly that (3 allocs,
+      # ~172 B per stationary frame of the empty app). The guard must
+      # sit ahead of the interpolation; `yield` runs only under
+      # @@frame_debug.
+      private def self.dbg_frame(kind : String, &) : Nil
         return unless @@frame_debug
         now = dbg_now
         # EGUI_FRAME_DEBUG=2: verbose — one line per frame (event counts,
         # move counts, timestamps for gap math). Diagnosing touch-scroll
         # pacing needs the per-frame stream, not just kind transitions.
         if ENV["EGUI_FRAME_DEBUG"]? == "2"
-          STDERR.puts "[frame] %8.3f #{kind}  #{detail}" % now
+          STDERR.puts "[frame] %8.3f #{kind}  #{yield}" % now
         elsif kind != @@dbg_kind
-          STDERR.puts "[frame] %8.3f #{kind}  #{detail}" % now
+          STDERR.puts "[frame] %8.3f #{kind}  #{yield}" % now
           @@dbg_kind = kind
           @@dbg_idle_since = now if kind == "idle"
           @@dbg_beat = now
         elsif kind == "idle" && now - @@dbg_beat >= 2.0
-          STDERR.puts "[frame] %8.3f still idle (%.1fs)  #{detail}" %
+          STDERR.puts "[frame] %8.3f still idle (%.1fs)  #{yield}" %
                       {now, now - @@dbg_idle_since}
           @@dbg_beat = now
         elsif kind == "full" && now - @@dbg_beat >= 5.0
           # A run of full frames is the healthy state while a session
           # is alive — one line per 5 s proves frames keep flowing.
-          STDERR.puts "[frame] %8.3f full frames flowing  #{detail}" % now
+          STDERR.puts "[frame] %8.3f full frames flowing  #{yield}" % now
           @@dbg_beat = now
         end
         @@dbg_moves = 0
@@ -2534,8 +2605,15 @@ module Egui
         if inspector == :on || inspector == :hidden
           app.ctx.inspector_enabled = true
           # :hidden = invocable (F12 / right-click → «Inspect»), panel
-          # closed until then.
-          app.ctx.inspector.open = false if inspector == :hidden
+          # closed until then — and the metadata recording OFF until
+          # then: recording full per-widget metadata for a panel
+          # nobody looks at was the #1 steady-frame allocator (~130
+          # KB/frame in hello; F12/pick re-arm it per frame, see
+          # Inspector#record_meta).
+          if inspector == :hidden
+            app.ctx.inspector.open = false
+            app.ctx.inspector.recording = false
+          end
         else
           app.ctx.inspector_enabled = false
         end
@@ -3814,13 +3892,21 @@ module Egui
       @@bench_hud_stack : AtlasFonts? = nil
 
       private def self.bench_hud_stack : AtlasFonts?
+        # Cache-first: the fallback-face arguments used to be evaluated
+        # BEFORE the ||= check — File.dirname + Path#dirname = ~90 B
+        # per TextCmd, every frame, forever (the #1 steady-frame
+        # allocator in the bench-mode empty app after the inspector
+        # fix; caught by the alloc log).
+        if (stack = @@bench_hud_stack)
+          return stack
+        end
         # Same fallback faces as install_bundled_fonts chains: the HUD's
         # own text uses ≈ (the fps lines) — the text face ships no math
         # operators, so without the chain the overlay logs .notdef.
         dir = File.dirname(FrameBench::FONT_PATH)
-        @@bench_hud_stack ||= fonts_from_system([FrameBench::FONT_PATH,
-                                                 File.join(dir, "NotoSansSymbols2-Regular.ttf"),
-                                                 File.join(dir, "NotoSansMath-Arrows-Regular.ttf")])
+        @@bench_hud_stack = fonts_from_system([FrameBench::FONT_PATH,
+                                               File.join(dir, "NotoSansSymbols2-Regular.ttf"),
+                                               File.join(dir, "NotoSansMath-Arrows-Regular.ttf")])
       end
 
       # The one glyph atlas the backend's stacks bake into (see
@@ -5215,16 +5301,23 @@ module Egui
         # grouped per stack in ONE pass (fonts_for_cmd resolves — and on
         # first use materializes — the family of every command anyway).
         tb = Time.instant
+        ab = FrameBench.alloc_mark
         if touch_fonts
           Egui::Phase.set "paint.fonts"
           @@frame_counter += 1
-          by_stack = {} of Egui::Driver::AtlasFonts => Array(Egui::TextCmd)
+          by_stack = @@by_stack
+          if by_stack.size > BY_STACK_PRUNE
+            by_stack.clear
+          else
+            by_stack.each_value(&.clear)
+          end
           commands.each do |cmd|
             next unless cmd.is_a?(Egui::TextCmd)
             next unless stack = fonts_for_cmd(cmd)
             (by_stack[stack] ||= [] of Egui::TextCmd) << cmd
           end
           by_stack.each do |stack, cmds|
+            next if cmds.empty?
             cmds.each { |cmd| stack.touch(cmd, @@pixels_per_point) }
             @@stack_frames[stack] = @@frame_counter
           end
@@ -5236,7 +5329,7 @@ module Egui
           # text — not just the overflowing stack's slice. Stacks on a
           # private atlas (app-registered before #run) keep the local
           # reset_if_full semantics.
-          if by_stack.keys.any?(&.needs_reset?)
+          if by_stack.any? { |stack, cmds| !cmds.empty? && stack.needs_reset? }
             if (shared = @@shared_atlas)
               shared.reset
               all_stacks.each do |stack|
@@ -6425,11 +6518,22 @@ module Egui
         (Math::PI / 2.0 / theta).ceil.to_i.clamp(8, 64)
       end
 
+      # Shared vertex scratch for the perimeter family
+      # (#rounded_perimeter / #corners_perimeter /
+      # #perimeter_corners): every consumer iterates the polygon into
+      # vertex emission synchronously and drops it, so ONE reused
+      # buffer replaces the reborn-per-command arrays — their
+      # regrowth was the last ~1.3 KB/frame of the steady empty
+      # frame (caught by the alloc log). Not reentrant: no fill path
+      # builds a second perimeter while iterating one.
+      @@perim_scratch = [] of Egui::Pos2
+
       # The rounded-rect perimeter polygon (corner arcs) — extracted from
       # #rounded_rect_fill for the gradient path to share.
       def self.rounded_perimeter(r : Egui::Rect, round : Float64) : Array(Egui::Pos2)
-        pts = [] of Egui::Pos2
         return perimeter_corners(r) if round <= 0.5
+        pts = @@perim_scratch
+        pts.clear
         round = {round, r.width / 2.0, r.height / 2.0}.min
         nseg = arc_segments(round)
         corner = ->(cx : Float64, cy : Float64, a0 : Float64) do
@@ -6970,9 +7074,14 @@ module Egui
       # along an edge, so one quad per band spans it. (`_sided` keeps it
       # apart from the plain Array(Pos2) #rounded_perimeter the fill
       # paths use — same name+signature would silently shadow it.)
+      # Same reuse contract as @@perim_scratch: the sided perimeter's
+      # consumers (stroke tessellation) iterate synchronously.
+      @@perim_sided_scratch = [] of PerimPt
+
       def self.rounded_perimeter_sided(r : Egui::Rect, radius : Float64) : Array(PerimPt)
         radius = {radius, r.width / 2.0, r.height / 2.0}.min
-        pts = [] of PerimPt
+        pts = @@perim_sided_scratch
+        pts.clear
         corner = ->(cx : Float64, cy : Float64, a0 : Float64, s1 : Symbol, s2 : Symbol) do
           6.times do |i|
             a = a0 + (Math::PI / 2.0) * i / 5.0

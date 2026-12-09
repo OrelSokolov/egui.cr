@@ -259,6 +259,17 @@ module Egui
   # nothing to decompose: no background under the border, or no side
   # actually on (those keep the plain stroke path — the uniform band /
   # per-side ring the backends tessellate directly).
+  #
+  # The result lives in a shared scratch: every caller consumes the
+  # layers synchronously (feeds each to its painter and drops the
+  # array), so the buffer is reused frame to frame instead of being
+  # reborn per bordered rect — a fresh `[] of RectCmd` here regrew
+  # ~1320 B per frame in the steady empty frame (caught by the alloc
+  # log). NOT reentrant: the fill-only layers never recurse back into
+  # this method, but a future caller that decomposes while iterating
+  # another decomposition's result must take its own array.
+  @@overlay_scratch = [] of RectCmd
+
   def self.border_overlay_layers(cmd : RectCmd) : Array(RectCmd)?
     sides = cmd.stroke_sides
     if !sides && (sc = cmd.stroke_color) && cmd.stroke_width > 0.0
@@ -288,14 +299,27 @@ module Egui
     tr = base.top_right
     br = base.bottom_right
     bl = base.bottom_left
-    layers = [] of RectCmd
+    layers = @@overlay_scratch
+    layers.clear
 
+    # Primitive loops, no intermediate arrays: `seq.select + map + uniq`
+    # used to allocate three arrays per bordered rect per frame (the
+    # SideStroke rows in the alloc log).
     seq = {sides.top, sides.right, sides.bottom, sides.left}
-    on = seq.select { |s| s.on? && s.color.a > 0 }
-    mono = on.map(&.color).uniq.size == 1
+    n_on = 0
+    first_color : Egui::Color32? = nil
+    all_same = true
+    seq.each do |s|
+      next unless s.on? && s.color.a > 0
+      n_on += 1
+      c = s.color
+      first_color ||= c
+      all_same = false if c != first_color
+    end
+    mono = n_on > 0 && all_same
     if mono
       # One border color: a single outer plate, then inset every side.
-      if (l = overlay_layer(cmd, rect, base, on.first.color, nil, nil, false))
+      if (l = overlay_layer(cmd, rect, base, first_color.not_nil!, nil, nil, false))
         layers << l
       end
     end

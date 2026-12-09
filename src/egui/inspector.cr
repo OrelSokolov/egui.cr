@@ -165,8 +165,19 @@ module Egui
     property? export_open : Bool
     property export_text : String
 
-    @prev_meta = {} of Id => WidgetMeta
-    @meta = {} of Id => WidgetMeta
+    # Recording switch (see #record_meta): specs and `inspector: :on`
+    # keep the default; the sokol driver turns it OFF for production
+    # `inspector: :hidden` apps — the "panel on F12" mode must not pay
+    # for metadata nobody reads. F12 and a right-click pick re-enable
+    # the flow per frame (#before_update runs before the frame's
+    # widgets, so both are known when the records would happen).
+    property? recording : Bool = true
+
+    # nil = this frame recorded nothing (the :hidden steady frame):
+    # materialized lazily by #record_meta, rotated into @prev_meta by
+    # #begin_frame.
+    @prev_meta : Hash(Id, WidgetMeta)? = nil
+    @meta : Hash(Id, WidgetMeta)? = nil
     @pending_pick : {Array(Id), Pos2}?
     @pick_targets : Array(Id) = [] of Id
     # The context menu the current @pick_targets belong to (see
@@ -201,15 +212,24 @@ module Egui
 
     def begin_frame : Nil
       @prev_meta = @meta
-      @meta = {} of Id => WidgetMeta
+      @meta = nil
       @pending_pick = nil
     end
 
-    # Record (id → widget) while the frame runs; only called when the
-    # inspector is enabled, so the off case costs one branch.
+    # Record (id → widget) while the frame runs. LAZY on purpose: the
+    # unconditional recording was the #1 steady-frame allocator in
+    # production apps (~130 KB/frame in hello — WidgetMeta +
+    # style_classes + a ~4.6 KB style_properties array per widget per
+    # frame; caught by the alloc log). The data has exactly two
+    # consumers, both decided BEFORE the frame's widgets run: the open
+    # panel (F12 flips it in #before_update) and the right-click pick
+    # (detected in #before_update). Frames with neither record
+    # nothing; the `recording?` flag keeps the specs' plain
+    # `inspector_enabled = true` contract recording.
     def record_meta(id : Id, widget : Widget?) : Nil
       return unless widget
-      @meta[id] = WidgetMeta.new(id, widget, @ctx)
+      return unless recording? || open? || @pending_pick
+      (@meta ||= {} of Id => WidgetMeta)[id] = WidgetMeta.new(id, widget, @ctx)
     end
 
     # Before app.update: F12 and the right-click pick detect are this
@@ -270,12 +290,12 @@ module Egui
     # --- public query API (specs / app introspection) ----------------------
 
     def meta_for(id : Id) : WidgetMeta?
-      @meta[id]? || @prev_meta[id]?
+      @meta.try(&.[id]?) || @prev_meta.try(&.[id]?)
     end
 
     # Every meta recorded this frame (specs / introspection).
     def meta_values : Array(WidgetMeta)
-      @meta.values
+      @meta.try(&.values) || [] of WidgetMeta
     end
 
     def selected=(id : Id?) : Id?
@@ -910,7 +930,7 @@ module Egui
                    @ctx.memory.widget_rects[id]?
           row.label("#{"%.0f" % rect.width} × #{"%.0f" % rect.height}")
         end
-        unless @meta.has_key?(id)
+        unless @meta.try(&.has_key?(id))
           row.label("(not in this frame)")
         end
         if row.button("Reset all", id: "insp_reset_all").clicked?
@@ -1238,11 +1258,22 @@ module Egui
     end
 
     # The open color popup: a ColorPicker over the pending target.
+    # The popup block lives in its own method ON PURPOSE: Crystal
+    # materializes a captured block's closure when the enclosing
+    # method runs — with the block inline, a ~200 B closure was
+    # allocated at the method's prologue EVERY frame, before the
+    # closed-popup guard could return (caught by the alloc log; the
+    # disassembly shows the malloc ahead of the popup_open? call).
+    # Splitting the guard out keeps the closed frame allocation-free.
     private def render_color_popup : Nil
       if !@ctx.popup_open?(COLOR_POP)
         @color_target = nil
         return
       end
+      render_color_popup_open
+    end
+
+    private def render_color_popup_open : Nil
       t = @color_target
       pop_id = Id.from("popup/#{COLOR_POP}")
       anchor = @ctx.memory.areas.pos_for(pop_id, @color_anchor)
@@ -1442,7 +1473,8 @@ module Egui
     end
 
     private def class_choices : Array(String)
-      seen = (@meta.values + @prev_meta.values)
+      seen = ((@meta.try(&.values) || [] of WidgetMeta) +
+              (@prev_meta.try(&.values) || [] of WidgetMeta))
         .flat_map(&.style_classes).uniq
       (seen + @ctx.stylesheet.classes).uniq.sort
     end
@@ -1452,7 +1484,8 @@ module Egui
     private def class_props(path : String?) : Array(StyleProp)
       return [] of StyleProp unless path
       out = [] of StyleProp
-      (@meta.values + @prev_meta.values).each do |m|
+      ((@meta.try(&.values) || [] of WidgetMeta) +
+       (@prev_meta.try(&.values) || [] of WidgetMeta)).each do |m|
         next unless m.style_classes.includes?(path)
         m.props.each do |p|
           out << p unless out.any? { |e| e.key == p.key }
