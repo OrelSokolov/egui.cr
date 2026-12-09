@@ -56,6 +56,9 @@ module Egui
       property margin_main_end_auto : Bool = false
       getter block : (Ui ->)?
       getter widget : Widget?
+      # An `Ui#add_sized` item: the widget's cell is an exact-size
+      # cell (not its natural size). Nil = the plain #add route.
+      property sized : Vec2? = nil
       property natural : Vec2 = Vec2.zero
       property base : Float64 = 0.0
       property slot : Rect = Rect.zero
@@ -74,7 +77,8 @@ module Egui
                      @order : Int32 = 0, @align_self : Symbol? = nil,
                      @block : (Ui ->)? = nil, @widget : Widget? = nil,
                      @margin_main_start_auto : Bool = false,
-                     @margin_main_end_auto : Bool = false)
+                     @margin_main_end_auto : Bool = false,
+                     @sized : Vec2? = nil)
       end
     end
 
@@ -137,14 +141,17 @@ module Egui
     end
 
     # A ready `Widget` (the `Widget#ui` protocol) as a flex item.
+    # `sized` routes the item through an exact-size cell
+    # (Ui#add_sized's interception) instead of the natural-size one.
     def add(widget : Widget, grow : Float64 = 0.0, shrink : Float64 = 1.0,
             basis : Float64 | String | Symbol? = nil, order : Int32 = 0,
             align_self : Symbol? = nil,
             margin_main_start_auto : Bool = false,
-            margin_main_end_auto : Bool = false) : Nil
+            margin_main_end_auto : Bool = false,
+            sized : Vec2? = nil) : Nil
       @children << Child.new(grow, shrink,
         basis.is_a?(Symbol) ? nil : basis, order, align_self, nil, widget,
-        margin_main_start_auto, margin_main_end_auto)
+        margin_main_start_auto, margin_main_end_auto, sized)
     end
 
     # --- the two passes ---------------------------------------------------
@@ -197,7 +204,7 @@ module Egui
         return nil unless k
         rh = {k, child.grow, child.shrink, child.basis, child.order,
               child.align_self, child.margin_main_start_auto,
-              child.margin_main_end_auto}.hash
+              child.margin_main_end_auto, child.sized}.hash
         h = (h ^ rh) &* 0x100000001b3
       end
       (h ^ {ui.max_rect.width, ui.max_rect.height, ui.style.object_id,
@@ -484,7 +491,15 @@ module Egui
       if (block = child.block)
         block.call(cell)
       elsif (widget = child.widget)
-        widget.ui(cell)
+        # The full Ui#add (not bare Widget#ui): paint-cache lookup,
+        # current_widget tracking and id minting included — the same
+        # route a flex-captured widget takes (Ui#add's interception),
+        # so both declaration channels behave identically per pass.
+        if (s = child.sized)
+          cell.add_sized(s, widget)
+        else
+          cell.add(widget)
+        end
       end
     end
 

@@ -988,12 +988,20 @@ module Egui
     def add(widget : Widget) : Response
       # Flex interception (see #flex_capture): the widget becomes a
       # flex item, laid out in its own cell by the Flex algorithm.
-      # The Response is a placeholder absorbed by each pass (see
-      # Response#absorb) — real after the container block closes.
+      # The item is stored directly (Flex#add) — a block capturing the
+      # placeholder Response made EVERY add pay an unconditional
+      # ~192 B closure-env malloc, flex or not (m2-gc: the env is
+      # allocated at method entry, before the flex branch). Each pass
+      # runs the widget through the full Ui#add on its cell (see
+      # Flex#run_child). The returned Response stays the declaration-
+      # time placeholder (dead verdicts, Rect.zero), like before: a
+      # returned struct is a copy, so pass-time verdicts never reached
+      # the caller anyway (the old Response#absorb wrote an
+      # unreachable env copy).
       if (f = @flex_capture)
-        holder = Response.container(@ctx, next_widget_id, Rect.zero)
-        f.child { |cell| holder.absorb(cell.add(widget)) }
-        return holder
+        id = next_widget_id
+        f.add(widget)
+        return Response.container(@ctx, id, Rect.zero)
       end
       parent = @ctx.current_widget
       @ctx.current_widget = widget
@@ -2099,11 +2107,13 @@ module Egui
     # cell (the Inspector's ✕) lets the natural-size button inside
     # grow past the row and overlap what's below.
     def add_sized(size : Vec2, widget : Widget) : Response
-      # Flex interception (see #flex_capture) — same routing as #add.
+      # Flex interception (see #flex_capture) — same routing as #add:
+      # the item carries its exact cell size (Flex::Child#sized), no
+      # closure env (see #add's comment for why that mattered).
       if (f = @flex_capture)
-        holder = Response.container(@ctx, next_widget_id, Rect.zero)
-        f.child { |cell| holder.absorb(cell.add_sized(size, widget)) }
-        return holder
+        id = next_widget_id
+        f.add(widget, sized: size)
+        return Response.container(@ctx, id, Rect.zero)
       end
       # CSS `margin` (Widget#flow_margin): the exact-size cell must
       # reserve the widget's flow margins too — the live path does it
