@@ -408,6 +408,17 @@ module Egui
       @wrap_x = false
       @rtl_static = false
       @flex_capture = nil
+      # Flex-пасс-специфика ячеек (m2-gc, пул флекс-селлов): measure-
+      # pass ставит flex_item_measure=true + definite_size=Vec2(w, 1e6);
+      # real-pass — flex_cell + percent_base. reset НЕ сбрасывал их —
+      # переиспользованная ячейка тащила стейл прошлого пасса в новый
+      # (measure-флаг в real-pass = shrink-to-fit, 1e6 definite height
+      # = «высота бесконечна») — раскладка плыла. Для panel_ui/window
+      # это тоже корректно: child_ui всегда начинался с дефолтов.
+      @flex_item_measure = false
+      @flex_cell = false
+      @definite_size = nil
+      @flex_item_percent_base = nil
     end
 
     # ReusableObject: симметрично reset — все пер-кадровые поля в

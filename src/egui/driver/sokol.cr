@@ -1858,6 +1858,47 @@ module Egui
             Color32.rgba(235, 235, 245, 255))
         end
 
+        # Zero-allocation HUD line (m2-gc): a String of fixed capacity
+        # whose BYTES are rewritten in place (LibC.snprintf onto
+        # .to_unsafe — Crystal Strings are immutable by convention, but
+        # the memory is ours and the length is constant). The tail
+        # pads with spaces (a NUL would render .notdef). Identity is
+        # stable frame to frame → measure/paint caches key-hit; the
+        # numbers update only at the table's TABLE_HZ tick, and even
+        # that allocates nothing — snprintf writes straight into the
+        # buffer. The live per-frame sprintf rows (alloc, gc budget,
+        # real fps — each a fresh interpolated String every frame, the
+        # HUD's own alloc-row feed) ride the same lines.
+        class FmtLine
+          getter str : String
+          getter ptr : UInt8*
+          getter cap : Int32
+
+          def initialize(@cap : Int32)
+            # String.build, NOT " " * cap: the multiplication CACHES the
+            # char count at creation (16 spaces → size 16); after the
+            # byte mutations the real count differs (multi-byte UTF-8
+            # separators), and the stale size walks readers past the
+            # string's end — every byte of a '·'/'—' rendered as its
+            # own .notdef diamond (the HUD artifact). A built String
+            # computes its size by scanning, so it stays correct.
+            @str = String.build { |io| cap.times { io << ' ' } }
+            @ptr = @str.to_unsafe
+          end
+
+          # Pad the tail after a snprintf return value (spaces, not
+          # NULs — a NUL byte draws .notdef). A byte loop: cap is a
+          # few dozen bytes, at a 6 Hz tick.
+          def pad(n : Int32) : Nil
+            sp = ' '.ord.to_u8!
+            i = n.clamp(0, cap)
+            while i < cap
+              @ptr[i] = sp
+              i += 1
+            end
+          end
+        end
+
         # Пересборка строк таблицы HUD — раз в TABLE_HZ кадров (~10 Гц
         # при 60 fps, m2-gc): между пересборками контент тех же строк
         # → layout/measure-кэши хитятся, живые числа не перешейпливаются
@@ -1865,6 +1906,11 @@ module Egui
         # это была измеримая доля alloc-строки). Диагностике 10 Гц
         # достаточно; fps-пилюля и кадровые оверлеи остаются живыми.
         TABLE_HZ = 6
+        # Live lines as FmtLines (zero-alloc, see FmtLine): the
+        # formatting moved into #refresh_table_strings — the 6 Hz tick.
+        @@alloc_line = FmtLine.new(48)
+        @@gc_line = FmtLine.new(64)
+        @@fps_line = FmtLine.new(64)
         @@tbl_at = -1
         @@tbl_fps = ""
         @@tbl_rows = [] of {String, String, String, String, String}
@@ -1910,6 +1956,36 @@ module Egui
                      {hit_pct, misses.to_f64 / CACHE_WINDOW},
                    hit_pct < 95.0}
           end
+          # Живые строки (alloc/gc-бюджет/real-fps) — в те же FmtLine
+          # буферы, тем же 6 Гц тактом (байты, не объекты).
+          if (kb = @@alloc_kb_frame)
+            n = LibC.snprintf(@@alloc_line.ptr, @@alloc_line.cap,
+              "%.1f KB/frame · %.1f MB/s".to_unsafe, kb, @@alloc_mb_s)
+            @@alloc_line.pad(n)
+          end
+          if @@gc_budget.size > 1
+            first = @@gc_budget.first
+            last = @@gc_budget.last
+            wall = (last[0] - first[0]).total_seconds
+            if wall > 0.0
+              calls = (last[1] - first[1]).to_f64 / wall
+              ms = (last[2] - first[2]).to_f64 / 1_000_000.0 / wall
+              n = LibC.snprintf(@@gc_line.ptr, @@gc_line.cap,
+                "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d".to_unsafe,
+                calls, ms, GC_MAX.value / 1_000_000.0,
+                GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel)
+              @@gc_line.pad(n)
+            end
+          end
+          if (rfps = real_fps)
+            w = @@real_win
+            dt = (w.last[0] - w.first[0]).total_seconds
+            frames = w.last[1] - w.first[1]
+            n = LibC.snprintf(@@fps_line.ptr, @@fps_line.cap,
+              "real %.1f fps avg (last %ds) — %d new frames / %.1f s".to_unsafe,
+              frames.to_f / dt, REAL_WINDOW_S.to_i, frames, dt)
+            @@fps_line.pad(n)
+          end
         end
 
         private def self.show_table(ctx : Context) : Nil
@@ -1920,14 +1996,13 @@ module Egui
 
           rows = {"begin_frame", "update", "end_frame", "paint.fonts",
                   "paint.emit", "bench.hud", "frame"}
-          avg = avg_fps_line
           if @@tbl_at != @@frames // TABLE_HZ
             refresh_table_strings(rows)
           end
           panel_w = 332.0
           panel_h = LINE + 22.0 + LINE + rows.size * LINE + LINE + 8.0
           panel_h += LINE + @@tbl_caches.size * LINE unless @@tbl_caches.empty?
-          panel_h += LINE if avg
+          panel_h += LINE if @@fps_line.str.starts_with?("real")
           panel_h += LINE unless @@tbl_gc.empty?
           panel_h += LINE if @@on && @@gc_budget.size > 1
           # The raw canvas starts at the glass: on Android/iOS the status
@@ -2006,29 +2081,34 @@ module Egui
               y + LINE / 2), @@tbl_gc, PT, hot)
           end
 
-          # GC-бюджет: точные вызовы/с и STW-мс/с (см. gc_budget_line).
-          if @@on && (budget = gc_budget_line)
+          # GC-бюджет: точные вызовы/с и STW-мс/с — FmtLine (байты
+          # перезаписываются в 6 Гц такт, объект тот же).
+          if @@on && @@gc_budget.size > 1
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
-            painter.text(Pos2.new(right.call(budget, 11.0, x0 + panel_w - 10.0),
-              y + LINE / 2), budget, 11.0, hot)
+            painter.text(Pos2.new(
+              right.call(@@gc_line.str, 11.0, x0 + panel_w - 10.0),
+              y + LINE / 2), @@gc_line.str, 11.0, hot)
           end
 
           # Аллокации: мусор, рождаемый кадром (окно CACHE_WINDOW) —
           # корм триггера сборок; режется не divisor'ом, а генераторами
-          # (ре-рендер промахов кэша и пр.).
-          if @@on && (kb = @@alloc_kb_frame)
+          # (ре-рендер промахов кэша и пр.). FmtLine: sprintf каждый
+          # кадр был сам себе корм (alloc-строка HUD'а).
+          if @@on && @@alloc_kb_frame
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "alloc", PT, hot)
-            atext = "%.1f KB/frame · %.1f MB/s" % {kb, @@alloc_mb_s}
-            painter.text(Pos2.new(right.call(atext, 11.0, x0 + panel_w - 10.0),
-              y + LINE / 2), atext, 11.0, hot)
+            painter.text(Pos2.new(
+              right.call(@@alloc_line.str, 11.0, x0 + panel_w - 10.0),
+              y + LINE / 2), @@alloc_line.str, 11.0, hot)
           end
 
-          # The last line of the table: the honest all-time average.
-          if avg
+          # The last line of the table: the honest all-time average —
+          # FmtLine (бывший avg_fps_line, свежая строка на кадр).
+          if @@fps_line.str.starts_with?("real")
             y += LINE
-            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), avg, PT, accent)
+            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
+              @@fps_line.str, PT, accent)
           end
         end
 
