@@ -417,6 +417,34 @@ module Egui
   # typos degrade to "unset", never to a crash). Bags produced by
   # `StyleSheet#resolve` are shared caches — treat them as read-only.
   class StyleVars < Hash(String, StyleValue)
+    # Derived-box memo (m2-gc): #box/#box? built four interpolated
+    # side-key strings per call — per label per frame on the paint-cache
+    # hit path (Widget#flow_margin, Label#ui). Resolved bags are shared
+    # and read-only in practice, so the memo lives with the bag; the
+    # in-place mutators bust it so a style change can't serve a stale
+    # box.
+    @box_memo : Hash(String, StyleBox?)? = nil
+
+    def []=(key : String, value : StyleValue) : StyleValue
+      @box_memo = nil
+      super
+    end
+
+    def merge!(other : Hash(String, StyleValue)) : self
+      @box_memo = nil
+      super
+    end
+
+    def delete(key : String) : StyleValue?
+      @box_memo = nil
+      super
+    end
+
+    def clear : self
+      @box_memo = nil
+      super
+    end
+
     def color?(key : String) : Color32?
       self[key]?.as?(Color32)
     end
@@ -548,23 +576,39 @@ module Egui
     # missing sides to 0. Negative sides clamp to 0 — this layout
     # engine has no notion of "padding pulling content outside the
     # widget", so a negative value only made text overflow its rect.
+    # Memoized per prefix (see @box_memo): the bag is shared/read-only,
+    # the four side-key strings are built once per prefix per bag.
     def box(prefix : String) : StyleBox
-      all = f64?(prefix)
-      side = ->(k : String) { {(f64?(k) || all || 0.0), 0.0}.max }
-      StyleBox.new(
-        side.call("#{prefix}.top"),
-        side.call("#{prefix}.right"),
-        side.call("#{prefix}.bottom"),
-        side.call("#{prefix}.left"))
+      if (m = @box_memo) && m.has_key?(prefix)
+        m[prefix].not_nil!
+      else
+        all = f64?(prefix)
+        side = ->(k : String) { {(f64?(k) || all || 0.0), 0.0}.max }
+        result = StyleBox.new(
+          side.call("#{prefix}.top"),
+          side.call("#{prefix}.right"),
+          side.call("#{prefix}.bottom"),
+          side.call("#{prefix}.left"))
+        ((@box_memo ||= {} of String => StyleBox?).not_nil!)[prefix] = result
+        result
+      end
     end
 
     # Same, but nil when no box key is set at all (callers fall back to
-    # their own default, e.g. `Spacing#button_padding`).
+    # their own default, e.g. `Spacing#button_padding`). The nil answer
+    # rides the same memo as #box — the has_key? probe below is paid
+    # once per prefix per bag.
     def box?(prefix : String) : StyleBox?
-      return nil unless has_key?(prefix) ||
-                       has_key?("#{prefix}.top") || has_key?("#{prefix}.right") ||
-                       has_key?("#{prefix}.bottom") || has_key?("#{prefix}.left")
-      box(prefix)
+      if (m = @box_memo) && m.has_key?(prefix)
+        m[prefix]?
+      else
+        result = has_key?(prefix) ||
+                 has_key?("#{prefix}.top") || has_key?("#{prefix}.right") ||
+                 has_key?("#{prefix}.bottom") || has_key?("#{prefix}.left") ?
+                 box(prefix) : nil
+        ((@box_memo ||= {} of String => StyleBox?).not_nil!)[prefix] = result
+        result
+      end
     end
 
     # The CSS `box-shadow` under `prefix` ("shadow" by default):

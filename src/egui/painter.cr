@@ -1052,6 +1052,27 @@ module Egui
         @deferred_sets = [] of Tuple(Int32, PaintCmd)
       end
 
+      # Reconfigure as the identity+translate replay frame (PaintCache's
+      # replay scratch, m2-gc): a moved replay built a fresh TransformFrame
+      # (~150 B) per widget/row per frame — the frame is transient and the
+      # paint walk is single-fiber, so one scratch serves every replay.
+      # deferred_sets stays empty: a replay frame never has sets patched
+      # into it (it pops within the same statement).
+      def reset_translation(dx : Float64, dy : Float64) : Nil
+        @a = 1.0
+        @b = 0.0
+        @c = 0.0
+        @d = 1.0
+        @offset_x = dx
+        @offset_y = dy
+        @opacity = 1.0
+        @pivot = Pos2.zero
+        @start = 0
+        @css = nil
+        @origin = nil
+        @deferred_sets.clear
+      end
+
       def axis_aligned? : Bool
         @b.abs < 1e-9 && @c.abs < 1e-9
       end

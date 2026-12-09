@@ -171,6 +171,18 @@ module Egui
       @entries.clear
     end
 
+    # Reused translate-only frame for the replay paths (m2-gc): a moved
+    # replay constructed a fresh TransformFrame per entry per frame —
+    # see TransformFrame#reset_translation for the reuse contract.
+    @@xlate_scratch : Painter::TransformFrame? = nil
+
+    private def self.translate_frame(dx : Float64, dy : Float64) : Painter::TransformFrame
+      f = (@@xlate_scratch ||= Painter::TransformFrame.new(
+        Pos2.zero, 0, 1.0, 1.0, dx, dy, 1.0)).not_nil!
+      f.reset_translation(dx, dy)
+      f
+    end
+
     # Re-emit an entry's commands at `rect` (translated, re-clipped
     # against the painter's current ambient clip, layers restored).
     def self.replay(entry : Entry, rect : Rect, painter : Painter) : Nil
@@ -179,8 +191,7 @@ module Egui
       ambient = painter.clip
       moved = dx != 0.0 || dy != 0.0
       reclipped = moved || ambient != entry.ambient_clip
-      frame = moved ? Painter::TransformFrame.new(Pos2.zero, 0,
-        1.0, 1.0, dx, dy, 1.0) : nil
+      frame = moved ? translate_frame(dx, dy) : nil
       entry.commands.each_with_index do |cmd, i|
         unless cmd.is_a?(NoopCmd)
           cmd = frame.try(&.apply(cmd)) || cmd
@@ -225,8 +236,7 @@ module Egui
       ambient = painter.clip
       moved = dx != 0.0 || dy != 0.0
       reclipped = moved || ambient != entry.ambient_clip
-      frame = moved ? Painter::TransformFrame.new(Pos2.zero, 0,
-        1.0, 1.0, dx, dy, 1.0) : nil
+      frame = moved ? translate_frame(dx, dy) : nil
       entry.commands.each_with_index do |cmd, i|
         unless cmd.is_a?(NoopCmd)
           cmd = frame.try(&.apply(cmd)) || cmd

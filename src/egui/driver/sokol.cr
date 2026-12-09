@@ -6929,6 +6929,20 @@ module Egui
       # builds a second perimeter while iterating one.
       @@perim_scratch = [] of Egui::Pos2
 
+      # Arc points into `pts` (the closure-free form of the old
+      # `corner = ->(…)` literals — each captured round/nseg/pts and
+      # paid a ~24 B env malloc per call, 11+ per steady frame; the
+      # tessellation paths call this hundreds of times per frame).
+      private def self.arc_into(pts : Array(Egui::Pos2), cx : Float64,
+                                cy : Float64, rad : Float64, nseg : Int32,
+                                a0 : Float64) : Nil
+        nseg.times do |i|
+          a = a0 + (Math::PI / 2.0) * i / (nseg - 1).to_f
+          pts << Egui::Pos2.new(cx + rad * Math.cos(a),
+            cy + rad * Math.sin(a))
+        end
+      end
+
       # The rounded-rect perimeter polygon (corner arcs) — extracted from
       # #rounded_rect_fill for the gradient path to share.
       def self.rounded_perimeter(r : Egui::Rect, round : Float64) : Array(Egui::Pos2)
@@ -6937,23 +6951,16 @@ module Egui
         pts.clear
         round = {round, r.width / 2.0, r.height / 2.0}.min
         nseg = arc_segments(round)
-        corner = ->(cx : Float64, cy : Float64, a0 : Float64) do
-          nseg.times do |i|
-            a = a0 + (Math::PI / 2.0) * i / (nseg - 1).to_f
-            pts << Egui::Pos2.new(cx + round * Math.cos(a),
-              cy + round * Math.sin(a))
-          end
-        end
-        rad = Math::PI
-        corner.call(r.min.x + round, r.min.y + round, Math::PI)       # top-left
-        corner.call(r.max.x - round, r.min.y + round, Math::PI * 1.5) # top-right
-        corner.call(r.max.x - round, r.max.y - round, 0.0)            # bottom-right
-        corner.call(r.min.x + round, r.max.y - round, Math::PI / 2.0) # bottom-left
+        arc_into(pts, r.min.x + round, r.min.y + round, round, nseg, Math::PI)        # top-left
+        arc_into(pts, r.max.x - round, r.min.y + round, round, nseg, Math::PI * 1.5)  # top-right
+        arc_into(pts, r.max.x - round, r.max.y - round, round, nseg, 0.0)             # bottom-right
+        arc_into(pts, r.min.x + round, r.max.y - round, round, nseg, Math::PI / 2.0)  # bottom-left
         pts
       end
 
       # Per-corner perimeter (CSS `border-radius: a b c d`) — extracted
-      # from #rounded_rect_fill_corners.
+      # from #rounded_rect_fill_corners. Closure-free like
+      # #rounded_perimeter (see #arc_into).
       def self.corners_perimeter(r : Egui::Rect, c : Egui::CornerRadii) : Array(Egui::Pos2)
         lim = {r.width, r.height}.min / 2.0
         tl = {c.top_left, lim}.min
@@ -6962,19 +6969,10 @@ module Egui
         bl = {c.bottom_left, lim}.min
         pts = @@perim_scratch
         pts.clear
-        corner = ->(cx : Float64, cy : Float64, a0 : Float64, rad : Float64) do
-          nseg = arc_segments(rad)
-          nseg.times do |i|
-            a = a0 + (Math::PI / 2.0) * i / (nseg - 1).to_f
-            pts << Egui::Pos2.new(cx + rad * Math.cos(a),
-              cy + rad * Math.sin(a))
-          end
-        end
-        rad = Math::PI
-        corner.call(r.min.x + tl, r.min.y + tl, Math::PI, tl)       # top-left
-        corner.call(r.max.x - tr, r.min.y + tr, Math::PI * 1.5, tr) # top-right
-        corner.call(r.max.x - br, r.max.y - br, 0.0, br)            # bottom-right
-        corner.call(r.min.x + bl, r.max.y - bl, Math::PI / 2.0, bl) # bottom-left
+        arc_into(pts, r.min.x + tl, r.min.y + tl, tl, arc_segments(tl), Math::PI)        # top-left
+        arc_into(pts, r.max.x - tr, r.min.y + tr, tr, arc_segments(tr), Math::PI * 1.5)  # top-right
+        arc_into(pts, r.max.x - br, r.max.y - br, br, arc_segments(br), 0.0)             # bottom-right
+        arc_into(pts, r.min.x + bl, r.max.y - bl, bl, arc_segments(bl), Math::PI / 2.0)  # bottom-left
         pts
       end
 
@@ -7483,30 +7481,37 @@ module Egui
       # consumers (stroke tessellation) iterate synchronously.
       @@perim_sided_scratch = [] of PerimPt
 
+      # Sided twin of #arc_into — closure-free like the plain
+      # perimeters (see #arc_into): the old `corner = ->(…)` literal
+      # paid an env malloc per call.
+      private def self.sided_arc_into(pts : Array(PerimPt), cx : Float64,
+                                      cy : Float64, radius : Float64,
+                                      a0 : Float64, s1 : Symbol,
+                                      s2 : Symbol) : Nil
+        6.times do |i|
+          a = a0 + (Math::PI / 2.0) * i / 5.0
+          dir = Egui::Vec2.new(Math.cos(a), Math.sin(a))
+          pts << {Egui::Pos2.new(cx + radius * dir.x, cy + radius * dir.y),
+                  dir * -1.0, s1, s2}
+        end
+      end
+
       def self.rounded_perimeter_sided(r : Egui::Rect, radius : Float64) : Array(PerimPt)
         radius = {radius, r.width / 2.0, r.height / 2.0}.min
         pts = @@perim_sided_scratch
         pts.clear
-        corner = ->(cx : Float64, cy : Float64, a0 : Float64, s1 : Symbol, s2 : Symbol) do
-          6.times do |i|
-            a = a0 + (Math::PI / 2.0) * i / 5.0
-            dir = Egui::Vec2.new(Math.cos(a), Math.sin(a))
-            pts << {Egui::Pos2.new(cx + radius * dir.x, cy + radius * dir.y),
-                    dir * -1.0, s1, s2}
-          end
-        end
         pts << {Egui::Pos2.new(r.min.x + radius, r.min.y),
                 Egui::Vec2.new(0.0, 1.0), :top, :top}
-        corner.call(r.max.x - radius, r.min.y + radius, Math::PI * 1.5, :top, :right)
+        sided_arc_into(pts, r.max.x - radius, r.min.y + radius, radius, Math::PI * 1.5, :top, :right)
         pts << {Egui::Pos2.new(r.max.x, r.min.y + radius),
                 Egui::Vec2.new(-1.0, 0.0), :right, :right}
-        corner.call(r.max.x - radius, r.max.y - radius, 0.0, :right, :bottom)
+        sided_arc_into(pts, r.max.x - radius, r.max.y - radius, radius, 0.0, :right, :bottom)
         pts << {Egui::Pos2.new(r.max.x - radius, r.max.y),
                 Egui::Vec2.new(0.0, -1.0), :bottom, :bottom}
-        corner.call(r.min.x + radius, r.max.y - radius, Math::PI / 2.0, :bottom, :left)
+        sided_arc_into(pts, r.min.x + radius, r.max.y - radius, radius, Math::PI / 2.0, :bottom, :left)
         pts << {Egui::Pos2.new(r.min.x, r.max.y - radius),
                 Egui::Vec2.new(1.0, 0.0), :left, :left}
-        corner.call(r.min.x + radius, r.min.y + radius, Math::PI, :left, :top)
+        sided_arc_into(pts, r.min.x + radius, r.min.y + radius, radius, Math::PI, :left, :top)
         pts
       end
 
