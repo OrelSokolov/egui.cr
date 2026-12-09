@@ -113,8 +113,10 @@ module Egui
       bg_resp = @pass_through ? nil :
         ctx.interact(id, bg_rect, Sense.click, layer, ui.clip)
 
-      child = ui.child_ui(Rect.from_min_size(Pos2.new(x, y),
-        Vec2.new({region.right - x, 1.0}.max, 1e6)))
+      # Пул-регион (m2-gc): child_ui на каждый overlay на кадр; размер
+      # слоя читается до release.
+      child = ui.pooled_child_ui(Rect.from_min_size(Pos2.new(x, y),
+        Vec2.new({region.right - x, 1.0}.max, 1e6)), id: ui.next_widget_id)
       child.layer = layer
       # The content must paint (and hit-test) in the overlay's layer —
       # the painter is global state, so switch it around the block
@@ -124,10 +126,14 @@ module Egui
       prev_clip = painter.clip
       painter.layer = layer.z
       painter.clip = ui.clip
-      @block.call(child)
-      painter.layer = prev_layer
-      painter.clip = prev_clip
-      ctx.memory.layer_sizes[id] = child.min_rect.size
+      begin
+        @block.call(child)
+        painter.layer = prev_layer
+        painter.clip = prev_clip
+        ctx.memory.layer_sizes[id] = child.min_rect.size
+      ensure
+        ui.ctx.ui_pool.release(child)
+      end
 
       bg_resp || Response.new(ctx, id, bg_rect, Sense.none,
         false, false, 0, false, false, false, false, false, Vec2.zero)

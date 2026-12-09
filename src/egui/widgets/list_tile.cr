@@ -129,11 +129,18 @@ module Egui
         # which would leave the item top-aligned). The strip paints
         # over the row and its widgets keep their own ids/hit targets
         # — a switch inside a row stays individually tappable.
-        strip = ui.child_ui(Rect.from_min_size(
+        # Пул-регион (m2-gc): child_ui на каждый tile на кадр; min_rect
+        # читается до release.
+        strip = ui.pooled_child_ui(Rect.from_min_size(
           Pos2.new(rect.left, rect.top),
-          Vec2.new(rect.width - pad, rect.height)))
-        strip.flex(justify: :end, align: :center, height: rect.height) do |f|
-          f.child { |c| trail.call(c) }
+          Vec2.new(rect.width - pad, rect.height)),
+          id: ui.next_widget_id)
+        begin
+          strip.flex(justify: :end, align: :center, height: rect.height) do |f|
+            f.child { |c| trail.call(c) }
+          end
+        ensure
+          ui.ctx.ui_pool.release(strip)
         end
       end
 

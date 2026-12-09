@@ -73,11 +73,17 @@ module Egui
       sh_index = shadow_spec.try { |s| ui.painter.add_noop unless s.inset? }
       bg_index = ui.painter.add_noop
 
-      child = ui.child_ui(Rect.from_min_size(
+      # Пул-регион (m2-gc): контентная область карточки на каждый вызов;
+      # content_bottom читается до release.
+      child = ui.pooled_child_ui(Rect.from_min_size(
         Pos2.new(left + pad.left, top + pad.top),
         Vec2.new(inner_w, 1e6)), id: id.child(CONTENT_SEED))
-      @content.call(child)
-      content_bottom = {child.min_rect.bottom, top + pad.top}.max
+      begin
+        @content.call(child)
+        content_bottom = {child.min_rect.bottom, top + pad.top}.max
+      ensure
+        ui.ctx.ui_pool.release(child)
+      end
 
       outer = Rect.new(Pos2.new(left, top),
         Pos2.new({left + width, left}.max, content_bottom + pad.bottom))

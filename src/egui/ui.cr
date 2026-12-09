@@ -419,6 +419,10 @@ module Egui
       @flex_cell = false
       @definite_size = nil
       @flex_item_percent_base = nil
+      # cross_up ставится ТОЛЬКО восходящей row-веткой #box — пул без
+      # сброса протаскивал его в обычные регионы (раскладка детей
+      # переворачивалась, transform_spec ловил).
+      @cross_up = false
     end
 
     # ReusableObject: симметрично reset — все пер-кадровые поля в
@@ -2985,21 +2989,32 @@ module Egui
       h = definite_h ||
           (flex_cell && !@layout.bottom_up? ?
             {@max_rect.bottom - @cursor.y - mt - mb, 0.0}.max : 1e6)
+      # Пул-выдача (m2-gc): Ui#box создаёт контентный регион на каждый
+      # вызов — ~600 Б мусора на бокс на кадр (самый частый контейнер
+      # exml/html). Тот же контракт, что и #pooled_child_ui: reset +
+      # adopt_child, релиз в ensure в конце метода (min_rect/unit_slot
+      # читаются ДО release).
+      pool = @ctx.ui_pool
       child =
         if @layout.bottom_up?
           if row
             # Up flow: the row hugs the flow line from ABOVE (#horizontal)
-            row_ui = child_ui(Rect.new(
+            row_ui = pool.get
+            row_ui.reset(@ctx, next_widget_id, Rect.new(
               Pos2.new(@cursor.x + ml + rel.x, @max_rect.min.y + rel.y),
               Pos2.new(@cursor.x + ml + w, @cursor.y - mt)),
-              layout: Layout.left_to_right)
+              Layout.left_to_right)
+            adopt_child(row_ui)
             row_ui.cross_up = true
             row_ui.cursor = Pos2.new(@cursor.x + ml + rel.x, @cursor.y - mt + rel.y)
             row_ui
           else
-            child_ui(Rect.new(
+            c = pool.get
+            c.reset(@ctx, next_widget_id, Rect.new(
               Pos2.new(@cursor.x + ml + rel.x, @cursor.y - mt - 1e6 + rel.y),
-              Pos2.new(@cursor.x + ml + w, @cursor.y - mt)))
+              Pos2.new(@cursor.x + ml + w, @cursor.y - mt)), Layout.bottom_up)
+            adopt_child(c)
+            c
           end
         else
           # A row inside a HORIZONTAL parent is a line-break block
@@ -3010,17 +3025,20 @@ module Egui
           else
             @cursor
           end
-          child_ui(Rect.from_min_size(origin + Vec2.new(ml, mt) + rel,
-            Vec2.new(w, h)),
-            id: inline_id,
-            layout: row ? Layout.left_to_right
-              : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down)).tap do |c|
-            # The hug sizes by the children's MARGIN boxes (CSS 10.3.5):
-            # the flow tail must not un-shift a child's `margin.left`
-            # out of this box's extent (see the flow tail's shrink_ctx).
-            c.shrink_ctx = true if inline_row
-          end
+          c = pool.get
+          c.reset(@ctx, inline_id || next_widget_id,
+            Rect.from_min_size(origin + Vec2.new(ml, mt) + rel,
+              Vec2.new(w, h)),
+            row ? Layout.left_to_right
+              : (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
+          adopt_child(c)
+          # The hug sizes by the children's MARGIN boxes (CSS 10.3.5):
+          # the flow tail must not un-shift a child's `margin.left`
+          # out of this box's extent (see the flow tail's shrink_ctx).
+          c.shrink_ctx = true if inline_row
+          c
         end
+      begin
         # The lifted slot is this box's unit for its descendants (see
         # the lift above): explicit z opens a REAL stacking context,
         # the z-auto band does not.
@@ -3523,6 +3541,11 @@ module Egui
       # ancestors the same way).
       @unit_slot = {@unit_slot, child.unit_slot}.max
       outer_rect.not_nil!
+      ensure
+        # Пул-регион (m2-gc): всё, что читалось из child выше, уже
+        # прочитано — возвращаем объект в ui_pool.
+        pool.release(child)
+      end
     end
 
     # Resolve and drive the box's appear transition (see AppearAnims):

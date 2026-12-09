@@ -47,6 +47,7 @@ module Egui
       rect = ctx.available_rect.dup
       return rect if rect.width <= 0.0 || rect.height <= 0.0
 
+      pid, back_id = ctx.page_pid(id)
       painter = ctx.painter
       style = ctx.style
       visuals = style.visuals
@@ -66,9 +67,9 @@ module Egui
           back_rect = Rect.from_min_size(
             Pos2.new(rect.left + BACK_PAD, cy - BACK_D / 2.0),
             Vec2.new(BACK_D, BACK_D))
-          back = ctx.interact(Id.from("page/#{id}/back"),
+          back = ctx.interact(back_id,
             back_rect, Sense::Click,
-            LayerId.new(Order::Middle, Id.from("page/#{id}")), back_rect)
+            LayerId.new(Order::Middle, pid), back_rect)
           painter.layer = Order::Middle
           painter.clip = back_rect
           if back.hovered?
@@ -104,17 +105,24 @@ module Egui
         end
       end
 
-      # Content: a child Ui over the rest of the page.
+      # Content: a child Ui over the rest of the page — из пула регионов
+      # (m2-gc): Ui#new здесь стоил ~600 Б мусора на кадр у routed-приложений;
+      # тот же контракт, что у #panel_ui — выдаём из ui_pool, рисуем,
+      # возвращаем в ensure (после блока объект мёртв).
       pad = style.spacing.window_padding
       content = Rect.from_min_size(
         Pos2.new(rect.left, rect.top + header_h),
         Vec2.new(rect.width, rect.height - header_h))
       painter.clip = rect
       painter.layer = Order::Background
-      ui = Ui.new(ctx, Id.from("page/#{id}"),
-        content.shrink(pad.x), Layout.top_down)
+      ui = ctx.ui_pool.get
+      ui.reset(ctx, pid, content.shrink(pad.x), Layout.top_down)
       ui.clip = content
-      yield ui
+      begin
+        yield ui
+      ensure
+        ctx.ui_pool.release(ui)
+      end
 
       painter.clip = Rect.new(Pos2.new(-1e9, -1e9), Pos2.new(1e9, 1e9))
       rect
