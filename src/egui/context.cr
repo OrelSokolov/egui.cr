@@ -1731,8 +1731,16 @@ module Egui
     # Enable/disable the inspector at runtime (`Sokol.run(…,
     # inspector: :on)` flips this on before the first frame).
     def inspector_enabled=(flag : Bool) : Bool
-      inspector # build the state object
+      insp = inspector # build the state object
       @inspector_enabled = flag
+      # Arming the metadata flow rides the switch: `enabled = true` is
+      # the specs' contract (they read meta_values right after), so
+      # recording follows it here; the lazy-record guard in
+      # Inspector#record_meta still skips closed panels unless the
+      # F12/pick flow needs them. Drivers and Capybara turn recording
+      # OFF separately for production-shaped frames (the sokol :hidden
+      # gate, Capybara's blanket enable).
+      insp.recording = flag
       # Disabling stops the inspector's frame hooks, so its chrome
       # footprint would go stale on a forced window — drop it here.
       unless flag

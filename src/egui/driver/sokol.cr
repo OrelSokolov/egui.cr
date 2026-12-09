@@ -2703,21 +2703,29 @@ module Egui
         @@chrome_enabled = chrome.nil? ? !decorations && !transparent : chrome.not_nil!
         @@chrome_active = @@chrome_enabled && !decorations
         @@chrome_style = chrome_style
-        if inspector == :on || inspector == :hidden
-          app.ctx.inspector_enabled = true
-          # :hidden = invocable (F12 / right-click → «Inspect»), panel
-          # closed until then — and the metadata recording OFF until
-          # then: recording full per-widget metadata for a panel
-          # nobody looks at was the #1 steady-frame allocator (~130
-          # KB/frame in hello; F12/pick re-arm it per frame, see
-          # Inspector#record_meta).
-          if inspector == :hidden
-            app.ctx.inspector.open = false
-            app.ctx.inspector.recording = false
-          end
-        else
+        {% if flag?(:android) || flag?(:ios) %}
+          # The inspector is OFF entirely on mobile platforms: there is
+          # no F12 and no right-click to ever open the panel, and its
+          # frame hooks (metadata, before/after_update) would run as
+          # dead weight in every production frame.
           app.ctx.inspector_enabled = false
-        end
+        {% else %}
+          if inspector == :on || inspector == :hidden
+            app.ctx.inspector_enabled = true
+            # :hidden = invocable (F12 / right-click → «Inspect»), panel
+            # closed until then — and the metadata recording OFF until
+            # then: recording full per-widget metadata for a panel
+            # nobody looks at was the #1 steady-frame allocator (~130
+            # KB/frame in hello; F12/pick re-arm it per frame, see
+            # Inspector#record_meta).
+            if inspector == :hidden
+              app.ctx.inspector.open = false
+              app.ctx.inspector.recording = false
+            end
+          else
+            app.ctx.inspector_enabled = false
+          end
+        {% end %}
         {% if flag?(:debug) %}
           # The debug-only .ecss style-diff session (see egui/ecss.cr):
           # apps opt in with the `enable_ecss` macro — the methods only

@@ -65,16 +65,25 @@ module Egui
       DEFAULT_DT = 1.0 / 60.0
 
       def initialize(@app : Egui::App, width : Int32 = 1280,
-                     height : Int32 = 800, settle_frames : Int32 = 2)
+                     height : Int32 = 800, settle_frames : Int32 = 2,
+                     record_meta : Bool = true)
         @ctx = @app.ctx
         @width = width
         @height = height
         @time = 0.0
         @screen = Rect.from_min_size(Pos2.zero,
           Vec2.new(width.to_f64, height.to_f64))
-        # Widget metadata recording without the F12 panel.
+        # Widget metadata recording without the F12 panel. ON by
+        # default: #find (by id, kind, label) reads the inspector's
+        # per-frame meta — the test suite's widget addressing depends
+        # on it. Benchmarks pass record_meta: false — a forced
+        # Capybara frame is a production-shaped frame, and eager
+        # metadata was ~90 KiB/frame of churn in every driven
+        # benchmark (caught by the alloc log through alloc_probe).
         @ctx.inspector_enabled = true
-        @ctx.inspector.not_nil!.open = false
+        insp = @ctx.inspector.not_nil!
+        insp.open = false
+        insp.recording = record_meta
         # Rects for hit-testing come from PREVIOUS frames — run a couple
         # of settle frames so every on-screen widget is addressable.
         settle_frames.times { step }
