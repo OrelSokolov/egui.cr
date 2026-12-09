@@ -5071,19 +5071,74 @@ module Egui
           # scroll the call is a plain block — every existing screen
           # renders exactly as before. The scope is built inside the
           # block: skipped rows don't pay for it either.
-          ui.virtual_row("#{node.path}/#{seg}") do
+          row_key = repeat_row_key(node.path, seg)
+          ui.virtual_row(row_key) do
             scope = ScopedRuntime.new(rt)
-            row.each { |k, v| scope.strings["#{as_name}.#{k}"] = v }
-            scope.strings["_i"] = i.to_s
+            # Key memoization: "#{"#{as_name}.#{k}"}" used to be
+            # interpolated per FIELD per row per frame — the #1
+            # allocator of a stationary <repeat> page (a logs screen
+            # burned ~10 KB/frame on scope keys, index strings and
+            # fresh scopes; caught by the alloc log). The field set
+            # is stable per repeat, so the composed keys and the
+            # index strings are memoized class-wide (bounded, the
+            # clear-on-overflow pattern), and the row path is built
+            # once for both the virtual_row key and children_under.
+            row.each { |k, v| scope.strings[scope_key(as_name, k)] = v }
+            scope.strings["_i"] = index_str(i)
             if (alias_name = node.repeat_index_alias)
-              scope.strings[alias_name] = i.to_s
+              scope.strings[alias_name] = index_str(i)
             end
             scope.repeat_index = i
-            node.children_under("#{node.path}/#{seg}").each do |child|
+            node.children_under(row_key).each do |child|
               render(child, ui, ctx, scope)
             end
           end
         end
+      end
+
+      # (as_name, field) → "as_name.field" — a repeat's field set is
+      # stable frame to frame, so the scope-string keys are composed
+      # once, not per row per frame.
+      @@scope_key_memo = {} of {String, String} => String
+
+      private def scope_key(as_name : String, field : String) : String
+        if (s = @@scope_key_memo[{as_name, field}]?)
+          return s
+        end
+        @@scope_key_memo.clear if @@scope_key_memo.size >= 8192
+        s = "#{as_name}.#{field}"
+        @@scope_key_memo[{as_name, field}] = s
+        s
+      end
+
+      # (repeat node path, row segment) → "path/seg" — the same row key
+      # is rebuilt for the virtual_row id and children_under lookup on
+      # every frame otherwise; a stationary feed's segments are stable,
+      # so this memoizes the whole composed key.
+      @@row_key_memo = {} of {String, String} => String
+
+      private def repeat_row_key(path : String, seg : String) : String
+        if (s = @@row_key_memo[{path, seg}]?)
+          return s
+        end
+        @@row_key_memo.clear if @@row_key_memo.size >= 8192
+        s = "#{path}/#{seg}"
+        @@row_key_memo[{path, seg}] = s
+        s
+      end
+
+      # Row indices → to_s (0..N of a scrolling feed) — memoized for
+      # the same reason as #scope_key.
+      @@index_str_memo = {} of Int32 => String
+
+      private def index_str(i : Int32) : String
+        if (s = @@index_str_memo[i]?)
+          return s
+        end
+        @@index_str_memo.clear if @@index_str_memo.size >= 8192
+        s = i.to_s
+        @@index_str_memo[i] = s
+        s
       end
 
       # `<openfile>`/`<savefile>`: a button driving the native file
