@@ -11,6 +11,9 @@
 *.pdb
 shard.lock
 
+# ScrollArea state files apps write to CWD (bench/scenario runs from root)
+.*_scroll
+
 # Full upstream clones kept on disk for reference only:
 # egui (architecture reference — docs/ANALYSIS.md), sokol, fontstash.
 # The headers the build actually needs are vendored in vendor/.
