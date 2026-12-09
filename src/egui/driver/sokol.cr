@@ -4027,22 +4027,35 @@ module Egui
       @@bench_hud_stack : AtlasFonts? = nil
 
       private def self.bench_hud_stack : AtlasFonts?
-        # Cache-first: the fallback-face arguments used to be evaluated
-        # BEFORE the ||= check — File.dirname + Path#dirname = ~90 B
-        # per TextCmd, every frame, forever (the #1 steady-frame
-        # allocator in the bench-mode empty app after the inspector
-        # fix; caught by the alloc log).
-        if (stack = @@bench_hud_stack)
-          return stack
+        # Cache-first INCLUDING THE FAILURE: the face paths are
+        # BUILD-HOST paths baked at compile time — on a device
+        # (Android/iOS: the sandbox carries no framework font dir) the
+        # load RETURNS NIL, and a success-only cache re-attempted it on
+        # EVERY text command forever — File.dirname/File.join/CrystalFonts
+        # parse per TextCmd per frame, ~1270 calls and ~70 KB per
+        # steady window on the phone (caught by the alloc log; the
+        # desktop never sees it because the load succeeds once — THE
+        # desktop/android behavior difference). One attempt, then the
+        # nil stands (fonts_for_cmd degrades to the primary stack).
+        # The 0→1 latch is an Int32: an uninitialized Bool read is UB
+        # the optimizer may fold (a Bool memo silently never fired —
+        # the storm survived the first fix); the Int read is stable,
+        # the same trick as AllocLog's @@state.
+        if @@bench_hud_state == 0
+          @@bench_hud_state = 1
+          # Same fallback faces as install_bundled_fonts chains: the
+          # HUD's own text uses ≈ (the fps lines) — the text face
+          # ships no math operators, so without the chain the overlay
+          # logs .notdef.
+          dir = File.dirname(FrameBench::FONT_PATH)
+          @@bench_hud_stack = fonts_from_system([FrameBench::FONT_PATH,
+                                                 File.join(dir, "NotoSansSymbols2-Regular.ttf"),
+                                                 File.join(dir, "NotoSansMath-Arrows-Regular.ttf")])
         end
-        # Same fallback faces as install_bundled_fonts chains: the HUD's
-        # own text uses ≈ (the fps lines) — the text face ships no math
-        # operators, so without the chain the overlay logs .notdef.
-        dir = File.dirname(FrameBench::FONT_PATH)
-        @@bench_hud_stack = fonts_from_system([FrameBench::FONT_PATH,
-                                               File.join(dir, "NotoSansSymbols2-Regular.ttf"),
-                                               File.join(dir, "NotoSansMath-Arrows-Regular.ttf")])
+        @@bench_hud_stack
       end
+
+      @@bench_hud_state = uninitialized Int32
 
       # The one glyph atlas the backend's stacks bake into (see
       # @@shared_atlas) — created lazily so a headless use of this
