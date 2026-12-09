@@ -230,30 +230,90 @@ module GC
       fun backtrace(buffer : Pointer(Void)*, size : Int32) : Int32
     end
 
+    {% if flag?(:android) %}
+      # __system_property_get (the prop gate) and fopen/fwrite (the
+      # output file) — bionic. ALLOC_LOG_PATH: the app's internal
+      # files dir (native fopen needs no permissions there); pull via
+      # `adb exec-out run-as <pkg> cat files/alloc.log`.
+      lib LibProps
+        fun get = __system_property_get(name : UInt8*, value : UInt8*) : Int32
+      end
+
+      ALLOC_LOG_PATH = "/data/data/dev.egui.evaalarm/files/alloc.log"
+      # NO initializer (the once-in-malloc deadlock — see the class var
+      # rules above): BSS null; fopen'd once at arm time.
+      @@out = uninitialized Void*
+
+      lib LibF
+        fun fopen(path : UInt8*, mode : UInt8*) : Void*
+        fun fwrite(buf : UInt8*, size : UInt32, n : UInt32, f : Void*) : UInt32
+        fun mkdir(path : UInt8*, mode : UInt32) : Int32
+      end
+
+      # The files dir may not exist at the first malloc yet (the app
+      # creates it lazily) — try mkdir + fopen, retry every line until
+      # it lands, then write the base header once.
+      private def self.open_log : Nil
+        LibF.mkdir("/data/data/dev.egui.evaalarm/files".to_unsafe, 0o700)
+        @@out = LibF.fopen(ALLOC_LOG_PATH, "wb")
+        if @@out && !@@header_written
+          base = @@module_base
+          h = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
+            "# alloc_log load=0x%llx slide=0x0\n".to_unsafe, base)
+          LibF.fwrite(@@buf.to_unsafe, 1, h.to_u32!, @@out)
+          @@header_written = true
+        end
+      end
+
+      @@module_base = uninitialized UInt64
+      @@header_written = uninitialized Bool
+    {% end %}
+
     def self.record(kind : Char, size : LibC::SizeT) : Nil
       return if @@state == 1
       _, ok = @@locked.compare_and_set(false, true, :acquire, :relaxed)
       return unless ok
       begin
         if @@state == 0
-          @@state = LibC.getenv("EGUI_ALLOC_LOG").null? ? 1 : 3
+          {% if flag?(:android) %}
+            # App processes see no shell env on Android — the switch is a
+            # SYSTEM PROPERTY instead: `adb shell setprop debug.egui.alloc_log 1`
+            # (cleared with `setprop debug.egui.alloc_log ""`).
+            prop = uninitialized UInt8[64]
+            LibProps.get("debug.egui.alloc_log", prop.to_unsafe)
+            @@state = (prop.to_unsafe[0] != 0 && prop.to_unsafe[0] != '0'.ord) ? 3 : 1
+          {% else %}
+            @@state = LibC.getenv("EGUI_ALLOC_LOG").null? ? 1 : 3
+          {% end %}
         end
         return if @@state == 1
         if @@state == 3
-          # One-time header: the main image's runtime load address, so
-          # the resolver can `atos -l` the hex frames offline. NOTE:
+          # One-time header: the module's runtime load address, so the
+          # resolver can symbolize the hex frames offline. NOTE:
           # symbolization must NOT happen in-process — dladdr can
           # deadlock against dyld's lazy framework loading (a real
           # crash: produce thread parked in dyld4::APIs::dladdr while
           # AppKit/Metal dlopen on the main thread; the C watchdog
           # aborted the app).
           @@state = 4
-          slide = LibC._dyld_get_image_vmaddr_slide(0)
-          load = slide.to_u64! + 0x100000000_u64
-          h = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
-            "# alloc_log load=0x%llx slide=0x%llx\n".to_unsafe,
-            load, slide.to_u64!)
-          LibC.write(1, @@buf.to_unsafe, h.to_u64!)
+          {% if flag?(:android) %}
+            # Android: the Crystal code is a shared library inside the
+            # APK — its load base via dladdr on one of our own statics.
+            # Output goes to a FILE (the app's files dir, native fopen
+            # works there): stdout on Android is not the app's logcat,
+            # and a 1M-line flood would rotate the logcat buffer away.
+            info = uninitialized LibC::DlInfo
+            LibC.dladdr(@@buf.to_unsafe.as(Void*), pointerof(info))
+            @@module_base = info.dli_fbase.address
+            open_log
+          {% else %}
+            slide = LibC._dyld_get_image_vmaddr_slide(0)
+            load = slide.to_u64! + 0x100000000_u64
+            h = LibC.snprintf(@@buf.to_unsafe, LINE_CAP.to_u64!,
+              "# alloc_log load=0x%llx slide=0x%llx\n".to_unsafe,
+              load, slide.to_u64!)
+            LibC.write(2, @@buf.to_unsafe, h.to_u64!)
+          {% end %}
         end
         return if @@lines >= MAX_LINES
         n = LibBt.backtrace(@@frames.to_unsafe, MAX_FRAMES)
@@ -268,7 +328,12 @@ module GC
         end
         p += LibC.snprintf(@@buf.to_unsafe + p, (LINE_CAP - p).to_u64!,
           "\n".to_unsafe)
-        LibC.write(1, @@buf.to_unsafe, p.to_u64!)
+        {% if flag?(:android) %}
+          open_log unless @@out
+          LibF.fwrite(@@buf.to_unsafe, 1, p.to_u64!.to_u32!, @@out) if @@out
+        {% else %}
+          LibC.write(2, @@buf.to_unsafe, p.to_u64!)
+        {% end %}
         @@lines += 1
       ensure
         @@locked.set(false, :release)

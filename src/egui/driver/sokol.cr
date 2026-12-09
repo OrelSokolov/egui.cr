@@ -474,7 +474,9 @@ lib LibEguiCr
                                                   wx : Float32, wy : Float32, ww : Float32, wh : Float32,
                                                   ox : Float32, oy : Float32, mx : Float32, my : Float32,
                                                   band_x : Float32, band_y : Float32, speed : Float32, z : Float32,
-                                                  vertical : Int32, horizontal : Int32)
+                                                  vertical : Int32, horizontal : Int32,
+                                                  cw : Float32, ch : Float32, gen : UInt32,
+                                                  texture : Int32)
   fun pkt_scroll_end = egui_cr_pkt_scroll_end
   # A non-composited scroll sink (textarea, terminal, …) under this
   # packet's layers: the render thread forwards wheel events over it
@@ -1174,12 +1176,20 @@ module Egui
         # арифметика, никаких Crystal-значений (Time.instant / boxing).
         # Биндинг — штатный LibGC (boehm.cr); прежний обработчик чейним,
         # как это делает сам Crystal под flag?(:tracing).
+        # Два вида пауз: полная коллекция (START→END — stop world + mark +
+        # reclaim под аллок-локом) и «честное» окно STOP_WORLD→START_WORLD,
+        # в инкрементальном режиме — то, что реально замирает мир (mark
+        # докрашивается порциями из malloc-пути, см. #enable_gc_incremental).
+        # Внутри полной коллекции STOP-окно не считаем — его покрывает её
+        # START→END (иначе двойной счёт).
         private GC_T0  = Pointer(Int64).malloc(1)
         private GC_NS  = Pointer(Int64).malloc(1) # Σ пауз, ns
         private GC_CNT = Pointer(Int64).malloc(1) # число сборок
         private GC_MAX = Pointer(Int64).malloc(1) # худшая пауза, ns (all-time)
         private GC_TS  = Pointer(LibC::Timespec).malloc(1)
         private GC_ON  = Pointer(Int32).malloc(1)
+        private GC_STW = Pointer(Int64).malloc(1) # STOP_WORLD t0 (нс)
+        private GC_FULL = Pointer(Int32).malloc(1) # 1 = внутри START..END
         @@gc_prev_event : LibGC::OnCollectionEventProc? = nil
 
         private def self.now_ns : Int64
@@ -1195,11 +1205,24 @@ module Egui
           LibGC.set_on_collection_event ->(event : LibGC::EventType) do
             if event.start?
               GC_T0.value = now_ns
+              GC_FULL.value = 1
             elsif event.end?
               pause = now_ns - GC_T0.value
               GC_NS.value += pause
               GC_CNT.value += 1
               GC_MAX.value = pause if pause > GC_MAX.value
+              GC_FULL.value = 0
+            elsif event.pre_stop_world?
+              GC_STW.value = now_ns
+            elsif event.post_start_world?
+              # Только вне полной коллекции (см. комментарий выше).
+              if GC_FULL.value == 0 && GC_STW.value != 0
+                pause = now_ns - GC_STW.value
+                GC_NS.value += pause
+                GC_CNT.value += 1
+                GC_MAX.value = pause if pause > GC_MAX.value
+                GC_STW.value = 0
+              end
             end
             @@gc_prev_event.try(&.call(event))
           end
@@ -1208,6 +1231,17 @@ module Egui
         # Скользящее окно монотонных значений счётчиков (PEAK_WINDOW_S):
         # «вызовов/с» и «мс/с» — дельты по краям окна ÷ стены окна.
         @@gc_budget = [] of {Time::Instant, Int64, Int64}
+
+        # Окно аллокаций (те же CACHE_WINDOW кадров): байты, рождённые
+        # кадром, — прямой корм триггера сборок bdwgc (порог N/divisor
+        # считается от ПОТОКА мусора, а не от заполненности хипа; см.
+        # gc_budget_line выше). GC.stats.total_bytes монотонен, дельта
+        # по краям окна = аллокации окна. Показывает, ЧТО резать, чтобы
+        # сборки «не были нужны»: не divisor, а ре-рендер-промахи и пр.
+        @@alloc_t0_bytes = 0_u64
+        @@alloc_t0 : Time::Instant? = nil
+        @@alloc_kb_frame : Float64? = nil
+        @@alloc_mb_s = 0.0
 
         # Строка бюджета HUD/dump: "gc 2.0/s · 41.3 ms/s (STW) · max 18 ms ·
         # heap 92 MiB · mk 3" — сколько кадрового времени в секунду съедает
@@ -1250,7 +1284,16 @@ module Egui
         private def self.peak(name : String) : Int64?
           a = @@peaks[name]?
           return nil if a.nil? || a.empty?
-          a.map(&.[1]).max
+          # без a.map (m2-gc: HUD без мусора) — ручной максимум
+          max = a.unsafe_fetch(0)[1]
+          i = 1
+          n = a.size
+          while i < n
+            v = a.unsafe_fetch(i)[1]
+            max = v if v > max
+            i += 1
+          end
+          max
         end
 
         def self.on? : Bool
@@ -1368,6 +1411,25 @@ module Egui
           record_peak(name, v)
         end
 
+        # EGUI_ALLOC_DEBUG=1 (m2-gc): пословная атрибуция аллокаций
+        # РЕАЛЬНОЙ прод-петли — дельты GC.stats.total_bytes по фазам
+        # (харнесс alloc_bench не зовёт paint/инпут-машинерию, а
+        # живые приложения показывали 300+ КБ/кадр, которых харнесс не
+        # видел). Печать в STDERR (десктоп) / logcat (Android), только
+        # ненулевые дельты.
+        ALLOC_DEBUG = ENV["EGUI_ALLOC_DEBUG"]? == "1"
+
+        def self.alloc_mark : UInt64
+          ALLOC_DEBUG ? GC.stats.total_bytes : 0_u64
+        end
+
+        def self.alloc_report(tag : String, b0 : UInt64) : Nil
+          return unless ALLOC_DEBUG
+          d = GC.stats.total_bytes - b0
+          STDERR.printf("[allocdbg] %-10s +%8.1f KiB\n",
+            tag, d.to_f64 / 1024.0) if d > 0
+        end
+
         # End-of-full-frame bookkeeping (command count rides the same
         # rings as a "phase"). `frame_ns` (the loop's bt0→now span,
         # always measured) feeds the --logfps all-time stats when that
@@ -1412,28 +1474,52 @@ module Egui
             end
             @@cache_win = win
             @@cache_snap = c.dup
+            @@cache_win_ver &+= 1  # флип окна → cache_rows пересоберётся
+            # Аллокационное окно (см. @@alloc_kb_frame): те же
+            # CACHE_WINDOW кадров, дельта total_bytes → KB/кадр и МБ/с.
+            tb = GC.stats.total_bytes
+            anow = Time.instant
+            t0 = @@alloc_t0
+            if t0.is_a?(Time::Instant) && tb >= @@alloc_t0_bytes
+              d = (tb - @@alloc_t0_bytes).to_f64
+              @@alloc_kb_frame = d / CACHE_WINDOW / 1024.0
+              secs = (anow - t0).total_seconds
+              @@alloc_mb_s = secs > 0.0 ? d / (1024.0 * 1024.0) / secs : 0.0
+            end
+            @@alloc_t0_bytes = tb
+            @@alloc_t0 = anow
             @@cache_frames = 0
           end
         end
 
         # Pair the window's *.hit / *.miss counter deltas into
         # per-cache rows (base, hits, misses), noisiest (most misses)
-        # first.
+        # first. Мемоизировано между флипами окна (m2-gc: HUD без
+        # мусора — раньше сортировка+массивы собирались КАЖДЫЙ кадр,
+        # хотя данные меняются раз в CACHE_WINDOW).
+        @@cache_win_ver = 0_i64
+        @@cache_rows_at = -1_i64
+        @@cache_rows_v = [] of {String, Int32, Int32}
+
         private def self.cache_rows : Array({String, Int32, Int32})
-          rows = [] of {String, Int32, Int32}
-          @@cache_win.each do |k, v|
-            next unless k.ends_with?(".hit")
-            base = k[0...-4]
-            rows << {base, v, @@cache_win[base + ".miss"]? || 0}
+          if @@cache_rows_at != @@cache_win_ver
+            @@cache_rows_at = @@cache_win_ver
+            rows = @@cache_rows_v
+            rows.clear
+            @@cache_win.each do |k, v|
+              next unless k.ends_with?(".hit")
+              base = k[0...-4]
+              rows << {base, v, @@cache_win[base + ".miss"]? || 0}
+            end
+            @@cache_win.each do |k, v|
+              next unless k.ends_with?(".miss")
+              base = k[0...-5]
+              next if rows.any? { |(b, _, _)| b == base }
+              rows << {base, 0, v}
+            end
+            rows.sort_by! { |(_, _, m)| -m }
           end
-          @@cache_win.each do |k, v|
-            next unless k.ends_with?(".miss")
-            base = k[0...-5]
-            next if rows.any? { |(b, _, _)| b == base }
-            rows << {base, 0, v}
-          end
-          rows.sort_by! { |(_, _, m)| -m }
-          rows
+          @@cache_rows_v
         end
 
         # --logfps: the ALWAYS-ON half of the HUD's data (see cli.cr).
@@ -1594,10 +1680,19 @@ module Egui
           STDERR.puts "--logfps: report failed: #{err}"
         end
 
+        # Сортировка процентилей без аллокаций (m2-gc: HUD не должен
+        # мусорить сам — «alloc» в HUD и поймал это): раньше a.sort
+        # копировал 240-элементное кольцо ДВАЖДЫ на строку таблицы
+        # (p50+p95 × 7 строк ≈ 27 КБ/кадр только копиями).
+        @@pct_buf = [] of Int64
+
         private def self.pct(a : Array(Int64), q : Float64) : Float64
           return 0.0 if a.empty?
-          s = a.sort
-          s[(q * (s.size - 1)).to_i.clamp(0, s.size - 1)].to_f64
+          buf = @@pct_buf
+          buf.clear
+          buf.concat(a)
+          buf.sort!
+          buf[(q * (buf.size - 1)).to_i.clamp(0, buf.size - 1)].to_f64
         end
 
         # The HUD's own measure stack (the CRYSTAL side — right-column
@@ -1811,13 +1906,15 @@ module Egui
 
           rows = {"begin_frame", "update", "end_frame", "paint.fonts",
                   "paint.emit", "bench.hud", "frame"}
-          caches = cache_rows.first(6)
           avg = avg_fps_line
+          if @@tbl_at != @@frames // TABLE_HZ
+            refresh_table_strings(rows)
+          end
           panel_w = 332.0
           panel_h = LINE + 22.0 + LINE + rows.size * LINE + LINE + 8.0
-          panel_h += LINE + caches.size * LINE unless caches.empty?
+          panel_h += LINE + @@tbl_caches.size * LINE unless @@tbl_caches.empty?
           panel_h += LINE if avg
-          panel_h += LINE unless @@gc_ms.empty?
+          panel_h += LINE unless @@tbl_gc.empty?
           panel_h += LINE if @@on && @@gc_budget.size > 1
           # The raw canvas starts at the glass: on Android/iOS the status
           # bar / notch covers the top strip. The app's own panels get
@@ -1843,9 +1940,8 @@ module Egui
           y = y0 + 6.0
           painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
             "egui.cr bench — Crystal side", 12.0, white, bold: true)
-          fps = "≈ #{(1000.0 / [ms(@@ns["frame"]?, 0.5), 0.001].max).round.to_i} fps CPU"
-          painter.text(Pos2.new(right.call(fps, 11.0, x0 + panel_w - 10.0),
-            y + LINE / 2), fps, 11.0, accent)
+          painter.text(Pos2.new(right.call(@@tbl_fps, 11.0, x0 + panel_w - 10.0),
+            y + LINE / 2), @@tbl_fps, 11.0, accent)
           y += LINE + 6.0
 
           painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "phase ms", 11.0, dim)
@@ -1856,40 +1952,31 @@ module Egui
           end
           y += LINE
 
-          rows.each do |name|
-            a = @@ns[name]?
+          @@tbl_rows.each do |name, tlast, t50, t95, tmax|
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), name, PT,
               name == "frame" ? accent : white)
-            if a && !a.empty?
-              {a.last, pct(a, 0.5), pct(a, 0.95), peak(name) || a.max}.each_with_index do |v, i|
-                text = "%6.2f" % (v / 1_000_000.0)
-                painter.text(Pos2.new(right.call(text, PT, col_x[i]),
-                  y + LINE / 2), text, PT, white)
-              end
+            {tlast, t50, t95, tmax}.each_with_index do |text, i|
+              painter.text(Pos2.new(right.call(text, PT, col_x[i]),
+                y + LINE / 2), text, PT, white)
             end
             y += LINE
           end
 
-          if cmds = @@ns["cmds"]?
+          unless @@tbl_cmds.empty?
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
-              "paint cmds/frame mean #{(cmds.sum / cmds.size).round.to_i}" \
-              " · max #{peak("cmds") || cmds.max}", 11.0, dim)
+              @@tbl_cmds, 11.0, dim)
           end
 
           # Cache hit rates over the last completed window — hot
           # (orange) once a cache misses more than 5% of lookups.
-          unless caches.empty?
+          unless @@tbl_caches.empty?
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
               "caches — last #{CACHE_WINDOW} frames", 11.0, dim)
             y += LINE
-            caches.each do |base, hits, misses|
-              total = hits + misses
-              pct = total.zero? ? 100.0 : hits.to_f64 * 100.0 / total
-              color = pct >= 95.0 ? white : hot
+            @@tbl_caches.each do |base, text, is_hot|
+              color = is_hot ? hot : white
               painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), base, PT, color)
-              text = "%5.1f%% hit · %4.1f m/f" %
-                     {pct, misses.to_f64 / CACHE_WINDOW}
               painter.text(Pos2.new(right.call(text, PT, x0 + panel_w - 10.0),
                 y + LINE / 2), text, PT, color)
               y += LINE
@@ -1898,13 +1985,11 @@ module Egui
 
           # GC attribution (see @@gc_ms): a hit ring entry is a frame
           # that contained a Boehm collection — the pause candidate.
-          unless @@gc_ms.empty?
+          unless @@tbl_gc.empty?
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
-            text = "×#{@@gc_total} · last %.1f ms · max %.1f ms (of #{HISTORY})" %
-                   {@@gc_ms.last, @@gc_ms.max}
-            painter.text(Pos2.new(right.call(text, PT, x0 + panel_w - 10.0),
-              y + LINE / 2), text, PT, hot)
+            painter.text(Pos2.new(right.call(@@tbl_gc, PT, x0 + panel_w - 10.0),
+              y + LINE / 2), @@tbl_gc, PT, hot)
           end
 
           # GC-бюджет: точные вызовы/с и STW-мс/с (см. gc_budget_line).
@@ -1913,6 +1998,17 @@ module Egui
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
             painter.text(Pos2.new(right.call(budget, 11.0, x0 + panel_w - 10.0),
               y + LINE / 2), budget, 11.0, hot)
+          end
+
+          # Аллокации: мусор, рождаемый кадром (окно CACHE_WINDOW) —
+          # корм триггера сборок; режется не divisor'ом, а генераторами
+          # (ре-рендер промахов кэша и пр.).
+          if @@on && (kb = @@alloc_kb_frame)
+            y += LINE
+            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "alloc", PT, hot)
+            atext = "%.1f KB/frame · %.1f MB/s" % {kb, @@alloc_mb_s}
+            painter.text(Pos2.new(right.call(atext, 11.0, x0 + panel_w - 10.0),
+              y + LINE / 2), atext, 11.0, hot)
           end
 
           # The last line of the table: the honest all-time average.
@@ -2010,6 +2106,11 @@ module Egui
           end
           if @@on && (budget = gc_budget_line)
             io << "bench: " << budget << '\n'
+          end
+          if @@on && (kb = @@alloc_kb_frame)
+            io << "bench: alloc — %.1f KB/frame · %.1f MB/s (last " %
+                  {kb, @@alloc_mb_s}
+            io << CACHE_WINDOW << " frames)\n"
           end
           if (avg = avg_fps_line)
             io << "bench: " << avg << '\n'
@@ -2833,6 +2934,14 @@ module Egui
         # никогда не поднимет маркер-потоки — см. #start_gc_mark_threads.
         start_gc_mark_threads
 
+        # Incremental (EGUI_GC_MODE=incremental): см. #enable_gc_incremental —
+        # по умолчанию full (замер на chat100k показал регрессию), ручка
+        # оставлена для A/B будущих bdwgc.
+        enable_gc_incremental
+
+        # Частота сборок (Android — реже): см. #tune_gc_frequency.
+        tune_gc_frequency
+
         # Linux/Win32: the detached render loop (loop_redesign.md) —
         # sokol's window/GL/swap cycle runs on a C thread while THIS
         # thread keeps the Crystal scheduler, producing FramePackets.
@@ -3174,7 +3283,7 @@ module Egui
               end
             else
               busy = false
-              dbg_frame("idle", "moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?}")
+              dbg_frame("idle") { "moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?}" }
               {% if flag?(:ios) %}
                 # Idle display-link pause — the legacy on_frame_inner
                 # contract, now from the A worker (egui_cr_ios_pause hops
@@ -3459,7 +3568,7 @@ module Egui
           # cores, tripling the Crystal frame cost). One pthread call
           # per frame re-pins whichever thread we landed on.
           LibEguiCr.thread_qos_boost
-          dbg_frame("full", "events=#{@@events.size} moves=#{@@dbg_moves}")
+          dbg_frame("full") { "events=#{@@events.size} moves=#{@@dbg_moves}" }
           frame_t0 = Time.instant if @@frame_debug
           bt0 = Time.instant # FrameBench "frame" span (see on_frame_inner)
           gc0 = GC.prof_stats.gc_no
@@ -3518,6 +3627,7 @@ module Egui
           # #take_raw_input): массив уезжает в raw, spare очищается под
           # новый аккумулятор — new-на-кадр нет ни у объекта, ни у
           # массивов.
+          ab = FrameBench.alloc_mark
           raw = take_raw_input(
             Egui::Rect.from_min_size(Egui::Pos2.zero,
               Egui::Vec2.new(fb_w.to_f64 / @@pixels_per_point,
@@ -3529,6 +3639,7 @@ module Egui
             raw.font_scale = prefs[0]
             raw.reduced_motion = prefs[1]
           end
+          FrameBench.alloc_report("input", ab)
 
           # Fullscreen state sync — same slot as in #on_frame_inner: before
           # begin_frame, so the frame the mode changed in already reads the
@@ -3560,23 +3671,35 @@ module Egui
 
           Egui::Phase.set "begin_frame"
           bt = Time.instant
+          ab = FrameBench.alloc_mark
           app.ctx.begin_frame(raw)
           FrameBench.span("begin_frame", bt)
+          FrameBench.alloc_report("begin", ab)
+          ab = FrameBench.alloc_mark
           Egui::Phase.set "update"
           bt = Time.instant
           app.ctx.pump_inspectors
+          FrameBench.alloc_report("u.pump", ab)
+          ab = FrameBench.alloc_mark
           Egui::WindowFrame.show(app.ctx, @@title, @@chrome_style) if @@chrome_active
+          FrameBench.alloc_report("u.chrome", ab)
+          ab = FrameBench.alloc_mark
           run_update(app)
+          FrameBench.alloc_report("u.app", ab)
           FrameBench.span("update", bt)
           Egui::Phase.set "bench.hud"
           bt = Time.instant
+          ab = FrameBench.alloc_mark
           FrameBench.show(app.ctx)
           Egui::Bench::PerfOverlay.frame(app.ctx)
           FrameBench.span("bench.hud", bt)
+          FrameBench.alloc_report("hud", ab)
           Egui::Phase.set "end_frame"
           bt = Time.instant
+          ab = FrameBench.alloc_mark
           commands = app.ctx.end_frame
           FrameBench.span("end_frame", bt)
+          FrameBench.alloc_report("end_frame", ab)
 
           Egui::Phase.set "scroll_blockers"
           # Non-composited scroll sinks (textareas, terminals, plots)
@@ -3641,11 +3764,15 @@ module Egui
           @@last_fb_h = fb_h
 
           Egui::Phase.set "paint_frame"
+          ab = FrameBench.alloc_mark
           paint_frame(app.ctx, fb_w, fb_h, commands, touch_fonts: true)
+          FrameBench.alloc_report("paint", ab)
           gc_hits = (GC.prof_stats.gc_no - gc0).to_i32!
           FrameBench.span("frame", bt0)
+          ab = FrameBench.alloc_mark
           FrameBench.frame_done(commands.size,
             (Time.instant - bt0).total_nanoseconds.to_i64, gc_hits)
+          FrameBench.alloc_report("frame_done", ab)
           Egui::Phase.clear
 
           if (t0 = frame_t0) &&
@@ -4127,7 +4254,36 @@ module Egui
       # primary). Mirrors Context#css_family_stack on the draw side —
       # the two must stay in sync, a stack that only the measure side
       # parses draws in the primary while measuring wide.
+      # Font-family resolution memo (m2-gc): the family STRING of a
+      # TextCmd is identical frame after frame, but the CSS-list parse
+      # below (split/strip/quote-unwrapping/downcase + the linear
+      # case-insensitive scans) allocates on EVERY call — that was
+      # ~200k allocations / ~13 MB per run on the phone (the #1 engine
+      # allocator of the android alloc log; desktop pays it too, just
+      # fewer visible rows). Two maps: resolved stacks, and known-nil
+      # strings (a nil resolution must also be memoized or every miss
+      # re-parses forever). Materialization side effects stay in the
+      # miss path — a memoized hit returns the same stack.
+      @@family_memo = {} of String => Egui::Driver::AtlasFonts
+      @@family_nil_memo = Set(String).new
+
       private def self.resolve_cmd_family(family : String) : AtlasFonts?
+        if (hit = @@family_memo[family]?)
+          return hit
+        end
+        return nil if @@family_nil_memo.includes?(family)
+        resolved = resolve_cmd_family_uncached(family)
+        if resolved
+          @@family_memo.clear if @@family_memo.size >= 4096
+          @@family_memo[family] = resolved
+        else
+          @@family_nil_memo.clear if @@family_nil_memo.size >= 4096
+          @@family_nil_memo << family
+        end
+        resolved
+      end
+
+      private def self.resolve_cmd_family_uncached(family : String) : AtlasFonts?
         family.split(',') do |raw|
           name = raw.strip
           if (name.starts_with?('"') && name.ends_with?('"')) ||
@@ -4743,6 +4899,59 @@ module Egui
         LibGCStart.start_mark_threads
       end
 
+      # bdwgc incremental (m2-gc.tasks.md, телефонные STW-паузы chat100k):
+      # в сборках тулчейна вшит PARALLEL_MARK, а с ним bdwgc ставит
+      # GC_time_limit = GC_TIME_UNLIMITED (alloc.c) — «настоящего»
+      # инкрементального режима нет: КАЖДАЯ сборка = полный stop-the-world
+      # mark (замер GC_PRINT_STATS на chat100k: mark = ~90% паузы,
+      # sweep+finalize ~0.5 мс). Пауза ∝ ЖИВОМУ набору (chat100k: 41 МБ
+      # уже после старта — модель 100k + шрифты), на телефонных ядрах
+      # 15-20 мс даже с параллельным mark; zero-alloc режет ЧАСТОТУ, не
+      # стоимость.
+      # Замер включения (эмулятор, arm64, скролл): РЕГРЕССИЯ — с time
+      # limit bdwgc рубит parallel mark (докраски однопоточные, паузы до
+      # 32 мс), mprotect-VDB даёт fault-шторм на пишущих кадрах (frame
+      # p50 1.0 → 11.3 мс, STW 20 → 120 мс/с). Поэтому ПО УМОЛЧАНИЮ full
+      # на всех платформах; EGUI_GC_MODE=incremental — A/B-ручка для
+      # будущих bdwgc (в 8.2.2 связка incremental+parallel не работает).
+      # На iOS MPROTECT_VDB отсутствует — enable_incremental там no-op.
+      private lib LibGCPause
+        fun enable_incremental = GC_enable_incremental : Nil
+        fun set_time_limit = GC_set_time_limit(value : LibC::ULong) : Nil
+        fun set_free_space_divisor = GC_set_free_space_divisor(
+          value : LibC::ULong) : Nil
+      end
+
+      # Лимит одной STW-паузы в инкрементальном режиме (мс) — только для
+      # EGUI_GC_MODE=incremental.
+      GC_PAUSE_LIMIT_MS = 2
+
+      private def self.enable_gc_incremental : Nil
+        return if LibGC.is_disabled != 0
+        mode = ENV["EGUI_GC_MODE"]? || "full"
+        return if mode == "full"
+        LibGCPause.enable_incremental
+        LibGCPause.set_time_limit(LibC::ULong.new(GC_PAUSE_LIMIT_MS))
+      end
+
+      # Частота сборок (m2-gc M2-T10, телефонный p95): после упаковки live
+      # в NoHeap-блоки пауза = фиксированная цена корней/стеков (~10 мс на
+      # телефоне; live добавляет копейки). Дефолтный bdwgc divisor 3
+      # собирает каждые ~N/3 аллоцированных байт (N ≈ 2·traced + untraced +
+      # корни) — при скролле это 3-4 сборки/с, каждая в кадре на 60 Гц
+      # рвёт p95: сборки попадают ровно в верхние процентилем кадры.
+      # Divisor 1 на Android: сборки ~3× реже (хип свободнее, ~+30 МБ RSS),
+      # p95 сходит с GC-кадров; длина паузы не меняется — корни как
+      # сканировались, так и сканируются. EGUI_GC_DIVISOR=N переопределяет
+      # (=3 — прежнее поведение). Десктоп не трогаем: там паузы малы и хип
+      # дороже.
+      private def self.tune_gc_frequency : Nil
+        return if LibGC.is_disabled != 0
+        default = {% if flag?(:android) %} 1 {% else %} 3 {% end %}
+        divisor = ENV["EGUI_GC_DIVISOR"]?.try(&.to_i?) || default
+        LibGCPause.set_free_space_divisor(LibC::ULong.new(divisor))
+      end
+
       # --screenshot delivery: the shim stashed the back buffer after a
       # commit (≥1 s of runtime — fonts baked). Encode, write, quit.
       # True = shot taken, the caller should skip the rest of the frame.
@@ -4970,7 +5179,7 @@ module Egui
            !app.ctx.needs_repaint? &&
            !app.ctx.textures.pending_destroys? &&
            fb_w == @@last_fb_w && fb_h == @@last_fb_h
-          dbg_frame("idle", "moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?}")
+          dbg_frame("idle") { "moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?}" }
           # Skip the swap too (sokol_app.h patch): sokol's vsync tick
           # still eglSwapBuffers's after frame_cb returns, presenting the
           # stale back buffer — drivers that scrub recycled buffers
@@ -5007,7 +5216,7 @@ module Egui
           {% end %}
           return
         end
-        dbg_frame("full", "events=#{@@events.size} moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?} delivered=#{delivered}")
+        dbg_frame("full") { "events=#{@@events.size} moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?} delivered=#{delivered}" }
         frame_t0 = Time.instant if @@frame_debug
         bt0 = Time.instant # FrameBench "frame" span (see produce_frame)
         gc0 = GC.prof_stats.gc_no
@@ -5340,18 +5549,24 @@ module Egui
                 end
               end
             else
-              by_stack.each_key(&.reset_if_full)
+              by_stack.each do |stack, cmds|
+                stack.reset_if_full unless cmds.empty?
+              end
             end
             by_stack.each do |stack, cmds|
+              next if cmds.empty?
               cmds.each { |cmd| stack.touch(cmd, @@pixels_per_point) }
             end
           end
           # One upload for the shared atlas (first flush wins, the rest
           # see it clean), one per private atlas.
-          by_stack.each_key(&.flush)
+          by_stack.each do |stack, cmds|
+            stack.flush unless cmds.empty?
+          end
           evict_stale_stacks
         end
         FrameBench.span("paint.fonts", tb) if touch_fonts
+        FrameBench.alloc_report("p.fonts", ab)
 
         # Gradient ramps (GRADIENT_SHADERS.md): every RectCmd gradient
         # this frame gets its ramp row staged and the texture uploaded
@@ -5370,6 +5585,7 @@ module Egui
 
         Egui::Phase.set "paint.pass"
         tb = Time.instant
+        ab = FrameBench.alloc_mark
         LibEguiCr.begin_pass(fb_w, fb_h)
 
         # Ortho stays in POINTS; the framebuffer-sized viewport scales them
@@ -5421,6 +5637,7 @@ module Egui
 
         LibEguiCr.end_pass
         FrameBench.span("paint.emit", tb) if touch_fonts
+        FrameBench.alloc_report("p.emit", ab)
 
         # Raster-cache evictions queued mid-frame (Svg#paint's
         # TextureRegistry#destroy_later) run now, after every
@@ -5528,7 +5745,9 @@ module Egui
               cmd.max_offset.x.to_f32, cmd.max_offset.y.to_f32,
               cmd.band.x.to_f32, cmd.band.y.to_f32,
               cmd.scroll_speed.to_f32, cmd.z.to_f32,
-              cmd.vertical? ? 1 : 0, cmd.horizontal? ? 1 : 0)
+              cmd.vertical? ? 1 : 0, cmd.horizontal? ? 1 : 0,
+              cmd.content_size.x.to_f32, cmd.content_size.y.to_f32,
+              cmd.generation, cmd.texture? ? 1 : 0)
           end
         end
       end
@@ -6559,7 +6778,8 @@ module Egui
         tr = {c.top_right, lim}.min
         br = {c.bottom_right, lim}.min
         bl = {c.bottom_left, lim}.min
-        pts = [] of Egui::Pos2
+        pts = @@perim_scratch
+        pts.clear
         corner = ->(cx : Float64, cy : Float64, a0 : Float64, rad : Float64) do
           nseg = arc_segments(rad)
           nseg.times do |i|
@@ -6579,8 +6799,11 @@ module Egui
       # A degenerate-corner zero radius still needs a polygon — the
       # plain four-corner outline.
       def self.perimeter_corners(r : Egui::Rect) : Array(Egui::Pos2)
-        [r.min, Egui::Pos2.new(r.max.x, r.min.y), r.max,
-         Egui::Pos2.new(r.min.x, r.max.y)]
+        pts = @@perim_scratch
+        pts.clear
+        pts << r.min << Egui::Pos2.new(r.max.x, r.min.y) << r.max <<
+          Egui::Pos2.new(r.min.x, r.max.y)
+        pts
       end
 
       # General gradient fill (`background-gradient`).
