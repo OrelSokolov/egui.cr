@@ -3561,6 +3561,8 @@ module Egui
           @key_memo.clear
           @key_names.clear
           @state_tree_memo.clear
+          @row_cacheable.clear
+          @row_dep_names.clear
         end
         # The markup-edge scan runs on the FIRST frame too (a fresh
         # document's version is 0 — same as @doc_version's start, so
@@ -5073,27 +5075,169 @@ module Egui
           # block: skipped rows don't pay for it either.
           row_key = repeat_row_key(node.path, seg)
           ui.virtual_row(row_key) do
-            scope = ScopedRuntime.new(rt)
-            # Key memoization: "#{"#{as_name}.#{k}"}" used to be
-            # interpolated per FIELD per row per frame — the #1
-            # allocator of a stationary <repeat> page (a logs screen
-            # burned ~10 KB/frame on scope keys, index strings and
-            # fresh scopes; caught by the alloc log). The field set
-            # is stable per repeat, so the composed keys and the
-            # index strings are memoized class-wide (bounded, the
-            # clear-on-overflow pattern), and the row path is built
-            # once for both the virtual_row key and children_under.
-            row.each { |k, v| scope.strings[scope_key(as_name, k)] = v }
-            scope.strings["_i"] = index_str(i)
-            if (alias_name = node.repeat_index_alias)
-              scope.strings[alias_name] = index_str(i)
-            end
-            scope.repeat_index = i
-            node.children_under(row_key).each do |child|
-              render(child, ui, ctx, scope)
+            # Retained-row replay: a pure row's whole render (scope,
+            # widgets, layout, paint) is captured once and replayed
+            # from the paint cache while its inputs hold — the row
+            # subtree was the last big steady-frame allocator of
+            # virtualized list pages (~2.5 KB per visible row per
+            # frame; caught by the alloc log). See #row_subtree_key
+            # for the purity rules and the input recipe.
+            if (skey = row_subtree_key(node, row_key, as_name, row, i, rt, ctx))
+              ui.cached_subtree(skey) do |sub|
+                scope = ScopedRuntime.new(rt)
+                bind_row_scope(scope, node, as_name, row, i)
+                node.children_under(row_key).each do |child|
+                  render(child, sub, ctx, scope)
+                end
+              end
+            else
+              scope = ScopedRuntime.new(rt)
+              bind_row_scope(scope, node, as_name, row, i)
+              node.children_under(row_key).each do |child|
+                render(child, ui, ctx, scope)
+              end
             end
           end
         end
+      end
+
+      # The scope-string binding of one repeat row (see #render_repeat):
+      # the row's fields under "as_name.<field>", the index under "_i"
+      # (and the index alias), repeat_index for action dispatch.
+      private def bind_row_scope(scope : ScopedRuntime, node : Node,
+                                 as_name : String, row : Hash(String, String),
+                                 i : Int32) : Nil
+        row.each { |k, v| scope.strings[scope_key(as_name, k)] = v }
+        scope.strings["_i"] = index_str(i)
+        if (alias_name = node.repeat_index_alias)
+          scope.strings[alias_name] = index_str(i)
+        end
+        scope.repeat_index = i
+      end
+
+      # ── retained rows for <repeat> ─────────────────────────────────
+      #
+      # A row's render is a pure function of (template, row data,
+      # parent slots, index, style, region) — the same contract
+      # #custom_subtree_key gives custom elements, generalized to the
+      # builtin row content (labels, boxes, cacheable custom tags).
+      # The key is computed WITHOUT building the row scope: the
+      # dependency names resolve through a scope-equivalent resolver
+      # (row fields under as_name, the index, parent lookups — exactly
+      # what ScopedRuntime would answer), so a stationary frame pays
+      # a handful of hash lookups per visible row and skips the scope,
+      # the widgets and the layout entirely (Ui#cached_subtree
+      # replays paint + registration; its own guards handle gestures,
+      # focus, animations and clip-straddling refusals).
+      #
+      # Purity (the row is NOT cached when violated — it renders as
+      # before, no regression): no if=/unless=/state- gates and no
+      # appear= anywhere inside (their verdicts would need folding
+      # through the scope's condition semantics), no scroll-holding
+      # tags, only inert builtins (row/column/box/heading/label/
+      # separator/progress) and cache: custom tags. Rows carrying
+      # stateful widgets (sliders, inputs) or nested repeats render
+      # uncached.
+      @row_cacheable = {} of String => Bool
+      @row_dep_names = {} of String => Array(String)
+
+      private def row_children_cacheable?(node : Node) : Bool
+        if (c = @row_cacheable[node.path]?)
+          return c
+        end
+        ok = node.children.all? { |child| row_node_cacheable?(child) }
+        @row_cacheable.clear if @row_cacheable.size >= 4096
+        @row_cacheable[node.path] = ok
+        ok
+      end
+
+      private def row_node_cacheable?(node : Node) : Bool
+        return false if node.if_cond || node.unless_cond || node.state_gate
+        return false if node.attrs["appear"]? || node.attrs["scroll"]?
+        case node.kind
+        when .row?, .column?, .box?, .heading?, .label?, .separator?, .progress?
+          node.children.all? { |c| row_node_cacheable?(c) }
+        when .custom?
+          Exml.cacheable_tags.includes?(node.name) &&
+            node.children.all? { |c| row_node_cacheable?(c) }
+        else
+          false
+        end
+      end
+
+      # The row key: row identity (path/segment) + the resolved values
+      # of every name the template interpolates + the index + style
+      # and document epochs + the hover/active fold of the row's
+      # (re-pathed) nodes. All inputs are O(1) lookups — no scope, no
+      # interpolation, no allocation.
+      private def row_subtree_key(node : Node, row_key : String,
+                                  as_name : String, row : Hash(String, String),
+                                  i : Int32, rt : Runtime,
+                                  ctx : Context) : UInt64?
+        return nil if Egui.pull_diff?
+        return nil unless row_children_cacheable?(node)
+        names = (@row_dep_names[node.path]? ||
+                 begin
+                   extracted = [] of String
+                   node.children.each { |c| walk_dep_names(c, extracted) }
+                   extracted.uniq!
+                   @row_dep_names.clear if @row_dep_names.size >= 4096
+                   @row_dep_names[node.path] = extracted
+                   extracted
+                 end)
+        h = row_key.hash &* 1_000_003 &+ i.hash
+        h = h &* 1_000_003 &+ ctx.stylesheet.version
+        h = h &* 1_000_003 &+ @doc_version
+        names.each do |n|
+          h = h &* 1_000_003 &+ row_dep_value(n, as_name, row, i, rt).hash
+        end
+        node.children_under(row_key).each do |child|
+          h = h &* 1_000_003 &+ row_fold_hover(child, ctx)
+        end
+        h
+      end
+
+      # One dependency name resolved the way the row's ScopedRuntime
+      # would answer it: the row's own field (under as_name), the row
+      # index, or the parent store's slot (the scope's fallthrough).
+      private def row_dep_value(name : String, as_name : String,
+                                row : Hash(String, String), i : Int32,
+                                parent : Runtime) : String
+        return index_str(i) if name == "_i"
+        if name.starts_with?("#{as_name}.")
+          row[name[(as_name.size + 1)..]]? || ""
+        else
+          parent.lookup(name) || ""
+        end
+      end
+
+      # The hover/active verdicts of every node in the row subtree
+      # (full walk — inert leaves interact too), folded into one
+      # UInt64; any flip re-keys the row so its captured paint can
+      # never serve a stale hover. Absent ids read nil forever
+      # (Memory#interaction_state mirrors the verdict
+      # deterministically), so inert rows cost two hash lookups per
+      # node and nothing else. The "#{path}/hover" Id is MEMOIZED —
+      # composing and hashing it per node per row per frame was
+      # ~20 KB/frame on the logs page (caught by the alloc log).
+      @@row_hover_ids = {} of String => Id
+
+      private def row_fold_hover(node : Node, ctx : Context) : UInt64
+        path = node.path
+        hover_id = if (hid = @@row_hover_ids[path]?)
+          hid
+        else
+          @@row_hover_ids.clear if @@row_hover_ids.size >= 8192
+          hid = Id.from("#{path}/hover")
+          @@row_hover_ids[path] = hid
+          hid
+        end
+        h = ctx.memory.interaction_state(node.id).hash &
+            ctx.memory.interaction_state(hover_id).hash
+        node.children.each do |c|
+          h = h &* 1_000_003 &+ row_fold_hover(c, ctx)
+        end
+        h
       end
 
       # (as_name, field) → "as_name.field" — a repeat's field set is
