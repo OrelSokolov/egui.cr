@@ -3325,15 +3325,22 @@ module Egui
     # handler (see Renderer#render_custom). Fresh per frame, like a
     # repeat-row scope: nothing lives here between frames, everything
     # durable lands in the parent.
+    # A `bind=` use site's runtime view (see #render_custom): reads
+    # fall through the mirrors to the parent, writes with the "value"
+    # → slot-key rename land in the parent. Cached per use-site PATH
+    # (m2-gc): a fresh BoundRuntime — plus its three ForwardSlotHashes
+    # and three rename maps — per bind node PER FRAME was ~130
+    # allocations per steady window on the phone (the alloc log's
+    # BoundRuntime rows). The parent runtime, mirrors and freeze
+    # registries are stable across frames (the root runtime is
+    # process-lived); only the "value" seeds can change — #rebind
+    # refreshes them per use. Bounded like the other memos.
     class BoundRuntime < ScopedRuntime
-      def initialize(parent : Runtime, key : String)
+      def initialize(parent : Runtime)
         super(parent)
         strings_f = ForwardSlotHash(String, String).new(@slot_versions)
         floats_f = ForwardSlotHash(String, Float64).new(@slot_versions)
         bools_f = ForwardSlotHash(String, Bool).new(@slot_versions)
-        strings_f["value"] = parent.strings[key]? || ""
-        floats_f["value"] = parent.floats[key]? || 0.0
-        bools_f["value"] = parent.bools[key]? || false
         @strings = strings_f
         @floats = floats_f
         @bools = bools_f
@@ -3346,9 +3353,33 @@ module Egui
         strings_f.freeze_registry = @freeze
         floats_f.freeze_registry = @freeze
         bools_f.freeze_registry = @freeze
-        strings_f.rename = {"value" => key} of String => String
-        floats_f.rename = {"value" => key} of String => String
-        bools_f.rename = {"value" => key} of String => String
+      end
+
+      # (Re)point the value rename at `key` and re-seed the value slots
+      # from the parent — the per-use half of the old constructor.
+      def rebind(key : String) : Nil
+        rename = {"value" => key} of String => String
+        strings = @strings.as(ForwardSlotHash(String, String))
+        floats = @floats.as(ForwardSlotHash(String, Float64))
+        bools = @bools.as(ForwardSlotHash(String, Bool))
+        strings.rename = rename
+        floats.rename = rename
+        bools.rename = rename
+        strings["value"] = parent_strings(key)
+        floats["value"] = parent_floats(key)
+        bools["value"] = parent_bools(key)
+      end
+
+      private def parent_strings(key : String) : String
+        @parent.strings[key]? || ""
+      end
+
+      private def parent_floats(key : String) : Float64
+        @parent.floats[key]? || 0.0
+      end
+
+      private def parent_bools(key : String) : Bool
+        @parent.bools[key]? || false
       end
     end
 
@@ -4734,7 +4765,14 @@ module Egui
         if !@component_tags.includes?(node.name) &&
            (raw_key = node.attrs["bind"]?) && !(key = rt.interpolate(raw_key)).empty?
           before = rt.slot_version(key)
-          bound = BoundRuntime.new(rt, key)
+          bound = (@bound_memo[node.path]? ||
+                   begin
+                     b = BoundRuntime.new(rt)
+                     @bound_memo.clear if @bound_memo.size >= 512
+                     @bound_memo[node.path] = b
+                     b
+                   end)
+          bound.rebind(key)
           if (skey = custom_subtree_key(node, ui, ctx, rt))
             if node.attrs["appear"]?
               ctx.memory.use_id(Egui::Id.from("#{node.path}/appear"))
@@ -4822,6 +4860,7 @@ module Egui
 
       @key_memo = {} of String => KeyMemo
       @key_names = {} of String => Array(String)
+      @bound_memo = {} of String => Exml::BoundRuntime
       @doc_version = 0u64
       # The document version whose href= edges were last scanned
       # (nil = never — see #render_routes_body).
@@ -5082,8 +5121,12 @@ module Egui
             # virtualized list pages (~2.5 KB per visible row per
             # frame; caught by the alloc log). See #row_subtree_key
             # for the purity rules and the input recipe.
-            if (skey = row_subtree_key(node, row_key, as_name, row, i, rt, ctx))
-              ui.cached_subtree(skey) do |sub|
+            skey = row_subtree_key(node, row_key, as_name, row, i, rt, ctx)
+            if ENV["ROWDEBUG"]?
+              STDERR.puts "ROWDBG #{seg} skey=#{skey.try(&.to_s(16))} anims=#{ctx.subtree_animations_running?} pcache=#{ctx.paint_cache.size}"
+            end
+            if (skey2 = skey)
+              ui.cached_subtree(skey2) do |sub|
                 scope = ScopedRuntime.new(rt)
                 bind_row_scope(scope, node, as_name, row, i)
                 node.children_under(row_key).each do |child|

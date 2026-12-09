@@ -1153,6 +1153,23 @@ module Egui
       # complete; the frame's own copy is fitted back afterwards —
       # re-clipped to the ambient clip, or truncated away for a fully
       # off-screen widget that painted nothing visible anyway.
+      if (dbg = ENV["PC_DEBUG"]?)
+        # Диагностика промахов при скролле (m2-gc): какой компонент
+        # ключа плывёт от кадра к кадру. Формат «skip:count» —
+        # пропустить первые skip промахов (прогрев/холодный кэш),
+        # напечатать следующие count (по умолчанию 0:12).
+        skip, count = dbg.split(':', 2)
+        seen = (@@pc_dbg_seen ||= 0)
+        seen += 1
+        @@pc_dbg_seen = seen
+        if seen > (skip.to_i? || 0) &&
+           seen <= (skip.to_i? || 0) + (count.to_i? || 12)
+          STDERR.printf("[pc-miss %d] %s key=%s id=%s fs=%s ppp=%s clip=%s\n",
+            seen, widget.class.name, key.to_s[0, 48],
+            id.to_s[0, 24], @ctx.font_scale, @ctx.pixels_per_point,
+            painter.clip.to_s[0, 72])
+        end
+      end
       counter0 = @child_counter
       cmd0 = painter.snapshot
       epoch0 = painter.xform_epoch
@@ -1210,6 +1227,20 @@ module Egui
          (b = painter.take_bucket(cmd0)) &&
          !b[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
         bucket = b
+      elsif (dbg2 = ENV["PC_DEBUG"]?) && !ENV["PC_QUIET"]?
+        # Диагностика (m2-gc): почему запись не сохранилась в кэш.
+        # take_bucket повторно НЕ зовём — он изымает команды из кадра.
+        seen = (@@pc_dbg_seen || 0)
+        skip, count = dbg2.split(':', 2)
+        if seen > (skip.to_i? || 0) &&
+           seen <= (skip.to_i? || 0) + (count.to_i? || 12)
+          reason = retargeted ? "retargeted" :
+                   @ctx.memory.appear_anims.run?(id) ? "appear" :
+                   painter.xform_epoch != epoch0 ? "xform_epoch" :
+                   "bucket/mesh-shader"
+          STDERR.printf("[pc-skip %d] %s reason=%s key=%s\n",
+            seen, widget.class.name, reason, key.to_s[0, 32])
+        end
       end
       if outside
         # Fully off-screen: the same pixels as the old culled run
@@ -1306,6 +1337,9 @@ module Egui
       # under, and replay can only intersect.
       full = {key, @id, @max_rect.width, @max_rect.height,
               @ctx.font_scale, @ctx.pixels_per_point, painter.clip}.hash
+      if ENV["SUBDEBUG"]? && key != 0u64
+        STDERR.puts "SUB full=#{full.to_s(16)[0,12]} key=#{key.to_s(16)[0,10]} id=#{@id.to_s[0,20]} mr=#{@max_rect.width.round.to_i}x#{@max_rect.height.round.to_i} fs=#{@ctx.font_scale} ppp=#{@ctx.pixels_per_point} clip=#{painter.clip.min.x.round.to_i},#{painter.clip.min.y.round.to_i},#{painter.clip.max.x.round.to_i},#{painter.clip.max.y.round.to_i}"
+      end
       if !anims && (entry = cache.lookup(full))
         if subtree_hit_ok?(entry)
           Egui::Bench.span("paintcache.subtree.replay") do
@@ -1361,6 +1395,22 @@ module Egui
       # Store only fully clip-contained, transform-stable, mesh-free
       # captures — the leaf-capture rules (see #paint_cache_add).
       # ShaderCmd is excluded too (per-frame uniforms — same reason).
+      if ENV["SUBDEBUG"]? && key != 0u64
+        reason = if painter.xform_epoch != epoch0
+          "xfm"
+        elsif !(m2 = @min_rect)
+          "nominrect"
+        elsif !(clip0.min.x <= m2.min.x && clip0.max.x >= m2.max.x && clip0.min.y <= m2.min.y && clip0.max.y >= m2.max.y)
+          "clip clip0=#{clip0.min.x.round.to_i},#{clip0.min.y.round.to_i},#{clip0.max.x.round.to_i},#{clip0.max.y.round.to_i} mr=#{m2.min.x.round.to_i},#{m2.min.y.round.to_i},#{m2.max.x.round.to_i},#{m2.max.y.round.to_i}"
+        elsif !(bucket2 = painter.take_bucket(cmd0))
+          "nobucket"
+        elsif bucket2[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
+          "mesh"
+        else
+          "STORED"
+        end
+        STDERR.puts "REFUSAL #{reason} key=#{key.to_s(16)[0,10]}"
+      end
       if painter.xform_epoch == epoch0 &&
          (mr = @min_rect) &&
          clip0.min.x <= mr.min.x && clip0.max.x >= mr.max.x &&
@@ -3494,6 +3544,20 @@ module Egui
     # `::before`/`::after` rules). nil when the chain defines none.
     private def pseudo_element_vars(paths : Array(String),
                                     state : String) : StyleVars?
+      # Fast nil (m2-gc): a fresh StyleVars (a Hash subclass) was
+      # allocated on EVERY box for BOTH pseudo states — even when no
+      # ::before/::after rule exists anywhere; the resolved state
+      # layers are cached on the stylesheet, so probing them for
+      # emptiness first (a Hash#empty? read each) skips the merge bag
+      # and its Hash allocations on rule-less pages entirely.
+      has_any = false
+      paths.each do |path|
+        unless @ctx.stylesheet.resolve_state_layer(path, state).empty?
+          has_any = true
+          break
+        end
+      end
+      return nil unless has_any
       bag = StyleVars.new
       paths.each do |path|
         bag.merge!(@ctx.stylesheet.resolve_state_layer(path, state))

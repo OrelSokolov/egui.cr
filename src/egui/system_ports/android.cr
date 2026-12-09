@@ -15,6 +15,19 @@
 module Egui
   module SystemPorts
     module Android
+      # __system_property_get: app processes see no shell env, so
+      # device-only switches (EGUI_BENCH's HUD, the alloc log) read a
+      # debug.* property instead — set from adb BEFORE launch:
+      #   adb shell setprop debug.egui.bench 1
+      # Returns the value's byte length; the buffer gets a NUL.
+      lib LibProps
+        fun get = __system_property_get(name : UInt8*, value : UInt8*) : Int32
+      end
+
+      def self.prop_get(name : String, buf : UInt8*, cap : Int32) : Int32
+        LibProps.get(name.to_unsafe, buf)
+      end
+
       # SAF picker kinds (Intent actions, mirrored in the shim).
       SAF_OPEN      = 1
       SAF_SAVE      = 2

@@ -1104,8 +1104,22 @@ module Egui
         # Opt-in everywhere: EGUI_BENCH=<any non-"0"> enables the
         # Crystal-side HUD (the full table), unset/0 keeps it off;
         # runtime opt-ins: F10 (the standard hotkey, #toggle_key) and
-        # #on=/#full=.
-        @@on : Bool = ENV["EGUI_BENCH"]? ? ENV["EGUI_BENCH"] != "0" : false
+        # #on=/#full=. Android apps see no shell env, so the device
+        # reads the same switch from a SYSTEM PROPERTY:
+        #   adb shell setprop debug.egui.bench 1
+        # (set BEFORE launch; cleared with 0). Without it the HUD is
+        # unreachable on a device — and per-frame numbers could only
+        # be read through the alloc-log hook, never side by side with
+        # the desktop's.
+        @@on : Bool = {% if flag?(:android) %}
+          begin
+            prop = uninitialized UInt8[16]
+            Egui::SystemPorts::Android.prop_get("debug.egui.bench", prop.to_unsafe, 16)
+            prop.to_unsafe[0] == '1'
+          end
+        {% else %}
+          ENV["EGUI_BENCH"]? ? ENV["EGUI_BENCH"] != "0" : false
+        {% end %}
         # Table vs the compact counter: EGUI_BENCH boots the dev HUD
         # (table); a runtime #on= without #full= — quick-sync's «show
         # fps» settings toggle — gets the counter pill (the table's

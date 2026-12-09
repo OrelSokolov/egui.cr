@@ -95,8 +95,17 @@ module Egui
       new("main", "root")
     end
 
+    # The page identity without the fragment — the registry key.
+    # Precomputed at construction: the interpolation allocated a fresh
+    # string on every call, and the router calls it several times per
+    # page per frame (register, known_modals, decls key, render). With
+    # #parse memoized a Route is constructed once per address ever,
+    # so this is a one-time allocation; struct copies carry the value.
+    getter page_id : String
+
     def initialize(@window : String, @page : String,
                    @fragment : String? = nil)
+      @page_id = "#{@window}/#{@page}"
     end
 
     # Parse `main/settings#widget` → window/page/fragment. A single
@@ -104,7 +113,35 @@ module Egui
     # name "root" is an alias for "main". Nil for anything unparsable —
     # including windows other than "main" (one window today;
     # multi-window is a separate plan).
+    #
+    # MEMOIZED (m2-gc): the addresses an app parses are a small static
+    # set (the exml document's page ids, literal redirects) — but the
+    # exml renderer re-registers every page EVERY frame, and each
+    # parse was 2 splits + an Array + the page_id interpolation ≈ 5
+    # allocations per page per frame (a 25-page document ≈ 125
+    # allocations/frame, visible in the phone alloc log as the
+    # Route::parse row). The memo returns the SAME Route (and the same
+    # precomputed page_id string) for the same address. Bounded;
+    # dynamic addresses (route_to with computed strings) just add
+    # entries until the clear.
     def self.parse(address : String) : Route?
+      if (hit = @@parse_memo[address]?)
+        return hit
+      end
+      route = parse_uncached(address)
+      @@parse_memo.clear if @@parse_memo.size >= 1024
+      @@parse_memo[address] = route
+      route
+    end
+
+    # Unparsable addresses memoize as nil — a warn-once address would
+    # otherwise re-parse (and re-allocate its way to the same nil) on
+    # every frame. `Hash#[]?` distinguishes "absent" from "cached nil"
+    # here because the VALUE type is Route? — a present key with a nil
+    # value still hits.
+    @@parse_memo = {} of String => Route?
+
+    private def self.parse_uncached(address : String) : Route?
       hash_parts = address.split('#', 2)
       addr = hash_parts[0]?
       frag = hash_parts[1]?
@@ -128,11 +165,6 @@ module Egui
       hasher = window.hash(hasher)
       hasher = page.hash(hasher)
       fragment.hash(hasher)
-    end
-
-    # The page identity without the fragment — the registry key.
-    def page_id : String
-      "#{window}/#{page}"
     end
 
     def to_s : String

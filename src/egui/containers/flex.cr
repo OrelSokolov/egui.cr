@@ -189,11 +189,15 @@ module Egui
         return nil if child.block
         widget = child.widget
         return nil unless widget
-        probe = ui.child_ui(
+        probe = ui.pooled_child_ui(
           Rect.from_min_size(ui.max_rect.min,
             Vec2.new(ui.max_rect.width, 1e6)),
           id: @flex_id.child(i.to_u64 + 1))
-        k = widget.paint_cache_key(probe)
+        begin
+          k = widget.paint_cache_key(probe)
+        ensure
+          ui.ctx.ui_pool.release(probe)
+        end
         return nil unless k
         rh = {k, child.grow, child.shrink, child.basis, child.order,
               child.align_self, child.margin_main_start_auto,
@@ -280,7 +284,7 @@ module Egui
           # and the line's cross extent is the track, not the icon.
           cell_w = @columns > 0 ?
             {(avail - @gap.x * (@columns - 1)) / @columns, 0.0}.max : avail
-          cell = ui.child_ui(
+          cell = ui.pooled_child_ui(
             Rect.from_min_size(ui.max_rect.min,
               Vec2.new(cell_w, 1e6)),
             id: cid)
@@ -293,14 +297,21 @@ module Egui
           # Ui#definite_size): 1e6-tall content-driven region, definite
           # width = the container width the item measures against.
           cell.definite_size = Vec2.new(cell_w, 1e6)
-          if measuring
-            # Already inside the ancestor's measure bracket: the paint
-            # is truncated by it and interact is dead — run directly.
-            run_child(child, cell)
-          else
-            ctx.measure { run_child(child, cell) }
+          begin
+            if measuring
+              # Already inside the ancestor's measure bracket: the paint
+              # is truncated by it and interact is dead — run directly.
+              run_child(child, cell)
+            else
+              ctx.measure { run_child(child, cell) }
+            end
+            child.natural = cell.min_rect.size
+          ensure
+            # Пул (m2-gc): Ui.new на каждый measure-селл — сотни
+            # байт мусора на флекс на кадр; min_rect читается ДО
+            # release (clear! стирает пер-кадровое состояние).
+            ctx.ui_pool.release(cell)
           end
-          child.natural = cell.min_rect.size
           naturals << child.natural
         end
         end
@@ -430,7 +441,7 @@ module Egui
       Egui::Bench.span("flex.real") do
         total = ordered.size
         ordered.each_with_index do |child, i|
-          cell = ui.child_ui(child.slot,
+          cell = ui.pooled_child_ui(child.slot,
             id: ids ? ids.not_nil![i] : @flex_id.child(i.to_u64 + 1))
           # CSS: a grown/stretched slot IS the item's definite extent —
           # mark the cell so a box rendering into it (and a nested flex
@@ -462,8 +473,12 @@ module Egui
           cell.pending_first_child = (i == 0)
           cell.pending_last_child = (i == total - 1)
           ui.ctx.memory.use_id(cell.id)
-          run_child(child, cell)
-          ui.min_rect = ui.min_rect.union(cell.min_rect)
+          begin
+            run_child(child, cell)
+            ui.min_rect = ui.min_rect.union(cell.min_rect)
+          ensure
+            ctx.ui_pool.release(cell)
+          end
         end
       end
       ctx.drop_flex_measure(@flex_id, avail) if ctx.paint_cache.real_misses > miss0
@@ -552,16 +567,20 @@ module Egui
           next if m.re_slots.size > i && m.re_slots[i] == size_i
         end
         cid = (cell_ids.try { |ids| ids[i]? }) || @flex_id.child(i.to_u64 + 1)
-        cell = ui.child_ui(
+        cell = ui.pooled_child_ui(
           Rect.from_min_size(ui.max_rect.min, Vec2.new(size_i, 1e6)),
           id: cid)
         cell.flex_item_measure = @columns <= 0
-        if measuring
-          run_child(child, cell)
-        else
-          ctx.measure { run_child(child, cell) }
+        begin
+          if measuring
+            run_child(child, cell)
+          else
+            ctx.measure { run_child(child, cell) }
+          end
+          child.natural = cell.min_rect.size
+        ensure
+          ctx.ui_pool.release(cell)
         end
-        child.natural = cell.min_rect.size
         if (m = memo) && m.naturals.size > i
           m.naturals[i] = child.natural
           while m.re_slots.size <= i
