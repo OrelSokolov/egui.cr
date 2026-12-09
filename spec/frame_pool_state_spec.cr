@@ -19,7 +19,7 @@ describe "frame region pool" do
     # true — легитимный дефолт панели), поэтому протечку проверяем прямо
     # на пуле: release очищает, get выдаёт дефолты reset'а.
     ctx = Egui::Context.new
-    pool = ctx.pool_for(Egui::Ui, ->{ Egui::Ui.new(ctx, Egui::Id.from("probe"), FP_SCREEN) })
+    pool = ctx.pool_for(Egui::Ui) { Egui::Ui.new(ctx, Egui::Id.from("probe"), FP_SCREEN) }
     a = pool.get
     a.reset(ctx, Egui::Id.from("probe/a"), FP_SCREEN)
     a.v_overflow = true
@@ -64,7 +64,7 @@ describe "frame region pool" do
       end
     end
     tops[0].should eq tops[1]
-    pool = ctx.pool_for(Egui::ScrollArea, ->{ Egui::ScrollArea.new })
+    pool = ctx.pool_for(Egui::ScrollArea) { Egui::ScrollArea.new }
     pool.recycled.should be > 0
     pool.live.should eq 0
   end

@@ -868,6 +868,13 @@ module Egui
                  layout : Layout? = nil) : Ui
       child = Ui.new(@ctx, id || next_widget_id, max_rect,
         layout || (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
+      adopt_child(child)
+    end
+
+    # Конфигурация родителя на дочерний регион — общая часть #child_ui
+    # (Ui.new) и пул-выдачи контейнеров (#pooled_child_ui, m2-gc):
+    # наследование layer/clip/css-контекстов вниз по дереву регионов.
+    def adopt_child(child : Ui) : Ui
       child.layer = @layer
       child.clip = @clip
       child.v_overflow = @v_overflow
@@ -885,6 +892,20 @@ module Egui
       child.scroll_port = @scroll_port
       child.flex_capture = @flex_capture
       child
+    end
+
+    # Пул-выдача дочернего региона (m2-gc): #child_ui рождала новый Ui
+    # на каждый вызов — в дефолтном ScrollArea панели это сотни байт
+    # мусора на кадр. Тот же контракт, что у панельного пула: reset +
+    # конфигурация родителя; ВЫЗЫВАЮЩИЙ возвращает объект release'ем
+    # (@ctx.ui_pool) до конца рендера — min_rect читается ДО release
+    # (clear! стирает пер-кадровое состояние).
+    def pooled_child_ui(max_rect : Rect, id : Id,
+                        layout : Layout? = nil) : Ui
+      child = @ctx.ui_pool.get
+      child.reset(@ctx, id, max_rect,
+        layout || (@layout.bottom_up? ? Layout.bottom_up : Layout.top_down))
+      adopt_child(child)
     end
 
     # The "fill editor" region as one call: a child Ui covering this
@@ -1390,7 +1411,7 @@ module Egui
       if @flex_capture
         return add(Label.new(text, wrap: wrap, userselect: userselect, align: align))
       end
-      pool = @ctx.pool_for(Label, ->{ Label.new })
+      pool = @ctx.pool_for(Label) { Label.new }
       w = pool.get
       begin
         w.reset(text, wrap: wrap, userselect: userselect, align: align)
@@ -1421,7 +1442,7 @@ module Egui
       if @flex_capture
         return add(Label.new(RichText.new(text).heading(style.font_size)))
       end
-      pool = @ctx.pool_for(Label, ->{ Label.new })
+      pool = @ctx.pool_for(Label) { Label.new }
       w = pool.get
       begin
         w.reset(text, size: style.font_size * 1.25)
@@ -1437,7 +1458,7 @@ module Egui
       if @flex_capture
         return add(Button.new(text, id: id))
       end
-      pool = @ctx.pool_for(Button, ->{ Button.new("") })
+      pool = @ctx.pool_for(Button) { Button.new("") }
       w = pool.get
       begin
         w.reset(text, id)
@@ -1576,7 +1597,7 @@ module Egui
                     show_bars : Bool = true,
                     &block : Ui ->) : Rect
       # Пул скроллов (m2-gc): конфигурация через reset, release после show.
-      sa_pool = @ctx.pool_for(ScrollArea, ->{ ScrollArea.new })
+      sa_pool = @ctx.pool_for(ScrollArea) { ScrollArea.new }
       scroll = sa_pool.get
       begin
         scroll.reset(max_height, scrollbar, vbar, hbar, id, virtual,

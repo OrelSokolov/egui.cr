@@ -397,8 +397,13 @@ module Egui
       # a begin_frame snapshot can diverge from the consumer's pipeline
       # phase (the scroll oracle caught begin reading a sink map the
       # same frame's render no longer saw, dropping live deltas).
-      @prev_scroll_rects = @scroll_rects
-      @scroll_rects = {} of Id => ScrollSink
+      # Свап двух персистентных хешей — тот же паттерн, что у SoA-массивов
+      # ниже: prev получает прошлый кадр, current — очищенный бывший prev.
+      # Hash#clear сохраняет ёмкость, стационарный кадр не аллоцирует
+      # (m2-gc: floor пустого кадра; раньше здесь рождался новый Hash
+      # каждый кадр).
+      @prev_scroll_rects, @scroll_rects = @scroll_rects, @prev_scroll_rects
+      @scroll_rects.clear
       @last_input = input
       # Rotate last frame's geometry/sense/layer into the prev_* slots so
       # pointer events hit-test against stable, complete information.

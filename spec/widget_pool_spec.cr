@@ -31,14 +31,14 @@ describe "widget pool (Ui#label)" do
       end
     end
     pooled_rect.should eq fresh_rect
-    pool = ctx.pool_for(Egui::Label, ->{ Egui::Label.new })
+    pool = ctx.pool_for(Egui::Label) { Egui::Label.new }
     pool.recycled.should be > 0
     pool.live.should eq 0
   end
 
   it "get→release→get returns the same instance" do
     ctx = Egui::Context.new
-    pool = ctx.pool_for(Egui::Label, ->{ Egui::Label.new })
+    pool = ctx.pool_for(Egui::Label) { Egui::Label.new }
     a = pool.get
     pool.release(a)
     b = pool.get
@@ -48,7 +48,7 @@ describe "widget pool (Ui#label)" do
 
   it "reset configures identically to Label.new" do
     ctx = Egui::Context.new
-    pool = ctx.pool_for(Egui::Label, ->{ Egui::Label.new })
+    pool = ctx.pool_for(Egui::Label) { Egui::Label.new }
     fresh = Egui::Label.new("x", wrap: true, userselect: false, align: :center)
     recycled = pool.get
     recycled.reset("x", wrap: true, userselect: false, align: :center)
@@ -62,7 +62,7 @@ describe "widget pool (Ui#label)" do
 
   it "clear! wipes fields set outside reset's parameters" do
     ctx = Egui::Context.new
-    pool = ctx.pool_for(Egui::Label, ->{ Egui::Label.new })
+    pool = ctx.pool_for(Egui::Label) { Egui::Label.new }
     a = pool.get
     a.baseline_shift = 4.0
     a.word_spacing = 2.0
@@ -83,7 +83,7 @@ describe "widget pool (Ui#label)" do
         ui.label("second") # тот же экземпляр из пула — align не должен протечь
       end
     end
-    pool = ctx.pool_for(Egui::Label, ->{ Egui::Label.new })
+    pool = ctx.pool_for(Egui::Label) { Egui::Label.new }
     probe = pool.get
     probe.align.should be_nil # очищено release'ом первой метки
     pool.release(probe)
@@ -98,6 +98,6 @@ describe "widget pool (Ui#label)" do
         ui.flex { |_f| ui.label("flex item") }
       end
     end
-    ctx.pool_for(Egui::Label, ->{ Egui::Label.new }).live.should eq 0
+    ctx.pool_for(Egui::Label) { Egui::Label.new }.live.should eq 0
   end
 end

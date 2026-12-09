@@ -573,6 +573,11 @@ module Egui
       @frame_arena = FrameArena.new
       # Per-class widget pools (см. #widget_pools).
       @widget_pools = {} of String => PoolBase
+      # Id панелей по строковому имени: интерполяция "panel/#{id}"
+      # собиралась заново каждый кадр (47 Б/панель, m2-gc floor). Id
+      # детерминирован байтами строки — кэш возвращает тот же Id без
+      # аллокации; растёт до числа уникальных имён панелей приложения.
+      @panel_ids = {} of String => Id
       # Retained paint output of widgets (see paint_cache.cr).
       @paint_cache = PaintCache.new
       @theme = Theme.dark
@@ -674,10 +679,29 @@ module Egui
         @memory.animations.any_running?(time)
     end
 
-    # Typed pool accessor: `ctx.pool_for(Label)` → ObjectPool(Label).
+    # Typed pool accessor: `ctx.pool_for(Label) { … }` → ObjectPool(Label).
     # Каст на боксе (дженерики инвариантны, см. PoolBox в object_pool.cr).
-    def pool_for(klass : T.class, factory : Proc(T)) : ObjectPool(T) forall T
-      (@widget_pools[klass.name] ||= PoolBox(T).new(factory)).as(PoolBox(T)).pool
+    # Фабрика — block-параметр, НЕ Proc-аргумент: раньше call-site боксил
+    # замыкание (захват self — 16 Б) на каждом вызове, хотя фабрика нужна
+    # один раз при создании пула. Lookup-first: на хите ветка с блоком не
+    # исполняется, замыкание не материализуется (m2-gc floor).
+    # Ленивый, единожды-созданный пул Ui (m2-gc): самый горячий пул
+    # (панели, окна, внутренние регионы скроллов). Прямой pool_for(Ui) { … }
+    # на call-site боксил бы фабрику на каждый вызов — здесь она
+    # материализуется один раз и навсегда.
+    @ui_pool : ObjectPool(Ui)?
+
+    def ui_pool : ObjectPool(Ui)
+      @ui_pool ||= pool_for(Ui) { Ui.new(self, Id.from("pool"), Rect.zero) }
+    end
+
+    def pool_for(klass : T.class, &factory : -> T) : ObjectPool(T) forall T
+      if (box = @widget_pools[klass.name]?)
+        return box.as(PoolBox(T)).pool
+      end
+      box = PoolBox(T).new(factory)
+      @widget_pools[klass.name] = box
+      box.pool
     end
 
     def begin_frame(raw : RawInput) : Nil
@@ -746,7 +770,16 @@ module Egui
       # screen). Media conditions keep matching against the FULL
       # screen_rect below — a device's width class does not change
       # because of a notch.
-      @visible_screen = VisibleScreen.new(raw.screen_rect, @safe_area)
+      # VisibleScreen иммутабелен и зависит только от пары входов:
+      # пересоздаём при смене экрана/инсетов, в стационарном кадре —
+      # тот же объект (m2-gc, floor пустого кадра: был new каждый кадр).
+      vs = @visible_screen
+      @visible_screen = if vs && vs.screen_rect == raw.screen_rect &&
+                            vs.insets == @safe_area
+        vs
+      else
+        VisibleScreen.new(raw.screen_rect, @safe_area)
+      end
       @available_rect = @visible_screen.rect
       # The app's screen starts as the whole visible screen;
       # #pump_inspectors re-captures it after the inspector
@@ -1841,7 +1874,7 @@ module Egui
       @painter.clip = clip
       # Пул регионов (m2-gc): Ui окна живёт только блок + расчёт внешнего
       # габарита (min_rect после блока) — release сразу после чтения.
-      win_pool = pool_for(Ui, ->{ Ui.new(self, Id.from("pool"), Rect.zero) })
+      win_pool = ui_pool
       ui = win_pool.get
       ui.reset(self, win_id, Rect.from_min_size(content_min, content_size))
       ui.layer = layer
@@ -2439,7 +2472,7 @@ module Egui
       content_min = pos + Vec2.new(pad.x, title_h + pad.y)
       # Пул регионов (m2-gc): как у первого window-сайта — release
       # сразу после чтения min_rect.
-      win_pool = pool_for(Ui, ->{ Ui.new(self, Id.from("pool"), Rect.zero) })
+      win_pool = ui_pool
       ui = win_pool.get
       ui.reset(self, win_id,
         Rect.from_min_size(content_min, Vec2.new(size.x - 2 * pad.x, 1e6)))
@@ -2628,8 +2661,10 @@ module Egui
     private def flush_central_panel : Nil
       if (central = @central_block)
         @central_block = nil
+        # Тело панели передаётся позиционной ссылкой (&proc): блок с
+        # захватом central боксился в замыкание каждый кадр (m2-gc floor).
         panel_ui(central[0], @available_rect, Layout.top_down,
-          central[2], scroll: central[3]) { |ui| central[1].call(ui) }
+          central[2], scroll: central[3], &central[1])
       end
     end
 
@@ -2639,6 +2674,12 @@ module Egui
     # its own span instead of hiding it inside end_frame's total.
     private def flush_central_panel_spanned : Nil
       Egui::Bench.span("Context#central_panel(deferred)") { flush_central_panel }
+    end
+
+    # Id панели: `Id.from("panel/#{id}")` без интерполяции на каждый кадр —
+    # см. @panel_ids (кэш детерминирован байтами строки, тот же Id).
+    private def panel_pid(id : String) : Id
+      (@panel_ids[id] ||= Id.from("panel/#{id}"))
     end
 
     private def panel_ui(id : String, rect : Rect, layout : Layout,
@@ -2676,9 +2717,9 @@ module Egui
       # Пул регионов (m2-gc): Ui панели живёт только этот блок —
       # выдаём из пула, рисуем, возвращаем (release в ensure — после
       # блока объект мёртв).
-      pool = pool_for(Ui, ->{ Ui.new(self, Id.from("pool"), Rect.zero) })
+      pool = ui_pool
       ui = pool.get
-      ui.reset(self, Id.from("panel/#{id}"), inner_rect, layout)
+      ui.reset(self, panel_pid(id), inner_rect, layout)
       ui.clip = rect
       ui.layer = layer if layer
       # Horizontal strips (top/bottom panels) wrap like #horizontal
@@ -2706,7 +2747,7 @@ module Egui
         else
           # Пул скроллов (m2-gc): дефолтный ScrollArea панели выдаётся
           # из пула, конфигурируется reset'ом, возвращается после рендера.
-          sa_pool = pool_for(ScrollArea, ->{ ScrollArea.new })
+          sa_pool = pool_for(ScrollArea) { ScrollArea.new }
           scroll = sa_pool.get
           scroll.reset
           begin
@@ -2715,7 +2756,7 @@ module Egui
             sa_pool.release(scroll)
           end
         end
-        panel_resize_grip(Id.from("panel/#{id}"), rect, edge, size, layer) if resizable && edge
+        panel_resize_grip(panel_pid(id), rect, edge, size, layer) if resizable && edge
       ensure
         pool.release(ui)
       end
@@ -2731,7 +2772,7 @@ module Egui
     # extents); only the drag grip enforces the PANEL_MIN_SIZE floor.
     private def panel_size(id : String, default : Float64,
                            resizable : Bool) : Float64
-      key = Id.from("panel/#{id}").child(PANEL_SIZE_SALT)
+      key = panel_pid(id).child(PANEL_SIZE_SALT)
       @memory.use_id(key)
       @memory.data.get_f64(key, default)
     end

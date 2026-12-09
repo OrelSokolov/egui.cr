@@ -485,8 +485,9 @@ module Egui
       # до самого конца метода обёртки живы: offset/velocity пишутся в
       # Memory на хвосте). Мест .new ровно два — пересозданий мимо пула
       # нет, direct/glide мутируют на месте.
-      kin_pool = ui.ctx.pool_for(KineticScroller,
-        ->{ KineticScroller.new(0.0, 0.0, History.new(2..128, 0.1)) })
+      kin_pool = ui.ctx.pool_for(KineticScroller) do
+        KineticScroller.new(0.0, 0.0, History.new(2..128, 0.1))
+      end
       v_kin = kin_pool.get
       v_kin.reset(offset.y,
         memory.data.get_f64(kin_id, 0.0), memory.scroll_history(id),
@@ -508,6 +509,10 @@ module Egui
           overscroll: ScrollArea.overscroll?,
           rubber_depth: {viewport.width * 0.5, 50.0}.max)
       end
+      # Пул внутренних регионов (m2-gc): inner раньше рождался через
+      # #child_ui (новый Ui каждый кадр). nil, пока не выдан; release —
+      # в ensure ниже, как у kin.
+      inner : Ui? = nil
       begin
 
 
@@ -900,10 +905,10 @@ module Egui
       # viewport via `available_height`, while longer content keeps
       # allocating below it — clipped by `clip`, scrolled by this
       # ScrollArea — instead of collapsing into zero-height rows.
-      inner = ui.child_ui(
+      inner = ui.pooled_child_ui(
         Rect.from_min_size(viewport.min - draw_offset,
           Vec2.new(@hbar ? 1e6 : viewport.width, viewport.height)),
-        id: id.child(1))
+        id.child(1))
       inner.v_overflow = true
       inner.layer = ui.layer
       # CSS `position: sticky` context (Ui#scroll_port / #sticky_shift):
@@ -1021,6 +1026,10 @@ module Egui
       ui.cursor = ui.cursor + Vec2.new(0.0, height + style.spacing.item_spacing.y)
         viewport
       ensure
+        # Пул внутренних регионов: release ДО kin (inner мог остаться
+        # живым после исключения в блоке контента — reset в clear!
+        # перевяжет его состояние).
+        ui.ctx.ui_pool.release(inner) if inner
         kin_pool.release(v_kin)
         kin_pool.release(h_kin) if h_kin
       end

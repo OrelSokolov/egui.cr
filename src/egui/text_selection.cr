@@ -180,8 +180,12 @@ module Egui
     # --- frame driving (Context#begin_frame) ------------------------------
 
     def begin_frame(input : InputState, memory : Memory) : Nil
-      @prev = @cells
-      @cells = {} of Id => CellData
+      # Свап двух персистентных хешей (m2-gc, тот же паттерн, что
+      # Memory#begin_frame): prev получает прошлый кадр, cells —
+      # очищенный бывший prev; Hash#clear сохраняет ёмкость, кадр без
+      # аллокации (было: новый Hash каждый кадр).
+      @prev, @cells = @cells, @prev
+      @cells.clear
       @seq = 0
       @endpoint_keys = nil
       # Keep-alive: an endpoint cell whose widget has not re-registered
