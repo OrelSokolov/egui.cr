@@ -229,4 +229,15 @@ module Egui
   def self.pull_diff? : Bool
     @@pull_diff ||= (env = ENV["EGUI_PULLDIFF"]?) ? env != "0" : false
   end
+
+  # Spec/harness helper: the env-derived flags above are cached on
+  # first read; a spec file that pins one for its own frames must not
+  # leak the pinned value into the rest of the process (spec files
+  # share one process — spec-order flakiness, caught by the appear/
+  # transition suites after mobile_gestures). Reset before AND after.
+  def self.reset_env_flags! : Nil
+    @@no_gradients = nil
+    @@no_animations = nil
+    @@pull_diff = nil
+  end
 end

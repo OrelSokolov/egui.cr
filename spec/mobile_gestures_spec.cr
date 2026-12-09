@@ -15,7 +15,20 @@ require "../src/egui/widgets/swipe_item"
 require "../src/egui/containers/pager"
 require "../src/egui/widgets/page_indicator"
 
-ENV["EGUI_NOANIMATIONS"] = "1"
+# Animations snap for THIS spec's frames (settle states reachable
+# deterministically). Pinned in before_all and RELEASED in after_all
+# with Egui.reset_env_flags!: spec files share one process, a leak
+# here would kill the appear/transition/keyframes suites that run
+# after (spec-order flakiness).
+def pin_no_animations : Nil
+  ENV["EGUI_NOANIMATIONS"] = "1"
+  Egui.reset_env_flags!
+end
+
+def release_no_animations : Nil
+  ENV.delete("EGUI_NOANIMATIONS")
+  Egui.reset_env_flags!
+end
 
 G_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
 
@@ -47,6 +60,9 @@ def g_actions : Array(Egui::SwipeItem::Action)
 end
 
 describe Egui::SwipeItem do
+  before_all { pin_no_animations }
+  after_all { release_no_animations }
+
   it "reveals the actions after a horizontal drag past half the reveal" do
     ctx = Egui::Context.new
     swipe = nil.as(Egui::SwipeItem?)
@@ -209,6 +225,9 @@ describe Egui::SwipeItem do
 end
 
 describe Egui::Pager do
+  before_all { pin_no_animations }
+  after_all { release_no_animations }
+
   it "switches the page on a horizontal drag and reports the change" do
     ctx = Egui::Context.new
     page = 0
@@ -277,6 +296,9 @@ describe Egui::Pager do
 end
 
 describe Egui::PageIndicator do
+  before_all { pin_no_animations }
+  after_all { release_no_animations }
+
   it "elongates the active dot and reflects the index" do
     ctx = Egui::Context.new
     dots_id = Egui::Id.from("dots")
