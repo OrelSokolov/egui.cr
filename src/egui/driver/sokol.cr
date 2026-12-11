@@ -1163,7 +1163,11 @@ module Egui
         # Sampled from #show (the overlay/HUD repaint chain), read by
         # the table's avg line, the --logfps dump and the REAL_FPS pill.
         REAL_WINDOW_S = 5.0
-        @@real_win = [] of {Time::Instant, Int64}
+        # Deque (ring buffer): push+shift on a plain Array re-resized
+        # its backing store every time the sliding window's tail caught
+        # up with the buffer end — periodic multi-KB reallocs, one of
+        # the recurring HUD alloc-line spikes. Deque never reallocates.
+        @@real_win = Deque({Time::Instant, Int64}).new
 
         # Cache hit/miss counters: the framework's Bench.count calls
         # (paintcache.*, fonts.layout.*, style.resolve.*, svg.raster.*,
@@ -1245,7 +1249,8 @@ module Egui
 
         # Скользящее окно монотонных значений счётчиков (PEAK_WINDOW_S):
         # «вызовов/с» и «мс/с» — дельты по краям окна ÷ стены окна.
-        @@gc_budget = [] of {Time::Instant, Int64, Int64}
+        # Deque for the same no-realloc reason as @@real_win.
+        @@gc_budget = Deque({Time::Instant, Int64, Int64}).new
 
         # Окно аллокаций (те же CACHE_WINDOW кадров): байты, рождённые
         # кадром, — прямой корм триггера сборок bdwgc (порог N/divisor

@@ -159,9 +159,18 @@ module Egui
         return 0.0 if pi != gi || pi >= @faces.size
         @kerns[{prev_gid, gid, size_key(size)}] ||= begin
           ppem = ppem_for(size, pi)
-          set_ppem(ppem, pi)
+          # Kerning is a pure font-UNIT table lookup (TT::Font#kerning)
+          # — the value scales arithmetically by ppem/upem, no face
+          # state needed. The old #set_ppem here ping-ponged the face's
+          # pixel size between text sizes on every kern-cache miss: a
+          # miss at a different size re-ran TT's set_pixel_size (~1.2 KB
+          # of TT arrays per call), and the HUD's per-tick number
+          # reshape made that a permanent churn (the recurring
+          # alloc-line spikes). build_glyph still arms the face for
+          # rasterization exactly as before.
+          scale = TT::Fixed.divfix(ppem.to_i64 << 6, @upem[pi].to_i64)
           units = @faces[pi].font.kerning(prev_gid % STRIDE, gid % STRIDE)
-          k26 = TT::Fixed.mulfix(units.to_i64, @x_scale[pi])
+          k26 = TT::Fixed.mulfix(units.to_i64, scale)
           k26 = TT::Fixed.muldiv(k26, ppem, 25) if ppem < 25
           TT::Fixed.pix_round(k26).to_f64 / 64.0
         rescue Exception
@@ -226,8 +235,9 @@ module Egui
         {((h &+ 32) >> 6).to_i32, 1}.max
       end
 
-      # x_scale of the armed size, kept in step with each face (kerning
-      # needs it before any glyph load happens).
+      # x_scale of the armed size, kept in step with each face. Kerning
+      # no longer reads it (kern_px scales its values locally — see the
+      # comment there); the armed scale stays for the rasterization path.
 
       private def set_ppem(ppem : Int32, face_i : Int32) : Nil
         return if @ppem_set[face_i] == ppem
