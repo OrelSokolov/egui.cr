@@ -280,10 +280,16 @@ module Egui
         @pick_targets = pk[0]
       end
       @pending_pick = nil
-      render_pick_menu
-      render_dock_menu
-      render_color_popup
-      render_export_modal
+      # Гейты на входе (zero-alloc пол): каждый render_* держит литерал
+      # блока для ctx.popup/modal (Proc-аргумент) — замыкание боксится
+      # в ПРОЛОГЕ метода, так что ранний `return unless …` внутри всё
+      # равно платил 8 Б на кадр. Условия — те же самые первые строки
+      # методов; render_color_popup чистит @color_target на промахе —
+      # это сохранено (guard `|| @color_target`).
+      render_pick_menu if @ctx.popup_open?(PICK_MENU)
+      render_dock_menu if @ctx.popup_open?(DOCK_MENU)
+      render_color_popup if @ctx.popup_open?(COLOR_POP) || @color_target
+      render_export_modal if @export_open
       highlight_selected
     end
 

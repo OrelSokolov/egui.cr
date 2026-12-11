@@ -135,13 +135,19 @@ module Egui
     # A compilation that declared NO transitions anywhere (an empty
     # table and no markup edges — spec harnesses, a transition-free
     # app) skips the lint silently: there is nothing to subtract.
+    #
+    # Early returns hand out EMPTY, not a fresh `[] of String` — the
+    # tick runs every frame and a per-frame array literal was part of
+    # the empty-frame allocation floor (zero-alloc stationary frame).
+    EMPTY = [] of String
+
     def self.tick(ctx : Context, &table : -> Array(String)) : Array(String)
-      return [] of String if @@done
+      return EMPTY if @@done
       install(table.call) if @@baked.nil?
       router = ctx.router?
-      return [] of String if router.nil? || router.page_ids.empty?
+      return EMPTY if router.nil? || router.page_ids.empty?
       @@done = true
-      return [] of String if @@baked.not_nil!.empty? && @@markup.empty?
+      return EMPTY if @@baked.not_nil!.empty? && @@markup.empty?
       check(ctx)
     end
 

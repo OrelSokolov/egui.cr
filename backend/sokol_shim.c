@@ -111,6 +111,9 @@ typedef _Atomic int SH_ATOMIC_INT;
 #include "stb_image.h"
 
 #include <stdlib.h> // getenv/strtol (EGUI_MSAA, EGUI_NOVSYNC overrides)
+#if !defined(_WIN32)
+#include <poll.h> // poll (egui_cr_poll_fd — A-loop doorbell wait)
+#endif
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h> // pthread_set_qos_class_self_np (egui_cr_thread_qos_boost)
@@ -13644,6 +13647,30 @@ long long egui_cr_frame_count(void) {
 // not the sg-commit rate.
 long long egui_cr_new_frame_count(void) {
     return (long long)g_new_count;
+}
+
+// Poll a file descriptor for readability with a millisecond deadline
+// (POLLIN), return: 1 readable, 0 timeout, -1 error. The A loop's
+// doorbell wait used to be a blocking read with read_timeout — the
+// timeout path RAISES IO::TimeoutError, and an exception (with its
+// captured backtrace) per busy frame was pure garbage on the frame
+// path. poll+read-when-ready keeps the wait exception-free. Plain
+// POSIX; the win32 build never calls it (its doorbell is a socket
+// handled on the Crystal side).
+int egui_cr_poll_fd(long long fd, int timeout_ms) {
+#if defined(_WIN32)
+    (void)fd; (void)timeout_ms;
+    return -1;
+#else
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (timeout_ms < 0) timeout_ms = 0;
+    int r = poll(&pfd, 1, timeout_ms);
+    if (r < 0) return -1;
+    return (pfd.revents & POLLIN) ? 1 : 0;
+#endif
 }
 
 // Boost the CALLING thread to USER_INTERACTIVE QoS. The detached A

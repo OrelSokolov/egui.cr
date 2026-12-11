@@ -332,3 +332,65 @@ HUD сам по себе больше не мусорит (пользовате�
 (FrameBench), bench/alloc_bench.cr сценарии «chat-fling» (ALLOC_FLY)
 и «hud», ENV PC_DEBUG=skip:count (компоненты ключа paintcache на
 промахах), EGUI_GC_MODE/EGUI_GC_DIVISOR — ручки для A/B.
+
+# {done|feature} >M2-T12< Пол пустого кадра: 163 B → 0 (zero-alloc frame)
+
+- depends:
+  - >M2-T8<
+
+Доведение пола до честного нуля (allocations_tracer: детерминированный
+`--screenshot`-прогон + headless-харнесс + 12c live-прогоны; счётчик
+кадров — EGUI_PRESENT_LOG). Все источники стационарного кадра закрыты
+точечными фиксами, режим рендера не менялся:
+
+- `Driver::Sokol.set_stack_scales`/`all_stacks`: конкатенация
+  `[slots].concat(named.values).concat(materialized.values.compact)`
+  собирала ~8 массивов мусора каждый кадр → кэш `@@all_stacks_cache`
+  с инвалидацией в каждой точке мутации реестра (select_fonts, init,
+  register_font, materialize/re-pick, evict);
+- `evict_stale_stacks` (звался из paint_frame КАЖДЫЙ кадр):
+  `values.compact.uniq` → fast-path `@@materialized.size <=
+  MAX_LIVE_STACKS`;
+- `Memory#navigate_focus`: `[] of Id` каждый кадр → блочно-фри скан
+  (has_focusable), массив строится только когда навигация реально
+  нужна (TV-режим / Tab / стрелки);
+- `Redirects#tick`: `[] of String` на каждый кадр → константа EMPTY;
+- `Layout.top_down/bottom_up/left_to_right`: 8-байтовый объект на
+  каждый вызов (panel flush + child regions) → мемоизированные
+  синглтоны (Layout иммутабелен);
+- `Context#ui_pool`: литерал блока у `pool_for(&factory : -> T)`
+  боксится в ПРОЛОГЕ метода — `@ui_pool ||= …` платил 8 Б на каждый
+  вызов (3×/кадр) → билдер вынесен в отдельный `ui_pool_build`;
+- `Inspector#after_update`: render_pick_menu/dock_menu/export_modal
+  держали блоки для ctx.popup/modal (Proc-аргументы → боксы в
+  прологах, ранний return не спасал) → гейты на входе;
+- `Painter#commands_in_layer_order`: блоки с захватом self боксились
+  в прологе даже на sorted fast-path → безблочный скан, замыкательные
+  fallback'ы (sparse/dense) вынесены в private-методы;
+- A-loop doorbell: блокирующий read с read_timeout поднимал
+  IO::TimeoutError (исключение + бэктрейс) на каждый занятый кадр →
+  `egui_cr_poll_fd` в sokol-шиме (poll + read-when-ready, POSIX;
+  win32-ветка его не зовёт).
+
+Общий паттерн (важно для будущих правок): в debug-сборке Crystal
+создаёт closure-env в ПРОЛОГЕ метода — для блоков, передаваемых как
+Proc-параметры (`&block : -> T`) и замыканий с захватом self;
+ранний `return` внутри метода аллокацию НЕ предотвращает. Вынос
+замыкательного кода в отдельный метод/константу — единственный
+надёжный способ.
+
+HUD (EGUI_BENCH, опциональная инструментация) — покадровый churn
+тоже убран: closure `right` → метод `hud_right`, заголовок caches —
+константа, ячейки таблицы — FmtLine-сетка 7×4, fps/cmds/gc/caches —
+snprintf в переиспользуемые буферы (FmtLine дополнен len/empty?).
+Остаток ~1.2-1.4 KiB/кадр СРЕДНЕЕ — тик самообновления TABLE_HZ=6
+(~10 Гц): решейп меняющихся чисел (ShapeRun + TT-хинтинг) — это
+M2-T4(b) (layout-кэш, переиспользующий шейп при отличии только
+цифрами), отложен сознательно.
+
+Замеры (после): харнесс alloc_bench — empty 0.0 KiB/frame (было
+1.0), window 0.0 (было 1.6); трейсер: стационарные кадры
+`--screenshot`-прогона — ноль аллокаций frame-loop; live 12 c —
+движковый пол ноль, HUD среднее 1.4 KiB/кадр (было 2.4-5).
+Спеки: core/redirects/layout_cache/paint_cache/pools/inspector/
+terminal/scroll/menus — зелёные.

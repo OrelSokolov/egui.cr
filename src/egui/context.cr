@@ -699,13 +699,19 @@ module Egui
     # один раз при создании пула. Lookup-first: на хите ветка с блоком не
     # исполняется, замыкание не материализуется (m2-gc floor).
     # Ленивый, единожды-созданный пул Ui (m2-gc): самый горячий пул
-    # (панели, окна, внутренние регионы скроллов). Прямой pool_for(Ui) { … }
-    # на call-site боксил бы фабрику на каждый вызов — здесь она
-    # материализуется один раз и навсегда.
+    # (панели, окна, внутренние регионы скроллов). Билдер вынесен в
+    # отдельный метод (zero-alloc пол): литерал блока у вызова
+    # pool_for — Proc-аргумент, замыкание боксится в ПРОЛОГЕ метода,
+    # так что `@ui_pool ||= pool_for(Ui) { … }` платил 8 Б на КАЖДОМ
+    # вызове ui_pool, даже на fast-path. Fast-path без блоков.
     @ui_pool : ObjectPool(Ui)?
 
     def ui_pool : ObjectPool(Ui)
-      @ui_pool ||= pool_for(Ui) { Ui.new(self, Id.from("pool"), Rect.zero) }
+      (pool = @ui_pool) || ui_pool_build
+    end
+
+    private def ui_pool_build : ObjectPool(Ui)
+      @ui_pool = pool_for(Ui) { Ui.new(self, Id.from("pool"), Rect.zero) }
     end
 
     def pool_for(klass : T.class, &factory : -> T) : ObjectPool(T) forall T

@@ -2218,35 +2218,50 @@ module Egui
       # outside [0, MAX_LAYER_Z] (a document's CSS z-index spanning
       # the Int32 domain) take the comparison fallback — order-stable
       # sort by z, insertion order breaking ties.
+      #
+      # The hot scan is BLOCK-FREE on purpose (zero-alloc floor): a
+      # block over @layers captures self, and a captured block
+      # (sort!/map/Proc-args) boxes its closure in the method PROLOGUE
+      # — the early returns below never got a chance. The two closure
+      # fallbacks live in their own private methods, entered only when
+      # the frame is actually unsorted.
       n = @commands.size
       return Array(PaintCmd).new(0) if n.zero?
+      layers = @layers.to_unsafe
       sorted = true
-      prev = -1
       dense = true
-      zmin = Int32::MAX
-      zmax = Int32::MIN
-      @layers.each do |z|
-        if z < prev
-          sorted = false
-        end
+      prev = -1
+      i = 0
+      while i < n
+        z = layers[i]
+        sorted = false if z < prev
         prev = z
         if z < 0 || z > MAX_LAYER_Z
           dense = false
         end
-        zmin = z if z < zmin
-        zmax = z if z > zmax
+        i += 1
       end
       Egui::Bench.count(sorted ? "layers.sorted" : "layers.unsorted")
       return @commands if sorted
-      unless dense
-        order = (0...n).to_a
-        order.sort! do |a, b|
-          r = @layers[a] <=> @layers[b]
-          r.zero? ? a <=> b : r
-        end
-        commands = @commands.to_unsafe
-        return order.map { |i| commands[i] }
+      return commands_in_layer_order_sparse unless dense
+      commands_in_layer_order_dense(n)
+    end
+
+    # Comparison fallback (rare: CSS z-index outside [0, MAX_LAYER_Z]):
+    # order-stable sort by z, insertion order breaking ties.
+    private def commands_in_layer_order_sparse : Array(PaintCmd)
+      n = @commands.size
+      order = (0...n).to_a
+      order.sort! do |a, b|
+        r = @layers[a] <=> @layers[b]
+        r.zero? ? a <=> b : r
       end
+      commands = @commands.to_unsafe
+      order.map { |i| commands[i] }
+    end
+
+    # Counting-sort path (unsorted but dense z window).
+    private def commands_in_layer_order_dense(n : Int32) : Array(PaintCmd)
       @z_counts.fill(0)
       counts = @z_counts.to_unsafe
       cursors = @z_cursors.to_unsafe

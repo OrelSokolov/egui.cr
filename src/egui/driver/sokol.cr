@@ -169,6 +169,7 @@ lib LibEguiCr
   # per loop tick = one per present (uint64 → Int64). Read by
   # FrameBench's frame-count overlay every shown frame.
   fun frame_count = egui_cr_frame_count : Int64
+  fun poll_fd = egui_cr_poll_fd(fd : Int64, timeout_ms : Int32) : Int32
 
   # FRAME_OVERLAY's big number (shim): frames sokol drew with NEW data —
   # a fresh packet on the detached path, a live app paint on the direct
@@ -1873,6 +1874,7 @@ module Egui
           getter str : String
           getter ptr : UInt8*
           getter cap : Int32
+          @len = 0
 
           def initialize(@cap : Int32)
             # Two traps of mutating a Crystal String's bytes in place,
@@ -1917,11 +1919,19 @@ module Egui
           def pad(n : Int32) : Nil
             sp = ' '.ord.to_u8!
             i = n.clamp(0, cap - 1)
+            @len = i
             while i < cap
               @ptr[i] = sp
               i += 1
             end
             sanitize_utf8
+          end
+
+          # Significant bytes after the last #pad (0 = the line was
+          # never written / cleared — the caller's "show this row"
+          # gate, see the HUD table's tbl_* lines).
+          def empty? : Bool
+            @len.zero?
           end
 
           # The same truncation can cut a multi-byte UTF-8 char
@@ -1968,6 +1978,10 @@ module Egui
         # это была измеримая доля alloc-строки). Диагностике 10 Гц
         # достаточно; fps-пилюля и кадровые оверлеи остаются живыми.
         TABLE_HZ = 6
+        # Static header of the caches section (zero-alloc floor): the
+        # `"... #{CACHE_WINDOW} ..."` interpolation was re-evaluated on
+        # every frame the section rendered.
+        CACHES_HEADER = "caches — last #{CACHE_WINDOW} frames"
         # Live lines as FmtLines (zero-alloc, see FmtLine): the
         # formatting moved into #refresh_table_strings — the 6 Hz tick.
         @@alloc_line = FmtLine.new(48)
@@ -1979,49 +1993,97 @@ module Egui
         @@gc_line = FmtLine.new(72)
         @@fps_line = FmtLine.new(64)
         @@tbl_at = -1
-        @@tbl_fps = ""
-        @@tbl_rows = [] of {String, String, String, String, String}
-        @@tbl_cmds = ""
-        @@tbl_gc = ""
-        @@tbl_caches = [] of {String, String, Bool} # base, текст, hot
+        # The WHOLE table is FmtLines (zero-alloc refresh): the "%6.2f"
+        # cells used to be fresh sprintf Strings at every TABLE_HZ tick
+        # (~5-6 KB of garbage per tick — the HUD feeding its own alloc
+        # line). Now the bytes are overwritten in place; between ticks
+        # the content (and its hash) is stable, so the measure/paint
+        # caches key-hit, and a tick only re-shapes the cells that
+        # actually changed. 7 phase rows x 4 numeric columns; the name
+        # column is the row tuple's own String literals (constants).
+        CELL_CAP = 8 # "%6.2f" plus headroom
+        @@cells = Array(FmtLine).new(7 * 4) { FmtLine.new(CELL_CAP) }
+        @@tbl_fps = FmtLine.new(24)
+        # "paint cmds/frame mean 999 · max 999" — 38 bytes worst case
+        @@tbl_cmds = FmtLine.new(56)
+        # "×999 · last 999.9 ms · max 999.9 ms (of 240)" — 47 bytes
+        @@tbl_gc = FmtLine.new(56)
+        # Cache rows: the base label is the memoized cache_rows string
+        # (stable for the whole CACHE_WINDOW), the text is one cell per
+        # row, preallocated — see @@cells.
+        CACHE_CELLS = 6
+        @@cache_cells = Array(FmtLine).new(CACHE_CELLS) { FmtLine.new(24) }
+        @@tbl_caches = [] of {String, FmtLine, Bool} # base, ячейка, hot
 
         private def self.refresh_table_strings(rows : Tuple) : Nil
           @@tbl_at = @@frames // TABLE_HZ
-          @@tbl_fps = "≈ #{(1000.0 / [ms(@@ns["frame"]?, 0.5), 0.001].max).round.to_i} fps CPU"
-          tbl = @@tbl_rows
-          tbl.clear
-          rows.each do |name|
+          # Everything below formats via LibC.snprintf into the FmtLine
+          # buffers — no String objects born on the tick (see the
+          # @@cells comment).
+          n = LibC.snprintf(@@tbl_fps.ptr, @@tbl_fps.cap,
+            "≈ %d fps CPU".to_unsafe,
+            (1000.0 / [ms(@@ns["frame"]?, 0.5), 0.001].max).round.to_i)
+          @@tbl_fps.pad(n)
+          cells = @@cells
+          rows.each_with_index do |name, r|
             a = @@ns[name]?
+            base = r * 4
             if a && !a.empty?
-              tbl << {name,
-                "%6.2f" % (a.last / 1_000_000.0),
-                "%6.2f" % (pct(a, 0.5) / 1_000_000.0),
-                "%6.2f" % (pct(a, 0.95) / 1_000_000.0),
-                "%6.2f" % ((peak(name) || a.max) / 1_000_000.0)}
+              n0 = LibC.snprintf(cells[base].ptr, cells[base].cap,
+                "%6.2f".to_unsafe, a.last / 1_000_000.0)
+              cells[base].pad(n0)
+              n1 = LibC.snprintf(cells[base + 1].ptr, cells[base + 1].cap,
+                "%6.2f".to_unsafe, pct(a, 0.5) / 1_000_000.0)
+              cells[base + 1].pad(n1)
+              n2 = LibC.snprintf(cells[base + 2].ptr, cells[base + 2].cap,
+                "%6.2f".to_unsafe, pct(a, 0.95) / 1_000_000.0)
+              cells[base + 2].pad(n2)
+              n3 = LibC.snprintf(cells[base + 3].ptr, cells[base + 3].cap,
+                "%6.2f".to_unsafe, (peak(name) || a.max) / 1_000_000.0)
+              cells[base + 3].pad(n3)
             else
-              tbl << {name, "", "", "", ""}
+              k = 0
+              while k < 4
+                cells[base + k].pad(0)
+                k += 1
+              end
             end
           end
           if (cmds = @@ns["cmds"]?) && !cmds.empty?
-            @@tbl_cmds = "paint cmds/frame mean #{(cmds.sum / cmds.size).round.to_i}" \
-                         " · max #{peak("cmds") || cmds.max}"
+            n = LibC.snprintf(@@tbl_cmds.ptr, @@tbl_cmds.cap,
+              "paint cmds/frame mean %d · max %d".to_unsafe,
+              (cmds.sum / cmds.size).round.to_i32,
+              (peak("cmds") || cmds.max).to_i32)
+            @@tbl_cmds.pad(n)
           else
-            @@tbl_cmds = ""
+            @@tbl_cmds.pad(0)
           end
-          @@tbl_gc = @@gc_ms.empty? ? "" :
-                     "×#{@@gc_total} · last %.1f ms · max %.1f ms (of #{HISTORY})" %
-                       {@@gc_ms.last, @@gc_ms.max}
-          # Кэш-строки: значения живут окно (CACHE_WINDOW), строки
-          # форматируем здесь же — не каждый кадр.
+          if @@gc_ms.empty?
+            @@tbl_gc.pad(0)
+          else
+            n = LibC.snprintf(@@tbl_gc.ptr, @@tbl_gc.cap,
+              "×%d · last %.1f ms · max %.1f ms (of %d)".to_unsafe,
+              @@gc_total, @@gc_ms.last, @@gc_ms.max, HISTORY)
+            @@tbl_gc.pad(n)
+          end
+          # Кэш-строки: значения живут окно (CACHE_WINDOW), текст — в
+          # тех же переиспользуемых ячейках; индексный цикл вместо
+          # first(6) (тот резал новый массив на каждый тик).
           tc = @@tbl_caches
           tc.clear
-          cache_rows.first(6).each do |base, hits, misses|
+          cr = cache_rows
+          idx = 0
+          while idx < CACHE_CELLS && idx < cr.size
+            base, hits, misses = cr.unsafe_fetch(idx)
             total = hits + misses
             hit_pct = total.zero? ? 100.0 : hits.to_f64 * 100.0 / total
-            tc << {base,
-                   "%5.1f%% hit · %4.1f m/f" %
-                     {hit_pct, misses.to_f64 / CACHE_WINDOW},
-                   hit_pct < 95.0}
+            cell = @@cache_cells.unsafe_fetch(idx)
+            n = LibC.snprintf(cell.ptr, cell.cap,
+              "%5.1f%% hit · %4.1f m/f".to_unsafe,
+              hit_pct, misses.to_f64 / CACHE_WINDOW)
+            cell.pad(n)
+            tc << {base, cell, hit_pct < 95.0}
+            idx += 1
           end
           # Живые строки (alloc/gc-бюджет/real-fps) — в те же FmtLine
           # буферы, тем же 6 Гц тактом (байты, не объекты).
@@ -2089,38 +2151,40 @@ module Egui
           dim = Color32.rgba(150, 150, 165, 255)
           accent = Color32.rgba(120, 220, 160, 255)
           hot = Color32.rgba(240, 160, 120, 255)
-          right = ->(text : String, size : Float64, x : Float64) do
-            x - ctx.fonts.measure_cached(text, size).x
-          end
 
           y = y0 + 6.0
           painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
             "egui.cr bench — Crystal side", 12.0, white, bold: true)
-          painter.text(Pos2.new(right.call(@@tbl_fps, 11.0, x0 + panel_w - 10.0),
-            y + LINE / 2), @@tbl_fps, 11.0, accent)
+          painter.text(Pos2.new(hud_right(ctx, @@tbl_fps.str, 11.0, x0 + panel_w - 10.0),
+            y + LINE / 2), @@tbl_fps.str, 11.0, accent)
           y += LINE + 6.0
 
           painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "phase ms", 11.0, dim)
           col_x = {x0 + 166.0, x0 + 222.0, x0 + 278.0, x0 + 322.0}
           {"last", "p50", "p95", "max"}.each_with_index do |h, i|
-            painter.text(Pos2.new(right.call(h, 11.0, col_x[i]), y + LINE / 2),
+            painter.text(Pos2.new(hud_right(ctx, h, 11.0, col_x[i]), y + LINE / 2),
               h, 11.0, dim)
           end
           y += LINE
 
-          @@tbl_rows.each do |name, tlast, t50, t95, tmax|
+          cells = @@cells
+          rows.each_with_index do |name, r|
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), name, PT,
               name == "frame" ? accent : white)
-            {tlast, t50, t95, tmax}.each_with_index do |text, i|
-              painter.text(Pos2.new(right.call(text, PT, col_x[i]),
+            base = r * 4
+            i = 0
+            while i < 4
+              text = cells.unsafe_fetch(base + i).str
+              painter.text(Pos2.new(hud_right(ctx, text, PT, col_x.unsafe_fetch(i)),
                 y + LINE / 2), text, PT, white)
+              i += 1
             end
             y += LINE
           end
 
           unless @@tbl_cmds.empty?
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
-              @@tbl_cmds, 11.0, dim)
+              @@tbl_cmds.str, 11.0, dim)
           end
 
           # Cache hit rates over the last completed window — hot
@@ -2128,13 +2192,13 @@ module Egui
           unless @@tbl_caches.empty?
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
-              "caches — last #{CACHE_WINDOW} frames", 11.0, dim)
+              CACHES_HEADER, 11.0, dim)
             y += LINE
-            @@tbl_caches.each do |base, text, is_hot|
+            @@tbl_caches.each do |base, cell, is_hot|
               color = is_hot ? hot : white
               painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), base, PT, color)
-              painter.text(Pos2.new(right.call(text, PT, x0 + panel_w - 10.0),
-                y + LINE / 2), text, PT, color)
+              painter.text(Pos2.new(hud_right(ctx, cell.str, PT, x0 + panel_w - 10.0),
+                y + LINE / 2), cell.str, PT, color)
               y += LINE
             end
           end
@@ -2144,8 +2208,8 @@ module Egui
           unless @@tbl_gc.empty?
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
-            painter.text(Pos2.new(right.call(@@tbl_gc, PT, x0 + panel_w - 10.0),
-              y + LINE / 2), @@tbl_gc, PT, hot)
+            painter.text(Pos2.new(hud_right(ctx, @@tbl_gc.str, PT, x0 + panel_w - 10.0),
+              y + LINE / 2), @@tbl_gc.str, PT, hot)
           end
 
           # GC-бюджет: точные вызовы/с и STW-мс/с — FmtLine (байты
@@ -2154,7 +2218,7 @@ module Egui
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
             painter.text(Pos2.new(
-              right.call(@@gc_line.str, 11.0, x0 + panel_w - 10.0),
+              hud_right(ctx, @@gc_line.str, 11.0, x0 + panel_w - 10.0),
               y + LINE / 2), @@gc_line.str, 11.0, hot)
           end
 
@@ -2166,7 +2230,7 @@ module Egui
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "alloc", PT, hot)
             painter.text(Pos2.new(
-              right.call(@@alloc_line.str, 11.0, x0 + panel_w - 10.0),
+              hud_right(ctx, @@alloc_line.str, 11.0, x0 + panel_w - 10.0),
               y + LINE / 2), @@alloc_line.str, 11.0, hot)
           end
 
@@ -2177,6 +2241,14 @@ module Egui
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
               @@fps_line.str, PT, accent)
           end
+        end
+
+        # Right-edge x for a HUD label (zero-alloc floor): a closure
+        # literal here captured ctx and boxed its env in show_table's
+        # PROLOGUE — every frame, even with the table fully cached.
+        private def self.hud_right(ctx : Context, text : String,
+                                   size : Float64, x : Float64) : Float64
+          x - ctx.fonts.measure_cached(text, size).x
         end
 
         private def self.ms(a : Array(Int64)?, q : Float64) : Float64
@@ -3326,13 +3398,19 @@ module Egui
               # pin the concrete flavor this platform actually builds
               # (non-win32 doorbells are always pipe FileDescriptors).
               fd = pipe.as(IO::FileDescriptor)
-              fd.read_timeout = {wait, 1.millisecond}.max
-              begin
+              # Wait via the shim's poll (egui_cr_poll_fd): a blocking
+              # read with read_timeout RAISES IO::TimeoutError on the
+              # deadline, and an exception + backtrace per busy frame
+              # was garbage on the frame path (zero-alloc floor). Read
+              # only when the pipe is actually readable; a timeout just
+              # falls through and produces below, as the rescue did.
+              timeout_ms = {wait.total_milliseconds.ceil, 0.0}.max
+              timeout_ms = timeout_ms.clamp(0.0..Int32::MAX.to_f64).to_i32
+              readable = LibEguiCr.poll_fd(handle, timeout_ms)
+              if readable == 1
                 n = fd.read(doorbell)
                 break if n.zero?                          # R died
                 break if doorbell[0, n].includes?(3_u8)    # QUIT
-              rescue IO::TimeoutError
-                # no ack in the fallback window — produce anyway below
               end
             {% end %}
             # Keep doorbells from filling the pipe during busy runs.
@@ -4143,6 +4221,7 @@ module Egui
           font_paths = Egui::SystemPorts::Fonts.search_paths
           if font = fonts_from_system(font_paths, shared_atlas)
             @@fonts = font
+            @@all_stacks_cache = nil
             app.ctx.fonts = font
           else
             STDERR.puts "egui-cr: no system font found (tried #{font_paths.first} …)"
@@ -4244,11 +4323,22 @@ module Egui
       # Every stack the registry knows: the primary/mono/variant slots,
       # the app-registered named stacks and every materialized deferred
       # family. What the registry-level atlas reset and the per-frame
-      # scale sync iterate.
+      # scale sync iterate. CACHED (zero-alloc floor): the concat chain
+      # ([slots].concat(named.values).concat(materialized.values.compact))
+      # built ~8 arrays of garbage every frame; the cache is dropped
+      # (nil) at every registry mutation — select_fonts, the init slot
+      # pick, register_font, the deferred materialize/re-pick paths and
+      # evict_stale_stacks.
+      @@all_stacks_cache : Array(Egui::Driver::AtlasFonts)? = nil
+
       private def self.all_stacks : Array(Egui::Driver::AtlasFonts)
-        ([@@fonts, @@mono_fonts, @@bold_fonts, @@italic_fonts,
-          @@bold_italic_fonts].concat(@@named_fonts.values)
-          .concat(@@materialized.values.compact)).compact
+        (cache = @@all_stacks_cache) || rebuild_all_stacks
+      end
+
+      private def self.rebuild_all_stacks : Array(Egui::Driver::AtlasFonts)
+        @@all_stacks_cache = [@@fonts, @@mono_fonts, @@bold_fonts,
+          @@italic_fonts, @@bold_italic_fonts].concat(@@named_fonts.values)
+          .concat(@@materialized.values.compact).compact
       end
 
       # Swap the active font backend at runtime (e.g. a preview app
@@ -4270,6 +4360,7 @@ module Egui
         @@bold_fonts = bold
         @@italic_fonts = italic
         @@bold_italic_fonts = bold_italic
+        @@all_stacks_cache = nil
         app = @@app
         return unless app
         app.ctx.fonts = font
@@ -4326,6 +4417,7 @@ module Egui
       # mono/primary slots instead of an extra stack.
       def self.register_font(name : String, fonts : AtlasFonts) : Nil
         @@named_fonts[name] = fonts
+        @@all_stacks_cache = nil
         @@app.try &.ctx.register_font_family(name, fonts)
       end
 
@@ -4362,6 +4454,7 @@ module Egui
             stack = paths + extra
           end
           @@materialized[key] = fonts_from_system(stack, shared_atlas)
+          @@all_stacks_cache = nil
         end
         @@materialized[key]
       end
@@ -4493,6 +4586,7 @@ module Egui
           elsif (paths = @@deferred_fonts[name]?)
             if (real = materialize_font(paths))
               @@named_fonts[name] = real
+              @@all_stacks_cache = nil
               return real
             end
             @@deferred_fonts.delete(name)
@@ -4503,6 +4597,7 @@ module Egui
             elsif (dpaths = @@deferred_fonts.find { |k, _| k.downcase == dn })
               if (real = materialize_font(dpaths[1]))
                 @@named_fonts[dpaths[0]] = real
+                @@all_stacks_cache = nil
                 return real
               end
               @@deferred_fonts.delete(dpaths[0])
@@ -5640,11 +5735,10 @@ module Egui
       # this frame, named ones included, plus the deferred stacks
       # materialized so far (they reach @@named_fonts only once a
       # TextCmd resolves to them — a family only MEASURED still needs
-      # the right scale).
+      # the right scale). Iterates the cached #all_stacks (zero-alloc
+      # floor — see the cache comment there).
       private def self.set_stack_scales : Nil
-        [@@fonts, @@mono_fonts, @@bold_fonts, @@italic_fonts,
-         @@bold_italic_fonts].concat(@@named_fonts.values)
-          .concat(@@materialized.values.compact).each do |f|
+        all_stacks.each do |f|
           f.try &.scale = @@pixels_per_point
         end
       end
@@ -5868,6 +5962,12 @@ module Egui
       # registry reset (glyphs are never freed individually — upstream
       # egui works the same way).
       private def self.evict_stale_stacks : Nil
+        # Fast path (zero-alloc floor): runs from #paint_frame EVERY
+        # frame, while the uniq'ed live array is needed only when
+        # eviction can actually fire. @@materialized.size bounds the
+        # live count from above (a nil entry only shrinks it), so the
+        # common frame bails before building anything.
+        return if @@materialized.size <= MAX_LIVE_STACKS
         live = @@materialized.values.compact.uniq
         overflow = live.size - MAX_LIVE_STACKS
         return unless overflow > 0
@@ -5876,6 +5976,7 @@ module Egui
         ctx = @@app.try &.ctx
         candidates.first(overflow).each do |victim|
           @@materialized.reject! { |_path, stack| !stack.nil? && stack.same?(victim) }
+          @@all_stacks_cache = nil
           @@deferred_fonts.each do |name, paths|
             next unless @@named_fonts[name]?.same?(victim)
             @@named_fonts.delete(name)

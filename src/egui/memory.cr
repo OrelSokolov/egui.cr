@@ -1209,6 +1209,47 @@ module Egui
       # passing Tab/arrows to its child): no focus navigation at all.
       return if @focus.lock_keyboard?
 
+      # Zero-alloc floor: the focusables array used to be built every
+      # frame even when nothing on screen is focusable (the empty
+      # frame) or no navigation key is down. Scan first (block-free,
+      # inlines), build the array only inside a branch that uses it.
+      has_focusable = false
+      j = 0
+      order_size = @prv_order.size
+      while j < order_size
+        if @prv_senses[@prv_order.unsafe_fetch(j)].focusable?
+          has_focusable = true
+          break
+        end
+        j += 1
+      end
+      return unless has_focusable
+
+      tab = input.key_pressed?(KeyCode::Tab) && !input.modifiers.alt &&
+            !input.modifiers.ctrl
+
+      # The arrow candidate (nil without a focusable rect in the
+      # previous frame) — computed up front so the array is not built
+      # for frames that only have arrows, and the arrows still work
+      # when focus sits on a vanished widget (same rect guard as
+      # before).
+      key : KeyCode? = nil
+      dir = Vec2.zero
+      focused = @focus.id
+      if focused && (fi = @slot_of[focused]?) &&
+         @prv_stamp[fi] == @geo_gen - 1
+        if !@focus.lock_h? && input.key_pressed?(KeyCode::Left)
+          key, dir = KeyCode::Left, Vec2.new(-1.0, 0.0)
+        elsif !@focus.lock_h? && input.key_pressed?(KeyCode::Right)
+          key, dir = KeyCode::Right, Vec2.new(1.0, 0.0)
+        elsif !@focus.lock_v? && input.key_pressed?(KeyCode::Up)
+          key, dir = KeyCode::Up, Vec2.new(0.0, -1.0)
+        elsif !@focus.lock_v? && input.key_pressed?(KeyCode::Down)
+          key, dir = KeyCode::Down, Vec2.new(0.0, 1.0)
+        end
+      end
+      return unless @tv_navigation || tab || key
+
       focusables = [] of Id
       @prv_order.each do |i|
         focusables << @slot_ids[i] if @prv_senses[i].focusable?
@@ -1218,36 +1259,21 @@ module Egui
       # TV navigation: focus must always sit somewhere — grab the first
       # focusable when nothing on screen holds it (startup, page
       # switch, the focused widget disappeared).
-      if @tv_navigation && !focusables.includes?(@focus.id)
+      if @tv_navigation && !focusables.includes?(focused)
         @focus.request(focusables.first)
       end
 
-      if input.key_pressed?(KeyCode::Tab) && !input.modifiers.alt &&
-         !input.modifiers.ctrl
+      if tab
         input.consume_key(KeyCode::Tab)
-        index = focusables.index(@focus.id) || -1
+        index = focusables.index(focused) || -1
         step = input.modifiers.shift ? -1 : 1
         @focus.request(focusables[(index + step) % focusables.size])
         return
       end
 
-      focused = @focus.id
-      return unless focused && (fi = @slot_of[focused]?) &&
+      return unless key && focused && (fi = @slot_of[focused]?) &&
                     @prv_stamp[fi] == @geo_gen - 1 &&
                     (from_rect = @prv_rects[fi])
-
-      key : KeyCode? = nil
-      dir = Vec2.zero
-      if !@focus.lock_h? && input.key_pressed?(KeyCode::Left)
-        key, dir = KeyCode::Left, Vec2.new(-1.0, 0.0)
-      elsif !@focus.lock_h? && input.key_pressed?(KeyCode::Right)
-        key, dir = KeyCode::Right, Vec2.new(1.0, 0.0)
-      elsif !@focus.lock_v? && input.key_pressed?(KeyCode::Up)
-        key, dir = KeyCode::Up, Vec2.new(0.0, -1.0)
-      elsif !@focus.lock_v? && input.key_pressed?(KeyCode::Down)
-        key, dir = KeyCode::Down, Vec2.new(0.0, 1.0)
-      end
-      return unless key
 
       from = from_rect.center
       horizontal = dir.x != 0.0

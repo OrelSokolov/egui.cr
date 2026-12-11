@@ -17,19 +17,28 @@ module Egui
     def initialize(@dir : Dir = :top_down)
     end
 
+    # Layout is immutable (a dir enum and nothing else), so the three
+    # factory helpers return memoized singletons: `Layout.top_down`
+    # ran in every panel flush / child region and its 8-byte object
+    # was part of the empty-frame allocation floor (zero-alloc
+    # stationary frame).
+    TOP_DOWN = new(:top_down)
+    LEFT_TO_RIGHT = new(:left_to_right)
+    BOTTOM_UP = new(:bottom_up)
+
     def self.top_down : Layout
-      new(:top_down)
+      TOP_DOWN
     end
 
     def self.left_to_right : Layout
-      new(:left_to_right)
+      LEFT_TO_RIGHT
     end
 
     # rendering_direction `:up` (dialogue mode): the cursor starts at
     # the region's BOTTOM edge and marches upward — the first widget
     # sits at the bottom, the next one above it.
     def self.bottom_up : Layout
-      new(:bottom_up)
+      BOTTOM_UP
     end
 
     def horizontal? : Bool
