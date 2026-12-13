@@ -1262,6 +1262,9 @@ module Egui
         @@alloc_t0 : Time::Instant? = nil
         @@alloc_kb_frame : Float64? = nil
         @@alloc_mb_s = 0.0
+        # Счётчик закрытых аллокационных окон (первое пропускается —
+        # boot-бурст, см. #frame_done).
+        @@alloc_windows = 0
 
         # Строка бюджета HUD/dump: "gc 2.0/s · 41.3 ms/s (STW) · max 18 ms ·
         # heap 92 MiB · mk 3" — сколько кадрового времени в секунду съедает
@@ -1269,7 +1272,8 @@ module Egui
         # от «мало больших») и число маркер-потоков bdwgc (GC_parallel+1:
         # mk 1 = mark однопоточный — на телефонах без посторонних потоков
         # bdwgc их не поднимает вовсе, см. m2-gc.tasks.md). nil, пока данных
-        # не набралось.
+        # не набралось. gogc: вместо mk — «gogc» (маркер-потоков нет,
+        # планировщик нарезает сам).
         def self.gc_budget_line : String?
           return nil unless @@gc_budget.size > 1
           first = @@gc_budget.first
@@ -1278,9 +1282,15 @@ module Egui
           return nil if wall <= 0.0
           calls = (last[1] - first[1]).to_f64 / wall
           ms = (last[2] - first[2]).to_f64 / 1_000_000.0 / wall
-          "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d" %
-            {calls, ms, GC_MAX.value / 1_000_000.0,
-             GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel}
+          {% if flag?(:gogc) %}
+            "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · gogc" %
+              {calls, ms, GC_MAX.value / 1_000_000.0,
+               GC.stats.heap_size / 1024 / 1024}
+          {% else %}
+            "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d" %
+              {calls, ms, GC_MAX.value / 1_000_000.0,
+               GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel}
+          {% end %}
         end
 
         # bdwgc-чтение поверх stdlib LibGC: число маркер-потоков bdwgc
@@ -1497,10 +1507,18 @@ module Egui
             @@cache_win_ver &+= 1  # флип окна → cache_rows пересоберётся
             # Аллокационное окно (см. @@alloc_kb_frame): те же
             # CACHE_WINDOW кадров, дельта total_bytes → KB/кадр и МБ/с.
+            # ПЕРВОЕ окно не семплится (m2-gc): boot-бурст — загрузка
+            # шрифтов/фейсов/атласа/HUD-стека, ~26 МиБ на старте —
+            # размазывался на 60 кадров и HUD показывал «400-500
+            # KB/frame» в первые секунды, хотя steady-кадр ~25-40 КиБ
+            # (html_gallery; пользовательский репорт). Окно стартует
+            # со ВТОРОЙ границы — к ней boot уже утих.
             tb = GC.stats.total_bytes
             anow = Time.instant
             t0 = @@alloc_t0
-            if t0.is_a?(Time::Instant) && tb >= @@alloc_t0_bytes
+            @@alloc_windows &+= 1
+            if @@alloc_windows > 1 && t0.is_a?(Time::Instant) &&
+               tb >= @@alloc_t0_bytes
               d = (tb - @@alloc_t0_bytes).to_f64
               @@alloc_kb_frame = d / CACHE_WINDOW / 1024.0
               secs = (anow - t0).total_seconds
@@ -2104,10 +2122,18 @@ module Egui
             if wall > 0.0
               calls = (last[1] - first[1]).to_f64 / wall
               ms = (last[2] - first[2]).to_f64 / 1_000_000.0 / wall
-              n = LibC.snprintf(@@gc_line.ptr, @@gc_line.cap,
-                "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d".to_unsafe,
-                calls, ms, GC_MAX.value / 1_000_000.0,
-                GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel)
+              n =
+                {% if flag?(:gogc) %}
+                  LibC.snprintf(@@gc_line.ptr, @@gc_line.cap,
+                    "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · gogc".to_unsafe,
+                    calls, ms, GC_MAX.value / 1_000_000.0,
+                    GC.stats.heap_size / 1024 / 1024)
+                {% else %}
+                  LibC.snprintf(@@gc_line.ptr, @@gc_line.cap,
+                    "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d".to_unsafe,
+                    calls, ms, GC_MAX.value / 1_000_000.0,
+                    GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel)
+                {% end %}
               @@gc_line.pad(n)
             end
           end
@@ -3178,15 +3204,18 @@ module Egui
 
         # Parallel mark (GC readout "mk N"): на Android/iOS bdwgc иначе
         # никогда не поднимет маркер-потоки — см. #start_gc_mark_threads.
-        start_gc_mark_threads
+        # gogc (сборка -Dgogc с gcry-рантаймом): bdwgc-функции не линкуются.
+        {% unless flag?(:gogc) %}
+          start_gc_mark_threads
 
-        # Incremental (EGUI_GC_MODE=incremental): см. #enable_gc_incremental —
-        # по умолчанию full (замер на chat100k показал регрессию), ручка
-        # оставлена для A/B будущих bdwgc.
-        enable_gc_incremental
+          # Incremental (EGUI_GC_MODE=incremental): см. #enable_gc_incremental —
+          # по умолчанию full (замер на chat100k показал регрессию), ручка
+          # оставлена для A/B будущих bdwgc.
+          enable_gc_incremental
 
-        # Частота сборок (Android — реже): см. #tune_gc_frequency.
-        tune_gc_frequency
+          # Частота сборок (Android — реже): см. #tune_gc_frequency.
+          tune_gc_frequency
+        {% end %}
 
         # Linux/Win32: the detached render loop (loop_redesign.md) —
         # sokol's window/GL/swap cycle runs on a C thread while THIS
@@ -4040,6 +4069,16 @@ module Egui
           FrameBench.frame_done(commands.size,
             (Time.instant - bt0).total_nanoseconds.to_i64, gc_hits)
           FrameBench.alloc_report("frame_done", ab)
+          {% if flag?(:gogc) %}
+            # gogc: дедлайн-шаг планировщика в КОНЦЕ кадра (бюджет 0.5 мс —
+            # остаток до vsync), нарезка major — по долгу (idle-слот)
+            begin
+              sched = Gogc::Scheduler.default
+              sched.step(0.5)
+              sched.idle_major if sched.pending_major? &&
+                                   !Gcry.default_heap.incremental_in_progress?
+            end
+          {% end %}
           Egui::Phase.clear
 
           if (t0 = frame_t0) &&
@@ -5597,6 +5636,16 @@ module Egui
         FrameBench.span("frame", bt0)
         FrameBench.frame_done(commands.size,
           (Time.instant - bt0).total_nanoseconds.to_i64, gc_hits)
+        {% if flag?(:gogc) %}
+          # gogc: дедлайн-шаг планировщика в КОНЦЕ кадра (бюджет 0.5 мс),
+          # нарезка major — по долгу (idle-слот)
+          begin
+            sched = Gogc::Scheduler.default
+            sched.step(0.5)
+            sched.idle_major if sched.pending_major? &&
+                                 !Gcry.default_heap.incremental_in_progress?
+          end
+        {% end %}
 
         # Focus sits on / left a text widget → show/hide the Android soft
         # keyboard (debounced against the last request). After the frame:
