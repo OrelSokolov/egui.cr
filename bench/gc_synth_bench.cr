@@ -447,7 +447,7 @@ else
         ti = now_ns
         sched.idle_major
         gogc_cpu += now_ns - ti
-        if ENV["GOGC_PHASES"]? == "1" && (now_ns - ti) / 1e6 > 5.0
+        if ENV["GOGC_PHASES"]? == "1" && (now_ns - ti) / 1e6 > 1.0
           STDERR.printf("idle_major: %.1f ms (inc_in_progress %s)\n",
             (now_ns - ti) / 1e6, Gcry.default_heap.incremental_in_progress?)
         end
