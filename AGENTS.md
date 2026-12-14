@@ -53,6 +53,32 @@ seconds whether it works.
 релизного флага перекрывается им навсегда (mtime свежее исходника, но
 режим сборки rake по mtime не видит).
 
+## Сборщик мусора: GC=gogc
+
+GC выбирается при компиляции. Дефолт bdwgc — ничего делать не надо.
+`GC=gogc rake build:dev[hello]` (и build:release) и `GC=gogc octo
+build|run desktop` собирают через форк-компилятор (`GOGC_CRYSTAL=…` —
+путь до его бинаря, stdlib рядом; дефолта НЕТ) + рантайм из ШАРДА:
+`gogc` (github `OrelSokolov/gogc`) с зависимостью `gcry` (форк
+`sdogruyol/gcry` с фиксами gogc — ветка `gogc-write-barrier`) лежит в
+`lib/` как обычная зависимость egui.cr, `require "gogc"` резолвится
+через CRYSTAL_PATH. Приложение/пример компилируется через
+сгенерированную обёртку (`tmp/gcwrap/` в репо, `build/gcwrap/` в
+octo-проекте): gcry требуется ДО приложения (контракт app-стороны,
+приложения сами gogc не требуют), бинарник получает суффикс `_gogc`,
+bdwgc-бинарник не трогается. `GOGC_ROOT` и `tmp/gcpath`-симлинки
+удалены. Android/ios кросс-сборки — только bdwgc. Грабли
+(pkg-config в PATH) — комментарий `GOGC` в Rakefile.
+
+Синтетическое сравнение сборщиков (bdwgc vs gogc): `bench/gc_synth_bench.cr`
+— рендер-цикл с governor'ом, темпящим память приложения до `RAM_MBPS`
+(синтетическая скорость памяти — параметр, можно занижать и свипать).
+Сборка/свип — `rake gc:build` / `rake gc:bench` (свип RAM_MBPS, таблица +
+JSON в `tmp/gc_synth/`); gogc-бинарь — при заданном `GOGC_CRYSTAL` (та же
+форк-машинерия). CPU-bound — только `--release`, как wpt_runner. Нагрузка
+(ALLOC_MB/LIVE_MB/MUT_KB/FRAMES/MODE) и сетка скоростей (`GC_SYNTH_RATES`)
+— env; полный словарь — шапка bench-файла.
+
 ## octo (project CLI)
 
 Приложения на фреймворке собираются нативным инструментом `octo`

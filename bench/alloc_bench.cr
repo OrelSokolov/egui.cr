@@ -160,9 +160,36 @@ end
 # после end — frame_done — ровно как в прод-петле (sokol.cr:3630+).
 FB = Egui::Driver::Sokol::FrameBench
 
+# gogc (GC=gogc-сборка, m3-recovery T03): контракт планировщика в
+# headless-прогоне — setup после long-lived данных (лог чата
+# засеян ДО measure), step(остаток бюджета) в конце кадра,
+# idle_major раз в 300 кадров («смена экрана»). bdwgc-сборка:
+# функции пустые, код того же бенча неизменен.
+{% if flag?(:gogc) %}
+  GOGC_SCHED = Gogc::Scheduler.default
+
+  private def gogc_setup : Nil
+    GOGC_SCHED.setup
+  end
+
+  private def gogc_tick(i : Int32) : Nil
+    GOGC_SCHED.step(2.0)
+    if (i + 1) % 300 == 0
+      GOGC_SCHED.idle_major
+    end
+  end
+{% else %}
+  private def gogc_setup : Nil
+  end
+
+  private def gogc_tick(i : Int32) : Nil
+  end
+{% end %}
+
 private def measure(app : Egui::App, frames : Int32, warmup : Int32,
                    hud : Bool = false)
   app.ctx.textures = Egui::Bench::GraphicalTextureRegistry.new
+  gogc_setup
   time = 0.0
   warm = {0_i64, 0_i64, 0_i64}
   collections = 0
@@ -191,12 +218,14 @@ private def measure(app : Egui::App, frames : Int32, warmup : Int32,
       commands = app.ctx.end_frame
       FB.span("end_frame", bt)
       FB.frame_done(commands.size, nil, 0)
+      gogc_tick(i)
     else
       app.ctx.begin_frame(raw)
       b1 = phase_bytes
       app.update(app.ctx)
       b2 = phase_bytes
       app.ctx.end_frame
+      gogc_tick(i)
       b3 = phase_bytes
       if counting
         warm = {warm[0] + (b1 - b0), warm[1] + (b2 - b1), warm[2] + (b3 - b2)}
@@ -245,3 +274,10 @@ FB.on = false
 chat = ScrollChatApp.new
 chat.seed_log((ENV["ALLOC_CHAT_N"]? || "20000").to_i)
 run_scenario("chat-fling", frames, warmup) { chat.as(Egui::App) }
+
+{% if flag?(:gogc) %}
+  s = Gogc::Scheduler.default
+  STDERR.puts "gogc: minors=#{s.minors} idle_majors=#{s.idle_majors} " \
+              "inc_slices=#{s.inc_slices} heap=#{GC.stats.heap_size // 1024 // 1024}MB " \
+              "wb_ring=#{Gcry::WriteBarrier.count}"
+{% end %}
