@@ -379,6 +379,10 @@ WARMUP.times { app.frame(ALLOC_MB, Governor.new(RAM_MBPS * 4e6)) }
   sched = Gogc::Scheduler.default
   n = ENV["NURSERY_MB"]?
   sched.nursery_bytes = (n.to_f * 1024 * 1024).to_u64 if n
+  # GOGC_FIXED_NURSERY=1: замеры с фиксированным порогом (адаптация
+  # выключена) — свипы и A/B; по умолчанию контроллер сам сходится
+  # под устройство/churn (границы nursery_min/nursery_max).
+  sched.adaptive_nursery = false if ENV["GOGC_FIXED_NURSERY"]? == "1"
   sched.setup # после long-lived данных, до горячего цикла (контракт)
 {% end %}
 
@@ -441,6 +445,10 @@ else
         ti = now_ns
         sched.idle_major
         gogc_cpu += now_ns - ti
+        if ENV["GOGC_PHASES"]? == "1" && (now_ns - ti) / 1e6 > 5.0
+          STDERR.printf("idle_major: %.1f ms (inc_in_progress %s)\n",
+            (now_ns - ti) / 1e6, Gcry.default_heap.incremental_in_progress?)
+        end
       end
     {% end %}
     frame_times[i] = (now_ns - tf) / 1e6
@@ -518,6 +526,9 @@ json = JSON.build do |j|
           j.field "steps", gogc_steps
           j.field "cpu_ms", (gogc_cpu / 1e6).round(1)
           j.field "cpu_share", (gogc_cpu / 1e6 / wall_ms).round(4)
+          j.field "nursery_mb", (sched.nursery_bytes.to_f64 / 1024 / 1024).round(2)
+          j.field "nursery_shrinks", sched.nursery_shrinks
+          j.field "nursery_grows", sched.nursery_grows
           heap = Gcry.default_heap
           j.field "wb" do
             j.object do
