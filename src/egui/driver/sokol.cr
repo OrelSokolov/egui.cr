@@ -141,6 +141,11 @@ lib LibEguiCr
   # no-ops where the C watchdog doesn't build.
   fun watchdog_produce_begin = egui_cr_wd_produce_begin
   fun watchdog_produce_end = egui_cr_wd_produce_end
+  # Accumulated system suspend time in ns (Linux: CLOCK_BOOTTIME −
+  # CLOCK_MONOTONIC; macOS: mach_continuous − mach_absolute; 0 where
+  # the C watchdog doesn't build). The tier-1 fiber polls it to tell a
+  # system nap from a real hang — see #spawn_frame_watchdog.
+  fun watchdog_sleep_ns = egui_cr_wd_sleep_ns : Int64
 
   # Runtime frame pacing (floating_fps.md): the divisor divides the
   # monitor refresh (2 = half rate), applied live where the platform
@@ -5143,6 +5148,13 @@ module Egui
       # with the frame thread — cooperative fibers starve together
       # with a spinning frame, which is why no other Crystal-side code
       # ever notices the freeze.
+      # System sleep is NOT a hang: a nap freezes this fiber too, and
+      # Time.instant's clock (CLOCK_MONOTONIC_RAW on Darwin) ticks
+      # while macOS is suspended — on wake the open bracket would look
+      # 5+ minutes stale. The fiber therefore polls the suspend clock
+      # the C tier exports (LibEguiCr.watchdog_sleep_ns) and shifts
+      # the open bracket past the nap, mirroring egui_cr_wd_thread's
+      # re-arm.
       # Frame brackets: #wd_frame_begin / #wd_frame_end around both
       # frame entries (the legacy #on_frame and the detached
       # #produce_frame). EGUI_WATCHDOG=0 disables both tiers;
@@ -5187,8 +5199,28 @@ module Egui
           Fiber::ExecutionContext::Isolated.new("egui-wd") do
             reported = false
             stuck_reported = false
+            slept_at = LibEguiCr.watchdog_sleep_ns
             loop do
               sleep 1.second
+              # System-sleep awareness — the same trick the C tier's
+              # re-arm plays (egui_cr_wd_thread in sokol_shim.c): a
+              # jump in accumulated suspend time means the elapsed on
+              # an open bracket is the nap, not a hang (Time.instant's
+              # clock — CLOCK_MONOTONIC_RAW on Darwin — ticks while
+              # suspended). Shift the bracket past the nap (CAS: a
+              # concurrently closed bracket stays closed) and re-arm
+              # the one-shot flags; a frame genuinely stuck AFTER the
+              # wake reports again from scratch.
+              slept_now = LibEguiCr.watchdog_sleep_ns
+              nap_ns = slept_now - slept_at
+              slept_at = slept_now
+              if nap_ns > 500_000_000_i64
+                started = @@wd_frame_ns.get
+                @@wd_frame_ns.compare_and_set(started, started + nap_ns) unless started.zero?
+                reported = false
+                stuck_reported = false
+                next
+              end
               started = @@wd_frame_ns.get
               next if started.zero?
               elapsed_ms = ((Time.instant - WD_EPOCH).total_nanoseconds.to_i64! - started) // 1_000_000

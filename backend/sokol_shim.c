@@ -2512,10 +2512,15 @@ static void sh_init_cb(void) {
 //   never aborts: on-demand repaint idles are legitimate no-callback
 //   periods. Logs the frame thread's kernel wait channel on Linux.
 // System sleep: a suspended process freezes this thread too, so naive
-//   wall-clock math would abort right after wake. Sleep is detected
-//   (Linux: CLOCK_BOOTTIME minus CLOCK_MONOTONIC; macOS:
-//   mach_continuous_time minus mach_absolute_time — both gaps grow by
-//   the suspend time) and the stall counters are re-armed instead.
+//   wall-clock math would abort right after wake (macOS
+//   CLOCK_MONOTONIC ticks while suspended). Sleep is detected (Linux:
+//   CLOCK_BOOTTIME minus CLOCK_MONOTONIC; macOS: mach_continuous_time
+//   minus mach_absolute_time — both gaps grow by the suspend time):
+//   in-flight bracket timestamps are shifted past the nap
+//   (egui_cr_wd_shift, so a nap with an open bracket neither reports
+//   nor aborts) and the stall counters are re-armed. The same sleep
+//   clock is exported (egui_cr_wd_sleep_ns) for the Crystal tier 1
+//   fiber, which shifts its own bracket the same way.
 // EGUI_WATCHDOG=0 disables the whole thing (default: on for desktop
 //   builds; Android keeps the old opt-in — an aborting Play-store app
 //   is a support case, a logged freeze is a logcat line). iOS/Windows
@@ -2550,10 +2555,11 @@ static long long egui_cr_wd_now_ns(void) {
     return (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
 
-/* Accumulated suspend time (any unit — only deltas are compared): a
+/* Accumulated suspend time in ns (the brackets' CLOCK_MONOTONIC units,
+ * so a delta can be ADDED to an in-flight bracket to skip the nap): a
  * jump since the last poll means the SYSTEM slept, so a "long" stall
- * was the nap, not the app. */
-static long long egui_cr_wd_sleep_clock(void) {
+ * was the nap, not the app. Exported for the Crystal tier 1 fiber. */
+long long egui_cr_wd_sleep_ns(void) {
 #if defined(__linux__)
     struct timespec boot, mono;
     clock_gettime(CLOCK_BOOTTIME, &boot);
@@ -2561,9 +2567,23 @@ static long long egui_cr_wd_sleep_clock(void) {
     return (boot.tv_sec - mono.tv_sec) * 1000000000ll +
            (boot.tv_nsec - mono.tv_nsec);
 #else
-    /* Same tick rate for both clocks: the difference is sleep ticks. */
-    return (long long)(mach_continuous_time() - mach_absolute_time());
+    /* Same tick rate for both clocks: the difference is sleep ticks;
+     * the timebase converts them to the ns the brackets live in. */
+    static mach_timebase_info_data_t tb;
+    static int tb_ready = 0;
+    if (!tb_ready) { mach_timebase_info(&tb); tb_ready = 1; }
+    long long ticks = (long long)(mach_continuous_time() - mach_absolute_time());
+    return tb.denom == tb.numer ? ticks : ticks * tb.numer / tb.denom;
 #endif
+}
+
+/* Skip a detected nap in an in-flight bracket: bump its timestamp by
+ * the suspend time. CAS — a bracket the frame thread just closed
+ * (stored 0) or re-stamped must not be resurrected. */
+static void egui_cr_wd_shift(atomic_llong *slot, long long nap_ns) {
+    long long v = atomic_load(slot);
+    if (v != 0)
+        atomic_compare_exchange_strong(slot, &v, v + nap_ns);
 }
 
 static void egui_cr_wd_report(const char* where, long long since_ns,
@@ -2615,16 +2635,24 @@ static void egui_cr_wd_abort(const char* where, long long since_ns) {
 static void* egui_cr_wd_thread(void* unused) {
     (void)unused;
     long long reported_inside = 0, reported_outside = 0, reported_produce = 0;
-    long long sleep_clock = egui_cr_wd_sleep_clock();
+    long long sleep_clock = egui_cr_wd_sleep_ns();
     for (;;) {
         struct timespec ts = {1, 0};
         nanosleep(&ts, 0);
         long long now = egui_cr_wd_now_ns();
-        long long sleep_now = egui_cr_wd_sleep_clock();
-        int slept = (sleep_now - sleep_clock) > 500000000ll;
+        long long sleep_now = egui_cr_wd_sleep_ns();
+        long long nap_ns = sleep_now - sleep_clock;
+        int slept = nap_ns > 500000000ll;
         sleep_clock = sleep_now;
         if (slept) {
-            /* The box was suspended — re-arm, nothing stalled. */
+            /* The box was suspended — shift any in-flight bracket past
+             * the nap (elapsed then excludes it) and re-arm the report
+             * markers. Without the shift, the abort check below would
+             * fire one poll after wake on a bracket that only LOOKS
+             * stale: CLOCK_MONOTONIC counted the nap. */
+            egui_cr_wd_shift(&g_wd_frame_start_ns, nap_ns);
+            egui_cr_wd_shift(&g_wd_frame_done_ns, nap_ns);
+            egui_cr_wd_shift(&g_wd_produce_start_ns, nap_ns);
             reported_inside = atomic_load(&g_wd_frame_start_ns);
             reported_outside = atomic_load(&g_wd_frame_done_ns);
             reported_produce = atomic_load(&g_wd_produce_start_ns);
@@ -2720,6 +2748,7 @@ static void egui_cr_wd_on_frame_begin(void) { }
 static void egui_cr_wd_on_frame_end(void)   { }
 void egui_cr_wd_produce_begin(void) { }
 void egui_cr_wd_produce_end(void)   { }
+long long egui_cr_wd_sleep_ns(void) { return 0; }
 #endif
 
 #if defined(SH_IOS)
