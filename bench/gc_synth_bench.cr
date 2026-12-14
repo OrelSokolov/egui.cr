@@ -383,6 +383,8 @@ WARMUP.times { app.frame(ALLOC_MB, Governor.new(RAM_MBPS * 4e6)) }
   # выключена) — свипы и A/B; по умолчанию контроллер сам сходится
   # под устройство/churn (границы nursery_min/nursery_max).
   sched.adaptive_nursery = false if ENV["GOGC_FIXED_NURSERY"]? == "1"
+  iw = ENV["INC_WORK"]?
+  sched.incremental_work = iw.to_i if iw
   sched.setup # после long-lived данных, до горячего цикла (контракт)
 {% end %}
 
