@@ -545,6 +545,11 @@ json = JSON.build do |j|
               j.field "cap", Gcry::WriteBarrier::CAP
               j.field "overflowed", Gcry::WriteBarrier.overflowed?
               j.field "gapped", heap.gogc_wb_gapped
+              j.field "drain_nursery_misses", heap.gogc_drain_nursery_misses
+              j.field "miss_small", heap.gogc_miss_small
+              j.field "miss_large", heap.gogc_miss_large
+              j.field "young_published", heap.gogc_young_published
+              j.field "verify_fail", [heap.gogc_young_verify_fail, heap.gogc_young_verify_addr, heap.gogc_young_verify_ystate, heap.gogc_young_verify_slotval]
               j.field "trusted_minor", heap.gogc_trusted_minor
             end
           end
