@@ -440,8 +440,13 @@ else
           ms.call(h.last_phase_sweep_ns), ms.call(h.last_phase_post_stw_wait_ns),
           Gcry::WriteBarrier.count, h.gogc_compiler_barrier, h.gogc_wb_gapped,
           h.nursery_old_scan)
-      elsif ENV["GOGC_PHASES"]? == "1" && (now_ns - ts) / 1e6 > 5.0
-        STDERR.printf("step no-minor: %.1f ms\n", (now_ns - ts) / 1e6)
+      elsif ENV["GOGC_PHASES"]? == "1" && (now_ns - ts) / 1e6 > 1.5
+        h = Gcry.default_heap
+        ms = ->(ns : UInt64) { (ns.to_f64 / 1e6).round(2) }
+        STDERR.printf("step no-minor %.1f ms · inc stop %s mark %s finish %s total %s (in_progress %s)\n",
+          (now_ns - ts) / 1e6, ms.call(h.last_inc_stop_ns), ms.call(h.last_inc_mark_ns),
+          ms.call(h.last_inc_finish_ns), ms.call(h.last_inc_total_ns),
+          h.incremental_in_progress?)
       end
       if (i + 1) % MAJOR_EVERY == 0
         ti = now_ns
