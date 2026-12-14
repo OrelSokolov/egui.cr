@@ -549,6 +549,9 @@ json = JSON.build do |j|
               j.field "miss_small", heap.gogc_miss_small
               j.field "miss_large", heap.gogc_miss_large
               j.field "young_published", heap.gogc_young_published
+              j.field "miss_coll_cur", Gcry::WriteBarrier.miss_coll_cur
+              j.field "miss_stale", Gcry::WriteBarrier.miss_stale
+              j.field "miss_addr", Gcry::WriteBarrier.miss_addr
               j.field "verify_fail", [heap.gogc_young_verify_fail, heap.gogc_young_verify_addr, heap.gogc_young_verify_ystate, heap.gogc_young_verify_slotval]
               j.field "trusted_minor", heap.gogc_trusted_minor
             end
