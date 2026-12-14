@@ -535,6 +535,7 @@ json = JSON.build do |j|
           j.field "wb" do
             j.object do
               j.field "hits", Gcry::WriteBarrier.hits
+              j.field "young_skips", Gcry::WriteBarrier.young_skips
               j.field "ring", Gcry::WriteBarrier.count
               j.field "cap", Gcry::WriteBarrier::CAP
               j.field "overflowed", Gcry::WriteBarrier.overflowed?
