@@ -592,6 +592,10 @@ task "gc:bench" => "gc:build" do
   }
   bins = [[GC_SYNTH_BIN, "bdwgc"]]
   bins << [GC_SYNTH_GOGC, "gogc"] if File.executable?(GC_SYNTH_GOGC)
+  # Go-эталон (bench/gc_synth_bench.go): тот же workload/методология —
+  # конкурентный mark рантайма Go как ориентир latency-контракта.
+  go_bin = File.join("bin", "benchmarks", "gc_synth_bench_go")
+  bins << [go_bin, "go"] if File.executable?(go_bin)
   out_dir = File.join("tmp", "gc_synth")
   FileUtils.mkdir_p(out_dir)
 
@@ -614,7 +618,7 @@ task "gc:bench" => "gc:build" do
         "gcCPU%", "heapMB", "taxP50"]
   rows.sort_by { |n, r, _| [r.to_i, n] }.each do |name, rate, j|
     fm, pm = j["frames_ms"], j["pause_ms"]
-    gcm = j["gogc"] || j["bdwgc"]
+    gcm = j["gogc"] || j["bdwgc"] || (j["go"] || {})
     puts "%-6s %6s | %8.3f %8.3f %8.3f %5.1f | %7.3f %7.3f | %7.2f %6d | %8.3f" %
          [name, rate, fm["p50"], fm["p99"], fm["max"], fm["over_budget_pct"],
           pm["p99"], pm["max"], gcm["cpu_share"] * 100, j["heap_mb"], fm["tax_p50_ms"]]
