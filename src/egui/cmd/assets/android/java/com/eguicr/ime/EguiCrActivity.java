@@ -656,6 +656,13 @@ public class EguiCrActivity extends NativeActivity {
         int flags = 0;
         EguiCrActivity a = instance;
         if (a == null) return 0;
+        // Both ConnectivityManager and WifiManager need ACCESS_NETWORK_STATE
+        // (the octo `network_state` permission). Without it every call throws
+        // SecurityException — caught below, but a stack trace + a log line
+        // four times a second for an app that never asked for the flag
+        // (probeRefresh runs in every egui-cr app). Answer 0 quietly instead.
+        if (a.checkCallingOrSelfPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) return 0;
         try {
             ConnectivityManager cm = (ConnectivityManager)
                 a.getSystemService(Context.CONNECTIVITY_SERVICE);
