@@ -124,8 +124,25 @@ module Egui
     # riding on the value ("url(x.png) repeat" — a shorthand tail in
     # the wrong property) is a parse error and drops the whole
     # declaration.
+    #
+    # m2-gc: мемо по строке — inline `style:` парсится на КАЖДЫЙ
+    # рендер контейнера (div парсит дважды: #box_style +
+    # #computed_font), сплит/strip/downcase рождали массив и строки
+    # каждый кадр. Декларации — чистая функция строки (браузер тоже
+    # парсит style-атрибут один раз и кэширует): результат шарится и
+    # должен быть read-only (все текущие вызовы только итерируют или
+    # копируют — map/reject/to_h). Бюджет 1024 записи с простым
+    # обрезанием головы: генератор стилей (html_doc/провайдер) не
+    # обязан быть детерминированным.
+    DECL_CACHE_LIMIT = 1024
+
+    @@decl_cache = {} of String => Array({String, String})
+
     def self.declarations(style : String) : Array({String, String})
-      style.split(';').map do |decl|
+      if (cached = @@decl_cache[style]?)
+        return cached
+      end
+      decls = style.split(';').map do |decl|
         key, _, val = decl.partition(':')
         {key.strip.downcase, val.strip}
       end.reject do |k, v|
@@ -141,6 +158,8 @@ module Egui
                      !color_value?(v.sub(/!\s*important\s*\z/i, ""))
         false
       end
+      @@decl_cache.shift if @@decl_cache.size >= DECL_CACHE_LIMIT
+      @@decl_cache[style] = decls
     end
 
     # A valid `color` property value: a color keyword/hex/functional
@@ -326,6 +345,15 @@ module Egui
     # Keywords and `url()` images are skipped (the image pipeline is
     # a later phase — the color underneath still paints, as CSS
     # layering implies); nil when no color is named.
+    # m2-gc: набор ключевых слов — КОНСТАНТА (19 вставок в свежий
+    # Set на каждый парс каждого div-стиля каждый кадр — уловлено
+    # alloc-логом); read-only.
+    BACKGROUND_KEYWORDS = Set{"none", "transparent", "scroll", "fixed",
+                              "local", "repeat", "repeat-x", "repeat-y",
+                              "no-repeat", "space", "round", "top",
+                              "bottom", "left", "right", "center",
+                              "border-box", "padding-box", "content-box"}
+
     def self.background_fill(val : String) : Color32?
       tokens = [] of String
       val.split.each do |tok|
@@ -337,14 +365,10 @@ module Egui
           tokens << tok
         end
       end
-      keywords = Set{"none", "transparent", "scroll", "fixed", "local",
-                      "repeat", "repeat-x", "repeat-y", "no-repeat",
-                      "space", "round", "top", "bottom", "left",
-                      "right", "center", "border-box", "padding-box",
-                      "content-box"}
       fill : Color32? = nil
       tokens.each do |tok|
-        next if tok.starts_with?("url(") || keywords.includes?(tok.downcase)
+        next if tok.starts_with?("url(") ||
+                BACKGROUND_KEYWORDS.includes?(tok.downcase)
         if (c = rgba_color?(tok) || color(tok))
           fill = c
         end
@@ -555,6 +579,8 @@ module Egui
     # "10%" pass through) — `ui.div` forwards them to `Ui#box`, whose
     # #box_positioning resolves them against the containing block.
     class BoxParams
+      include ReusableObject
+
       property fill : Color32?
       property stroke : Color32?
       # CSS `border-style` (and the `border:` shorthand) — how the box
@@ -673,6 +699,56 @@ module Egui
       # the viewport, the box clips (see Ui::BackgroundLayer#fixed).
       property bg_fixed : Bool = false
 
+      # ReusableObject (m2-gc): к состоянию .new — div берёт BoxParams
+      # из пула на каждый рендер, поля парсинга затираются здесь.
+      # Побочные Hash'и чистятся на месте (не пересоздаются).
+      def clear! : Nil
+        @fill = nil
+        @stroke = nil
+        @stroke_style = :solid
+        @stroke_width = nil
+        @side_widths.clear
+        @side_colors.clear
+        @side_styles.clear
+        @style_on = false
+        @legacy_stroke = false
+        @rounding = nil
+        @corners = nil
+        @margin = nil
+        @css_margin = nil
+        @margin_left_auto = false
+        @margin_right_auto = false
+        @css_direction = nil
+        @css_font_size = nil
+        @css_font_family = nil
+        @css_padding = nil
+        @float = nil
+        @z_index = nil
+        @position = nil
+        @top = nil
+        @right = nil
+        @bottom = nil
+        @left = nil
+        @flex = false
+        @flex_direction = nil
+        @flex_justify = nil
+        @flex_align = nil
+        @flex_wrap = nil
+        @gap = nil
+        @width = nil
+        @height = nil
+        @shadow = nil
+        @transform = nil
+        @transform_origin = nil
+        @overflow = nil
+        @bg_image = nil
+        @bg_repeat = :repeat
+        @bg_position = Vec2.zero
+        @bg_ox = nil
+        @bg_oy = nil
+        @bg_fixed = false
+      end
+
       def initialize(@fill = nil, @stroke = nil, @rounding = nil,
                      @corners = nil, @margin = nil,
                      @position = nil, @top = nil, @right = nil,
@@ -693,21 +769,28 @@ module Egui
                         default_color : Color32, uniform_on : Bool = false) : StrokeSides?
         return nil if side_widths.empty? && side_colors.empty? &&
                       side_styles.empty?
-        side = ->(s : Symbol) do
-          explicit_style = side_styles[s]?
-          on = explicit_style || style_on || uniform_on
-          # A side turned on with no per-side width token takes the
-          # uniform width the caller resolved (`border-width` scalar or
-          # the initial `medium` 3px — the caller's `||= 3.0` supplies
-          # it when no width was declared at all; CSS 8.5.4: the width
-          # slots reset to medium when the style is set and no length
-          # is spelled; `-1pt` is invalid and drops to it). The uniform
-          # gates (`style_on`/`uniform_on`) keep the caller's scalar.
-          width = side_widths[s]? || default_width
-          SideStroke.new(on ? width : 0.0, side_colors[s]? || default_color)
-        end
-        StrokeSides.new(side.call(:top), side.call(:right),
-          side.call(:bottom), side.call(:left))
+        # m2-gc: без кложуры — свежий Proc на каждый бокс каждый кадр
+        # (уловлено alloc-логом); сторона — приватный метод.
+        StrokeSides.new(side_stroke(:top, default_width, default_color, uniform_on),
+          side_stroke(:right, default_width, default_color, uniform_on),
+          side_stroke(:bottom, default_width, default_color, uniform_on),
+          side_stroke(:left, default_width, default_color, uniform_on))
+      end
+
+      # One side of #stroke_sides?: a side turned on with no per-side
+      # width token takes the uniform width the caller resolved
+      # (`border-width` scalar or the initial `medium` 3px — the
+      # caller's `||= 3.0` supplies it when no width was declared at
+      # all; CSS 8.5.4: the width slots reset to medium when the style
+      # is set and no length is spelled; `-1pt` is invalid and drops to
+      # it). The uniform gates (`style_on`/`uniform_on`) keep the
+      # caller's scalar.
+      private def side_stroke(s : Symbol, default_width : Float64,
+                              default_color : Color32,
+                              uniform_on : Bool) : SideStroke
+        on = side_styles[s]? || style_on || uniform_on
+        width = side_widths[s]? || default_width
+        SideStroke.new(on ? width : 0.0, side_colors[s]? || default_color)
       end
     end
 
@@ -1341,135 +1424,144 @@ module Egui
             absorb_child_margin : Bool = true, **attrs,
             &block : Ui ->) : Rect?
       return html_skip(attrs) if html_hidden?(attrs)
-      params = Html::BoxParams.new
+      # m2-gc: BoxParams из пула (div — самый частый контейнер exml/html;
+      # свежий объект + три пустых Hash'а на каждый div каждый кадр —
+      # уловлено alloc-логом). Параметры живут только до конца
+      # html_block — релиз в ensure; стейт между кадрами не переносится.
+      bp_pool = ctx.pool_for(Html::BoxParams) { Html::BoxParams.new }
+      params = bp_pool.get
       if (style = html_str(attrs, :style))
         Html.box_style(style, params, self)
       end
-      rect = nil
-      html_block(attrs, scoped: false) do |ui|
-        # CSS `background-image`: the texture loads here (the engine's
-        # image seam), the tile size resolves at paint time from the
-        # CSS intrinsic spec against the positioning area
-        # (`Ui::BgIntrinsic#tile_for`), the pattern paints under the
-        # box's contents (`Ui#box` reserved slot).
-        # the element's computed font: the font-relative definite
-        # extents (`width: 1ex` measures the element's own family —
-        # see #computed_font)
-        bg = nil
-        if (src = params.bg_image) && !src.empty?
-          tex = ui.ctx.load_image(src)
-          if tex != 0
-            bg = Ui::BackgroundLayer.new(tex, ui.ctx.image_intrinsic(src),
-              params.bg_repeat, params.bg_position,
-              params.bg_ox, params.bg_oy, params.bg_fixed)
+      begin
+        rect = nil
+        html_block(attrs, scoped: false) do |ui|
+          # CSS `background-image`: the texture loads here (the engine's
+          # image seam), the tile size resolves at paint time from the
+          # CSS intrinsic spec against the positioning area
+          # (`Ui::BgIntrinsic#tile_for`), the pattern paints under the
+          # box's contents (`Ui#box` reserved slot).
+          # the element's computed font: the font-relative definite
+          # extents (`width: 1ex` measures the element's own family —
+          # see #computed_font)
+          bg = nil
+          if (src = params.bg_image) && !src.empty?
+            tex = ui.ctx.load_image(src)
+            if tex != 0
+              bg = Ui::BackgroundLayer.new(tex, ui.ctx.image_intrinsic(src),
+                params.bg_repeat, params.bg_position,
+                params.bg_ox, params.bg_oy, params.bg_fixed)
+            end
+          end
+          # CSS border resolution: the paint gate is the style (see
+          # BoxParams#style_on — width/color alone paint nothing). A
+          # border that is on takes its color from the declaration or
+          # falls back to currentColor (the text ink), its width to
+          # `medium` (3px) when none was declared; the legacy engine
+          # `stroke:`-only spelling keeps the 1.0 uniform default.
+          border_color = params.stroke
+          border_width = params.stroke_width
+          side_gate = params.side_styles.any? { |_, v| v }
+          if params.style_on || side_gate
+            border_color ||= ui.style.visuals.text_color
+            border_width ||= 3.0
+          else
+            # CSS: width/color alone paint nothing (the initial border
+            # style is none) — a declared border-color stays in
+            # `params.stroke` for the side gates but turns no border on;
+            # the legacy engine `stroke:`-only spelling keeps the
+            # uniform border.
+            border_color = nil unless params.legacy_stroke
+          end
+          # CSS per-side borders (`border-left: 3px solid #f00`): a sides
+          # build switches #box/#flex onto the StrokeSides path. Untouched
+          # sides fall back to the uniform stroke — or to nothing (width
+          # 0, CSS `border-style: none`) when no uniform border was
+          # declared, like a browser's `border-left:`-only element.
+          sides = params.stroke_sides?(
+            border_width || (params.stroke ? 1.0 : 0.0),
+            border_color || ui.style.visuals.window_stroke,
+            params.legacy_stroke)
+          rect = if params.flex
+            # `display: flex` — the div lays out by flexbox (Ui#flex):
+            # children added through the block's Ui (widgets, nested
+            # divs/rows) become flex items via #flex_capture. Per-child
+            # factors are the Crystal/EXML API's (`f.child(grow:)`);
+            # the html layer covers the container modes.
+            ui.flex(
+              direction: Flex.parse_direction(params.flex_direction),
+              wrap: Flex.parse_wrap(params.flex_wrap) || :nowrap,
+              justify: Flex.parse_justify(params.flex_justify),
+              align: Flex.parse_cross_align(params.flex_align),
+              gap: params.gap.try { |g| Vec2.new(g, g) },
+              fill: params.fill, stroke: border_color,
+              stroke_width: border_width,
+              rounding: params.rounding || params.corners.try(&.max) || 0.0,
+              margin: params.margin || Vec2.zero, corners: params.corners,
+              stroke_sides: sides,
+              style_class: html_class_path(attrs),
+              position: Html.position_sym(params.position),
+              top: params.top, right: params.right,
+              bottom: params.bottom, left: params.left,
+              width: params.width, height: params.height,
+              bg_image: bg) { |_f| block.call(ui) }
+          else
+            # CSS `z-index` rides only on POSITIONED elements (the
+            # static box ignores it — the document walk appends the
+            # mapped value; the position gate is here)
+            z_arg = Html.position_sym(params.position) ? params.z_index : nil
+            ui.box(
+              style_class: html_class_path(attrs),
+              fill: params.fill, stroke: border_color,
+              rounding: params.rounding || params.corners.try(&.max) || 0.0,
+              margin: params.css_padding ? Vec2.zero : (params.margin || Vec2.zero),
+              # CSS per-side `padding` (inside insets) — beats the
+              # historical uniform `margin` argument when declared
+              css_padding: params.css_padding,
+              stroke_width: border_width || 1.0,
+              stroke_style: params.stroke_style,
+              corners: params.corners,
+              stroke_sides: sides,
+              shadow: params.shadow,
+              transform: params.transform,
+              transform_origin: params.transform_origin,
+              overflow: Html.overflow_sym(params.overflow),
+              position: Html.position_sym(params.position),
+              top: params.top, right: params.right,
+              bottom: params.bottom, left: params.left,
+              z: z_arg,
+              width: params.width, height: params.height,
+              bg_image: bg,
+              # The element's computed font: `1em`/`1ex` extents resolve
+              # against it (CSS), not the Context default
+              font_size: params.css_font_size,
+              font_family: params.css_font_family,
+              # CSS parent-first-child top margin collapse — the caller
+              # (the document walker) knows the first in-flow block
+              # child's declared margin
+              first_margin_top: first_margin_top,
+              # CSS 8.3.1 root no-collapse (see #box): false for the html
+              # box — its own margin must not absorb the body's
+              absorb_child_margin: absorb_child_margin,
+              # CSS `margin` — the outside flow box (the div's
+              # declaration vocabulary), reserves/collapses through the
+              # flow-gap mechanism
+              css_margin: params.css_margin,
+              # the `auto` horizontal sides (`margin: 0 auto` centering
+              # — CSS 10.3.3, see #box's free-space split)
+              margin_left_auto: params.margin_left_auto,
+              margin_right_auto: params.margin_right_auto,
+              # CSS `direction: rtl` — the static-position side for the
+              # box's out-of-flow children (see #placed_box)
+              css_direction: params.css_direction,
+              # CSS block flow: divs stack contiguously (margins only)
+              flow_gap: 0.0,
+              &block
+            )
           end
         end
-        # CSS border resolution: the paint gate is the style (see
-        # BoxParams#style_on — width/color alone paint nothing). A
-        # border that is on takes its color from the declaration or
-        # falls back to currentColor (the text ink), its width to
-        # `medium` (3px) when none was declared; the legacy engine
-        # `stroke:`-only spelling keeps the 1.0 uniform default.
-        border_color = params.stroke
-        border_width = params.stroke_width
-        side_gate = params.side_styles.any? { |_, v| v }
-        if params.style_on || side_gate
-          border_color ||= ui.style.visuals.text_color
-          border_width ||= 3.0
-        else
-          # CSS: width/color alone paint nothing (the initial border
-          # style is none) — a declared border-color stays in
-          # `params.stroke` for the side gates but turns no border on;
-          # the legacy engine `stroke:`-only spelling keeps the
-          # uniform border.
-          border_color = nil unless params.legacy_stroke
-        end
-        # CSS per-side borders (`border-left: 3px solid #f00`): a sides
-        # build switches #box/#flex onto the StrokeSides path. Untouched
-        # sides fall back to the uniform stroke — or to nothing (width
-        # 0, CSS `border-style: none`) when no uniform border was
-        # declared, like a browser's `border-left:`-only element.
-        sides = params.stroke_sides?(
-          border_width || (params.stroke ? 1.0 : 0.0),
-          border_color || ui.style.visuals.window_stroke,
-          params.legacy_stroke)
-        rect = if params.flex
-          # `display: flex` — the div lays out by flexbox (Ui#flex):
-          # children added through the block's Ui (widgets, nested
-          # divs/rows) become flex items via #flex_capture. Per-child
-          # factors are the Crystal/EXML API's (`f.child(grow:)`);
-          # the html layer covers the container modes.
-          ui.flex(
-            direction: Flex.parse_direction(params.flex_direction),
-            wrap: Flex.parse_wrap(params.flex_wrap) || :nowrap,
-            justify: Flex.parse_justify(params.flex_justify),
-            align: Flex.parse_cross_align(params.flex_align),
-            gap: params.gap.try { |g| Vec2.new(g, g) },
-            fill: params.fill, stroke: border_color,
-            stroke_width: border_width,
-            rounding: params.rounding || params.corners.try(&.max) || 0.0,
-            margin: params.margin || Vec2.zero, corners: params.corners,
-            stroke_sides: sides,
-            style_class: html_class_path(attrs),
-            position: Html.position_sym(params.position),
-            top: params.top, right: params.right,
-            bottom: params.bottom, left: params.left,
-            width: params.width, height: params.height,
-            bg_image: bg) { |_f| block.call(ui) }
-        else
-          # CSS `z-index` rides only on POSITIONED elements (the
-          # static box ignores it — the document walk appends the
-          # mapped value; the position gate is here)
-          z_arg = Html.position_sym(params.position) ? params.z_index : nil
-          ui.box(
-            style_class: html_class_path(attrs),
-            fill: params.fill, stroke: border_color,
-            rounding: params.rounding || params.corners.try(&.max) || 0.0,
-            margin: params.css_padding ? Vec2.zero : (params.margin || Vec2.zero),
-            # CSS per-side `padding` (inside insets) — beats the
-            # historical uniform `margin` argument when declared
-            css_padding: params.css_padding,
-            stroke_width: border_width || 1.0,
-            stroke_style: params.stroke_style,
-            corners: params.corners,
-            stroke_sides: sides,
-            shadow: params.shadow,
-            transform: params.transform,
-            transform_origin: params.transform_origin,
-            overflow: Html.overflow_sym(params.overflow),
-            position: Html.position_sym(params.position),
-            top: params.top, right: params.right,
-            bottom: params.bottom, left: params.left,
-            z: z_arg,
-            width: params.width, height: params.height,
-            bg_image: bg,
-            # The element's computed font: `1em`/`1ex` extents resolve
-            # against it (CSS), not the Context default
-            font_size: params.css_font_size,
-            font_family: params.css_font_family,
-            # CSS parent-first-child top margin collapse — the caller
-            # (the document walker) knows the first in-flow block
-            # child's declared margin
-            first_margin_top: first_margin_top,
-            # CSS 8.3.1 root no-collapse (see #box): false for the html
-            # box — its own margin must not absorb the body's
-            absorb_child_margin: absorb_child_margin,
-            # CSS `margin` — the outside flow box (the div's
-            # declaration vocabulary), reserves/collapses through the
-            # flow-gap mechanism
-            css_margin: params.css_margin,
-            # the `auto` horizontal sides (`margin: 0 auto` centering
-            # — CSS 10.3.3, see #box's free-space split)
-            margin_left_auto: params.margin_left_auto,
-            margin_right_auto: params.margin_right_auto,
-            # CSS `direction: rtl` — the static-position side for the
-            # box's out-of-flow children (see #placed_box)
-            css_direction: params.css_direction,
-            # CSS block flow: divs stack contiguously (margins only)
-            flow_gap: 0.0,
-            &block
-          )
-        end
+      ensure
+        bp_pool.release(params)
       end
       rect
     end

@@ -209,6 +209,41 @@ module Egui
         io.to_slice
       end
 
+      # The whole handle read INTO a caller-owned buffer (the
+      # reusable-read half of the decode buffer pool — see egui.cr
+      # ImageLoader): no IO::Memory, no to_slice copy; the answer is a
+      # PREFIX VIEW of `buf`, valid until the buffer goes back to its
+      # pool. nil = error; a short read (file grew past buf.size)
+      # truncates — callers size buf by stat. SAF content URIs read
+      # chunk-by-chunk through the same bridge as each_chunk.
+      def self.read_bytes_into(handle : String, buf : Bytes) : Bytes?
+        {% if flag?(:android) %}
+          if content_uri?(handle)
+            off = 0_i64
+            while off < buf.size
+              len = {CHUNK, buf.size - off}.min
+              data = Android.tree_read(handle, off, len)
+              return nil unless data
+              break if data.empty?
+              data.copy_to(buf + off)
+              off += data.size
+            end
+            return buf[0, off]
+          end
+        {% end %}
+        File.open(handle, "r") do |f|
+          off = 0
+          while off < buf.size
+            n = f.read(buf + off) # read fills at most the view's size
+            break if n <= 0
+            off += n
+          end
+          buf[0, off]
+        end
+      rescue
+        nil
+      end
+
       def self.read_text(handle : String) : String?
         read_bytes(handle).try { |b| String.new(b) }
       end
@@ -371,6 +406,81 @@ module Egui
           return (stat(handle).try(&.name) || handle) if content_uri?(handle)
         {% end %}
         File.basename(handle)
+      end
+
+      # Миниатюра-байты для handle под известный бокс (движковый
+      # ImageLoader зовёт ДО полного чтения): на Android — кэш
+      # MediaProvider через loadThumbnail (JPEG под запрошенный
+      # размер), прочее — nil, полный путь чтения+декода. Смысл:
+      # плитка сетки не тянет мегабайты полного файла через SAF и не
+      # декодирует весь кадр.
+      def self.thumbnail_bytes?(handle : String, box_w : Int32,
+                                box_h : Int32) : Bytes?
+        {% if flag?(:android) %}
+          if handle.starts_with?("content://media/")
+            Android.media_thumbnail(handle, box_w, box_h)
+          end
+        {% else %}
+          nil
+        {% end %}
+      end
+
+      # Desktop leg of #video_thumbnail_bytes?: the sokol driver wires
+      # its shim's egui_cr_desktop_media_thumbnail here (macOS QuickLook /
+      # Windows thumbcache → JPEG bytes, copied out of the shim's malloc).
+      # nil — the headless core (specs) links Storage without native
+      # code: no desktop thumbnails there.
+      class_property desktop_thumbnail : Proc(String, Int32, Int32, Bytes?)? = nil
+
+      # Миниатюра ОС для ВИДЕО-файла под известный бокс (JPEG-байты) —
+      # единственный способ получить кадр без декода видео, поэтому
+      # сетки галерей отдают видео-плитки лоадеру с thumb_only
+      # (image_loader.cr). Android — loadThumbnail (как
+      # #thumbnail_bytes?); macOS — QuickLook (кэш Finder, на промахе
+      # quicklookd генерирует и кэширует), Windows — кэш Explorer
+      # (IThumbnailCache, промах экспортирует сам shell). Фото десктопа
+      # сюда не ходят: их собственный путь (EXIF-миниатюра / scaled-декод)
+      # быстрее холодного QuickLook (~1 мс против ~15 мс). nil — ОС не
+      # дала: лоадер роняет thumb_only-джоб, файл не читает.
+      def self.video_thumbnail_bytes?(handle : String, box_w : Int32,
+                                      box_h : Int32) : Bytes?
+        {% if flag?(:android) %}
+          if handle.starts_with?("content://media/")
+            Android.media_thumbnail(handle, box_w, box_h)
+          end
+        {% else %}
+          desktop_thumbnail.try &.call(handle, box_w, box_h)
+        {% end %}
+      end
+
+      # Путь для плеера, открывающего ФАЙЛОВЫЙ путь (FFmpeg file:
+      # protocol умеет только пути), из handle, который путём не
+      # является: Android content:// → "/proc/self/fd/<n>" (порт
+      # Android.media_fd — openFileDescriptor; ядро даёт путь
+      # открываться и seek-аться, пока fd жив, а плеер открывает его
+      # несколько раз: видео, аудио, hw-probe). Файловые пути и прочие
+      # платформы — сам handle. nil — провайдер отказал.
+      def self.playback_path?(handle : String) : String?
+        {% if flag?(:android) %}
+          if content_uri?(handle)
+            Android.media_fd(handle).try { |fd| "/proc/self/fd/#{fd}" }
+          else
+            handle
+          end
+        {% else %}
+          handle
+        {% end %}
+      end
+
+      # Освободить путь из #playback_path? — закрыть fd за
+      # "/proc/self/fd/<n>" (после закрытия плеером). Файловые пути —
+      # no-op.
+      def self.release_playback_path(path : String) : Nil
+        {% if flag?(:android) %}
+          if path.starts_with?("/proc/self/fd/")
+            LibC.close(path.rchop("/proc/self/fd/").to_i? || -1)
+          end
+        {% end %}
       end
 
       # ── android: SAF wire parsing ────────────────────────────────────

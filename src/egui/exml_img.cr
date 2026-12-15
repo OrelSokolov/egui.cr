@@ -146,7 +146,8 @@ widget "img" do |node, ui, ctx, rt, r|
   box_w = declared ? (box.x * ctx.pixels_per_point).ceil.to_i32 : nil
   box_h = declared ? (box.y * ctx.pixels_per_point).ceil.to_i32 : nil
 
-  # submit-once + drain-finished (the poll) + the cached texture id
+  # submit (the loader dedups per box — the same box is a no-op) +
+  # drain-finished (the poll) + the cached texture id
   tex = ctx.load_image_async(path, box_w, box_h)
   if tex > 0 && (sz = ctx.async_image_size(path))
     # `filter: blur(Rpt)` (CSS): the Gaussian blur pipeline — the

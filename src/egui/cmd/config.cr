@@ -32,6 +32,11 @@
 #   ios_libs:      extra link inputs for the iOS executable — paths of
 #                  .o/.a files (static libs cross-built for the target,
 #                  simulator or device) relative to the project root
+#   host_libs:     extra link inputs for the desktop (host) build —
+#                  paths of .o/.a files relative to the project root
+#                  (entries starting with "-" pass verbatim as linker
+#                  flags); the host twin of android_libs/ios_libs (a
+#                  project's own C ships on every platform)
 #   ios_crystal:   the iOS-capable Crystal to cross-compile with
 #                  (defaults to the framework's tmp/crystal-ios build;
 #                  see Egui::Cmd::IosBuilder#find_crystal)
@@ -67,6 +72,7 @@ module Egui
       getter video : Bool
       getter android_libs : Array(String)
       getter ios_libs : Array(String)
+      getter host_libs : Array(String)
 
       def initialize(@name : String, @display_name : String, @version : String,
                      @id : String, @entry : String, @framework : String?,
@@ -79,7 +85,8 @@ module Egui
                      @openssl : Bool = false,
                      @video : Bool = false,
                      @android_libs : Array(String) = [] of String,
-                     @ios_libs : Array(String) = [] of String)
+                     @ios_libs : Array(String) = [] of String,
+                     @host_libs : Array(String) = [] of String)
       end
 
       # Defaults for a fresh project (octo create fills the same fields
@@ -115,6 +122,8 @@ module Egui
           .try(&.as_a?.try(&.map(&.to_s))) || [] of String
         ios_libs = raw["ios_libs"]?
           .try(&.as_a?.try(&.map(&.to_s))) || [] of String
+        host_libs = raw["host_libs"]?
+          .try(&.as_a?.try(&.map(&.to_s))) || [] of String
         new(
           name: name,
           display_name: raw["display_name"]?.try(&.to_s) || name,
@@ -132,6 +141,7 @@ module Egui
           video: raw["video"]?.try(&.to_s) == "true",
           android_libs: android_libs,
           ios_libs: ios_libs,
+          host_libs: host_libs,
         )
       end
 

@@ -78,6 +78,28 @@ require "../capybara/png" # --screenshot PNG encode
   rasterizer = ->Egui::Driver::NanoSvg.rasterize(String, Egui::Color32, Int32, Int32)
   Egui::Svg.external_rasterizer = rasterizer
 {% end %}
+# OS video thumbnails on the desktop (macOS QuickLook / Windows
+# thumbcache): the shim's egui_cr_desktop_media_thumbnail behind the
+# Storage port — wired here, not in storage.cr, so the headless core
+# (specs) links without native code. JPEG bytes are copied out of the
+# shim's malloc before the free (the android.cr media_thumbnail pattern).
+{% unless flag?(:android) %}
+  Egui::SystemPorts::Storage.desktop_thumbnail = ->(path : String, w : Int32, h : Int32) : Bytes? do
+    out_len = 0_i64
+    ptr = LibEguiCr.desktop_media_thumbnail(path.to_unsafe, w, h, pointerof(out_len))
+    if ptr.null?
+      nil
+    else
+      begin
+        buf = Bytes.new(out_len.to_i32)
+        buf.copy_from(ptr.as(Pointer(UInt8)), buf.size) if buf.size > 0
+        buf
+      ensure
+        LibEguiCr.mem_free(ptr.as(Void*))
+      end
+    end
+  end
+{% end %}
 
 @[Link("egui_cr_sokol")]
 {% if flag?(:win32) %}
@@ -344,6 +366,8 @@ lib LibEguiCr
   fun set_window_shape = egui_cr_set_window_shape(mask : UInt8*, w : Int32,
                                                   h : Int32)
   fun mem_free = egui_cr_mem_free(p : Void*)
+  fun desktop_media_thumbnail = egui_cr_desktop_media_thumbnail(
+    path : LibC::Char*, w : Int32, h : Int32, out_len : Int64*) : UInt8*
   fun window_minimize = egui_cr_window_minimize
   fun window_maximize = egui_cr_window_maximize
   fun window_restore = egui_cr_window_restore
@@ -517,6 +541,7 @@ lib LibEguiCr
   fun video_create = egui_cr_video_create : UInt32
   fun video_destroy = egui_cr_video_destroy(id : UInt32)
   fun video_failed = egui_cr_video_failed : Int32
+  fun video_plane_upload_ms = egui_cr_video_plane_upload_ms : Float64
   fun video_last_fd = egui_cr_video_last_fd : Int32
   fun video_frame = egui_cr_video_frame(id : UInt32, fd : Int32, size : Int32,
                                         w : Int32, h : Int32, pitch_y : Int32, pitch_uv : Int32, off_y : Int32,
@@ -1106,6 +1131,17 @@ module Egui
         # bake script renders (scripts/make_bench_font.py).
         FONT_PATH = File.expand_path("../../../assets/fonts/NotoSans-Regular.ttf",
           __DIR__)
+        # The gc-budget row's LABEL carries the GC runtime flavor (the
+        # verbose "GC: bdwgc · mk 3" / "GC: gogc (gcry)" wording stays in
+        # the --logfps dump — gc_budget_line, no width budget): in the
+        # line itself that suffix measured 373 pt at 11 pt Noto against
+        # the panel's 312 pt column, blowing the line past the right
+        # edge. The line keeps only its own "mk N" / "gogc" tail.
+        GC_LABEL = {% if flag?(:gogc) %}
+          "gc · gogc"
+        {% else %}
+          "gc · bdwgc"
+        {% end %}
 
         # Opt-in everywhere: EGUI_BENCH=<any non-"0"> enables the
         # Crystal-side HUD (the full table), unset/0 keeps it off;
@@ -1292,7 +1328,7 @@ module Egui
               {calls, ms, GC_MAX.value / 1_000_000.0,
                GC.stats.heap_size / 1024 / 1024}
           {% else %}
-            "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d" %
+            "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · bdwgc · mk %d" %
               {calls, ms, GC_MAX.value / 1_000_000.0,
                GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel}
           {% end %}
@@ -1807,8 +1843,8 @@ module Egui
           painter.clip = screen
           frames = group_digits(LibEguiCr.new_frame_count)
           sub = "presented #{group_digits(LibEguiCr.frame_count)}"
-          w = {ctx.fonts.measure_cached(frames, FRAME_PT).x,
-               ctx.fonts.measure_cached(sub, FRAME_SUB_PT).x}.max
+          w = {hud_width(ctx, frames, FRAME_PT),
+               hud_width(ctx, sub, FRAME_SUB_PT)}.max
           insets = ctx.safe_area
           x0 = screen.min.x + 8.0 + insets.left
           y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
@@ -1839,7 +1875,7 @@ module Egui
           painter.clip = screen
           fps = real_fps
           text = fps ? "#{fps.round(1)} real fps" : "… real fps"
-          w = ctx.fonts.measure_cached(text, REAL_PT).x
+          w = hud_width(ctx, text, REAL_PT)
           insets = ctx.safe_area
           x0 = screen.min.x + 8.0 + insets.left
           y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
@@ -1871,7 +1907,7 @@ module Egui
           frame_ms = ms(@@ns["frame"]?, 0.5)
           fps = 1000.0 / [frame_ms, 0.001].max
           text = "≈ #{fps.round.to_i} fps CPU · #{frame_ms.round(1)} ms"
-          w = ctx.fonts.measure_cached(text, PT).x
+          w = hud_width(ctx, text, PT)
           # The same top-left anchor as the table: the raw canvas starts
           # at the glass, the pill adds the safe-area / chrome insets
           # itself (see show_table).
@@ -1933,7 +1969,17 @@ module Egui
               io << '·'
             }
             @ptr = @str.to_unsafe
+            @sig = ""
           end
+
+          # The significant bytes (0...@len — the written prefix, no
+          # tail padding) as a plain String, REBUILT ONLY IN #pad (the
+          # 6 Hz tick): right-edge alignment measures THIS, never #str —
+          # the padding spaces are real advances (~3 pt each at 11 pt),
+          # so measuring #str shifted every right-aligned line left by
+          # its padding width. Between ticks the same object rides the
+          # measure cache; the copy per tick is a few dozen bytes.
+          getter sig : String
 
           # Pad the tail after a snprintf return value (spaces, not
           # NULs — a NUL byte draws .notdef). n is the WOULD-BE
@@ -1953,6 +1999,7 @@ module Egui
               i += 1
             end
             sanitize_utf8
+            @sig = String.new(Slice.new(@ptr, @len))
           end
 
           # Significant bytes after the last #pad (0 = the line was
@@ -2012,14 +2059,18 @@ module Egui
         CACHES_HEADER = "caches — last #{CACHE_WINDOW} frames"
         # Live lines as FmtLines (zero-alloc, see FmtLine): the
         # formatting moved into #refresh_table_strings — the 6 Hz tick.
-        @@alloc_line = FmtLine.new(48)
-        # 72: the realistic worst case ("gc 999.9/s · 999.9 ms/s (STW)
-        # · max 999 ms · heap 99999 MiB · mk 99") is 69 bytes — cap 64
-        # truncated routinely, clipping the "mk N" tail (and, before
-        # FmtLine#pad learned to overwrite the truncation NUL, drawing
-        # .notdef at the line's end every frame).
-        @@gc_line = FmtLine.new(72)
-        @@fps_line = FmtLine.new(64)
+        @@alloc_line = FmtLine.new(256)
+        # 112: the realistic worst case ("gc 999.9/s · 999.9 ms/s (STW)
+        # · max 999 ms · heap 99999 MiB · GC: bdwgc · mk 99") is ~80
+        # bytes — 72 (размер под старый "mk N"-хвост без префикса GC)
+        # переполнялся snprintf'ом с версионным суффиксом: pad писал
+        # терминатор за границей и рендер строки разваливался
+        # (chat100k: глифы строки в кучу на ОБОИХ сборщиках).
+        @@gc_line = FmtLine.new(512)
+        # gogc: вторая половина gc-строки (max/heap) — строка целиком
+        # не помещается в панель HUD одним рядом
+        @@gc_line2 = FmtLine.new(256)
+        @@fps_line = FmtLine.new(256)
         @@tbl_at = -1
         # The WHOLE table is FmtLines (zero-alloc refresh): the "%6.2f"
         # cells used to be fresh sprintf Strings at every TABLE_HZ tick
@@ -2033,9 +2084,9 @@ module Egui
         @@cells = Array(FmtLine).new(7 * 4) { FmtLine.new(CELL_CAP) }
         @@tbl_fps = FmtLine.new(24)
         # "paint cmds/frame mean 999 · max 999" — 38 bytes worst case
-        @@tbl_cmds = FmtLine.new(56)
+        @@tbl_cmds = FmtLine.new(256)
         # "×999 · last 999.9 ms · max 999.9 ms (of 240)" — 47 bytes
-        @@tbl_gc = FmtLine.new(56)
+        @@tbl_gc = FmtLine.new(256)
         # Cache rows: the base label is the memoized cache_rows string
         # (stable for the whole CACHE_WINDOW), the text is one cell per
         # row, preallocated — see @@cells.
@@ -2130,16 +2181,19 @@ module Egui
               n =
                 {% if flag?(:gogc) %}
                   LibC.snprintf(@@gc_line.ptr, @@gc_line.cap,
-                    "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · gogc".to_unsafe,
-                    calls, ms, GC_MAX.value / 1_000_000.0,
-                    GC.stats.heap_size / 1024 / 1024)
+                    "gc %.1f/s · %.1f ms/s (STW) · gogc".to_unsafe,
+                    calls, ms)
                 {% else %}
                   LibC.snprintf(@@gc_line.ptr, @@gc_line.cap,
-                    "gc %.1f/s · %.1f ms/s (STW) · max %.0f ms · heap %.0f MiB · mk %d".to_unsafe,
-                    calls, ms, GC_MAX.value / 1_000_000.0,
-                    GC.stats.heap_size / 1024 / 1024, LibGCExtra.gc_parallel)
+                    "gc %.1f/s · %.1f ms/s (STW) · bdwgc · mk %d".to_unsafe,
+                    calls, ms, LibGCExtra.gc_parallel)
                 {% end %}
               @@gc_line.pad(n)
+              n = LibC.snprintf(@@gc_line2.ptr, @@gc_line2.cap,
+                "max %.0f ms · heap %.0f MiB".to_unsafe,
+                GC_MAX.value / 1_000_000.0,
+                GC.stats.heap_size / 1024 / 1024)
+              @@gc_line2.pad(n)
             end
           end
           if (rfps = real_fps)
@@ -2170,6 +2224,8 @@ module Egui
           panel_h += LINE if @@fps_line.str.starts_with?("real")
           panel_h += LINE unless @@tbl_gc.empty?
           panel_h += LINE if @@on && @@gc_budget.size > 1
+          # gogc: вторая строка GC (max/heap) — ряд в панели
+          panel_h += LINE if @@on && @@gc_budget.size > 1
           # The raw canvas starts at the glass: on Android/iOS the status
           # bar / notch covers the top strip. The app's own panels get
           # the inset through VisibleScreen; this HUD anchors to the RAW
@@ -2191,8 +2247,8 @@ module Egui
           y = y0 + 6.0
           painter.text(Pos2.new(x0 + 10.0, y + LINE / 2),
             "egui.cr bench — Crystal side", 12.0, white, bold: true)
-          painter.text(Pos2.new(hud_right(ctx, @@tbl_fps.str, 11.0, x0 + panel_w - 10.0),
-            y + LINE / 2), @@tbl_fps.str, 11.0, accent)
+          painter.text(Pos2.new(hud_right(ctx, @@tbl_fps.sig, 11.0, x0 + panel_w - 10.0),
+            y + LINE / 2), @@tbl_fps.sig, 11.0, accent)
           y += LINE + 6.0
 
           painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "phase ms", 11.0, dim)
@@ -2210,7 +2266,7 @@ module Egui
             base = r * 4
             i = 0
             while i < 4
-              text = cells.unsafe_fetch(base + i).str
+              text = cells.unsafe_fetch(base + i).sig
               painter.text(Pos2.new(hud_right(ctx, text, PT, col_x.unsafe_fetch(i)),
                 y + LINE / 2), text, PT, white)
               i += 1
@@ -2233,8 +2289,8 @@ module Egui
             @@tbl_caches.each do |base, cell, is_hot|
               color = is_hot ? hot : white
               painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), base, PT, color)
-              painter.text(Pos2.new(hud_right(ctx, cell.str, PT, x0 + panel_w - 10.0),
-                y + LINE / 2), cell.str, PT, color)
+              painter.text(Pos2.new(hud_right(ctx, cell.sig, PT, x0 + panel_w - 10.0),
+                y + LINE / 2), cell.sig, PT, color)
               y += LINE
             end
           end
@@ -2244,18 +2300,24 @@ module Egui
           unless @@tbl_gc.empty?
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
-            painter.text(Pos2.new(hud_right(ctx, @@tbl_gc.str, PT, x0 + panel_w - 10.0),
-              y + LINE / 2), @@tbl_gc.str, PT, hot)
+            painter.text(Pos2.new(hud_right(ctx, @@tbl_gc.sig, PT, x0 + panel_w - 10.0),
+              y + LINE / 2), @@tbl_gc.sig, PT, hot)
           end
 
           # GC-бюджет: точные вызовы/с и STW-мс/с — FmtLine (байты
           # перезаписываются в 6 Гц такт, объект тот же).
           if @@on && @@gc_budget.size > 1
             y += LINE
-            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "gc", PT, hot)
+            painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), GC_LABEL, PT, hot)
             painter.text(Pos2.new(
-              hud_right(ctx, @@gc_line.str, 11.0, x0 + panel_w - 10.0),
-              y + LINE / 2), @@gc_line.str, 11.0, hot)
+              hud_right(ctx, @@gc_line.sig, 11.0, x0 + panel_w - 10.0),
+              y + LINE / 2), @@gc_line.sig, 11.0, hot)
+            # gogc: вторая строка GC (max/heap) — целиком в панель одним
+            # рядом не помещается
+            y += LINE
+            painter.text(Pos2.new(
+              hud_right(ctx, @@gc_line2.sig, 11.0, x0 + panel_w - 10.0),
+              y + LINE / 2), @@gc_line2.sig, 11.0, hot)
           end
 
           # Аллокации: мусор, рождаемый кадром (окно CACHE_WINDOW) —
@@ -2266,8 +2328,8 @@ module Egui
             y += LINE
             painter.text(Pos2.new(x0 + 10.0, y + LINE / 2), "alloc", PT, hot)
             painter.text(Pos2.new(
-              hud_right(ctx, @@alloc_line.str, 11.0, x0 + panel_w - 10.0),
-              y + LINE / 2), @@alloc_line.str, 11.0, hot)
+              hud_right(ctx, @@alloc_line.sig, 11.0, x0 + panel_w - 10.0),
+              y + LINE / 2), @@alloc_line.sig, 11.0, hot)
           end
 
           # The last line of the table: the honest all-time average —
@@ -2284,7 +2346,30 @@ module Egui
         # PROLOGUE — every frame, even with the table fully cached.
         private def self.hud_right(ctx : Context, text : String,
                                    size : Float64, x : Float64) : Float64
-          x - ctx.fonts.measure_cached(text, size).x
+          x - hud_width(ctx, text, size)
+        end
+
+        # The width a HUD text will PAINT at: measured through the SAME
+        # stack fonts_for_cmd resolves for the reserved family
+        # (bench_hud_stack — the bundled Noto face), never ctx.fonts.
+        # ctx.fonts is the APP's face (SFNS on a default macOS app,
+        # Roboto on Android): its widths run ~10% off the HUD's Noto,
+        # and the drift ACCUMULATES per char — the gc line (the panel's
+        # longest) measured 314 pt but painted 351 pt, blowing 40 pt
+        # past the panel's right edge. The stack's ppem must match the
+        # draw (paint_text walks cmd.size·ppp; hinted advances are
+        # per-ppem, see AtlasFonts#scale). A nil stack (device: the
+        # build-host font paths don't exist) degrades exactly like the
+        # draw — fonts_for_cmd falls back to the primary face, and
+        # ctx.fonts IS the primary there.
+        private def self.hud_width(ctx : Context, text : String,
+                                   size : Float64) : Float64
+          if (stack = Sokol.bench_hud_stack)
+            stack.scale = ctx.pixels_per_point
+            stack.measure_cached(text, size).x
+          else
+            ctx.fonts.measure_cached(text, size).x
+          end
         end
 
         private def self.ms(a : Array(Int64)?, q : Float64) : Float64
@@ -3437,19 +3522,46 @@ module Egui
               # pin the concrete flavor this platform actually builds
               # (non-win32 doorbells are always pipe FileDescriptors).
               fd = pipe.as(IO::FileDescriptor)
-              # Wait via the shim's poll (egui_cr_poll_fd): a blocking
-              # read with read_timeout RAISES IO::TimeoutError on the
-              # deadline, and an exception + backtrace per busy frame
-              # was garbage on the frame path (zero-alloc floor). Read
-              # only when the pipe is actually readable; a timeout just
-              # falls through and produces below, as the rescue did.
-              timeout_ms = {wait.total_milliseconds.ceil, 0.0}.max
-              timeout_ms = timeout_ms.clamp(0.0..Int32::MAX.to_f64).to_i32
-              readable = LibEguiCr.poll_fd(handle, timeout_ms)
-              if readable == 1
-                n = fd.read(doorbell)
-                break if n.zero?                          # R died
-                break if doorbell[0, n].includes?(3_u8)    # QUIT
+              if busy
+                # Busy run: the shim's poll (egui_cr_poll_fd) — acks and
+                # input doorbells wake it instantly, and a timeout just
+                # falls through and produces below (no IO::TimeoutError
+                # churn — the zero-alloc floor, m2-gc M2-T12). But
+                # poll(2) BLOCKS THE THREAD, and a Concurrent context
+                # runs ONE worker: a C-blocked a_loop starves every
+                # fiber spawned onto egui-a — MVC deliveries (unpark_
+                # requests respawns apps' parked constructor requests
+                # HERE — quick_sync's /boot on splash), AsyncJob, PTY
+                # and Http readers. Hand the scheduler a pass every
+                # iteration: Fiber#yield is zero-alloc, deliveries run
+                # between frames.
+                timeout_ms = {wait.total_milliseconds.ceil, 0.0}.max
+                timeout_ms = timeout_ms.clamp(0.0..Int32::MAX.to_f64).to_i32
+                readable = LibEguiCr.poll_fd(handle, timeout_ms)
+                if readable == 1
+                  n = fd.read(doorbell)
+                  break if n.zero?                        # R died
+                  break if doorbell[0, n].includes?(3_u8)  # QUIT
+                end
+                Fiber.yield
+              else
+                # Idle park: SUSPEND the fiber on the evented read — the
+                # worker thread returns to the scheduler, which services
+                # egui-a fibers while we nap, and R's doorbell write
+                # wakes us with zero latency. A C-level poll here parked
+                # the context's only worker for the whole idle window and
+                # starved it (the 70dbe85 shape; Concurrent: "a blocking
+                # fiber blocks the entire context"). The read's timeout
+                # fires once per idle window — an hour with no doorbell,
+                # or the next replay tick — never on the frame path.
+                fd.read_timeout = {wait, 1.millisecond}.max
+                begin
+                  n = fd.read(doorbell)
+                  break if n.zero?                        # R died
+                  break if doorbell[0, n].includes?(3_u8)  # QUIT
+                rescue IO::TimeoutError
+                  # fall through to the fallback produce below
+                end
               end
             {% end %}
             # Keep doorbells from filling the pipe during busy runs.
@@ -4267,7 +4379,13 @@ module Egui
           app.ctx.italic_fonts = @@italic_fonts
           app.ctx.bold_italic_fonts = @@bold_italic_fonts
         else
-          font_paths = Egui::SystemPorts::Fonts.search_paths
+          # The system scan's text faces ship none of the symbols the
+          # UI draws (✕ in captions/dialogs, ✓ ▾ in widgets) — chain
+          # the bundled symbol faces behind them, the same fallback
+          # #materialize_font gives one-file deferred stacks. Empty on
+          # a device with no assets/fonts: the scan stays as-is.
+          font_paths = Egui::SystemPorts::Fonts.search_paths +
+                        symbol_fallback_faces
           if font = fonts_from_system(font_paths, shared_atlas)
             @@fonts = font
             @@all_stacks_cache = nil
@@ -4327,10 +4445,12 @@ module Egui
       # bundled Noto face, riding the registry's shared atlas like any
       # other stack — the atlas is registry-owned, so the HUD survives
       # EGUI_NOFONTS and app font swaps regardless. Built lazily on the
-      # first HUD text command.
+      # first HUD text command. Public because FrameBench's MEASURE side
+      # (hud_width) resolves the same stack the draw does — measure must
+      # equal draw, see there.
       @@bench_hud_stack : AtlasFonts? = nil
 
-      private def self.bench_hud_stack : AtlasFonts?
+      def self.bench_hud_stack : AtlasFonts?
         # Cache-first INCLUDING THE FAILURE: the face paths are
         # BUILD-HOST paths baked at compile time — on a device
         # (Android/iOS: the sandbox carries no framework font dir) the

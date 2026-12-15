@@ -36,6 +36,18 @@ lib LibVideoPool
   # Container rotation (display matrix): quarter-turns CW, 0..3 — the
   # "shot vertically" flag phone cameras write into the file
   fun stream_rotation = egui_video_stream_rotation(stream : Void*) : Int32
+  # ── ABI-drifting field accessors (see the C block in video_pool.c) ──
+  # The hand-rolled structs in ffmpeg.cr pin FFmpeg 7.1 (libavutil 59 /
+  # libavcodec 61); the desktop link may resolve to a newer ABI
+  # (Homebrew ships FFmpeg 9), where these fields sit elsewhere. Read
+  # them ONLY through here — compiled against the linked headers.
+  # AVFrame.pts (offset 136) is stable across 59→61 and stays direct.
+  fun frame_best_pts = egui_video_frame_best_pts(frame : Void*) : Int64
+  fun frame_hwctx = egui_video_frame_hwctx(frame : Void*) : UInt8*
+  fun cctx_width = egui_video_cctx_width(cctx : Void*) : Int32
+  fun cctx_height = egui_video_cctx_height(cctx : Void*) : Int32
+  fun cctx_colorspace = egui_video_cctx_colorspace(cctx : Void*) : Int32
+  fun cctx_color_range = egui_video_cctx_color_range(cctx : Void*) : Int32
   # MediaCodec hw decode availability (Android; 0 on goldfish/ranchu
   # emulators whose c2 codecs deadlock ffmpeg's wrapper)
   {% if flag?(:android) %}
@@ -182,6 +194,42 @@ class VideoPlayer
 
   # --- audio ---
   @a_fmt : LibFF::AVFormatContext*? = nil
+  # Video demuxer read-ahead: the UI tick never touches the file. A
+  # thread owns the VIDEO AVFormatContext and keeps a packet queue
+  # filled; #decode_next_frame pops from it. Android: every
+  # av_read_frame through the fd bridge (/proc/self/fd → FUSE) is a
+  # round trip — 3 ms avg, 10-19 ms worst — and 5-9 of those a second
+  # inside the tick each cost a vsync (50 real fps at a 6 ms frame).
+  # Seek/close stop the thread (join ≤ one read), the seek itself runs
+  # on the UI side, then the thread restarts on the new position.
+  @ra_q : Deque(LibFF::AVPacket*) = Deque(LibFF::AVPacket*).new
+  @ra_mx = Thread::Mutex.new
+  # Two wake-ups: the reader parks while the queue is FULL and must be
+  # woken by every pop (one cv for both sides let the reader sleep
+  # through the drain — the queue emptied in ~2 s and the tick starved
+  # for good); the UI's open/seek pop parks while the queue is EMPTY
+  # and is woken by every push.
+  @ra_cv_full = Thread::ConditionVariable.new
+  @ra_cv_empty = Thread::ConditionVariable.new
+  @ra_thread : Thread? = nil
+  @ra_stop = false   # under @ra_mx
+  @ra_eof = false    # under @ra_mx: demuxer hit EOF, queue may still hold packets
+  RA_MAX_PACKETS = 120 # ~2 s at 60 fps, a few MB of compressed video
+  # Android decode thread: the MediaCodec wrapper blocks INSIDE
+  # avcodec_send_packet/receive_frame (full input → wait for an output
+  # buffer; 2 ms avg, 8-13 ms worst per frame — inside the tick each
+  # worst case cost a vsync). So the thread owns the AVCodecContext:
+  # packets from the read-ahead queue → decoded frames (refcounted, no
+  # pixel copy) into this queue; the tick takes the frames that are due
+  # and ships the newest. Depth 6 paces the decoder ~100 ms ahead.
+  @dec_q : Deque(LibFF::AVFrame*) = Deque(LibFF::AVFrame*).new
+  @dec_mx = Thread::Mutex.new
+  @dec_cv_full = Thread::ConditionVariable.new
+  @dec_cv_empty = Thread::ConditionVariable.new
+  @dec_thread : Thread? = nil
+  @dec_stop = false  # under @dec_mx
+  @dec_eof = false   # under @dec_mx: decoder drained, no more frames
+  DEC_MAX_FRAMES = 6
   @a_codec_ctx : LibFF::AVCodecContext*? = nil
   @a_frame : LibFF::AVFrame*? = nil
   @a_packet : LibFF::AVPacket*? = nil
@@ -195,6 +243,24 @@ class VideoPlayer
   # audio clock anchor: media pts at @a_base_consumed played frames
   @a_base_pts : Float64 = 0.0
   @a_base_consumed : UInt64 = 0_u64
+  # Wall-clock extrapolation of the audio clock between device
+  # callbacks (ffplay's get_clock). consumed_frames only moves inside
+  # the audio callback, whose period is the device burst — ~10 ms on
+  # macOS, 85+ ms on Android (AAudio). A stepwise clock jumps 5-6
+  # video frames at once: #advance decodes the whole batch and #blit
+  # shows only the last one — 60 decoded fps, ~11 SHOWN fps (measured
+  # on the Android emulator: 50 of 60 UI ticks advanced the clock by
+  # 0 frames, 11 ticks by 5-6). Between two readings the device plays
+  # at the sample rate, so the clock advances linearly by wall time;
+  # every new reading re-anchors the line (a few ms of correction).
+  # The extrapolation is capped: a device that stops delivering
+  # callbacks (route change, error) freezes the clock after the cap
+  # instead of running the video away from the stalled audio.
+  @a_clk_pts : Float64 = 0.0      # consumed-based clock at the last reading
+  @a_clk_wall : Float64 = 0.0     # when that reading was taken
+  @a_clk_consumed : UInt64 = 0_u64
+  @a_clk_live : Bool = false      # anchor valid (nil-able flag)
+  CLOCK_EXTRAP_CAP = 0.25
   @video_eof : Bool = false
   # output volume (applies to the ring; re-applied when a new ring opens)
   @volume : Float32 = 1.0f32
@@ -253,6 +319,7 @@ class VideoPlayer
 
   # The audio master clock: media seconds corresponding to the frame the
   # device is playing right now (underrun silence keeps it contiguous).
+  # Linear by wall time between device readings (see @a_clk_pts).
   private def audio_clock : Float64
     ring = @ring
     return @shown_pts unless ring
@@ -261,7 +328,22 @@ class VideoPlayer
     # previous session's count — the UInt64 delta would underflow. Clamp;
     # #play re-anchors the clock before the device runs.
     delta = consumed >= @a_base_consumed ? consumed - @a_base_consumed : 0_u64
-    @a_base_pts + delta.to_f64 / @audio_rate
+    pts = @a_base_pts + delta.to_f64 / @audio_rate
+    now = now_sec
+    unless @a_clk_live && consumed == @a_clk_consumed
+      @a_clk_live = true
+      @a_clk_consumed = consumed
+      @a_clk_pts = pts
+      @a_clk_wall = now
+    end
+    @a_clk_pts + {(now - @a_clk_wall), CLOCK_EXTRAP_CAP}.min
+  end
+
+  # Drop the extrapolation anchor: the next #audio_clock reading
+  # re-anchors from the (new) base — play/seek/pause re-position the
+  # clock, a stale line would extrapolate from the old position.
+  private def reset_audio_clock_anchor : Nil
+    @a_clk_live = false
   end
 
   # Current playback position in seconds (audio clock while playing with
@@ -496,12 +578,24 @@ class VideoPlayer
               LibVideoPool.ref_data(@zc_frames.not_nil!)
       STDERR.puts("video: zc pool on cctx after open2: #{still}")
     end
+    {% if flag?(:android) %}
+      # MediaCodec copy-back hands the decoder CPU NV12 frames: ship the
+      # planes straight to the video shader (R8/RG8 upload, YUV→RGB on
+      # the GPU) — no sws, no RGBA buffer, native resolution. The RGBA
+      # stream texture materializes only if the path falls back.
+      if @mc && LibEguiCr.video_supported != 0 && !@@nv12_dead &&
+         ENV["EGUI_VIDEO_NV12"]? != "0"
+        @nv12 = true
+        @video_id = LibEguiCr.video_create
+        @video_texture_id = @video_id.to_u64
+      end
+    {% end %}
 
     @frame = LibFF.av_frame_alloc
     @packet = LibFF.av_packet_alloc
 
-    @width = par.width > 0 ? par.width : cctx.value.width
-    @height = par.height > 0 ? par.height : cctx.value.height
+    @width = par.width > 0 ? par.width : LibVideoPool.cctx_width(cctx)
+    @height = par.height > 0 ? par.height : LibVideoPool.cctx_height(cctx)
     dur = st.value.duration
     # st.duration / fmt.duration are start-relative (end − start), unlike
     # frame pts — no @start_off subtraction here
@@ -544,7 +638,17 @@ class VideoPlayer
       STDERR.puts("video: zc pool before first decode: #{m2} " \
                   "(raw=#{@codec_ctx.not_nil!.value.hw_frames_ctx.address})")
     end
-    return false unless decode_next_frame
+    ra_start # the demuxer is the reader's from here (see @ra_q)
+    {% if flag?(:android) %}
+      dec_start # and the codec the decoder's (see @dec_q)
+    {% end %}
+    unless decode_next_frame
+      {% if flag?(:android) %}
+        dec_stop_and_join
+      {% end %}
+      ra_stop_and_join
+      return false
+    end
     blit
     prebuffer_audio(@shown_pts)
     @state = State::Paused
@@ -643,6 +747,7 @@ class VideoPlayer
       # device — consumed counts from this anchor.
       @a_base_pts = @shown_pts
       @a_base_consumed = ring.consumed_frames
+      reset_audio_clock_anchor
       ring.start
     end
     @clock_origin = now_sec - @shown_pts
@@ -655,6 +760,7 @@ class VideoPlayer
     # ma_device_stop freezes the callback — the audio clock freezes with
     # it, so resume continues exactly where pause left off.
     @ring.try(&.stop)
+    reset_audio_clock_anchor
     @state = State::Paused
   end
 
@@ -816,6 +922,12 @@ class VideoPlayer
       LibFF.av_frame_free(pointerof(swf))
       @sw_frame = nil
     end
+    if @hold_frame
+      hf = @hold_frame.not_nil!
+      LibFF.av_frame_free(pointerof(hf))
+      @hold_frame = nil
+    end
+    @hold_pending = false
     if @packet
       pkt = @packet.not_nil!
       LibFF.av_packet_free(pointerof(pkt))
@@ -832,6 +944,10 @@ class VideoPlayer
       LibFF.avcodec_free_context(pointerof(cctx))
       @codec_ctx = nil
     end
+    {% if flag?(:android) %}
+      dec_stop_and_join # the decoder owns the codec context until here
+    {% end %}
+    ra_stop_and_join # the reader owns the demuxer until here
     if @fmt
       fmt = @fmt.not_nil!
       LibFF.avformat_close_input(pointerof(fmt))
@@ -925,33 +1041,48 @@ class VideoPlayer
     end
     return unless playing?
     if @ring
+      ta = Time.instant
       feed_audio(audio_clock)
       pump_audio
+      @@dbg_audio_ms += (Time.instant - ta).total_milliseconds
+      @@dbg_audio_n += 1
       # zc: every decode carries a SYNCHRONOUS vaSyncSurface (the map
       # waits for the VPP job). A catch-up burst of 8 stacks 8 GPU syncs
       # into one UI tick — the multi-second freezes. Two per tick keeps
       # the ring fed (60 ticks/s × 2 = 4× realtime headroom) while the
       # syncs spread out; copy-back keeps its 8 (its syncs are cheap).
       budget = @zc ? 2 : 8
+      @batch_hold = true # several frames may fall due: convert the newest only
       while budget > 0 && !@video_eof &&
             @next_pts <= audio_clock + @frame_dur * 0.6
         break unless decode_next_frame(audio_clock)
         budget -= 1
       end
+      flush_hold(audio_clock)
       mark_eof if @video_eof && audio_drained?
     else
       now = now_sec
       budget = @zc ? 2 : 8
+      @batch_hold = true
       while budget > 0 && @next_pts <= now - @clock_origin
         break unless decode_next_frame
         budget -= 1
       end
+      flush_hold(nil)
       if budget.zero?
         @clock_origin = now - @shown_pts
       end
       mark_eof if @video_eof
     end
     blit
+    # copy-back ladder: one sample per tick — convert + upload of this
+    # tick's displayed frame (the per-frame sample used to miss the
+    # upload and, under batching, saw only the hold's av_frame_ref)
+    if @tick_conv_ms > 0.0 && (@hw_transfer || @mc) && @land_target.nil?
+      adapt_tick(@tick_conv_ms + @tick_blit_ms)
+    end
+    @tick_conv_ms = 0.0
+    @tick_blit_ms = 0.0
     debug_tick
   end
 
@@ -969,6 +1100,85 @@ class VideoPlayer
   @@debug_last : Float64 = -1.0
   @@advance_calls : Int32 = 0
   @@decode_calls : Int32 = 0
+
+  # DEBUG(pipe): per-frame cost split of #decode_next_frame, read and
+  # zeroed by the app through #debug_pipe_reset — the decoder wait
+  # (avcodec_receive_frame: a synchronous hw wrapper such as Android's
+  # MediaCodec blocks here for the whole decode latency when it is fed
+  # one packet per frame) against transfer + sws convert. Everything
+  # runs inside the UI tick: a recv over the vsync budget is a dropped
+  # screen frame per decoded frame.
+  @@dbg_recv_ms : Float64 = 0.0
+  @@dbg_recv_max : Float64 = 0.0
+  @@dbg_conv_ms : Float64 = 0.0
+  @@dbg_pipe_n : Int32 = 0
+
+  # Texture-upload (sg_update_image) total ms since the previous call;
+  # resets the counter. The other half of the copy-back tick cost.
+  def self.debug_blit_reset : Float64
+    s = @@blit_ms
+    @@blit_ms = 0.0
+    s
+  end
+
+  # DEBUG(audio): the audio feed (#feed_audio + #pump_audio — demuxer
+  # reads through the fd bridge, AAC decode, ring writes) runs inside
+  # the UI tick too. Total ms and tick count since the previous call.
+  @@dbg_audio_ms : Float64 = 0.0
+  @@dbg_audio_n : Int32 = 0
+
+  def self.debug_audio_reset : {Float64, Int32}
+    s = {@@dbg_audio_ms, @@dbg_audio_n}
+    @@dbg_audio_ms = 0.0
+    @@dbg_audio_n = 0
+    s
+  end
+
+  # DEBUG(read): video demuxer packet reads (#decode_next_frame's hungry
+  # path) — total ms, worst ms, read count since the previous call.
+  @@dbg_read_ms : Float64 = 0.0
+  @@dbg_read_max : Float64 = 0.0
+  @@dbg_read_n : Int32 = 0
+
+  def self.debug_read_reset : {Float64, Float64, Int32}
+    s = {@@dbg_read_ms, @@dbg_read_max, @@dbg_read_n}
+    @@dbg_read_ms = 0.0
+    @@dbg_read_max = 0.0
+    @@dbg_read_n = 0
+    s
+  end
+
+  # DEBUG(send): avcodec_send_packet — total ms, worst ms, count since
+  # the previous call. On Android the MediaCodec wrapper's send waits
+  # for a free codec input buffer.
+  @@dbg_send_ms : Float64 = 0.0
+  @@dbg_send_max : Float64 = 0.0
+  @@dbg_send_n : Int32 = 0
+
+  def self.debug_send_reset : {Float64, Float64, Int32}
+    s = {@@dbg_send_ms, @@dbg_send_max, @@dbg_send_n}
+    @@dbg_send_ms = 0.0
+    @@dbg_send_max = 0.0
+    @@dbg_send_n = 0
+    s
+  end
+
+  # Shim-side plane upload (sg_update_image of Y/UV) total ms since the
+  # previous call — it lands in begin_pass, outside #advance.
+  def self.debug_plane_upload_ms : Float64
+    LibEguiCr.video_plane_upload_ms
+  end
+
+  # Decoder-wait total ms, convert total ms, worst decoder wait ms and
+  # the frame count since the previous call; resets the counters.
+  def self.debug_pipe_reset : {Float64, Float64, Float64, Int32}
+    s = {@@dbg_recv_ms, @@dbg_conv_ms, @@dbg_recv_max, @@dbg_pipe_n}
+    @@dbg_recv_ms = 0.0
+    @@dbg_recv_max = 0.0
+    @@dbg_conv_ms = 0.0
+    @@dbg_pipe_n = 0
+    s
+  end
 
   def debug_tick : Nil
     @@advance_calls += 1
@@ -1047,10 +1257,22 @@ class VideoPlayer
     return false unless fmt
     target = target.clamp(0.0, duration > 0 ? duration : target)
     ts = ((target + @start_off) * 1_000_000).to_i64
+    # the demuxer is the reader's and the codec the decoder's: park both
+    # (join ≤ one read / one decode), seek + flush on our side, restart
+    # them on the new position before the decode-forward loop — that
+    # loop pops with wait=true and needs both alive
+    {% if flag?(:android) %}
+      dec_stop_and_join
+    {% end %}
+    ra_stop_and_join
     code = LibFF.avformat_seek_file(fmt, -1,
       Int64::MIN, ts, Int64::MAX, LibFF::AVSEEK_FLAG_BACKWARD)
     if code < 0
       @error = "seek failed: #{FF.error_string(code)}"
+      ra_start
+      {% if flag?(:android) %}
+        dec_start
+      {% end %}
       return false
     end
     if (cctx = @codec_ctx)
@@ -1058,6 +1280,10 @@ class VideoPlayer
     end
     hw_graph_reset # the decoder restarts on a fresh hw frame pool
     @video_eof = false
+    ra_start
+    {% if flag?(:android) %}
+      dec_start
+    {% end %}
     seek_audio(target)
     # decode up to the target (or the nearest earlier frame)
     guard = 600
@@ -1078,6 +1304,7 @@ class VideoPlayer
       if (ring = @ring)
         @a_base_pts = @shown_pts
         @a_base_consumed = ring.consumed_frames
+        reset_audio_clock_anchor
       end
     end
     true
@@ -1117,6 +1344,17 @@ class VideoPlayer
   @mc : Bool = false
   # transfer target for copy-back frames (freed in #close)
   @sw_frame : LibFF::AVFrame*? = nil
+  # Batch convert: when several frames fall due inside ONE UI tick (a
+  # 90 fps clip on a 60 Hz loop: 1-2 extra frames per tick), only the
+  # newest can be shown — #blit uploads once per tick. The decoder must
+  # still decode every frame (reference chain), but the sws convert of
+  # the stale ones is pure waste (phone: 5-6 ms each, inside the tick).
+  # While @batch_hold is set each received frame is ref'd here instead
+  # of being converted; #flush_hold converts the survivor once the
+  # decode loop ends.
+  @hold_frame : LibFF::AVFrame*? = nil
+  @hold_pending : Bool = false
+  @batch_hold : Bool = false
   # GPU scale pipeline (scale_vaapi → hwdownload): decoding stays at
   # native res on the fixed-function unit, the frame DOWNSCALES on the
   # GPU too, and only the small NV12 copy crosses back to the CPU — a
@@ -1144,6 +1382,13 @@ class VideoPlayer
   @adapt_locked : Bool = false
   @budget_ms : Float64 = 0.0
   @pipe_ms : Float64 = 0.0
+  # This tick's copy-back pipeline cost: the sws convert(s) plus the
+  # texture upload (#blit). Both run inside the UI tick, so the ladder
+  # must size against their SUM — a convert that fits the budget alone
+  # still blows the frame when the upload of its RGBA buffer lands on
+  # top (phone: 1080x2400 → conv 20 + upload ~12 ms per tick).
+  @tick_conv_ms : Float64 = 0.0
+  @tick_blit_ms : Float64 = 0.0
   @probe_n : Int32 = 0
   @skip_sample : Bool = false
 
@@ -1305,8 +1550,8 @@ class VideoPlayer
                 code = LibFF.avcodec_receive_frame(pcctx, pfrm)
                 break if code == LibFF::AVERROR_EAGAIN || code < 0
                 if pfrm.value.format == @@hw_pix_fmt &&
-                   !pfrm.value.hw_frames_ctx.null? &&
-                   (fctx = LibVideoPool.ref_data(pfrm.value.hw_frames_ctx))
+                   !(hwctx = LibVideoPool.frame_hwctx(pfrm)).null? &&
+                   (fctx = LibVideoPool.ref_data(hwctx))
                   fc = fctx.as(LibFF::AVHWFramesContext*)
                   if fc.value.sw_format > 0 && fc.value.width > 0
                     result = {fc.value.sw_format, fc.value.width,
@@ -1399,7 +1644,7 @@ class VideoPlayer
     par.value.width = src_w
     par.value.height = src_h
     par.value.time_base = @time_base
-    par.value.hw_frames_ctx = first.value.hw_frames_ctx
+    par.value.hw_frames_ctx = LibVideoPool.frame_hwctx(first)
     LibFF.av_buffersrc_parameters_set(src, par)
     LibFF.av_free(par)
     # init with NULL args: the parameters above ARE the config
@@ -1457,7 +1702,23 @@ class VideoPlayer
   private def seed_ladder(native : Int32) : Nil
     @lad = [native, 3840, 2560, 1920, 1600, 1280, 1024, 854, 640]
       .select { |s| s < native }.uniq.sort.reverse.unshift(native)
-    @budget_ms = 1000.0 * @frame_dur / 1.5
+    # The transfer + convert runs INSIDE the UI tick (#decode_next_frame
+    # → sws → #blit), so its cost must fit the display cadence — not the
+    # video's own frame interval. frame_dur/1.5 alone gives a 25 fps
+    # clip a 26 ms "budget", and a 20 ms convert passes it while blowing
+    # every UI frame it lands on (phone: 1080x2400 HEVC, conv 16-21 ms
+    # → 23-40 real fps, ladder locked at native). The cadence floor is
+    # 60 fps — a 120 Hz panel is served every other vsync by this CPU
+    # pipeline anyway (half ITS period would downscale 1080p60 for
+    # nothing). Reserve the rest of the frame (update + paint + GPU ≈
+    # 5-6 ms on a phone) by halving the 60 fps period; keep the frame-
+    # interval bound too.
+    vsync_ms = begin
+      {1000.0 / Egui::Driver::Sokol.refresh_rate, 16.67}.max
+    rescue
+      16.7
+    end
+    @budget_ms = Math.min(1000.0 * @frame_dur / 1.5, vsync_ms * 0.5)
     @search_lo = 0
     @search_hi = @lad.size - 1
     @li = 0
@@ -1610,8 +1871,8 @@ class VideoPlayer
   # matrix (the limited ladders carry their 255/219 scale in the rows;
   # `range` carries the offsets only — the shader does raw*scale+bias).
   private def compute_colorimetry(cctx : LibFF::AVCodecContext*, tenbit : Bool) : Nil
-    full = cctx.value.color_range == 2
-    bt709 = cctx.value.colorspace != 5 # 5 = bt470bg (601); 0/unspec → 709 (HD default)
+    full = LibVideoPool.cctx_color_range(cctx) == 2
+    bt709 = LibVideoPool.cctx_colorspace(cctx) != 5 # 5 = bt470bg (601); 0/unspec → 709 (HD default)
     rows = if bt709 && full
             {1.0, 0.0, 1.5748, 1.0, -0.1873, -0.4681, 1.0, 1.8556, 0.0}
           elsif bt709
@@ -1681,7 +1942,7 @@ class VideoPlayer
 
     # pts BEFORE any unref — the frame dies on both paths below
     pts0 = frame.value.pts
-    pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    pts0 = LibVideoPool.frame_best_pts(frame) if pts0 == LibFF::NOPTS || pts0 < 0
     if push_suspended?(pts0)
       scan_frame_only(frame, pts0)
       return true
@@ -1693,7 +1954,7 @@ class VideoPlayer
     # pool identity: a frame's hw_frames_ctx is a per-checkout
     # AVBufferRef WRAPPER — compare the ->data both refs point at (raw
     # AVHWFramesContext field reads through the ref are garbage)
-    frame_ctx = LibVideoPool.ref_data(frame.value.hw_frames_ctx)
+    frame_ctx = LibVideoPool.ref_data(LibVideoPool.frame_hwctx(frame))
     ours_ctx = LibVideoPool.ref_data(@zc_frames.not_nil!)
     @zc_pool_match = frame_ctx == ours_ctx
     if ENV["EGUI_VIDEO_DEBUG"]? && (@@dbg_n += 1) <= 4
@@ -1813,18 +2074,18 @@ class VideoPlayer
 
     # pts BEFORE any unref — the frame dies on both paths below
     pts0 = frame.value.pts
-    pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    pts0 = LibVideoPool.frame_best_pts(frame) if pts0 == LibFF::NOPTS || pts0 < 0
     if push_suspended?(pts0)
       scan_frame_only(frame, pts0)
       return true
     end
     cctx = @codec_ctx.not_nil!
-    bt709 = cctx.value.colorspace != 5 # 5 = bt470bg (601); 0/unspec → 709
-    full = cctx.value.color_range == 2
+    bt709 = LibVideoPool.cctx_colorspace(cctx) != 5 # 5 = bt470bg (601); 0/unspec → 709
+    full = LibVideoPool.cctx_color_range(cctx) == 2
     # pool identity diagnostics (the same ref->data compare as the
     # Linux zc: a frame's hw_frames_ctx is a per-checkout AVBufferRef
     # WRAPPER — compare the ->data both refs point at)
-    frame_ctx = LibVideoPool.ref_data(frame.value.hw_frames_ctx)
+    frame_ctx = LibVideoPool.ref_data(LibVideoPool.frame_hwctx(frame))
     ours_ctx = LibVideoPool.ref_data(@zc_frames.not_nil!)
     @zc_pool_match = frame_ctx == ours_ctx
 
@@ -1924,6 +2185,70 @@ class VideoPlayer
     end
   end
 
+  # Android MediaCodec copy-back frame → plane upload. The wrapper already
+  # moved the pixels: the frame is an ordinary CPU NV12/P010 AVFrame, so
+  # unlike #vt_frame there is no av_hwframe_transfer_data — the planes
+  # go to the shim as they are (it packs them into the pending slot; the
+  # flush uploads R8/RG8 and the shader does YUV→RGB). Returns :ok when
+  # a frame was shipped, :skip when it was consumed without a ship
+  # (stepping scan / ahead of the clock), :fallback when the output
+  # format is not biplanar — the session relatches to sws copy-back.
+  private def nv12_cpu_frame(frame : LibFF::AVFrame*, clock : Float64?) : Symbol
+    if LibEguiCr.video_failed != 0
+      nv12_disable
+      return :fallback
+    end
+    if @@nv12_fmt < 0
+      @@nv12_fmt = LibFF.av_get_pix_fmt("nv12".to_unsafe)
+      @@p010_fmt = LibFF.av_get_pix_fmt("p010le".to_unsafe)
+    end
+    fmt = frame.value.format
+    unless fmt == @@nv12_fmt || fmt == @@p010_fmt
+      nv12_disable
+      return :fallback
+    end
+    pts0 = frame.value.pts
+    pts0 = LibVideoPool.frame_best_pts(frame) if pts0 == LibFF::NOPTS || pts0 < 0
+    if push_suspended?(pts0)
+      scan_frame_only(frame, pts0)
+      return :skip
+    end
+    pts_sec = pts0 != LibFF::NOPTS && pts0 >= 0 ? pts_to_seconds(pts0) : @shown_pts + @frame_dur
+    # ahead of the clock (packets read ahead to keep audio fed): pts
+    # bookkeeping only — the displayed planes stay untouched, like the
+    # sws path's due check
+    if clock && pts_sec > clock + @frame_dur * 0.6
+      @shown_pts = pts_sec
+      @next_pts = @shown_pts + @frame_dur
+      @frame_count += 1
+      return :skip
+    end
+    tenbit = fmt == @@p010_fmt
+    compute_colorimetry(@codec_ctx.not_nil!, tenbit)
+    w = frame.value.width
+    h = frame.value.height
+    update_display_dims(frame)
+    LibEguiCr.video_frame_nv12(@video_id, w, h,
+      frame.value.data[0], frame.value.linesize[0],
+      frame.value.data[1], frame.value.linesize[1],
+      tenbit ? 1 : 0,
+      @zc_cmat.not_nil!.to_unsafe, @zc_range.not_nil!.to_unsafe)
+    @shown_pts = pts_sec
+    @display_pts = @shown_pts
+    @next_pts = @shown_pts + @frame_dur
+    @width = w
+    @height = h
+    @frame_count += 1
+    @fps_frames += 1
+    if @fps_frames == 1
+      @fps_wall = now_sec
+    elsif (dt = now_sec - @fps_wall) >= 1.0
+      @decode_fps = @fps_frames / dt
+      @fps_frames = 0
+    end
+    :ok
+  end
+
   # One hw frame → CPU NV12/P010 → plane upload (macOS fast path).
   # VideoToolbox surfaces live in the decoder's own pool; the transfer
   # IS the decode-write barrier (synchronous GPU→CPU copy — mpv's
@@ -1938,7 +2263,7 @@ class VideoPlayer
     end
     # pts BEFORE any unref — the frame dies on both paths below
     pts0 = frame.value.pts
-    pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    pts0 = LibVideoPool.frame_best_pts(frame) if pts0 == LibFF::NOPTS || pts0 < 0
     if push_suspended?(pts0)
       scan_frame_only(frame, pts0)
       return true
@@ -2029,7 +2354,7 @@ class VideoPlayer
       return false
     end
     pts0 = frame.value.pts
-    pts0 = frame.value.best_effort_timestamp if pts0 == LibFF::NOPTS || pts0 < 0
+    pts0 = LibVideoPool.frame_best_pts(frame) if pts0 == LibFF::NOPTS || pts0 < 0
     if push_suspended?(pts0)
       scan_frame_only(frame, pts0)
       return true
@@ -2038,8 +2363,8 @@ class VideoPlayer
     # sw_format is p010le exactly when the surfaces carry 10-bit planes
     # (the C side re-derives it from the buffer's pixel format anyway)
     tenbit = false
-    unless frame.value.hw_frames_ctx.null?
-      if (fc = LibVideoPool.ref_data(frame.value.hw_frames_ctx))
+    unless (hwctx = LibVideoPool.frame_hwctx(frame)).null?
+      if (fc = LibVideoPool.ref_data(hwctx))
         tenbit = fc.as(LibFF::AVHWFramesContext*).value.sw_format == @@p010_fmt
       end
     end
@@ -2098,12 +2423,18 @@ class VideoPlayer
     if frame.value.format == @@hw_pix_fmt
       dst = (@sw_frame ||= LibFF.av_frame_alloc)
       LibFF.av_frame_unref(dst)
+      # av_hwframe_transfer_data moves pixels only: pts stays NOPTS on
+      # the CPU copy (7.1 and 9 alike), the pts-less read then falls to
+      # best_effort (NOPTS too) and paces by the nominal frame_dur —
+      # which drifts on VFR sources. Carry the hw frame's pts over.
+      pts0 = frame.value.pts
       code = LibFF.av_hwframe_transfer_data(dst, frame, 0)
       if code < 0
         @error = "hw frame transfer failed: #{FF.error_string(code)}"
         LibFF.av_frame_unref(frame)
         return nil
       end
+      dst.value.pts = pts0
       LibFF.av_frame_unref(frame) # surface back to the decoder's pool
       return dst
     end
@@ -2137,17 +2468,329 @@ class VideoPlayer
   # Decode the next video frame, converting it to RGBA when it is DUE at
   # `clock` (nil = always — open/seek paths); frames arriving early keep
   # the displayed pixels untouched. Returns false at EOF or error.
+  # ── video demuxer read-ahead (see @ra_q) ─────────────────────────
+
+  # Start the reader on the current demuxer position (fresh open, or a
+  # seek that just ran on the UI side). The queue must be empty.
+  private def ra_start : Nil
+    fmt = @fmt
+    return unless fmt && !@ra_thread
+    @ra_mx.synchronize do
+      @ra_stop = false
+      @ra_eof = false
+    end
+    si = @stream_index
+    @ra_thread = Thread.new { read_ahead_body(fmt, si) }
+  end
+
+  # Stop the reader and drop the queue. Safe to call twice; after it the
+  # demuxer belongs to the UI side again (seek / avformat_close_input).
+  private def ra_stop_and_join : Nil
+    t = @ra_thread
+    if t
+      @ra_mx.synchronize do
+        @ra_stop = true
+        @ra_cv_full.broadcast
+        @ra_cv_empty.broadcast
+      end
+      t.join
+      @ra_thread = nil
+    end
+    @ra_mx.synchronize { ra_clear_locked }
+  end
+
+  private def ra_clear_locked : Nil
+    until @ra_q.empty?
+      pkt = @ra_q.shift
+      LibFF.av_packet_free(pointerof(pkt))
+    end
+    @ra_eof = false
+  end
+
+  # The reader: demux → queue (video stream only). Parks while the queue
+  # is full; on EOF parks for good until a stop (the UI drains what is
+  # left, then flushes the decoder).
+  private def read_ahead_body(fmt : LibFF::AVFormatContext*, si : Int32) : Nil
+    loop do
+      @ra_mx.synchronize do
+        while @ra_q.size >= RA_MAX_PACKETS && !@ra_stop
+          @ra_cv_full.wait(@ra_mx) # woken by every ra_pop
+        end
+        return if @ra_stop
+      end
+      pkt = LibFF.av_packet_alloc
+      if pkt.null?
+        @ra_mx.synchronize { @ra_eof = true; @ra_cv_empty.broadcast }
+        return
+      end
+      code = LibFF.av_read_frame(fmt, pkt)
+      if code < 0
+        LibFF.av_packet_free(pointerof(pkt))
+        @ra_mx.synchronize do
+          @ra_eof = true
+          @ra_cv_empty.broadcast
+          until @ra_stop
+            @ra_cv_full.wait(@ra_mx)
+          end
+        end
+        return
+      end
+      if pkt.value.stream_index == si
+        @ra_mx.synchronize do
+          @ra_q << pkt
+          @ra_cv_empty.signal
+        end
+      else
+        LibFF.av_packet_unref(pkt)
+        LibFF.av_packet_free(pointerof(pkt))
+      end
+    end
+  end
+
+  # Next queued packet (caller owns: av_packet_free after use), or nil
+  # when the queue is empty and the demuxer is at EOF. `wait` blocks on
+  # the reader (open/seek paths — not during playback: a starved tick
+  # just retries on the next one). A pop wakes a reader parked on a
+  # full queue.
+  private def ra_pop(wait : Bool) : LibFF::AVPacket*?
+    @ra_mx.synchronize do
+      while @ra_q.empty? && !@ra_eof && wait && !@ra_stop
+        @ra_cv_empty.wait(@ra_mx)
+      end
+      pkt = @ra_q.shift?
+      @ra_cv_full.signal if pkt
+      pkt
+    end
+  end
+
+  # Tick side of the decode thread (Android): take the due frames and
+  # ship the newest — the plane upload (GPU YUV→RGB) or, for an exotic
+  # wrapper output, the sws copy-back. The stepping scan (seek) keeps
+  # its pts-only contract inside #nv12_cpu_frame. Returns whether a
+  # frame was consumed; demuxer + decoder EOF (queue drained) raises
+  # @video_eof. The tick never waits on the codec: a frame that is not
+  # decoded yet simply lands next tick.
+  private def decode_next_frame_threaded(clock : Float64?) : Bool
+    shipped = false
+    loop do
+      f = dec_pop_due(clock)
+      break unless f
+      fr = f.not_nil!
+      t0 = Time.instant
+      # without the plane path engaged (unsupported / fell back) the
+      # frame goes to sws; #convert_frame keeps the stepping-scan contract
+      r = @nv12 ? nv12_cpu_frame(fr, clock) : :fallback
+      convert_frame(fr, clock) if r == :fallback
+      LibFF.av_frame_free(pointerof(fr))
+      @@dbg_conv_ms += (Time.instant - t0).total_milliseconds
+      @@dbg_pipe_n += 1
+      shipped = true
+      # open/seek step: ONE batch per call, like the sync decoder's one
+      # frame — looping here with clock nil would block on every next
+      # batch and walk the whole file to EOF inside a single open()
+      break if clock.nil?
+    end
+    if !shipped
+      eof = @dec_mx.synchronize { @dec_eof && @dec_q.empty? }
+      if eof
+        @video_eof = true
+        return false
+      end
+      return false if @error
+    end
+    shipped
+  end
+
+  # ── Android decode thread (see @dec_q) ──────────────────────────
+
+  # Start the decoder on the codec's current state (fresh open, or a
+  # seek that just flushed it). The frame queue must be empty.
+  private def dec_start : Nil
+    return if @dec_thread || !@mc
+    cctx = @codec_ctx
+    return unless cctx
+    @dec_mx.synchronize do
+      @dec_stop = false
+      @dec_eof = false
+    end
+    @dec_thread = Thread.new { decode_body(cctx) }
+  end
+
+  # Stop the decoder and drop the frame queue; afterwards the codec
+  # context belongs to the UI side again (flush / free).
+  private def dec_stop_and_join : Nil
+    t = @dec_thread
+    if t
+      @dec_mx.synchronize do
+        @dec_stop = true
+        @dec_cv_full.broadcast
+        @dec_cv_empty.broadcast
+      end
+      t.join
+      @dec_thread = nil
+    end
+    @dec_mx.synchronize do
+      until @dec_q.empty?
+        f = @dec_q.shift
+        LibFF.av_frame_free(pointerof(f))
+      end
+      @dec_eof = false
+    end
+  end
+
+  # The decoder: read-ahead queue → codec → frame queue. Blocks on the
+  # demuxer (ra_pop) when starved and on a full frame queue (paced by the
+  # tick's consumption). Demuxer EOF → flush the codec, drain, park
+  # until stop. A codec error ends the stream like EOF, with @error set.
+  private def decode_body(cctx : LibFF::AVCodecContext*) : Nil
+    frame = LibFF.av_frame_alloc
+    if frame.null?
+      @dec_mx.synchronize { @dec_eof = true; @dec_cv_empty.broadcast }
+      return
+    end
+    finished = false
+    until finished
+      pkt = ra_pop(true)
+      if pkt
+        p = pkt.not_nil!
+        send = LibFF.avcodec_send_packet(cctx, p)
+        LibFF.av_packet_free(pointerof(p))
+        if send < 0 && send != LibFF::AVERROR_EAGAIN && send != LibFF::AVERROR_EOF
+          @error = "send failed: #{FF.error_string(send)}"
+          finished = true
+        end
+      else
+        eof = @ra_mx.synchronize { @ra_stop || @ra_eof }
+        finished = true unless eof
+        break if finished
+        LibFF.avcodec_send_packet(cctx, nil) # drain the decoder
+      end
+      break if finished
+      loop do
+        code = LibFF.avcodec_receive_frame(cctx, frame)
+        if code == 0
+          f = LibFF.av_frame_alloc
+          if f.null? || LibFF.av_frame_ref(f, frame) < 0
+            LibFF.av_frame_free(pointerof(f)) unless f.null?
+            @error = "frame ref failed"
+            LibFF.av_frame_unref(frame)
+            finished = true
+            break
+          end
+          LibFF.av_frame_unref(frame)
+          unless dec_push(f) # stopped while parked on a full queue
+            finished = true
+            break
+          end
+          next
+        end
+        if code == LibFF::AVERROR_EOF
+          @dec_mx.synchronize do
+            @dec_eof = true
+            @dec_cv_empty.broadcast
+            until @dec_stop
+              @dec_cv_full.wait(@dec_mx)
+            end
+          end
+          finished = true
+          break
+        end
+        if code != LibFF::AVERROR_EAGAIN
+          @error = "decode failed: #{FF.error_string(code)}"
+          @dec_mx.synchronize { @dec_eof = true; @dec_cv_empty.broadcast }
+          finished = true
+          break
+        end
+        break # hungry: next packet
+      end
+    end
+    LibFF.av_frame_free(pointerof(frame))
+  end
+
+  # Queue one decoded frame (caller transfers ownership). false = stop
+  # requested while parked on a full queue (the frame is freed here).
+  private def dec_push(f : LibFF::AVFrame*) : Bool
+    ok = false
+    @dec_mx.synchronize do
+      while @dec_q.size >= DEC_MAX_FRAMES && !@dec_stop
+        @dec_cv_full.wait(@dec_mx)
+      end
+      if @dec_stop
+        LibFF.av_frame_free(pointerof(f))
+      else
+        @dec_q << f
+        @dec_cv_empty.signal
+        ok = true
+      end
+    end
+    ok
+  end
+
+  # media seconds of a decoded frame (best pts, NOPTS → nil)
+  private def frame_pts_sec(frame : LibFF::AVFrame*) : Float64?
+    pts = frame.value.pts
+    pts = LibVideoPool.frame_best_pts(frame) if pts == LibFF::NOPTS || pts < 0
+    pts != LibFF::NOPTS && pts >= 0 ? pts_to_seconds(pts) : nil
+  end
+
+  # Take the due frames (pts ≤ clock + 0.6 frame — the displayed-pixels
+  # contract of #convert_frame) and return the newest; the ones it
+  # supersedes are freed (they could not have been shown). nil = nothing
+  # due. clock nil (open/seek): block for the next frame, take all.
+  private def dec_pop_due(clock : Float64?) : LibFF::AVFrame*?
+    taken = nil.as(LibFF::AVFrame*)
+    @dec_mx.synchronize do
+      if clock.nil?
+        while @dec_q.empty? && !@dec_eof && !@dec_stop
+          @dec_cv_empty.wait(@dec_mx)
+        end
+        until @dec_q.empty?
+          g = @dec_q.shift
+          LibFF.av_frame_free(pointerof(taken)) unless taken.null?
+          taken = g
+        end
+      else
+        due = clock + @frame_dur * 0.6
+        while (g = @dec_q.first?)
+          pts = frame_pts_sec(g)
+          break if pts && pts > due
+          g = @dec_q.shift
+          LibFF.av_frame_free(pointerof(taken)) unless taken.null?
+          taken = g
+        end
+      end
+      @dec_cv_full.signal unless taken.null?
+    end
+    taken.null? ? nil : taken
+  end
+
   private def decode_next_frame(clock : Float64? = nil) : Bool
     @@decode_calls += 1
-    fmt = @fmt.not_nil!
+    {% if flag?(:android) %}
+      return decode_next_frame_threaded(clock) if @dec_thread
+    {% end %}
     cctx = @codec_ctx.not_nil!
     frame = @frame.not_nil!
-    pkt = @packet.not_nil!
 
     loop do
+      tr = Time.instant
       code = LibFF.avcodec_receive_frame(cctx, frame)
       if code == 0
         t0 = Time.instant
+        recv_ms = (t0 - tr).total_milliseconds
+        @@dbg_recv_ms += recv_ms
+        @@dbg_recv_max = recv_ms if recv_ms > @@dbg_recv_max
+        if @mc && @nv12
+          # MediaCodec copy-back: a CPU NV12 frame goes to the plane
+          # upload (GPU YUV→RGB) — no sws. :fallback drops to the copy-
+          # back ladder below (exotic wrapper output).
+          r = nv12_cpu_frame(frame, clock)
+          if r != :fallback
+            @@dbg_conv_ms += (Time.instant - t0).total_milliseconds
+            @@dbg_pipe_n += 1
+            return true
+          end
+        end
         if (@zc || @nv12 || @mtl_zc) && @hw_transfer && frame.value.format == @@hw_pix_fmt
           ok = @zc ? (@dx ? dx_frame(frame) : zc_frame(frame))
               : @mtl_zc ? vt_zc_frame(frame) : vt_frame(frame)
@@ -2162,11 +2805,25 @@ class VideoPlayer
         end
         ok = false
         if (cpu = maybe_transfer(frame))
-          convert_frame(cpu, clock)
+          if @batch_hold
+            # keep the newest by reference; the loop's survivor converts
+            # in #flush_hold (a reference, no pixel copy)
+            hf = (@hold_frame ||= LibFF.av_frame_alloc)
+            LibFF.av_frame_unref(hf) if @hold_pending
+            LibFF.av_frame_ref(hf, cpu)
+            @hold_pending = true
+            note_decoded_pts(cpu)
+          else
+            convert_frame(cpu, clock)
+            @tick_conv_ms += (Time.instant - t0).total_milliseconds
+          end
           ok = true
         end
-        if (@hw_transfer || @mc) && @land_target.nil?
-          adapt_tick((Time.instant - t0).total_milliseconds)
+        unless @batch_hold
+          # batched survivors are measured in #flush_hold; the ladder
+          # is fed once per tick, after #blit (see #advance)
+          @@dbg_conv_ms += (Time.instant - t0).total_milliseconds
+          @@dbg_pipe_n += 1
         end
         return ok
       end
@@ -2179,39 +2836,42 @@ class VideoPlayer
         return false
       end
 
-      # decoder is hungry: feed it the next video packet (audio demuxes
-      # through its own context — audio packets here are not ours)
-      loop do
-        code = LibFF.av_read_frame(fmt, pkt)
-        if code == LibFF::AVERROR_EOF
-          # flush the video decoder, then EOF
+      # decoder is hungry: feed it the next video packet from the
+      # read-ahead queue (audio demuxes through its own context; the
+      # reader thread filters to our stream). nil = demuxer at EOF and
+      # the queue drained → flush the decoder and go back to receive
+      # (the drained frames come out there, then AVERROR_EOF ends the
+      # stream); a starved queue (not EOF) → retry next tick — playback
+      # never waits on I/O, open/seek do (ra_pop's wait).
+      tread = Time.instant
+      qpkt = ra_pop(clock.nil?)
+      rms = (Time.instant - tread).total_milliseconds
+      @@dbg_read_ms += rms
+      @@dbg_read_max = rms if rms > @@dbg_read_max
+      @@dbg_read_n += 1
+      unless qpkt
+        eof = @ra_mx.synchronize { @ra_eof }
+        if eof
           LibFF.avcodec_send_packet(cctx, nil)
-          drain = LibFF.avcodec_receive_frame(cctx, frame)
-          if drain == 0
-            if (cpu = maybe_transfer(frame))
-              convert_frame(cpu, clock)
-              return true
-            end
-            return false
-          end
-          @video_eof = true
-          return false
-        elsif code < 0
-          @error = "read failed: #{FF.error_string(code)}"
-          return false
+          next
         end
-        if pkt.value.stream_index == @stream_index
-          send = LibFF.avcodec_send_packet(cctx, pkt)
-          LibFF.av_packet_unref(pkt)
-          if send < 0 && send != LibFF::AVERROR_EAGAIN && send != LibFF::AVERROR_EOF
-            @error = "send failed: #{FF.error_string(send)}"
-            return false
-          end
-          break # packet sent — back to receive
-        else
-          LibFF.av_packet_unref(pkt) # not ours: keep reading
-        end
+        return false
       end
+      pkt = qpkt.not_nil!
+      # the wrapper's send: MediaCodec dequeueInputBuffer (+ waiting for
+      # a free input buffer) — the one decode call outside the recv timer
+      ts0 = Time.instant
+      send = LibFF.avcodec_send_packet(cctx, pkt)
+      sms = (Time.instant - ts0).total_milliseconds
+      @@dbg_send_ms += sms
+      @@dbg_send_max = sms if sms > @@dbg_send_max
+      @@dbg_send_n += 1
+      LibFF.av_packet_free(pointerof(pkt))
+      if send < 0 && send != LibFF::AVERROR_EAGAIN && send != LibFF::AVERROR_EOF
+        @error = "send failed: #{FF.error_string(send)}"
+        return false
+      end
+      # packet sent — back to receive
     end
   end
 
@@ -2428,6 +3088,35 @@ class VideoPlayer
     end
   end
 
+  # End of a batched decode loop: convert the held (newest) frame and
+  # release the reference. Frames it superseded were decoded but never
+  # converted — they could not have been shown anyway.
+  private def flush_hold(clock : Float64?) : Nil
+    @batch_hold = false
+    return unless @hold_pending
+    @hold_pending = false
+    if (hf = @hold_frame)
+      t0 = Time.instant
+      convert_frame(hf, clock)
+      LibFF.av_frame_unref(hf)
+      ms = (Time.instant - t0).total_milliseconds
+      @tick_conv_ms += ms
+      @@dbg_conv_ms += ms
+      @@dbg_pipe_n += 1
+    end
+  end
+
+  # pts bookkeeping of a decoded frame whose pixels are NOT converted
+  # (batch hold) — the stepping-scan contract from #convert_frame: the
+  # displayed pixels stay untouched, @next_pts advances so the loop
+  # progresses. The survivor is counted once, by #convert_frame itself.
+  private def note_decoded_pts(frame : LibFF::AVFrame*) : Nil
+    pts = frame.value.pts
+    pts = LibVideoPool.frame_best_pts(frame) if pts == LibFF::NOPTS || pts < 0
+    @shown_pts = pts != LibFF::NOPTS && pts >= 0 ? pts_to_seconds(pts) : @shown_pts + @frame_dur
+    @next_pts = @shown_pts + @frame_dur
+  end
+
   # sws_scale the decoded frame into @rgba when it is DUE at `clock`
   # (nil = always — the open/seek paths); frames arriving early (video
   # packets read ahead to keep the audio fed) keep the displayed pixels
@@ -2439,7 +3128,7 @@ class VideoPlayer
   private def convert_frame(frame : LibFF::AVFrame*, clock : Float64? = nil) : Nil
     return if frame.value.format == @@hw_pix_fmt # hw frames have no CPU pixels
     pts = frame.value.pts
-    pts = frame.value.best_effort_timestamp if pts == LibFF::NOPTS || pts < 0
+    pts = LibVideoPool.frame_best_pts(frame) if pts == LibFF::NOPTS || pts < 0
     @shown_pts = pts != LibFF::NOPTS && pts >= 0 ? pts_to_seconds(pts) : @shown_pts + @frame_dur
     # stepping scan: pts only, no pixel conversion (invisible; the landed
     # frame converts on the push that clears @land_target)
@@ -2519,7 +3208,9 @@ class VideoPlayer
     return unless @pending_blit
     t0 = Time.instant
     @ctx.textures.update(@texture_id, @width, @height, @rgba) unless @texture_id.zero?
-    @@blit_ms += (Time.instant - t0).total_milliseconds
+    ms = (Time.instant - t0).total_milliseconds
+    @@blit_ms += ms
+    @tick_blit_ms = ms
     @pending_blit = false
   end
 end

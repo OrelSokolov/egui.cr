@@ -14,6 +14,24 @@ module Egui
   # pointer; built on the same popup system as `Ui#menu_button`, so
   # `menu_item` rows close it and a click elsewhere dismisses it.
   struct Response
+    # m2-gc: id контекст-меню и его popup Id — мемо по значению виджетного
+    # id: "context_menu_#{…}" и "popup/#{…}" интерполировались на каждый
+    # #context_menu каждого текстового виджета каждый кадр (TextEditMenu
+    # вешает меню на каждый textarea/label) — уловлено alloc-логом; ср.
+    # Context#context_menu_popup_open? (тот же паттерн, там причины).
+    MENU_ID_MEMO   = {} of UInt64 => String
+    POPUP_ID_MEMO  = {} of UInt64 => Id
+
+    private def context_menu_id : String
+      (MENU_ID_MEMO[@id.value]? ||
+        (MENU_ID_MEMO[@id.value] = "context_menu_#{@id.value}"))
+    end
+
+    private def context_menu_pop_id : Id
+      (POPUP_ID_MEMO[@id.value]? ||
+        (POPUP_ID_MEMO[@id.value] = Id.from("popup/#{context_menu_id}")))
+    end
+
     # `long_press_if` gates the touch long-press opening: when given,
     # the menu opens on a long-press only while the callable holds
     # (text fields pass "a selection already exists" — the Android
@@ -21,7 +39,7 @@ module Egui
     # menus). nil (default) keeps the ungated legacy behavior; the
     # mouse secondary-press path is never gated.
     def context_menu(*, long_press_if : (-> Bool)? = nil, &block : Ui ->) : self
-      menu_id = "context_menu_#{@id.value}"
+      menu_id = context_menu_id
 
       # Open on secondary press (upstream opens on click; press feels
       # snappier and needs no per-button click classification) — or on
@@ -31,7 +49,7 @@ module Egui
       # (labels). The anchor rides `Areas` — unpruned per-frame state —
       # so the popup stays where it was opened, not where the pointer
       # wanders.
-      pop_id = Id.from("popup/#{menu_id}")
+      pop_id = context_menu_pop_id
       pos = nil
       if @ctx.input.secondary_pressed?
         pos = @ctx.input.secondary_pos

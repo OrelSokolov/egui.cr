@@ -31,8 +31,16 @@ module Egui
   class ImageLoader
     # Finished work crossing worker→frame. w == 0 marks a failure
     # (unreadable file / undecodable data) — the path caches as
-    # :failed, never retried.
-    record Finished, path : String, w : Int32, h : Int32, rgba : Bytes
+    # :failed, never retried. `seq` — the submit GENERATION the
+    # result answers: #poll validates it against the path's newest
+    # submit (a newer submit superseded it, or #unload released the
+    # slot — the pixels never land either way). `back` — the POOLED
+    # output buffer the frame's rgba is a view into (nil when the
+    # frame self-allocated): #poll returns it to the buffer pool
+    # after register_rgba consumed the pixels — on every exit path.
+    record Finished, path : String, w : Int32, h : Int32, rgba : Bytes,
+                    box_w : Int32?, box_h : Int32?, seq : Int64,
+                    back : Bytes? = nil
 
     # Frame-side registration budget — a memcpy + GPU packet each,
     # sub-millisecond (folder_gallery's REGISTER_BUDGET).
@@ -68,11 +76,37 @@ module Egui
     # path → decoded pixel size (ready images — SCALED size when the
     # submit carried a box, see #submit).
     getter sizes = {} of String => Vec2
+    # path → the display box the path's CURRENT decode targets (a nil
+    # side = full frame). Latest submit wins — the quality upgrade:
+    # a :ready/:loading slot asked for a LARGER box re-decodes (the
+    # viewer over a grid's 256px tile); the smaller texture keeps
+    # drawing until the bigger one lands. Frame-thread-only, like the
+    # three maps above.
+    @boxes = {} of String => {Int32?, Int32?}
+    # path → seq of the path's NEWEST submitted job. Every submit
+    # bumps the global @seq and stamps the job; #poll accepts a
+    # result only when its seq IS the newest — this one map replaces
+    # both the old box-supersede heuristic and the unload mark:
+    #   * a quality upgrade re-submits → the old job's result is
+    #     stale (seq mismatch) exactly like before;
+    #   * #unload deletes the entry → any in-flight result for the
+    #     released slot is discarded, and a RE-SUBMITTED job (the
+    #     grid asking its 256px tile back after the viewer exit)
+    #     carries a NEW seq, so its result registers — the old
+    #     path-mark approach ate that first result and parked the
+    #     tile in :loading forever.
+    # Frame-thread-only.
+    @latest = {} of String => Int64
+    @seq : Int64 = 0_i64
 
     # A decode job: the path plus the DISPLAY box (px, optional) —
     # the scaled-decode bound (see ImageCodec.decode). nil = unknown
-    # box → full-frame decode.
-    record Job, path : String, box_w : Int32?, box_h : Int32?
+    # box → full-frame decode. `seq` — the generation stamp.
+    # `thumb_only` — the OS thumbnail is the ONLY source (a video tile:
+    # no image decoder for it, and the file is megabytes): nil from
+    # the port fails the job before any read.
+    record Job, path : String, box_w : Int32?, box_h : Int32?, seq : Int64,
+                   thumb_only : Bool = false
 
     @mx = Mutex.new
     @queue = Deque(Job).new
@@ -83,6 +117,120 @@ module Egui
     @ctx : Context?
     @started = false
 
+    # ── idle box-slot eviction ────────────────────────────────────────
+    #
+    # Every #submit pings the path (the grid re-submits its VISIBLE
+    # tiles every frame), so "no ping for TTL seconds" means nobody is
+    # drawing the texture anymore. Box slots idle past the TTL are
+    # unloaded (texture destroyed, maps dropped): without this, a long
+    # scroll retains EVERY tile it passed — a thousand-photo camera
+    # roll parks hundreds of MB of GPU/native memory that never comes
+    # back (the viewer's full frames are swept by the app; the tiles
+    # had no owner). A revisit re-decodes through the cheap paths (OS
+    # thumbnail / EXIF preview) while the spinner arc holds the cell.
+    # nil-box slots (viewer quality) are NOT evicted here — the app's
+    # own sweep owns those (see #full_frame_paths).
+    #
+    # Frame-thread-only state, like the maps above.
+    property idle_ttl = 15.0 # seconds; 0 disables eviction
+    @last_ping = {} of String => Time::Instant
+    @sweep_at : Time::Instant? = nil
+    # Paths the PREVIOUS sweep found idle — eviction requires two
+    # consecutive idle sweeps (guards the first frame after a park:
+    # that frame re-pings its visible tiles one by one, and a sweep
+    # running between the pings must not evict tiles about to be
+    # re-pinged).
+    @idle_marks = Set(String).new
+
+    # ── reusable decode buffers (the m2-gc / object_pool.cr contract,
+    # applied to the two MB-scale allocations of every decode) ──────
+    #
+    # The JPEG plane/block scratch was always pooled (decoder.cr's
+    # @@plane_pool); what still fed the GC per decoded image were the
+    # OUTPUT RGBA buffer (up to tens of MB on a full frame) and the
+    # INPUT compressed bytes (IO::Memory + to_slice copy in
+    # read_bytes). Both are high-water pools now: a worker TAKES a
+    # buffer (smallest fitting — a 256px tile never grabs the 48 MB
+    # viewer buffer), the frame carries a VIEW until register_rgba
+    # memcpy'd the pixels to the GPU, #poll GIVES the buffer back —
+    # on every exit path (registered, failed, dropped, stale). After
+    # warm-up (the largest frame seen) decoding allocates ZERO bytes:
+    # the bdwgc heap stops ratcheting on every viewed photo.
+    #
+    # Cross-thread: workers take, the frame thread gives — one mutex.
+    @buf_mx = Mutex.new
+    @in_pool = [] of Bytes  # compressed file bytes (stat.size-sized)
+    @out_pool = [] of Bytes # decode output (full frame / box-covered)
+
+    # Пул-статистика (диагностика/пробы, инкременты под buf_mx):
+    # fresh — новых аллокаций, recycles — выдач из пула.
+    getter out_fresh = 0
+    getter out_recycles = 0
+    getter in_fresh = 0
+    getter in_recycles = 0
+
+    # The smallest pooled output buffer that fits `need`; none — a
+    # fresh one (the pool grows to the high-water mark, then
+    # stabilizes).
+    private def take_out(need : Int32) : Bytes
+      @buf_mx.synchronize do
+        best = -1
+        @out_pool.each_with_index do |b, i|
+          next if b.size < need
+          best = i if best < 0 || b.size < @out_pool[best].size
+        end
+        if best >= 0
+          @out_recycles += 1
+          return @out_pool.delete_at(best)
+        end
+      end
+      @out_fresh += 1
+      Bytes.new(need)
+    end
+
+    private def give_out(buf : Bytes) : Nil
+      @buf_mx.synchronize { @out_pool << buf }
+    end
+
+    # Same take for the INPUT (compressed) buffer.
+    private def take_in(need : Int32) : Bytes
+      @buf_mx.synchronize do
+        best = -1
+        @in_pool.each_with_index do |b, i|
+          next if b.size < need
+          best = i if best < 0 || b.size < @in_pool[best].size
+        end
+        if best >= 0
+          @in_recycles += 1
+          return @in_pool.delete_at(best)
+        end
+      end
+      @in_fresh += 1
+      Bytes.new(need)
+    end
+
+    private def give_in(buf : Bytes) : Nil
+      @buf_mx.synchronize { @in_pool << buf }
+    end
+
+    # The pooled OUTPUT buffer for a job, when one can be sized up
+    # front: JPEG only (the into-API lives there). Full frame — the
+    # probed w×h×4; a box decode — the covered box doubled per side
+    # (the DCT step granularity: the scaled output that still covers
+    # the box is under 2×box + 16 per axis). nil — not poolable here
+    # (non-JPEG, unknown size): the frame self-allocates as before.
+    private def pooled_out?(bytes : Bytes, box_w : Int32?,
+                            box_h : Int32?) : Bytes?
+      return nil unless ImageCodec.sniff(bytes) == :jpeg
+      need = if box_w && box_h
+               (box_w * 2 + 16) * (box_h * 2 + 16) * 4
+             else
+               ImageCodec.image_size(bytes)
+                 .try { |s| (s.x * s.y * 4).to_i }
+             end
+      need.try { |n| take_out(n) }
+    end
+
     # Remember the Context the results must wake. Called from the
     # frame thread, before the first #submit — the workers start
     # after, so the reference is stable from their point of view.
@@ -90,24 +238,67 @@ module Egui
       @ctx = ctx
     end
 
-    # Ask for a path (frame thread). One job per path for the
-    # loader's lifetime: :loading/:ready/:failed answers itself —
-    # resubmitting a finished path is a no-op. `box_w/box_h` — the
-    # DISPLAY box in pixels: the decode runs SCALED to it (images.cr's
+    # Ask for a path (frame thread). One decode per path per box:
+    # :loading/:ready/:failed answers itself — resubmitting a path
+    # for the SAME (or smaller) box is a no-op — UNLESS the new box
+    # asks for MORE pixels than the one in flight/ready: a quality
+    # upgrade that re-decodes the path (a viewer wanting the screen
+    # over a grid's 256px tile). The old texture keeps drawing until
+    # the bigger one lands (a slot the upgrade left :loading still
+    # returns its ready texture id). :failed is final — no retry
+    # storm. `box_w/box_h` — the DISPLAY box in pixels: the decode
+    # runs SCALED to it (images.cr's
     # 1/2..1/8 component-space averaging — the step that still covers
     # the box, never a smaller texture) whenever the source is
     # larger; ALWAYS pass a box when one is known — never decode a
-    # full 48 MP frame to show a 300 px tile.
+    # full 48 MP frame to show a 300 px tile. `thumb_only` — the OS
+    # thumbnail is the only source (video tiles: see Job); without a
+    # box it is meaningless (ignored).
     def submit(path : String, box_w : Int32? = nil,
-               box_h : Int32? = nil) : Nil
-      return if @state.has_key?(path)
+               box_h : Int32? = nil, thumb_only : Bool = false) : Nil
+      # The "still in use" ping — BEFORE the early returns, so a
+      # :ready/:failed no-op resubmit counts as use (idle eviction,
+      # see #sweep_idle).
+      @last_ping[path] = Time.instant
+      if (cur = @boxes[path]?)
+        return if @state[path]? == :failed
+        return unless box_larger?(box_w, box_h, cur)
+      end
+      @seq += 1
       @state[path] = :loading
-      @mx.synchronize { @queue << Job.new(path, box_w, box_h) }
+      @boxes[path] = {box_w, box_h}
+      @latest[path] = @seq
+      @mx.synchronize { @queue << Job.new(path, box_w, box_h, @seq, thumb_only) }
       # Without execution contexts there are no worker threads: the
       # queue is drained synchronously in #poll.
       {% if compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:without_mt) %}
       start_workers
       {% end %}
+    end
+
+    # Release a path's slot (frame thread): the ready texture is
+    # destroyed (end-of-frame on graphical backends — #destroy_later,
+    # the smaller quad may sit in already-emitted commands), the
+    # maps drop — including @latest, so a decode still in flight is
+    # discarded in #poll (its seq no longer matches). The next
+    # #submit stamps a NEW seq and re-decodes from scratch.
+    def unload(path : String, ctx : Context) : Nil
+      if (id = @textures.delete(path)) && id > 0
+        ctx.textures.destroy_later(id)
+      end
+      @sizes.delete(path)
+      @state.delete(path)
+      @boxes.delete(path)
+      @latest.delete(path)
+      @last_ping.delete(path)
+      @idle_marks.delete(path)
+    end
+
+    # Paths whose current decode target is the FULL frame (nil box —
+    # viewer-quality decodes; image tiles always carry a display box).
+    # A caller sweeping viewer memory evicts exactly these.
+    def full_frame_paths : Array(String)
+      @boxes.reject { |_, box| box[0] || box[1] }.keys
     end
 
     # Drain finished decodes into textures (frame thread; the caller
@@ -118,13 +309,27 @@ module Egui
       {% if compare_versions(Crystal::VERSION, "1.21.0") < 0 || flag?(:without_mt) %}
       # Sync fallback leg: decode here, one per call.
       if (job = @mx.synchronize { @queue.shift? })
-        @finished << (decode(job) || Finished.new(job.path, 0, 0, Bytes.empty))
+        @finished << (decode(job) ||
+          Finished.new(job.path, 0, 0, Bytes.empty, job.box_w, job.box_h,
+                       job.seq))
         budget = 1
       end
       {% end %}
       budget.times do
         res = @mx.synchronize { @finished.shift? }
         break unless res
+        # GENERATION check: a result answers only the path's newest
+        # submit. A newer #submit superseded it (the quality upgrade),
+        # or #unload released the slot — the pixels never land; the
+        # pooled buffer it carries goes home. (Replaces both the old
+        # box-supersede heuristic and the unload path-mark: the mark
+        # ate the FIRST result of a re-submitted slot — the grid
+        # asking its 256px tile back after the viewer exit — parking
+        # the tile in :loading forever.)
+        unless @latest[res.path]? == res.seq
+          give_out(res.back.not_nil!) if res.back
+          next
+        end
         if res.w > 0
           t0 = Time.instant
           id = ctx.textures.register_rgba(res.w, res.h, res.rgba)
@@ -137,12 +342,22 @@ module Egui
                         "(#{res.w}x#{res.h}) → tex #{id}") if ImageLoader.log?
           end
           if id > 0_u64
+            # Quality upgrade landing: the slot's PREVIOUS texture (the
+            # smaller box decode) is orphaned by the overwrite — destroy
+            # it (end-of-frame; the old quad may sit in already-emitted
+            # commands), or every viewed image leaks its tile texture.
+            if (old = @textures[res.path]?) && old > 0 && old != id
+              ctx.textures.destroy_later(old)
+            end
             @textures[res.path] = id
             @sizes[res.path] = Vec2.new(res.w.to_f64, res.h.to_f64)
             @state[res.path] = :ready
           else
             @state[res.path] = :failed
           end
+          # register_rgba consumed the pixels (memcpy is synchronous,
+          # the headless registry dups) — the pooled buffer is free.
+          give_out(res.back.not_nil!) if res.back
         else
           LOG_MX.synchronize do
             STDERR.puts("[img] failed #{File.basename(res.path)}: " \
@@ -150,6 +365,40 @@ module Egui
           end
           @state[res.path] = :failed
         end
+      end
+      sweep_idle(ctx)
+    end
+
+    # Evict box slots nobody has drawn for longer than #idle_ttl (see
+    # the eviction block above). Cadence 2 s; a path must be idle at
+    # TWO consecutive sweeps (the @idle_marks two-pass) — see the
+    # first-frame-after-park guard. Called from #poll only, so it runs
+    # on the frame thread with the same ownership as the maps.
+    private def sweep_idle(ctx : Context) : Nil
+      return if @idle_ttl <= 0.0
+      now = Time.instant
+      if (sw = @sweep_at) && (now - sw).total_seconds < 2.0
+        return
+      end
+      @sweep_at = now
+      idle = [] of String
+      @boxes.each do |path, box|
+        # nil-box = viewer-quality slot (a side is nil) — the app's
+        # #full_frame_paths sweep owns those; evict box slots only
+        # (both sides set — callers pass both or neither).
+        next if box[0].nil? || box[1].nil?
+        next unless (ping = @last_ping[path]?) &&
+                    (now - ping).total_seconds > @idle_ttl
+        idle << path
+      end
+      evict = idle.select { |p| @idle_marks.includes?(p) }
+      @idle_marks = idle.to_set
+      evict.each do |path|
+        LOG_MX.synchronize do
+          STDERR.puts("[img] evict #{File.basename(path)}: idle " \
+                      "> #{@idle_ttl}s") if ImageLoader.log?
+        end
+        unload(path, ctx)
       end
     end
 
@@ -171,7 +420,8 @@ module Egui
               next
             end
             finished = decode(job) ||
-                       Finished.new(job.path, 0, 0, Bytes.empty)
+                       Finished.new(job.path, 0, 0, Bytes.empty,
+                                    job.box_w, job.box_h, job.seq)
             @mx.synchronize { @finished << finished }
             @ctx.try(&.request_repaint)
           end
@@ -190,24 +440,108 @@ module Egui
     # have different fixers).
     private def decode(job : Job) : Finished?
       t0 = Time.instant
+      # OS-thumbnail fast path: the MediaProvider cache on Android
+      # (loadThumbnail — the old DCIM/.thumbnails successor), QuickLook /
+      # the shell cache on the desktop for thumb_only (video) jobs —
+      # JPEG bytes at the display box. No full SAF read (megabytes
+      # through IPC), no full-frame entropy decode. nil — not a media
+      # uri / provider refused: the full path below — except a
+      # thumb_only job: the OS thumbnail was its only source (a video
+      # tile — the file read below would be megabytes for nothing), it
+      # fails here, the caller's :failed holds the cell.
+      if job.box_w && job.box_h
+        thumb = if job.thumb_only
+                  Egui::SystemPorts::Storage.video_thumbnail_bytes?(job.path,
+                    job.box_w.not_nil!, job.box_h.not_nil!)
+                else
+                  Egui::SystemPorts::Storage.thumbnail_bytes?(job.path,
+                    job.box_w.not_nil!, job.box_h.not_nil!)
+                end
+        if (thumb)
+          out_buf = pooled_out?(thumb, job.box_w, job.box_h)
+          result = ImageCodec.decode_with_engine(thumb, job.box_w,
+                                                 job.box_h, out_buf)
+          give_out(out_buf.not_nil!) if out_buf &&
+            !(result && result.frame.rgba.to_unsafe == out_buf.to_unsafe)
+          if result
+            frame = result.frame
+            back = out_buf if out_buf &&
+                              frame.rgba.to_unsafe == out_buf.to_unsafe
+            LOG_MX.synchronize do
+              STDERR.puts("[img] thumb #{File.basename(job.path)}: " \
+                          "#{(Time.instant - t0).total_milliseconds.round(1)}ms " \
+                          "(#{frame.width}x#{frame.height}" \
+                          "#{back ? " · pooled" : ""}) — #{result.way}") if ImageLoader.log?
+            end
+            return Finished.new(job.path, frame.width, frame.height,
+                                frame.rgba, job.box_w, job.box_h,
+                                job.seq, back)
+          end
+        end
+      end
+      return nil if job.thumb_only
       stat = Egui::SystemPorts::Storage.stat(job.path)
       return nil unless stat && !stat.dir && stat.size <= READ_CAP
-      bytes = Egui::SystemPorts::Storage.read_bytes(job.path, cap: READ_CAP)
+      # INPUT — into a pooled buffer (read_bytes_into: no IO::Memory,
+      # no to_slice copy); the view dies with the decode, the buffer
+      # goes straight back to the pool after it.
+      in_buf = take_in({stat.size.to_i32, 1}.max)
+      bytes = Egui::SystemPorts::Storage.read_bytes_into(job.path, in_buf)
       t_read = Time.instant
-      return nil unless bytes
-      if (result = ImageCodec.decode_with_engine(bytes, job.box_w, job.box_h))
+      if bytes.nil?
+        give_in(in_buf)
+        return nil
+      end
+      # OUTPUT — a pooled buffer when sizeable up front (see
+      # #pooled_out?); the frame is a VIEW into it, carried by the
+      # Finished record (`back`) until register_rgba memcpy'd the
+      # pixels — #poll returns it to the pool.
+      out_buf = pooled_out?(bytes, job.box_w, job.box_h)
+      result = ImageCodec.decode_with_engine(bytes, job.box_w, job.box_h,
+                                             out_buf)
+      give_in(in_buf)
+      if result
         frame = result.frame
+        back = out_buf if out_buf &&
+                          frame.rgba.to_unsafe == out_buf.to_unsafe
+        give_out(out_buf.not_nil!) if out_buf && !back
         dt = Time.instant
         LOG_MX.synchronize do
           STDERR.puts("[img] decode #{File.basename(job.path)}: " \
                       "read #{(t_read - t0).total_milliseconds.round(1)}ms, " \
                       "decode #{(dt - t_read).total_milliseconds.round(1)}ms " \
                       "(#{frame.width}x#{frame.height}" \
-                      "#{job.box_w ? " scaled for box #{job.box_w}x#{job.box_h}" : ""})" \
+                      "#{job.box_w ? " scaled for box #{job.box_w}x#{job.box_h}" : ""}" \
+                      "#{back ? " · pooled" : ""})" \
                       " — #{result.way}") if ImageLoader.log?
         end
-        Finished.new(job.path, frame.width, frame.height, frame.rgba)
+        Finished.new(job.path, frame.width, frame.height, frame.rgba,
+                     job.box_w, job.box_h, job.seq, back)
+      else
+        give_out(out_buf.not_nil!) if out_buf
+        nil
       end
+    end
+
+    # ── quality-upgrade comparison ──────────────────────────────────
+
+    # Box area in pixels; a nil side = full-frame decode — larger than
+    # any box, ties only with another nil. (Mixed nil/px boxes don't
+    # occur: callers pass both sides or neither.)
+    private def box_area(w : Int32?, h : Int32?) : Float64?
+      return nil if w.nil? || h.nil?
+      w.to_f64 * h.to_f64
+    end
+
+    # Does the (w,h) box ask for MORE pixels than `cur`? Strictly
+    # greater area wins — equal/smaller answers from the cache.
+    private def box_larger?(w : Int32?, h : Int32?,
+                            cur : {Int32?, Int32?}) : Bool
+      new = box_area(w, h)
+      old = box_area(*cur)
+      return true if new.nil? && !old.nil?
+      return false if new.nil? || old.nil?
+      new > old
     end
   end
 end

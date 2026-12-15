@@ -257,6 +257,13 @@ public class EguiCrActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         instance = this;
+        // Alarm ring over the lockscreen: the full-screen intent of
+        // EguiCrAlarmService launches this activity with the screen off
+        // or the keyguard up — show over the keyguard and light the
+        // display, so the ring UI (the dismiss slider) is visible the
+        // moment the alarm fires, like AOSP DeskClock's AlarmActivity.
+        setShowWhenLocked(true);
+        setTurnScreenOn(true);
         // System-ports bridge: mirror the system clipboard into native
         // (the only thread allowed to read it is this one). Our own sets
         // fire the listener too — the native cache is idempotent.
@@ -955,8 +962,34 @@ public class EguiCrActivity extends NativeActivity {
                         + "\t" + (c.isNull(3) ? "" : c.getString(3));
             } finally { c.close(); }
         } catch (Exception e) {
-            android.util.Log.i("egui_cr", "treeStat failed: " + e);
-            return null;
+            // MediaStore (media content uris, SystemPorts::Storage.media_images)
+            // rejects the documents column set ("Invalid column
+            // last_modified"): retry without the timestamp — mime/_size/
+            // _display_name are valid there; mtime falls back to 0 (the
+            // decode path needs dir+size; the gallery's names/sizes come
+            // from the MediaStore listing itself).
+            try {
+                Uri u = Uri.parse(uri);
+                Uri doc = DocumentsContract.isTreeUri(u) ? docUriOf(u) : u;
+                if (doc == null) return null;
+                Cursor c = a.getContentResolver().query(doc, new String[]{
+                        DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        DocumentsContract.Document.COLUMN_SIZE,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                        null, null, null);
+                if (c == null) return null;
+                try {
+                    if (!c.moveToFirst()) return null;
+                    boolean dir = DocumentsContract.Document.MIME_TYPE_DIR
+                            .equals(c.getString(0));
+                    return (dir ? "D" : "F") + "\t" + c.getLong(1) + "\t0\t"
+                            + (c.isNull(2) ? "" : c.getString(2));
+                } finally { c.close(); }
+            } catch (Exception e2) {
+                android.util.Log.i("egui_cr",
+                        "treeStat failed: " + e + " / " + e2);
+                return null;
+            }
         }
     }
 
@@ -1152,6 +1185,191 @@ public class EguiCrActivity extends NativeActivity {
                 } catch (Exception e) { /* activity not attached */ }
             }
         });
+    }
+
+    // MediaStore list (SystemPorts::Android.media_images): the indexed
+    // media library — ALL device images AND videos, newest first, ONE
+    // query. The SAF alternative (treeList) walks the tree with one
+    // children query per folder, and the ExternalStorageProvider stats
+    // every file through FUSE — seconds on a real photo library. Needs
+    // READ_MEDIA_IMAGES (Android 13+) / READ_EXTERNAL_STORAGE (older),
+    // declared via octo.yml "media_images" and granted at runtime —
+    // the same poll-request pattern as the camera/mic gates. Videos
+    // additionally need READ_MEDIA_VIDEO ("media_video", API 33+):
+    // without it MediaProvider filters the video rows out and an
+    // images-only app gets the old images-only list.
+    private static String mediaImagesPermission() {
+        return android.os.Build.VERSION.SDK_INT >= 33
+                ? android.Manifest.permission.READ_MEDIA_IMAGES
+                : android.Manifest.permission.READ_EXTERNAL_STORAGE;
+    }
+
+    // READ_MEDIA_VIDEO splits off READ_MEDIA_IMAGES on API 33; older
+    // devices cover video by the same READ_EXTERNAL_STORAGE.
+    private static String mediaVideoPermission() {
+        return android.os.Build.VERSION.SDK_INT >= 33
+                ? android.Manifest.permission.READ_MEDIA_VIDEO
+                : mediaImagesPermission();
+    }
+
+    public static boolean hasMediaImagesPermission() {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            return a.checkSelfPermission(mediaImagesPermission())
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Exception e) { return false; }
+    }
+
+    public static boolean hasMediaVideoPermission() {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            return a.checkSelfPermission(mediaVideoPermission())
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Exception e) { return false; }
+    }
+
+    public static void requestMediaImagesPermission() {
+        final EguiCrActivity a = instance;
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (!hasMediaImagesPermission())
+                        a.requestPermissions(
+                            new String[]{mediaImagesPermission()}, 1005);
+                } catch (Exception e) { /* activity not attached */ }
+            }
+        });
+    }
+
+    public static void requestMediaVideoPermission() {
+        final EguiCrActivity a = instance;
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (!hasMediaVideoPermission())
+                        a.requestPermissions(
+                            new String[]{mediaVideoPermission()}, 1006);
+                } catch (Exception e) { /* activity not attached */ }
+            }
+        });
+    }
+
+    // mediaImages(limit) → "name\tsize\tmtime\turi" per line — images
+    // AND videos (media_type 1/3) through the Files collection, newest
+    // first. uri — the typed media uri (content://media/external/
+    // {images,video}/media/<id>): treeStat/treeRead/openMediaFd accept
+    // plain content uris, loadThumbnail keys on the typed form, so the
+    // app's decode path keeps working. null = no permission / query
+    // failed.
+    // NOTE: no "LIMIT n" suffix in the sortOrder — MIUI's MediaProvider
+    // rejects it ("Invalid token LIMIT"); the limit is applied by
+    // stopping the cursor early (rows stream lazily anyway).
+    public static String mediaImages(int limit) {
+        EguiCrActivity a = instance;
+        if (a == null) return null;
+        long t0 = android.os.SystemClock.elapsedRealtime();
+        try {
+            if (!hasMediaImagesPermission()) {
+                android.util.Log.i("egui_cr", "mediaImages: no permission");
+                return null;
+            }
+            Uri images = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            Uri videos = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+            android.database.Cursor c = a.getContentResolver().query(
+                    android.provider.MediaStore.Files.getContentUri("external"),
+                    new String[]{
+                            android.provider.MediaStore.Files.FileColumns._ID,
+                            android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE,
+                            android.provider.MediaStore.Files.FileColumns.DISPLAY_NAME,
+                            android.provider.MediaStore.Files.FileColumns.SIZE,
+                            android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED},
+                    android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE + " IN ("
+                            + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE + ","
+                            + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")",
+                    null,
+                    android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED + " DESC");
+            if (c == null) return null;
+            StringBuilder sb = new StringBuilder();
+            int n = 0;
+            try {
+                while (c.moveToNext() && n < limit) {
+                    String name = c.getString(2);
+                    if (name == null) continue;
+                    Uri base = c.getInt(1) == android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                            ? videos : images;
+                    Uri uri = android.content.ContentUris.withAppendedId(base, c.getLong(0));
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(name.replace('\t', ' ').replace('\n', ' '))
+                      .append('\t').append(c.getLong(3))
+                      .append('\t').append(c.getLong(4))
+                      .append('\t').append(uri.toString());
+                    n++;
+                }
+            } finally { c.close(); }
+            android.util.Log.i("egui_cr", "mediaImages: " + n + " rows in "
+                    + (android.os.SystemClock.elapsedRealtime() - t0) + "ms");
+            return sb.toString();
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "mediaImages failed: " + e);
+            return null;
+        }
+    }
+
+    // openMediaFd(uri) → a DETACHED read fd for a content uri (-1 =
+    // refused / not a content uri). The caller owns the raw fd: a
+    // file-path player (FFmpeg file: protocol) opens "/proc/self/fd/<n>"
+    // — a path it can open and seek — while the fd stays open, and
+    // closes it with close(2) when playback ends (Storage#
+    // release_playback_path). detachFd: Java's PFD must not close it
+    // under us on GC.
+    public static int openMediaFd(String uri) {
+        EguiCrActivity a = instance;
+        if (a == null) return -1;
+        try {
+            android.os.ParcelFileDescriptor pfd = a.getContentResolver()
+                    .openFileDescriptor(Uri.parse(uri), "r");
+            if (pfd == null) return -1;
+            return pfd.detachFd();
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "openMediaFd failed: " + e);
+            return -1;
+        }
+    }
+
+    // mediaThumbnail(uri, w, h) → JPEG bytes of the OS's cached
+    // miniature for a media uri: ContentResolver.loadThumbnail — the
+    // successor of the old DCIM/.thumbnails/.thumbdata (MediaProvider
+    // keeps pregenerated minis; on a miss it generates and caches).
+    // The app's image loader uses these instead of reading the FULL
+    // photo through a SAF stream (megabytes over IPC) and decoding the
+    // full frame. null = not available (not a media uri / refused) —
+    // the caller falls back to the full read.
+    public static byte[] mediaThumbnail(String uri, int w, int h) {
+        EguiCrActivity a = instance;
+        if (a == null) return null;
+        long t0 = android.os.SystemClock.elapsedRealtime();
+        try {
+            android.graphics.Bitmap bmp = a.getContentResolver().loadThumbnail(
+                    Uri.parse(uri), new android.util.Size(w, h), null);
+            if (bmp == null) return null;
+            try {
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(32 * 1024);
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, bo);
+                android.util.Log.i("egui_cr", "mediaThumbnail: " + bmp.getWidth() + "x"
+                        + bmp.getHeight() + " in "
+                        + (android.os.SystemClock.elapsedRealtime() - t0) + "ms");
+                return bo.toByteArray();
+            } finally {
+                bmp.recycle();
+            }
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "mediaThumbnail failed: " + e);
+            return null;
+        }
     }
 
     // Called from the native shim (sokol loop thread) via JNI.
@@ -1548,6 +1766,57 @@ public class EguiCrActivity extends NativeActivity {
     // — see EguiCrAlarmService.playSound.
     public static boolean alarmPlaySound(String path) {
         return EguiCrAlarmService.playSound(path);
+    }
+
+    // Prime the ring sound the service plays at delivery: the app
+    // publishes the file path at arm time (EguiCrAlarmService.onStartCommand
+    // rings immediately; the app-side alarmPlaySound only watches or
+    // restarts it).
+    public static boolean alarmSetSoundPath(String path) {
+        EguiCrAlarmService.setSoundPath(path);
+        return true;
+    }
+
+    // Battery optimization exemption — a SOFT recommendation surface
+    // for alarm apps (the dontkillmyapp guidance: OEM battery managers
+    // kill the process the alarms were armed from). Never a gate: the
+    // request may be unavailable on a given ROM and the app works
+    // regardless. batteryIgnored reports the current state;
+    // batteryRequest opens the system dialog where the ROM has one,
+    // falling back to the optimization list page.
+    public static int batteryIgnored() {
+        EguiCrActivity a = instance;
+        if (a == null) return 0;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager)
+                a.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(
+                a.getPackageName()) ? 1 : 0;
+        } catch (Exception e) { return 0; }
+    }
+
+    public static boolean batteryRequest() {
+        EguiCrActivity a = instance;
+        if (a == null) return false;
+        try {
+            android.net.Uri pkg = android.net.Uri.fromParts("package",
+                a.getPackageName(), null);
+            a.startActivity(new Intent(
+                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                pkg));
+            return true;
+        } catch (Exception e) {
+            // No dialog on this ROM (or the REQUEST permission is not
+            // declared) — the optimization list is the stock fallback.
+            try {
+                a.startActivity(new Intent(
+                    android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                return true;
+            } catch (Exception e2) {
+                android.util.Log.i("egui_cr", "battery request failed: " + e2);
+                return false;
+            }
+        }
     }
 
     public static boolean alarmStopSound() {

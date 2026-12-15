@@ -249,8 +249,13 @@ end
 # `rake download:ffmpeg`): an FFMPEG_DIR-shaped SDK root whose ABI matches
 # examples/video/ffmpeg.cr's hand-rolled struct offsets (libavformat 61 /
 # libavcodec 61 / libavutil 59 — FFmpeg 7.1.x; never point these probes
-# at 8.x+). Also holds the avformat/avcodec/... import libs the video
-# example's @[Link]s resolve against, and the runtime DLLs.
+# at a newer major). The desktop link may still resolve to a newer
+# system FFmpeg (Homebrew: 9.x) — the fields whose offsets drift between
+# majors are read through the C accessors in backend/video_pool.c
+# (LibVideoPool.frame_*/cctx_*), the rest of the structs stay 7.1-pinned
+# and unused fields must stay unused. Also holds the avformat/avcodec/...
+# import libs the video example's @[Link]s resolve against, and the
+# runtime DLLs.
 VENDORED_FFMPEG_SDK = "vendor/ffmpeg"
 
 def ffmpeg_include_flag

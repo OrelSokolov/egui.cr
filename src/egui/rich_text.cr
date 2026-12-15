@@ -49,6 +49,23 @@ module Egui
       @link_spans.clear
     end
 
+    # m2-gc: перенос плоского содержимого другого RichText в этот —
+    # пул-путь Ui#rich (Label из пула копирует поля, источник не
+    # мутируется и живёт сколько хочет приложению). link_spans не
+    # копируются: они лениво выводятся из @text в #styled_runs.
+    def copy_from(other : RichText) : Nil
+      @text = other.text
+      @size = other.size
+      @color = other.color
+      @underline = other.underline?
+      @bold = other.bold?
+      @italic = other.italic?
+      @code = other.code?
+      @strikethrough = other.strikethrough?
+      @family = other.family
+      @link_spans.clear
+    end
+
     def family(f : String) : RichText
       @family = f
       self

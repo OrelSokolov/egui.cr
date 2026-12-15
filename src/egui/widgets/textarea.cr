@@ -208,6 +208,11 @@ module Egui
       vel_id = scroll_id.child(3)
       memory.use_id(anchor_id)
       memory.use_id(vel_id)
+      # scroll_id держит History кинетик-скролла в @scroll_histories —
+      # без метки end-frame prune выметал её каждый кадр и History
+      # рождался заново (m2-gc, alloc-лог: 12 текстовых панелей
+      # html_gallery × 40 Б/кадр).
+      memory.use_id(scroll_id)
 
       line_h = font_size * Fonts::LINE_H_FACTOR
       pad = style.spacing.button_padding

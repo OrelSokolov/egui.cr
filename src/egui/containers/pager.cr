@@ -1,14 +1,21 @@
 # Horizontal swipe pager / carousel — plans/todo/mobile_widgets.md #17,
 # Phase 5. The mobile "pages" container: N full-width pages, a
-# horizontal drag slides the strip, release settles on the nearest
-# page (round of the finger travel). Selection follows the app-owned
+# horizontal drag slides the strip, release commits on a QUARTER of
+# the page width of travel OR a flick (smoothed pointer velocity in
+# the drag's direction) — a slow sub-threshold drag snaps back.
+# `vertical: true` turns the strip 90°: pages stack top-to-bottom,
+# the drag and the flick read off the Y axis — a photo viewer's
+# up/down film strip; the commit math is axis-symmetric.
+# Selection follows the app-owned
 # Checkbox/Tabs pattern: the app passes the current page in and reads
 # the swipe-changed one back through `Response#changed?` +
-# `Pager#page` (or the `Ui#pager` helper's `on_change`). A
-# programmatic selection change (the app passes a different page)
-# animates there too — the displayed translation is always
-# `animate_value_with_time` towards `-page * width`, so one code path
-# covers finger release, external jumps and the initial state.
+# `Pager#page` (or the `Ui#pager` helper's `on_change`). A finger
+# release eases to the nearest page (`SETTLE_TIME`); a PROGRAMMATIC
+# selection change (the app passes a different page with no finger
+# behind it this frame) SNAPS — an external jump, e.g. a tile tap
+# deep in a gallery, must not fly the strip across every page in
+# between (the native-viewer behavior); the swipe settle is one page
+# away and keeps its ease.
 #
 # State (the float translation of page 0) lives in Memory's IdTypeMap
 # keyed by the pager id — like Tabs' carousel offset. The animated
@@ -25,9 +32,8 @@
 # the pager keeps the drags — the same ordering as SwipeItem's row.
 #
 # V1 simplifications (honest, documented):
-# * no flick velocity: the page choice at release is pure distance
-#   (round of the travel fraction) — a slow half-width drag switches,
-#   a quick short flick does not.
+# * one page per release: the commit is at most ±1 page however far
+#   or fast the drag went (a multi-page fling doesn't cascade).
 # * the viewport height is the `height` constructor parameter (or the
 #   `pager.height` style key) — pages are not measured; oversized
 #   content is clipped, not grown.
@@ -41,23 +47,42 @@ module Egui
 
     OFFSET_SALT = 0x9A0_u64
     PAGE_SALT   = 0x9B0_u64
+    SCRUB_SALT  = 0x9C0_u64
 
     SETTLE_TIME = 0.22
 
-    ROOT_CLASS = "pager"
+    # Release commit thresholds: a quarter of the page width of finger
+    # travel, or a flick (smoothed pointer velocity, px/s, in the
+    # swipe's direction) — a short fast swipe switches too.
+    COMMIT_FRACTION = 0.25
+    FLING_VELOCITY  = 400.0
 
+    # The scrub bar's thumb: minimum width (a touch target) and the
+    # track inset from the pager's sides.
+    THUMB_MIN = 28.0
+
+    ROOT_CLASS = "pager"
     def style_class : String?
       ROOT_CLASS
     end
 
     def style_properties : Array(StyleProp)
-      [StyleProp.new("height", :number, min: 0.0)]
+      [StyleProp.new("height", :number, min: 0.0),
+       # The scrub bar (scrollbar: true): the fill under the bar, the
+       # track and the thumb, and the bar's hit height. Colors default
+       # to neutral grays — the app skins the bar via the `pager` class
+       # (a dark photo viewer fills the bar with its cinema color).
+       StyleProp.new("bar_fill", :color),
+       StyleProp.new("track_color", :color),
+       StyleProp.new("thumb_color", :color),
+       StyleProp.new("scrub_height", :number, min: 0.0)]
     end
 
     getter page : Int32
 
     def initialize(@pages : Int32, selected : Int32 = 0,
                    @height : Float64 = 200.0, id : String? = nil,
+                   @scrollbar : Bool = false, @vertical : Bool = false,
                    &page_block : Ui, Int32 ->)
       @id_name = id
       @page_block = page_block
@@ -75,25 +100,50 @@ module Egui
       vars = style_vars(ui, id)
       height = vars.f64("height", @height)
       w = ui.available_width
+      bar_h = @scrollbar && @pages > 1 ?
+                vars.f64("scrub_height", 26.0) : 0.0
+      view_h = {height - bar_h, 1.0}.max
 
-      viewport = ui.allocate_at_least(Vec2.new(w, height))
-      return ui.interact(viewport, id, Sense.none) if @pages <= 1 || w <= 0.0
+      viewport = ui.allocate_at_least(Vec2.new(w, view_h))
+      # A single page still renders its content: a one-photo viewer
+      # must not be a blank strip (there is nothing to SWIPE — the
+      # drag/commit machinery below all degenerates to a no-op at
+      # span 0). Zero pages or zero width — nothing to draw at all.
+      return ui.interact(viewport, id, Sense.none) if @pages < 1 || w <= 0.0
 
       response = ui.interact(viewport, id, Sense.drag)
       response.mark_changed if response.clicked?
 
-      # The strip's translation x: 0 shows page 0, -span shows the
-      # last page. Stored per id: the raw finger position while
-      # dragging, the settled target otherwise.
+      # The strip's translation along the pager's axis: 0 shows page
+      # 0, -span shows the last page. Stored per id: the raw finger
+      # position while dragging, the settled target otherwise.
+      # `vertical: true` stacks the pages top-to-bottom and reads the
+      # drag off the Y axis (a photo viewer's film strip) — the commit
+      # math is axis-symmetric, only the deltas and the page step swap.
       state_id = id.child(OFFSET_SALT)
       # No widget is minted under this id — keep its IdTypeMap cell
       # (and the animation keyed here) alive across frames.
       ctx.memory.use_id(state_id)
-      span = (@pages - 1) * w
-      prev = ctx.memory.data.get_f64(state_id, -@page.to_f64 * w)
+      step = @vertical ? view_h : w
+      span = (@pages - 1) * step
+      target = ->(i : Int32) { -i.to_f64 * step }
+      prev = ctx.memory.data.get_f64(state_id, Float64::NAN)
+      if prev.nan?
+        # The offset cell was PRUNED while this pager wasn't rendering
+        # (a back nav, another route). The ANIMATION outlives the cell
+        # — easing from the lingering anim would fly the strip from
+        # wherever the last visit left it, across every page in
+        # between. Start at the commanded page, instantly, and sync
+        # the anim manager (a stale anim would otherwise retarget from
+        # the past on the next #animate call).
+        prev = target.call(@page)
+        ctx.memory.data.set_f64(state_id, prev)
+        ctx.animate_value_with_time(state_id, prev, 0.0)
+      end
       display =
         if response.dragged?
-          raw = (prev + response.drag_delta.x).clamp(-span, 0.0)
+          drag = @vertical ? response.drag_delta.y : response.drag_delta.x
+          raw = (prev + drag).clamp(-span, 0.0)
           ctx.memory.data.set_f64(state_id, raw)
           # Sync the animation manager to the finger (zero duration =
           # snap): the release retarget must ease FROM the drag
@@ -104,27 +154,68 @@ module Egui
           raw
         else
           if response.drag_stopped?
-            idx = (-prev / w).round.to_i.clamp(0, @pages - 1)
+            # Release commit — a QUARTER of the page size (round =
+            # half felt strict: the swipe demanded half the screen) OR
+            # a flick: a fast short swipe switches too (the smoothed
+            # pointer velocity in the drag's direction). Travel is
+            # measured from the page the drag started on; a slow
+            # sub-threshold drag still snaps back.
+            travel = prev + @page.to_f64 * step # px, < 0 — палец ушёл «вперёд»
+            vel = @vertical ? ctx.input.pointer_velocity.y : ctx.input.pointer_velocity.x
+            idx = if travel <= -COMMIT_FRACTION * step || vel <= -FLING_VELOCITY
+                    @page + 1
+                  elsif travel >= COMMIT_FRACTION * step || vel >= FLING_VELOCITY
+                    @page - 1
+                  else
+                    @page
+                  end
+            idx = idx.clamp(0, @pages - 1)
             if idx != @page
               @page = idx
               response.mark_changed
               ctx.request_repaint
             end
-            ctx.memory.data.set_f64(state_id, -@page.to_f64 * w)
+            ctx.memory.data.set_f64(state_id, target.call(@page))
           end
-          ctx.animate_value_with_time(state_id, -@page.to_f64 * w, SETTLE_TIME)
+          if (prev + @page.to_f64 * step).abs > step
+            # EXTERNAL jump: the strip stands more than a page away
+            # from the commanded page with no finger behind it (a
+            # tile tap deep in a gallery, a list → detail navigation —
+            # the offset cell survives page revisits even when the
+            # page cell got pruned). Snap: both the raw offset and
+            # the animation — easing would fly the strip across every
+            # page in between (a 0.22 s blur of unrelated photos).
+            # Adjacent moves (arrows, the swipe settle) keep their
+            # ease.
+            ctx.memory.data.set_f64(state_id, target.call(@page))
+            ctx.animate_value_with_time(state_id, target.call(@page), 0.0)
+          else
+            ctx.animate_value_with_time(state_id, target.call(@page), SETTLE_TIME)
+          end
         end
 
       # One child Ui per visible page, translated with the strip and
       # clipped to the viewport (painter clip only — hit-testing keeps
       # the parent's clip, and page content belongs to the viewport's
-      # interaction in v1).
+      # interaction in v1). Vertical: the strip runs down the Y axis,
+      # each page a full viewport tall.
       outer_clip = ui.painter.clip
       @pages.times do |i|
-        prect = Rect.from_min_size(
-          Pos2.new(viewport.min.x + i.to_f64 * w + display, viewport.min.y),
-          Vec2.new(w, height))
-        next if prect.right <= viewport.left || prect.left >= viewport.right
+        prect =
+          if @vertical
+            Rect.from_min_size(
+              Pos2.new(viewport.min.x, viewport.min.y + i.to_f64 * step + display),
+              Vec2.new(w, view_h))
+          else
+            Rect.from_min_size(
+              Pos2.new(viewport.min.x + i.to_f64 * step + display, viewport.min.y),
+              Vec2.new(w, height))
+          end
+        if @vertical
+          next if prect.bottom <= viewport.top || prect.top >= viewport.bottom
+        else
+          next if prect.right <= viewport.left || prect.left >= viewport.right
+        end
         child = ui.child_ui(prect, id.child(PAGE_SALT + i.to_u64))
         ui.painter.clip = Rect.new(
           Pos2.new({outer_clip.min.x, viewport.min.x}.max,
@@ -134,6 +225,49 @@ module Egui
         @page_block.call(child, i)
       end
       ui.painter.clip = outer_clip
+
+      # ── the scrub bar (scrollbar: true): the pager's own scrollbar ──
+      # A thin draggable strip under the pages (a photo viewer's
+      # timeline): the thumb is 1/N of the track, positioned at the
+      # current page; dragging scrubs the strip page by page — the
+      # commanded page goes out through the SAME changed?/on_change
+      # channel as a swipe (the app mirrors it back as `selected`).
+      # The thumb follows the finger while dragging.
+      if bar_h > 0.0
+        bar = Rect.from_min_size(
+          Pos2.new(viewport.min.x, viewport.max.y), Vec2.new(w, bar_h))
+        visuals = ui.style.visuals
+        ctx = ui.ctx
+        if (fill = vars.color?("bar_fill"))
+          ui.painter.rect(bar, 0.0, fill)
+        end
+        track_x = bar.min.x + 8.0
+        track_w = {bar.width - 16.0, 1.0}.max
+        ui.painter.rect(Rect.from_min_size(
+          Pos2.new(track_x, bar.center.y - 1.5),
+          Vec2.new(track_w, 3.0)), 1.5,
+          vars.color("track_color", Egui::Color32.new(0x3A, 0x41, 0x55, 0xFF)))
+        bar_resp = ui.interact(bar, id.child(SCRUB_SALT), Sense.drag)
+        thumb_w = {track_w / @pages, THUMB_MIN}.max
+        span = {track_w - thumb_w, 1.0}.max
+        frac =
+          if bar_resp.dragged? && (pos = ctx.input.pointer_pos)
+            f = ((pos.x - track_x - thumb_w / 2) / span).clamp(0.0, 1.0)
+            page = (f * (@pages - 1)).round.to_i
+            if page != @page
+              @page = page
+              response.mark_changed
+              ctx.request_repaint
+            end
+            f # ползунок под пальцем
+          else
+            @page.to_f64 / (@pages - 1)
+          end
+        ui.painter.rect(Rect.from_min_size(
+          Pos2.new(track_x + span * frac, bar.center.y - 5.0),
+          Vec2.new(thumb_w, 10.0)), 5.0,
+          vars.color("thumb_color", Egui::Color32.new(0xC7, 0xCB, 0xD6, 0xFF)))
+      end
 
       response
     end
@@ -149,10 +283,17 @@ class Egui::Ui
   # `Response#changed?` reports a swipe-driven page change and
   # `on_change` fires with the new index (the app mirrors it into its
   # own state and passes it back as `selected` next frame).
+  # `scrollbar: true` — the pager's scrub bar (a draggable timeline
+  # under the pages, skinnable via the `pager` ecss class); scrubbing
+  # reports through the same on_change.
+  # `vertical: true` — the pages stack top-to-bottom and the swipe
+  # reads off the Y axis (up/down instead of left/right).
   def pager(pages : Int32, selected : Int32 = 0, id : String? = nil,
             height : Float64 = 200.0, on_change : (Int32 ->)? = nil,
+            scrollbar : Bool = false, vertical : Bool = false,
             &page_block : Ui, Int32 ->) : Response
-    widget = Pager.new(pages, selected, height, id: id, &page_block)
+    widget = Pager.new(pages, selected, height, id: id,
+      scrollbar: scrollbar, vertical: vertical, &page_block)
     response = add(widget)
     if response.changed? && (cb = on_change)
       cb.call(widget.page)

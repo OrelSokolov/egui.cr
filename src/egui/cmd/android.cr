@@ -58,6 +58,11 @@ module Egui
       end
 
       def build : String
+        # GC=gogc: no fork-compiler cross targets (gogc.cr) — the
+        # desktop HostBuilder is the only gogc path.
+        if Gogc.enabled?
+          raise "GC=gogc: android cross builds are bdwgc-only (no gogc cross targets) — run octo build desktop for the gogc binary"
+        end
         bdir = File.join(build_root, "android")
         stage = File.join(bdir, "apk")
         Dir.mkdir_p(File.join(stage, "lib", "arm64-v8a"))
@@ -463,6 +468,21 @@ module Egui
           "  <uses-permission android:name=\"android.permission.VIBRATE\" />"
         when "internet"
           "  <uses-permission android:name=\"android.permission.INTERNET\" />"
+        when "media_images"
+          # MediaStore (SystemPorts::Android.media_images): индекс
+          # медиатеки — READ_MEDIA_IMAGES с API 33, старым устройствам
+          # READ_EXTERNAL_STORAGE (maxSdk 32, дальше его не выдаёт сам
+          # магазин). Runtime-грант — как у камеры/микрофона.
+          "  <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />\n" \
+          "  <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />"
+        when "media_video"
+          # Видео в индексе MediaStore (SystemPorts::Android.media_images
+          # перечисляет и видео): READ_MEDIA_VIDEO с API 33 — без него
+          # MediaProvider отфильтровывает видеостроки; старым устройствам
+          # READ_EXTERNAL_STORAGE (тот же maxSdk 32, что у media_images).
+          # Runtime-грант — request_media_video_perm.
+          "  <uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\" />\n" \
+          "  <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />"
         when "network_state"
           "  <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n" \
           "  <uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\" />"
@@ -471,6 +491,12 @@ module Egui
           "  <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_SPECIAL_USE\" />"
         when "wake_lock"
           "  <uses-permission android:name=\"android.permission.WAKE_LOCK\" />"
+        when "battery_exemption"
+          # Soft recommendation surface for alarm apps (dontkillmyapp):
+          # lets the app ask for the Doze/OEM-killer exemption via
+          # ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS. Availability
+          # varies per ROM — advice, never a gate.
+          "  <uses-permission android:name=\"android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\" />"
         when "alarm"
           # The alarm-clock bundle (system_ports/alarm.cr SoundAlarm):
           # exact scheduling — USE_EXACT_ALARM is the auto-granted twin
@@ -487,7 +513,7 @@ module Egui
           "  <uses-permission android:name=\"android.permission.USE_FULL_SCREEN_INTENT\" />\n" \
           "  <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\" />"
         else
-          raise "unknown octo.yml permission: #{name} (known: notifications, camera, record_audio, vibrate, internet, network_state, foreground_service, wake_lock, alarm)"
+          raise "unknown octo.yml permission: #{name} (known: notifications, camera, record_audio, vibrate, internet, network_state, foreground_service, wake_lock, battery_exemption, alarm)"
         end
       end
 

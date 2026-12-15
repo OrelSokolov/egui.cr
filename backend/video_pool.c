@@ -5,6 +5,7 @@
 // video example links it (avutil deps stay out of the core shim).
 #include <math.h>
 #include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/display.h>
 #if defined(_WIN32)
@@ -102,6 +103,53 @@ int egui_video_stream_rotation(const void* stream) {
     int q = (int)lround(theta / 90.0);
     if (q < 0) q += 4;
     return q & 3;
+}
+
+// ---- ABI-drifting field accessors ----------------------------------------
+// examples/video/ffmpeg.cr hand-rolls the libav* structs for ONE ABI —
+// FFmpeg 7.1 (libavutil 59 / libavcodec 61), the version the Windows
+// vendored SDK and the Android static build are pinned to. The desktop
+// link takes whatever the system has: Homebrew already ships FFmpeg 9
+// (libavutil 61 / libavcodec 63), where AVFrame.best_effort_timestamp
+// moved 320→304, AVFrame.hw_frames_ctx 352→328 and the AVCodecContext
+// geometry/colour block sits 4 bytes earlier (width 116→112,
+// pix_fmt 140→136, colorspace 156→152, color_range 160→156). Reading
+// the stale offsets there yields a NEIGHBOURING field, not a crash:
+// best_effort came back 0 instead of
+// AV_NOPTS_VALUE, so every copy-back frame (av_hwframe_transfer_data
+// drops pts) landed on pts=0 — the decode ran unpaced ahead of the
+// audio and seek never reached its target. Compiled against the LINKED
+// headers, these are right on every version; the Crystal side must not
+// touch the drifting fields itself (the stable ones — AVFrame.pts/width/
+// height/format, the AVCodecContext hw/thread/get_format block, AVPacket,
+// AVStream, AVCodecParameters — stay direct struct reads).
+
+int64_t egui_video_frame_best_pts(const void* frame) {
+    return ((const AVFrame*)frame)->best_effort_timestamp;
+}
+
+// The frame's hw_frames_ctx as the opaque AVBufferRef* (NULL on CPU
+// frames) — feed it to egui_video_ref_data for the pool identity.
+void* egui_video_frame_hwctx(const void* frame) {
+    return ((const AVFrame*)frame)->hw_frames_ctx;
+}
+
+int egui_video_cctx_width(const void* cctx) {
+    return ((const AVCodecContext*)cctx)->width;
+}
+
+int egui_video_cctx_height(const void* cctx) {
+    return ((const AVCodecContext*)cctx)->height;
+}
+
+// AVColorSpace / AVColorRange as plain ints (the Crystal side compares
+// against the enum values; 5 = AVCOL_SPC_BT470BG, 2 = AVCOL_RANGE_JPEG).
+int egui_video_cctx_colorspace(const void* cctx) {
+    return (int)((const AVCodecContext*)cctx)->colorspace;
+}
+
+int egui_video_cctx_color_range(const void* cctx) {
+    return (int)((const AVCodecContext*)cctx)->color_range;
 }
 
 // VAAPI zero-copy is desktop Linux only: Android defines __linux__ but

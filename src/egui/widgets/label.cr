@@ -138,6 +138,23 @@ module Egui
       @letter_spacing = nil
     end
 
+    # m2-gc: вариант для Ui#rich — RichText приложения копируется в
+    # собственный RichText метки (RichText#copy_from), объект
+    # приложения не захватывается.
+    def reset(text : RichText, wrap : Bool? = nil, userselect : Bool? = nil,
+              align : Symbol? = nil) : Nil
+      @rich.copy_from(text)
+      @wrap = wrap
+      @userselect = userselect
+      @id_name = nil
+      @line_height = nil
+      @preset_runs = nil
+      @align = align
+      @baseline_shift = 0.0
+      @word_spacing = nil
+      @letter_spacing = nil
+    end
+
     # ReusableObject: полная реинициализация к состоянию .new —
     # симметрична reset (все поля, включая установленные мимо
     # параметров: baseline_shift, word/letter_spacing).

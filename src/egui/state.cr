@@ -17,11 +17,37 @@ module Egui
   class IdTypeMap
     alias Cell = Bool | Int32 | Float64 | Vec2 | Pos2 | String
 
+    # Read log (m2-gc, retained subtrees): while a subtree capture is
+    # open (Ui#cached_subtree), every cell read lands here — the
+    # capture's dependency set. The fold of these cells' values rides
+    # on the paint-cache entry; a lookup-time mismatch re-renders the
+    # subtree (a scrolled textarea's offset, a toggled header — state
+    # the paint depends on but no app key can see). nil = not
+    # capturing; the only writer/reader is Context via #swap_read_log.
+    @read_log : Array(Id)? = nil
+
     def initialize
       @cells = {} of Id => Cell
     end
 
+    def swap_read_log(log : Array(Id)?) : Array(Id)?
+      old = @read_log
+      @read_log = log
+      old
+    end
+
+    # The current value's hash for the state fold (nil cell = 0). Not
+    # logged — fold reads must not grow the dependency set.
+    def cell_hash(id : Id) : UInt64
+      (v = @cells[id]?) ? v.hash : 0_u64
+    end
+
+    private def record_read(id : Id) : Nil
+      @read_log.try &.push(id)
+    end
+
     def []?(id : Id) : Cell?
+      record_read(id)
       @cells[id]?
     end
 
@@ -30,10 +56,12 @@ module Egui
     end
 
     def get(id : Id, default : Cell) : Cell
+      record_read(id)
       @cells[id]? || default
     end
 
     def get_bool(id : Id, default : Bool = false) : Bool
+      record_read(id)
       v = @cells[id]?
       case v
       when Bool then v
@@ -46,6 +74,7 @@ module Egui
     end
 
     def get_int(id : Id, default : Int32 = 0) : Int32
+      record_read(id)
       v = @cells[id]?
       case v
       when Int32 then v
@@ -58,6 +87,7 @@ module Egui
     end
 
     def get_f64(id : Id, default : Float64 = 0.0) : Float64
+      record_read(id)
       v = @cells[id]?
       case v
       when Float64 then v
@@ -71,6 +101,7 @@ module Egui
     end
 
     def get_vec2(id : Id, default : Vec2 = Vec2.zero) : Vec2
+      record_read(id)
       v = @cells[id]?
       v.as?(Vec2) || default
     end
@@ -80,6 +111,7 @@ module Egui
     end
 
     def get_string(id : Id, default : String = "") : String
+      record_read(id)
       v = @cells[id]?
       v.as?(String) || default
     end

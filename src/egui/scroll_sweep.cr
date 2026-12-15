@@ -7,11 +7,14 @@
 #
 # Повторные обнаружения одного 10px-диапазона не дублируются
 # (диапазоны считаются от floor(offset / 10) — как договорились).
-# Отключение: EGUI_SCROLL_LOG=0. Установлен в Sokol#run.
+# Включение: EGUI_SCROLL_SWEEP=1 (по умолчанию ВЫКЛЮЧЕН — файл и
+# stdout-строка не появляются у приложений, которым лог не нужен).
+# Внутри — доп-отключение: EGUI_SCROLL_LOG=0. Установлен в Sokol#run.
 
 module Egui
   module ScrollSweep
     def self.install(app : Egui::App) : Nil
+      return unless ENV["EGUI_SCROLL_SWEEP"]? == "1"
       ScrollArea.log_install!
     end
   end

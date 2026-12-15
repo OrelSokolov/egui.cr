@@ -70,6 +70,8 @@ module Egui
     # interaction registration is appended here — the captured
     # subtree's Entry re-registers them translated on a hit.
     @interact_log : Array(PaintCache::Interact)? = nil
+    # Box-hover-sense capture twin (see #swap_box_sense_log).
+    @box_sense_log : Array(PaintCache::BoxSense)? = nil
     # Per-frame paint-cache telemetry (see #end_frame): widgets whose
     # keys changed (rebuilt) vs replayed from the cache.
     @frame_rebuilt = 0
@@ -602,6 +604,7 @@ module Egui
       @prev_time = nil
       @fps = 0.0
       @repaint_outstanding = 0
+      @repaint_epoch = 0_u64
       @frame_cache = {} of String => IdTypeMap::Cell
       @available_rect = Rect.zero
       @app_screen_rect = Rect.zero
@@ -676,6 +679,21 @@ module Egui
       old = @interact_log
       @interact_log = log
       old
+    end
+
+    # The box-hover-sense twin of the interact log (m2-gc, retained
+    # subtrees): Ui#box's `:hover`-sensing tail notes (id, rect, clip)
+    # here while a subtree capture is open; the entry records them and
+    # the replay re-runs the verdict (the box code itself never runs on
+    # a replay). See PaintCache::BoxSense.
+    def swap_box_sense_log(log : Array(PaintCache::BoxSense)?) : Array(PaintCache::BoxSense)?
+      old = @box_sense_log
+      @box_sense_log = log
+      old
+    end
+
+    def note_box_sense(id : Id, rect : Rect, clip : Rect) : Nil
+      @box_sense_log.try &.push(PaintCache::BoxSense.new(id, rect, clip))
     end
 
     # Subtree-cache gate: while ANY time-dependent animation runs
@@ -1388,13 +1406,19 @@ module Egui
     #
     # `box_w/box_h` — the display box in px: pass it ALWAYS when the
     # caller knows it (the scaled-decode contract, image_loader.cr);
-    # nil = full-frame.
+    # nil = full-frame. A box LARGER than the path's cached decode
+    # re-submits it (quality upgrade, image_loader.cr) — the old
+    # texture id keeps returning until the bigger one lands.
+    #
+    # `thumb_only` — the OS thumbnail is the ONLY source (video tiles:
+    # no image decoder for the file, and reading it is megabytes for
+    # nothing): the job fails without a read when the OS has none.
     def load_image_async(path : String, box_w : Int32? = nil,
-                         box_h : Int32? = nil) : UInt64
+                         box_h : Int32? = nil, thumb_only : Bool = false) : UInt64
       return 0_u64 unless textures.graphical?
       loader = @image_loader
       loader.bind(self)
-      loader.submit(path, box_w, box_h)
+      loader.submit(path, box_w, box_h, thumb_only)
       loader.poll(self)
       loader.textures[path]? || 0_u64
     end
@@ -1410,6 +1434,44 @@ module Egui
     # object-fit); nil otherwise.
     def async_image_size(path : String) : Vec2?
       @image_loader.sizes[path]?
+    end
+
+    # Release a #load_image_async slot: the texture is destroyed
+    # (end-of-frame on graphical backends — a quad already emitted for
+    # the current frame survives the pass), the path's caches drop,
+    # a decode still in flight is discarded on landing. The next
+    # #load_image_async re-decodes from scratch. Viewers leaving their
+    # page sweep the full-frame paths (see #async_full_frame_paths) —
+    # otherwise every viewed image stays in GPU memory forever.
+    def unload_image_async(path : String) : Nil
+      @image_loader.unload(path, self)
+    end
+
+    # Paths whose async decode targets the FULL frame (nil box — the
+    # viewer's quality; image tiles always carry a display box).
+    def async_full_frame_paths : Array(String)
+      @image_loader.full_frame_paths
+    end
+
+    # Decode buffer pool statistics (diagnostics/probes):
+    # {out_fresh, out_recycles, in_fresh, in_recycles} — fresh counts
+    # real allocations, recycles reuse from the pool. After warm-up
+    # the fresh counters stop moving.
+    def async_buffer_stats : {Int32, Int32, Int32, Int32}
+      l = @image_loader
+      {l.out_fresh, l.out_recycles, l.in_fresh, l.in_recycles}
+    end
+
+    # Idle-eviction TTL for box-decode slots (image tiles): seconds a
+    # texture may stay undrawn (no #load_image_async ping) before the
+    # loader unloads it; 0 disables eviction (the pre-eviction
+    # forever-cache). Nil-box (viewer-quality) slots are exempt — the
+    # app's #async_full_frame_paths sweep owns those. A grid re-pings
+    # its visible tiles every frame, so only tiles that scrolled away
+    # (or whose page stopped rendering) age out; a revisit re-decodes
+    # through the cheap thumbnail paths.
+    def async_image_ttl=(seconds : Float64) : Nil
+      @image_loader.idle_ttl = seconds
     end
 
     # The IO half of the codec seam (the codec takes bytes, the caller
@@ -1485,6 +1547,11 @@ module Egui
     # app.update/tessellation and re-emits the last paint commands.
     def request_repaint : Nil
       @repaint_outstanding = 2
+      # Retained-subtree liveness (m2-gc): a monotonic epoch — a
+      # capture that requested a repaint mid-block is self-animating
+      # (the block's own request is what keeps its frames coming; a
+      # replay never runs it), see Ui#cached_subtree's live_until gate.
+      @repaint_epoch &+= 1
       # Between frames (a PTY reader fiber, an async dialog completing)
       # the request must also WAKE the backend loop — see
       # Egui::Driver::Base.current.wake. Inside a frame the driving loop re-checks
@@ -1492,6 +1559,11 @@ module Egui
       unless @in_frame
         Egui::Driver::Base.current.try &.wake
       end
+    end
+
+    # The monotonic count of #request_repaint calls (see there).
+    def repaint_epoch : UInt64
+      @repaint_epoch
     end
 
     def needs_repaint? : Bool

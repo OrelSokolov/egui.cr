@@ -55,6 +55,14 @@ Vulkan-опцией Linux-сборки: один и тот же проект с�
     на пиксель наружу — углы в брекетах толстели). Vulkan по-прежнему
     без батч-пути (нет рантайм-GLSL — EGUI_SDF держит тесселляцию
     через `egui_cr_sdf_supported`/`Sokol.sdf_live?`);
+  - кастомные шейдер-квады (egui_cr_shader_create/quad): MSL-двойник
+    через трансляцию документированного диалекта GLSL→MSL
+    (`sh_csh_glsl_to_msl`: vecN/matN → floatN/floatNxN, двухаргументный
+    atan → atan2, GLSL mod методом структуры; тело шейдера живёт
+    внутри struct, поэтому хелперы видят прелюдию как GLSL-глобалы) +
+    рантайм-компиляция в `sh_csh_materialize` — путь SDF/видео
+    двойников. Демо-проверка: cosmic_planet / evil_eye / blackhole
+    рендерятся под metal (GL-сборка компилирует те же .frag как GLSL);
   - прозрачность: `CAMetalLayer.opaque = NO` вместо
     `NSOpenGLContextParameterSurfaceOpacity`;
   - `present_clear`: end_default_pass сам презентует drawable — без

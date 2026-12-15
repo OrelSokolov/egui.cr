@@ -504,9 +504,11 @@ widget "pager" do |node, ui, ctx, rt, r|
   height = Egui::ExmlMobile.attr_b(node, rt, "fill", false) ?
              ui.available_height :
              Egui::ExmlMobile.attr_f(node, rt, "height", 200.0)
+  # scrollbar="true" — скраб-полоса под лентой (скин — класс pager)
+  scrollbar = Egui::ExmlMobile.attr_b(node, rt, "scrollbar", false)
   on_act = Egui::ExmlMobile.attr_s(node, rt, "on_change")
   id = Egui::ExmlMobile.attr_s(node, rt, "id") || node.path
-  ui.pager(pages, selected, id: id, height: height,
+  ui.pager(pages, selected, id: id, height: height, scrollbar: scrollbar,
     on_change: ->(i : Int32) {
       rt.floats[key] = i.to_f64 if key
       rt.fire(on_act.not_nil!) if on_act

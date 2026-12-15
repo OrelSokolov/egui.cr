@@ -84,6 +84,13 @@ module Egui
           fun tree_delete = egui_cr_android_tree_delete(uri : UInt8*) : Int32
           fun tree_write = egui_cr_android_tree_write(uri : UInt8*, bytes : UInt8*, len : Int32, append : Int32) : Int32
           fun tree_read = egui_cr_android_tree_read(uri : UInt8*, offset : Int64, len : Int32, out_len : Int64*) : UInt8*
+          fun media_perm = egui_cr_media_perm : Int32
+          fun media_perm_request = egui_cr_media_perm_request : Void
+          fun media_video_perm = egui_cr_media_video_perm : Int32
+          fun media_video_perm_request = egui_cr_media_video_perm_request : Void
+          fun media_images = egui_cr_android_media_images(limit : Int32) : UInt8*
+          fun media_fd = egui_cr_android_media_fd(uri : UInt8*) : Int32
+          fun media_thumbnail = egui_cr_android_media_thumbnail(uri : UInt8*, w : Int32, h : Int32, out_len : Int64*) : UInt8*
           fun tray_start = egui_cr_android_tray_start(title : UInt8*, text : UInt8*, actions : UInt8*) : Int32
           fun tray_update = egui_cr_android_tray_update(title : UInt8*, text : UInt8*, actions : UInt8*) : Void
           fun tray_stop = egui_cr_android_tray_stop : Void
@@ -94,9 +101,12 @@ module Egui
           fun alarm_request = egui_cr_android_alarm_request : Int32
           fun alarm_complete = egui_cr_android_alarm_complete : Int32
           fun alarm_play = egui_cr_android_alarm_play(path : UInt8*) : Int32
+          fun alarm_sound_path = egui_cr_android_alarm_sound_path(path : UInt8*) : Int32
           fun alarm_sound_stop = egui_cr_android_alarm_sound_stop : Int32
           fun alarm_sound_playing = egui_cr_android_alarm_sound_playing : Int32
           fun alarm_last_error = egui_cr_android_alarm_last_error : UInt8*
+          fun battery_ignored = egui_cr_android_battery_ignored : Int32
+          fun battery_request = egui_cr_android_battery_request : Int32
         end
 
         @@saf_seq = 0
@@ -274,6 +284,11 @@ module Egui
         end
 
         # `len` bytes at `offset`; empty = EOF, nil = error.
+        # NOTE: байты КОПИРУЮТСЯ до mem_free — Slice.new над C-памятью
+        # это вью без копирования; без копирования вызывающий получает
+        # dangling-слайс (use-after-free: маллок переиспользуется
+        # под следующий аллокационный запрос — «зелёные пиксели» и
+        # спорадические падения декода на Android).
         def self.tree_read(uri : String, offset : Int64, len : Int32) : Bytes?
           uri.to_unsafe
           out_len = 0_i64
@@ -281,7 +296,91 @@ module Egui
             pointerof(out_len))
           return nil if ptr.null?
           begin
-            Slice.new(ptr, out_len.to_i32)
+            buf = Bytes.new(out_len.to_i32)
+            buf.copy_from(ptr.as(Pointer(UInt8)), buf.size) if buf.size > 0
+            buf
+          ensure
+            LibAndroidSys.mem_free(ptr.as(Void*))
+          end
+        end
+
+        # ── MediaStore: индекс медиатеки ─────────────────────────────────
+        # Один запрос вместо SAF-walk'а (treeList на каждую папку +
+        # FUSE-stat на каждый файл = секунды на телефоне). Права
+        # READ_MEDIA_IMAGES — poll-request, как у камеры/микрофона:
+        # octo.yml permissions: [media_images] объявляет их в манифесте,
+        # runtime-диалог поднимает request_media_images_perm. Видео в
+        # индексе — отдельное READ_MEDIA_VIDEO (API 33+, octo.yml
+        # "media_video"; на старых устройствах их покрывает
+        # READ_EXTERNAL_STORAGE из media_images): без него MediaProvider
+        # отфильтровывает видеостроки и список остаётся только с фото.
+
+        # Выдано ли READ_MEDIA_IMAGES (READ_EXTERNAL_STORAGE до API 33).
+        def self.media_images_perm? : Bool
+          LibAndroidSys.media_perm == 1
+        end
+
+        # Показать системный диалог прав (no-op, если уже выдано).
+        def self.request_media_images_perm : Nil
+          LibAndroidSys.media_perm_request
+        end
+
+        # Выдано ли READ_MEDIA_VIDEO (до API 33 — те же права, что у
+        # изображений: READ_EXTERNAL_STORAGE покрывает и видео).
+        def self.media_video_perm? : Bool
+          LibAndroidSys.media_video_perm == 1
+        end
+
+        def self.request_media_video_perm : Nil
+          LibAndroidSys.media_video_perm_request
+        end
+
+        # Изображения И видео устройства из индекса, свежие сверху,
+        # `limit` строк: "name\tsize\tmtime\turi" (uri — content://media/
+        # external/{images,video}/media/<id>: treeStat/treeRead принимают
+        # plain document uri, так что путь декода не меняется; видео —
+        # только при выданном media_video_perm?). nil — нет прав / запрос
+        # не удался.
+        def self.media_images(limit : Int32) : Array(Storage::Entry)?
+          ptr = LibAndroidSys.media_images(limit)
+          return nil if ptr.null?
+          raw = begin
+            String.new(ptr)
+          ensure
+            LibAndroidSys.mem_free(ptr.as(Void*))
+          end
+          return nil if raw.empty?
+          raw.split('\n').map do |line|
+            parts = line.split('\t')
+            next nil unless parts.size >= 4
+            Storage::Entry.new(parts[0], false,
+              parts[1].to_i64? || 0_i64, parts[2].to_i64? || 0_i64, parts[3])
+          end.compact
+        end
+
+        # Отделённый read-fd для content-uri (nil — провайдер отказал /
+        # не медиа): fd принадлежит вызывающему, закрыть close(2) —
+        # Storage#release_playback_path. Плееру путём — "/proc/self/fd/N"
+        # (Storage#playback_path?).
+        def self.media_fd(uri : String) : Int32?
+          fd = LibAndroidSys.media_fd(uri)
+          fd >= 0 ? fd : nil
+        end
+
+        # JPEG-байты миниатюры ОС для media-uri (кэш MediaProvider,
+        # loadThumbnail — наследник DCIM/.thumbnails/.thumbdata),
+        # минимум w×h; nil — нет (не media-uri / провайдер отказал).
+        # NOTE: копия до mem_free — см. tree_read (use-after-free).
+        def self.media_thumbnail(uri : String, w : Int32, h : Int32) : Bytes?
+          uri.to_unsafe
+          out_len = 0_i64
+          ptr = LibAndroidSys.media_thumbnail(uri.to_unsafe, w, h,
+            pointerof(out_len))
+          return nil if ptr.null?
+          begin
+            buf = Bytes.new(out_len.to_i32)
+            buf.copy_from(ptr.as(Pointer(UInt8)), buf.size) if buf.size > 0
+            buf
           ensure
             LibAndroidSys.mem_free(ptr.as(Void*))
           end
@@ -363,6 +462,28 @@ module Egui
         def self.alarm_play(path : String) : Bool
           path.to_unsafe
           LibAndroidSys.alarm_play(path.to_unsafe) != 0
+        end
+
+        # Путь звука, который FGS звонит САМ в момент доставки
+        # (EguiCrAlarmService.onStartCommand): приложение публикует файл
+        # при арме — звонок не ждёт пробуждения кадра приложения.
+        def self.alarm_sound_path(path : String) : Nil
+          path.to_unsafe
+          LibAndroidSys.alarm_sound_path(path.to_unsafe)
+        end
+
+        # Оптимизация батареи — МЯГКАЯ рекомендация для будильных
+        # приложений (dontkillmyapp): OEM-менеджеры батареи убивают
+        # процесс, из которого армили. battery_ignored? — текущее
+        # состояние; battery_request открывает системный диалог (где он
+        # есть) или список оптимизаций. Не гейт: звонок не зависит от
+        # этого, на части ROM запрос недоступен — тихий false.
+        def self.battery_ignored? : Bool
+          LibAndroidSys.battery_ignored != 0
+        end
+
+        def self.battery_request : Bool
+          LibAndroidSys.battery_request != 0
         end
 
         def self.alarm_sound_stop : Bool

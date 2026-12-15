@@ -68,8 +68,14 @@ module Egui
 
     # Ring teardown hook (see the class comment): call once the ring is
     # dismissed/stopped. Idempotent — the Java side no-ops when nothing
-    # is live.
+    # is live. `prime` is the arm-time twin: publish the sound file the
+    # FGS rings with at delivery (the service plays on its own — the
+    # app's frame loop only watches/restarts the player once awake).
     module AndroidAlarmRing
+      def self.prime(path : String) : Nil
+        SystemPorts::Android.alarm_sound_path(path)
+      end
+
       def self.complete : Nil
         SystemPorts::Android.alarm_complete
       end

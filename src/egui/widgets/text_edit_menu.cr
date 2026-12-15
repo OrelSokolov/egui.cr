@@ -19,6 +19,15 @@ module Egui
     CMD_SALT  = 0xC0DE_u64
     CLIP_SALT = 0xC1ED_u64
 
+    # m2-gc: мемо id меню — "context_menu_#{id.value}" интерполировался
+    # на каждый вызов #show (каждый textarea/label каждый кадр).
+    @@menu_ids = {} of UInt64 => String
+
+    private def self.menu_id_for(id : Id) : String
+      (@@menu_ids[id.value]? || (@@menu_ids[id.value] =
+        "context_menu_#{id.value}"))
+    end
+
     # Attach the menu to `response`; call every frame from the widget's
     # #ui. `text`, `cursor`, `anchor` are this frame's edit state — the
     # enable flags read from them.
@@ -37,7 +46,7 @@ module Egui
       cmd_id = id.child(CMD_SALT)
       ctx.memory.use_id(cmd_id)
 
-      menu_id = "context_menu_#{id.value}"
+      menu_id = menu_id_for(id)
       clip_cell = id.child(CLIP_SALT)
       # Popup closed → drop the probe cache so the next opening
       # re-checks the clipboard.

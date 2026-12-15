@@ -617,7 +617,18 @@ module Egui
     # scalar keys like #box?, so the mergeable-bag cascade works per
     # key: a `button:active` rule may flip only `shadow.inset` and the
     # class defaults fill in the rest.
+    # m2-gc: ключи — литералы дефолтного префикса (интерполяции
+    # "#{prefix}.…" собирались на каждый #box каждый кадр; префикс
+    # отличает от "shadow" только ::before/::after-пути).
     def shadow?(prefix : String = "shadow") : BoxShadowSpec?
+      if prefix == "shadow"
+        return nil unless (color = color?("shadow.color"))
+        return BoxShadowSpec.new(color,
+          f64("shadow.blur", 0.0),
+          f64("shadow.spread", 0.0),
+          Vec2.new(f64("shadow.x", 0.0), f64("shadow.y", 0.0)),
+          bool("shadow.inset", false))
+      end
       return nil unless (color = color?("#{prefix}.color"))
       BoxShadowSpec.new(color,
         f64("#{prefix}.blur", 0.0),
@@ -633,19 +644,33 @@ module Egui
     # top side). nil when no per-side key is set at all — callers keep
     # their uniform-stroke path, so widgets without the new keys render
     # exactly as before. Negative widths clamp to 0.
+    # m2-gc: без кложуры и интерполяции — кложура + 8 свежих строк
+    # ключей на каждый вызов (TextArea#ui спрашивает каждый кадр) —
+    # уловлено alloc-логом; ключи — константы, сайд — приватный метод.
     def stroke_sides?(base_color : Color32, base_width : Float64) : StrokeSides?
-      side = ->(s : String) do
-        w = {(f64?("stroke_width.#{s}") || f64?("stroke_width") ||
-              base_width), 0.0}.max
-        c = color?("stroke.#{s}") || color?("stroke") || base_color
-        SideStroke.new(w, c)
+      return nil unless SIDE_STROKE_KEYS.any? do |_, keys|
+        keys.any? { |k| has_key?(k) }
       end
-      per_side = %w[top right bottom left].any? do |s|
-        has_key?("stroke_width.#{s}") || has_key?("stroke.#{s}")
-      end
-      return nil unless per_side
-      StrokeSides.new(side.call("top"), side.call("right"),
-        side.call("bottom"), side.call("left"))
+      StrokeSides.new(side_stroke(:top, base_color, base_width),
+        side_stroke(:right, base_color, base_width),
+        side_stroke(:bottom, base_color, base_width),
+        side_stroke(:left, base_color, base_width))
+    end
+
+    private SIDE_STROKE_KEYS = {
+      :top    => {"stroke_width.top", "stroke.top"},
+      :right  => {"stroke_width.right", "stroke.right"},
+      :bottom => {"stroke_width.bottom", "stroke.bottom"},
+      :left   => {"stroke_width.left", "stroke.left"},
+    }
+
+    private def side_stroke(s : Symbol, base_color : Color32,
+                            base_width : Float64) : SideStroke
+      width_key, color_key = SIDE_STROKE_KEYS[s]
+      w = {(f64?(width_key) || f64?("stroke_width") ||
+            base_width), 0.0}.max
+      c = color?(color_key) || color?("stroke") || base_color
+      SideStroke.new(w, c)
     end
 
     def bool?(key : String) : Bool?

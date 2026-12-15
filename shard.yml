@@ -55,6 +55,15 @@ dependencies:
   # (deff + fn с when:-guard'ами), pipe-пайплайн, compose/curry.
   functional:
     github: OrelSokolov/functional.cr
+  # Go-style GC runtime (дедлайн-сборка в кадре поверх -Dgc_none):
+  # GC=gogc (rake build / octo build|run desktop) компилирует через
+  # форк-компилятор (env GOGC_CRYSTAL — путь до его бинаря, stdlib
+  # рядом) + этот шард; зависимость gcry — форк sdogruyol/gcry с
+  # фиксами gogc (heap-corruption из chat100k, barrier-ring). Требуется
+  # только в gogc-сборках (require за флагом), но стоит в lib/ как
+  # обычная зависимость — резолв require "gogc" через CRYSTAL_PATH.
+  gogc:
+    github: OrelSokolov/gogc
 
 # Demos only (examples/ + spec/) — never pulled in when egui-cr is
 # used as a library. examples/system_monitor.cr reads RAM, CPU and

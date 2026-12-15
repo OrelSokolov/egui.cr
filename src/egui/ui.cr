@@ -958,16 +958,31 @@ module Egui
     # the Context (inspector meta and paint-in-place `StyledPart`s read
     # it without a Ui).
     def with_style_scope(name : String, &)
+      prev = push_style_scope(name)
+      begin
+        yield self
+      ensure
+        pop_style_scope(prev)
+      end
+    end
+
+    # m2-gc: push/pop без блока — блочная форма в горячих гигантах
+    # (Ui#box, #placed_box) заставляла `{ |c| yield c }` захватывать
+    # closure-env со ВСЕМИ живыми локалами метода (~584 Б на каждый
+    # бокс со style_class каждый кадр; уловлено alloc-логом на
+    # html_gallery). Возвращает прежнюю пару (scope, ctx scope) —
+    # передать её в #pop_style_scope.
+    def push_style_scope(name : String) : {String?, String?}
       old = @style_scope
       old_ctx = @ctx.current_style_scope
       @style_scope = old ? "#{old}.#{name}" : name
       @ctx.current_style_scope = @style_scope
-      begin
-        yield self
-      ensure
-        @style_scope = old
-        @ctx.current_style_scope = old_ctx
-      end
+      {old, old_ctx}
+    end
+
+    def pop_style_scope(prev : {String?, String?}) : Nil
+      @style_scope = prev[0]
+      @ctx.current_style_scope = prev[1]
     end
 
     # Internal: seed a child Ui's inherited scope (#child_ui).
@@ -1340,7 +1355,16 @@ module Egui
     #     mid-flight one;
     #   * captures must be fully inside the ambient clip (row culling
     #     makes partially visible spans position-dependent) and free of
-    #     transform brackets and Mesh3D commands.
+    #     transform brackets and Mesh3D commands;
+    #   * a stored entry replays only while its VOLATILE ENGINE STATE
+    #     holds (m2-gc): the fold of the recorded widgets' interaction
+    #     states, the recorded boxes' hover verdicts and the Memory
+    #     data cells the block read (scroll offsets and other
+    #     widget-local state no app key can see). A flip — hover
+    #     arriving, a code panel scrolled — treats the hit as a miss:
+    #     one live re-render under capture, then replay again. The
+    #     `key` still owns the CONTENT (the caller folds everything the
+    #     block's output depends on); this fold owns the engine side.
     def cached_subtree(key : UInt64?, & : Ui ->)
       return yield self unless key
       return yield self if @ctx.measuring?
@@ -1370,7 +1394,14 @@ module Egui
         STDERR.puts "SUB full=#{full.to_s(16)[0,12]} key=#{key.to_s(16)[0,10]} id=#{@id.to_s[0,20]} mr=#{@max_rect.width.round.to_i}x#{@max_rect.height.round.to_i} fs=#{@ctx.font_scale} ppp=#{@ctx.pixels_per_point} clip=#{painter.clip.min.x.round.to_i},#{painter.clip.min.y.round.to_i},#{painter.clip.max.x.round.to_i},#{painter.clip.max.y.round.to_i}"
       end
       if !anims && (entry = cache.lookup(full))
-        if subtree_hit_ok?(entry)
+        # Self-animating subtree: the block's own request_repaint keeps
+        # its frames coming; while live_until holds, run live so it can
+        # keep requesting (a settled one-shot re-stores clean, a looping
+        # animation keeps extending the stamp).
+        volatile = cache.gen <= entry.live_until_gen
+        state_ok = subtree_state_fold(entry) == entry.state_fold
+        if !volatile && state_ok && subtree_hit_ok?(entry)
+          Egui::Bench.count("paintcache.subtree.replay")
           Egui::Bench.span("paintcache.subtree.replay") do
             Egui::Bench.span("paintcache.mint") do
               entry.ids_consumed.times { next_widget_id }
@@ -1385,6 +1416,28 @@ module Egui
             if (cur = entry.cursor)
               @cursor = Pos2.new(cur.x + dx, cur.y + dy)
             end
+            # Box-hover sensing (see #note_box_sense): the box's own
+            # tail never runs on a replay — re-run the recorded
+            # verdicts against the translated rects, so a `:hover`-ruled
+            # box inside a retained subtree keeps sensing (the state
+            # fold turns the flip into a re-render next frame).
+            entry.box_senses.each do |bs|
+              pos = @ctx.input.pointer_pos
+              r = bs.rect
+              c = bs.clip
+              tr = Rect.new(Pos2.new(r.min.x + dx, r.min.y + dy),
+                Pos2.new(r.max.x + dx, r.max.y + dy))
+              tc = Rect.new(Pos2.new(c.min.x + dx, c.min.y + dy),
+                Pos2.new(c.max.x + dx, c.max.y + dy))
+              hovered = !pos.nil? && tr.contains?(pos) && tc.contains?(pos)
+              @ctx.memory.set_box_hover(bs.id, hovered)
+            end
+            # Dependency keep-alive: the read cells are the entry's
+            # inputs — they must survive the end-frame prune while the
+            # entry is servable, or the fold flips present↔absent every
+            # frame and the row never settles into replay (a bare
+            # get_* read does not mark a slot used; #use_id does).
+            entry.read_ids.each { |rid| @ctx.memory.use_id(rid) }
             entry.interacts.each do |ia|
               r = ia.rect
               c = ia.clip
@@ -1415,12 +1468,21 @@ module Egui
           end
           return
         end
-        # An interaction frame inside the subtree: the hit's replay
-        # would swallow gestures and response callbacks — run the block
-        # for real, without storing (pointer-dependent output).
-        painter.mark_dirty(@min_rect) if min_rect = @min_rect
-        yield self
-        return
+        if state_ok && !volatile
+          # An interaction frame inside the subtree: the hit's replay
+          # would swallow gestures and response callbacks — run the block
+          # for real, without storing (pointer-dependent output). The
+          # entry stays as it was; once the gesture ends, the state fold
+          # (or the app key) decides whether it is still servable.
+          painter.mark_dirty(@min_rect) if min_rect = @min_rect
+          yield self
+          return
+        end
+        # Volatile state drifted (hover flip, an internal scroll
+        # offset, a signal) or the subtree is self-animating: fall
+        # through to the capture path — one live re-render, the entry
+        # refreshes, replay resumes next frame.
+        Egui::Bench.count("paintcache.subtree.stale")
       end
       # Miss: run the block under capture.
       # HOVERFLICKER-BISECT: захват с открытым до infinite клипом
@@ -1435,63 +1497,225 @@ module Egui
       # shadow0 = painter.shadow_clip
       # painter.clip = Rect.infinite
       # painter.shadow_clip = Rect.infinite
-      log = [] of PaintCache::Interact
+      # m2-gc: логи захвата — скретч из пула (свежие Array росли
+      # push'ами на каждый захват, ~2.5 КБ на захват каждый кадр —
+      # straddle-отказы платили это вечно). Стор копирует содержимое
+      # себе (см. store_subtree_entry), скретч — одноразовый.
+      log = borrow_capture_scratch(@@interact_scratch)
+      sense_log = borrow_capture_scratch(@@sense_scratch)
+      read_log = borrow_capture_scratch(@@read_scratch)
+      reactive_log = borrow_capture_scratch(@@reactive_scratch)
+      repaint0 = @ctx.repaint_epoch
       outer_log = @ctx.swap_interact_log(log)
+      outer_sense_log = @ctx.swap_box_sense_log(sense_log)
+      outer_read_log = @ctx.memory.data.swap_read_log(read_log)
+      outer_reactive_log = ReactiveTracking.swap_subtree_reads(reactive_log)
       begin
-        yield self
-      ensure
-        @ctx.swap_interact_log(outer_log)
-        # painter.clip = clip0
-        # painter.shadow_clip = shadow0
-      end
-      # The subtree's key changed — its output changed.
-      painter.mark_dirty(@min_rect) if min_rect = @min_rect
+        begin
+          yield self
+        ensure
+          @ctx.swap_interact_log(outer_log)
+          @ctx.swap_box_sense_log(outer_sense_log)
+          @ctx.memory.data.swap_read_log(outer_read_log)
+          ReactiveTracking.swap_subtree_reads(outer_reactive_log)
+          # painter.clip = clip0
+          # painter.shadow_clip = shadow0
+        end
+        # Dependency keep-alive (see the replay branch's twin): the cells
+        # the block read are the entry's inputs — mark them used so the
+        # end-frame prune keeps them, or the fold flips present↔absent
+        # and the row never settles into replay.
+        read_log.each { |rid| @ctx.memory.use_id(rid) }
+        # The subtree's key changed — its output changed.
+        painter.mark_dirty(@min_rect) if min_rect = @min_rect
       # Store only fully clip-contained, transform-stable, mesh-free
       # captures — the leaf-capture rules (see #paint_cache_add).
       # ShaderCmd is excluded too (per-frame uniforms — same reason).
+      # m2-gc: straddle/xfm гейты — ДО #take_bucket: bucket строится
+      # свежими массивами на ~каждую команду (килобайты), а
+      # straddle-захваты (крайние/запасные строки virtual-скролла)
+      # отказывают КАЖДЫЙ кадр — строить и выбрасывать bucket ради
+      # отказа дороже самого отказа.
+      mr = @min_rect
+      storable = mr && painter.xform_epoch == epoch0 &&
+                 clip0.min.x <= mr.min.x && clip0.max.x >= mr.max.x &&
+                 clip0.min.y <= mr.min.y && clip0.max.y >= mr.max.y
+      bucket = storable ? painter.take_bucket(cmd0) : nil
+      if bucket
+        storable = !bucket[0].any? { |c|
+          c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
+      end
       if ENV["SUBDEBUG"]? && key != 0u64
         reason = if painter.xform_epoch != epoch0
           "xfm"
-        elsif !(m2 = @min_rect)
+        elsif !mr
           "nominrect"
-        elsif !(bucket2 = painter.take_bucket(cmd0))
+        elsif !storable && !bucket
+          "straddle"
+        elsif !bucket
           "nobucket"
-        elsif bucket2[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) }
+        elsif !storable
           "mesh"
         else
           "STORED"
         end
         STDERR.puts "REFUSAL #{reason} key=#{key.to_s(16)[0,10]}"
       end
-      mr = @min_rect
       # HOVERFLICKER-BISECT: хранятся только полностью clip-contained
       # захваты — straddle/off-screen ветки (открытый bucket с
       # sentinel, reclip_commands, truncate_to) отключены, старый
       # гейт. Вернуть: развернуть ветки contained/degenerate/outside.
-      if mr && painter.xform_epoch == epoch0 &&
-         (bucket = painter.take_bucket(cmd0)) &&
-         !bucket[0].any? { |c| c.is_a?(Mesh3DCmd) || c.is_a?(ShaderCmd) } &&
-         clip0.min.x <= mr.min.x && clip0.max.x >= mr.max.x &&
-         clip0.min.y <= mr.min.y && clip0.max.y >= mr.max.y
-        store_subtree_entry(cache, full, counter0, mr, origin0,
-          clip0, bucket, log)
+      if storable && bucket
+        store_subtree_entry(cache, full, counter0, mr.not_nil!, origin0,
+          clip0, bucket, log, sense_log, read_log, reactive_log,
+          self_animating: @ctx.repaint_epoch != repaint0)
       end
+      ensure
+        # Скретч-логи — назад в пул (после стора: entry копирует
+        # содержимое, ссылки не остаются).
+        return_capture_scratch(@@interact_scratch, log)
+        return_capture_scratch(@@sense_scratch, sense_log)
+        return_capture_scratch(@@read_scratch, read_log)
+        return_capture_scratch(@@reactive_scratch, reactive_log)
+      end
+    end
+
+    # m2-gc (retained subtrees): скретч-буферы логов захвата. Захват
+    # бывает вложенным (подстрока внутри строки) и частым (straddle
+    # отказ каждый кадр), поэтому пул, а не один буфер; глубина 8
+    # покрывает вложенность с запасом, лишние выбрасываются GC.
+    private CAPTURE_SCRATCH_DEPTH = 8
+    @@interact_scratch = [] of Array(PaintCache::Interact)
+    @@sense_scratch = [] of Array(PaintCache::BoxSense)
+    @@read_scratch = [] of Array(Id)
+    @@reactive_scratch = [] of Array(ReactiveNode)
+
+    private def borrow_capture_scratch(pool : Array(T)) : T forall T
+      pool.pop? || T.new
+    end
+
+    private def return_capture_scratch(pool : Array(T), buf : T) : Nil forall T
+      buf.clear # refs не пиннятся GC между захватами
+      pool.push(buf) if pool.size < CAPTURE_SCRATCH_DEPTH
+      nil
     end
 
     # The shared tail of #cached_subtree's store paths: dedupes the
     # recorded interactions (last registration wins — the later one
-    # carries the z-meaningful geometry) and files the entry.
+    # carries the z-meaningful geometry), folds the volatile state
+    # (interaction states + box hovers + read cells + read signals —
+    # the lookup-time twin is #subtree_state_fold) and files the entry.
+    # `self_animating`: the block requested a repaint during the
+    # capture — the entry gets a one-frame live stamp (see
+    # Entry#live_until_gen).
+    # Логи приходят из скретч-пула (m2-gc) — вход КОПИРУЕТ содержимое
+    # себе (dup), скретч возвращается пулу и переиспользуется.
     private def store_subtree_entry(cache : PaintCache, full : UInt64,
                                     counter0 : UInt64, mr : Rect,
                                     origin : Pos2, ambient : Rect,
                                     bucket : Tuple(Array(PaintCmd), Array(Int32)),
-                                    log : Array(PaintCache::Interact)) : Nil
+                                    log : Array(PaintCache::Interact),
+                                    sense_log : Array(PaintCache::BoxSense),
+                                    read_log : Array(Id),
+                                    reactive_log : Array(ReactiveNode),
+                                    self_animating : Bool) : Nil
       dedup = {} of UInt64 => PaintCache::Interact
       log.each { |ia| dedup[ia.id.value] = ia }
+      interacts = dedup.values
+      read_log.uniq!
+      reactive_log.uniq!(&.object_id)
+      fold = subtree_state_fold_of(interacts, sense_log,
+        read_log, reactive_log)
+      STDERR.printf("[folddbg] STORE key=%s fold=%x (ia=%x rd=%x) anim=%d\n",
+        full.to_s(16)[0,10], fold, interact_fold(interacts),
+        cell_fold(read_log), self_animating ? 1 : 0) if ENV["FOLDDBG"]? == "3"
       cache.store(full, PaintCache::Entry.new(
         @id, (@child_counter - counter0).to_i32, mr.size, Sense.none,
         origin, ambient, bucket[0], bucket[1], 0,
-        interacts: dedup.values, cursor: @cursor, min_rect: mr))
+        interacts: interacts, cursor: @cursor, min_rect: mr,
+        read_ids: read_log.dup, box_senses: sense_log.dup,
+        reactive_reads: reactive_log.dup,
+        state_fold: fold,
+        live_until_gen: self_animating ? cache.gen + 1 : 0))
+    end
+
+    # The lookup-time fold (see #store_subtree_entry): recomputed on
+    # every subtree hit — a mismatch with the stored fold means the
+    # engine-side or app-signal state the capture painted against has
+    # drifted, the entry is stale (see #cached_subtree's contract
+    # bullet). FOLDDBG=1 prints the per-component sub-folds on a drift.
+    private def subtree_state_fold(entry : PaintCache::Entry) : UInt64
+      h = subtree_state_fold_of(entry.interacts, entry.box_senses,
+        entry.read_ids, entry.reactive_reads)
+      if h != entry.state_fold && ENV["FOLDDBG"]?
+        STDERR.printf("[folddbg] LOOK key=%s cur=%x stored=%x ia=%x rd=%x\n",
+          "n/a", h, entry.state_fold,
+          interact_fold(entry.interacts), cell_fold(entry.read_ids))
+        if ENV["FOLDDBG"]? == "2"
+          m = @ctx.memory
+          entry.interacts.first?.try do |ia0|
+            entry.interacts.each_with_index do |ia, k|
+              break if k > 3
+              STDERR.printf("[folddbg]   ia[%d] id=%s state=%s\n", k,
+                ia.id.to_s[0,24], m.interaction_state(ia.id).inspect)
+            end
+          end
+          entry.read_ids.each_with_index do |rid, k|
+            break if k > 6
+            STDERR.printf("[folddbg]   rd[%d] id=%s hash=%x\n", k,
+              rid.to_s[0,24], m.data.cell_hash(rid))
+          end
+        end
+      end
+      h
+    end
+
+    private def interact_fold(interacts : Array(PaintCache::Interact)) : UInt64
+      m = @ctx.memory
+      h = 0xcbf29ce484222325_u64
+      interacts.each { |ia| h = (h ^ m.interaction_state(ia.id).hash) &* 0x100000001b3 }
+      h
+    end
+
+    private def sense_fold(senses : Array(PaintCache::BoxSense)) : UInt64
+      m = @ctx.memory
+      h = 0xcbf29ce484222325_u64
+      senses.each { |bs| h = (h ^ m.box_hover?(bs.id).hash) &* 0x100000001b3 }
+      h
+    end
+
+    private def cell_fold(read_ids : Array(Id)) : UInt64
+      h = 0xcbf29ce484222325_u64
+      read_ids.each { |rid| h = (h ^ @ctx.memory.data.cell_hash(rid)) &* 0x100000001b3 }
+      h
+    end
+
+    private def reactive_fold(nodes : Array(ReactiveNode)) : UInt64
+      h = 0xcbf29ce484222325_u64
+      nodes.each { |n| h = (h ^ n.version) &* 0x100000001b3 }
+      h
+    end
+
+    private def subtree_state_fold_of(interacts : Array(PaintCache::Interact),
+                                      senses : Array(PaintCache::BoxSense),
+                                      read_ids : Array(Id),
+                                      reactive_reads : Array(ReactiveNode)) : UInt64
+      m = @ctx.memory
+      h = 0xcbf29ce484222325_u64
+      interacts.each do |ia|
+        h = (h ^ m.interaction_state(ia.id).hash) &* 0x100000001b3
+      end
+      senses.each do |bs|
+        h = (h ^ m.box_hover?(bs.id).hash) &* 0x100000001b3
+      end
+      read_ids.each do |rid|
+        h = (h ^ m.data.cell_hash(rid)) &* 0x100000001b3
+      end
+      # App state: the signals/computeds the block read (versions).
+      reactive_reads.each do |node|
+        h = (h ^ node.version) &* 0x100000001b3
+      end
+      h
     end
 
     # A subtree hit may replay only on a frame with no live gesture
@@ -1550,7 +1774,21 @@ module Egui
     # egui `ui.label(RichText)`.
     def rich(text : RichText, wrap : Bool? = nil,
              userselect : Bool? = nil, align : Symbol? = nil) : Response
-      add(Label.new(text, wrap: wrap, userselect: userselect, align: align))
+      # Пул виджетов (m2-gc): как #label — Label мёртв сразу после #add,
+      # RichText приложения копируется в собственный (см. Label#reset).
+      # Flex-исключение: ранний release был бы use-after-release (виджет
+      # добавляется из замыкания после закрытия контейнера).
+      if @flex_capture
+        return add(Label.new(text, wrap: wrap, userselect: userselect, align: align))
+      end
+      pool = @ctx.pool_for(Label) { Label.new }
+      w = pool.get
+      begin
+        w.reset(text, wrap: wrap, userselect: userselect, align: align)
+        add(w)
+      ensure
+        pool.release(w)
+      end
     end
 
     # A label that scrolls: wraps exactly like a TextArea, grows with
@@ -1770,7 +2008,8 @@ module Egui
       @child_counter += id_span
     end
 
-    def virtual_row(key : String, &) : Bool
+    def virtual_row(key : String, retained : Bool = false,
+                    &block : Ui ->) : Bool
       state = @virtual_rows
       unless state
         yield self
@@ -1787,7 +2026,50 @@ module Egui
         return false
       end
       counter_before = @child_counter
-      yield self
+      if retained
+        # Retained row (m2-gc): the row's whole render is captured once
+        # and replayed while its inputs hold — a virtualized page pays
+        # O(visible) capture, not O(visible) rebuild, per frame.
+        # Everything the replay validity needs is engine-side (see
+        # Ui#cached_subtree's contract): the volatile-state fold covers
+        # hover verdicts, internal scroll offsets, and the SIGNALS the
+        # row read (app reactive state — the documented app-state
+        # vocabulary), while a repaint requested by the row's own block
+        # keeps it live (self-animating rows never freeze). The row key
+        # + stylesheet epoch identify the CONTENT; rows whose paint
+        # depends on plain ivars the block reads are NOT covered — such
+        # state belongs in signals (the app-state contract).
+        #
+        # Строка рендерится в СВОЙ регион (пул, как колонки #columns):
+        # захват cached_subtree пишет row-scoped cursor/min_rect/
+        # origin. На общей Ui страницы накопленный min_rect срединных
+        # строк всегда straddling-отказ (SUBDEBUG «straddle» — строки
+        # ниже первой не сторились никогда). Плата: id виджетов строки
+        # ребейзятся под id региона (стейт переживает одно
+        # пере-присвоение на первом кадре); НЕ-retained путь (exml и
+        # прочие) идёт по старой схеме на общей Ui — id не меняются.
+        pool = @ctx.ui_pool
+        row_ui = pool.get
+        row_ui.reset(@ctx, next_widget_id,
+          @layout.bottom_up? ?
+            Rect.new(Pos2.new(@cursor.x, @cursor.y - 1e6),
+              Pos2.new(@cursor.x + (@max_rect.max.x - @cursor.x), @cursor.y)) :
+            Rect.from_min_size(@cursor,
+              Vec2.new(@max_rect.max.x - @cursor.x, 1e6)),
+          @layout.bottom_up? ? Layout.bottom_up : Layout.top_down)
+        row_ui.wrap_x = @wrap_x
+        adopt_child(row_ui)
+        begin
+          row_ui.cached_subtree(
+            kh &* 1_000_003_u64 &+ @ctx.stylesheet.version, &block)
+          @min_rect = @min_rect.union(row_ui.min_rect)
+          @cursor = Pos2.new(@cursor.x, row_ui.cursor.y)
+        ensure
+          pool.release(row_ui)
+        end
+      else
+        yield self
+      end
       state.heights[kh] = {@cursor.y - top, @child_counter - counter_before}
       true
     end
@@ -2266,24 +2548,41 @@ module Egui
       gap_total = spacing * (n - 1)
       col_w = {(available_width - gap_total) / {n, 1}.max, 1.0}.max
       height = available_height
-      cols = (0...n).map do |i|
+      # Пул регионов (m2-gc): колонки — те же child-Ui, что и у #box;
+      # новый Ui (648 Б) на колонку на кадр — уловлено alloc-логом на
+      # html_gallery (4 карточки × 2 колонки). min_rect читается до
+      # release в ensure — clear! стирает пер-кадровое состояние.
+      pool = @ctx.ui_pool
+      cols = Array(Ui).new(n) do |i|
         x = @cursor.x + i * (col_w + spacing)
-        if @layout.bottom_up?
-          child_ui(Rect.new(Pos2.new(x, @cursor.y - height),
-            Pos2.new(x + col_w, @cursor.y)))
-        else
-          child_ui(Rect.from_min_size(Pos2.new(x, @cursor.y),
-            Vec2.new(col_w, height)))
-        end
+        cell = pool.get
+        cell.reset(@ctx, next_widget_id,
+          @layout.bottom_up? ?
+            Rect.new(Pos2.new(x, @cursor.y - height),
+              Pos2.new(x + col_w, @cursor.y)) :
+            Rect.from_min_size(Pos2.new(x, @cursor.y),
+              Vec2.new(col_w, height)),
+          @layout.bottom_up? ? Layout.bottom_up : Layout.top_down)
+        adopt_child(cell)
+        cell
       end
-      yield cols
-      cols.each { |c| @min_rect = @min_rect.union(c.min_rect) }
-      @cursor = if @layout.bottom_up?
-        Pos2.new(@max_rect.min.x,
-          cols.map(&.min_rect.top).min - style.spacing.item_spacing.y)
-      else
-        Pos2.new(@max_rect.min.x,
-          cols.map(&.min_rect.bottom).max + style.spacing.item_spacing.y)
+      begin
+        yield cols
+        cols.each { |c| @min_rect = @min_rect.union(c.min_rect) }
+        # Ручной min/max по колонкам — без map-массива на каждый вызов.
+        if @layout.bottom_up?
+          top = cols.first.min_rect.top
+          cols.each { |c| top = {top, c.min_rect.top}.min }
+          @cursor = Pos2.new(@max_rect.min.x,
+            top - style.spacing.item_spacing.y)
+        else
+          bottom = cols.first.min_rect.bottom
+          cols.each { |c| bottom = {bottom, c.min_rect.bottom}.max }
+          @cursor = Pos2.new(@max_rect.min.x,
+            bottom + style.spacing.item_spacing.y)
+        end
+      ensure
+        cols.each { |c| pool.release(c) }
       end
     end
 
@@ -2551,21 +2850,18 @@ module Egui
       # only inside its own box block, after this entry). The return
       # is a placeholder Rect (the real outer exists only after the
       # Flex passes — read it after the flex container's block).
+      # m2-gc: тело ветки — в отдельном методе. Кложура `f.child do
+      # … end` захватывает ВСЕ аргументы бокса, и компилятор строит
+      # её env (~584 Б) ДО проверки `if (f = @flex_capture)` — то
+      # есть на КАЖДЫЙ вызов #box, даже вне флекс-контейнера (21
+      # безполезный env/кадр в html_gallery; уловлено alloc-логом).
+      # В отдельном методе env создаётся только на самом flex-пути.
       if (f = @flex_capture)
-        f.child do |cell|
-          cell.box(direction: direction, wrap: wrap, fill: fill,
-            stroke: stroke, rounding: rounding, margin: margin,
-            stroke_width: stroke_width, style_class: style_class,
-            stroke_sides: stroke_sides, corners: corners,
-            stroke_style: stroke_style, shadow: shadow,
-            appear: appear,
-            appear_delay: appear_delay, transform: transform,
-            transform_origin: transform_origin, overflow: overflow,
-            position: position, top: top,
-            right: right, bottom: bottom, left: left, z: z,
-            width: width, height: height, bg_image: bg_image,
-            css_margin: css_margin, &block)
-        end
+        box_as_flex_item(f, direction, wrap, fill, stroke, rounding,
+          margin, stroke_width, style_class, stroke_sides, corners,
+          stroke_style, shadow, appear, appear_delay, transform,
+          transform_origin, overflow, position, top, right, bottom,
+          left, z, width, height, bg_image, css_margin, &block)
         return Rect.zero
       end
       # CSS chrome from the class chain — the HTML compat layer: a
@@ -3192,7 +3488,14 @@ module Egui
           child.seed_row_height(style.spacing.interact_size.y)
         end
         if (sc = style_class)
-          child.with_style_scope(sc) { |c| yield c }
+          # m2-gc: без кложуры — см. #push_style_scope (замыкание
+          # `{ |c| yield c }` тащило весь живой фрейм #box в heap-env).
+          scope_prev = child.push_style_scope(sc)
+          begin
+            yield child
+          ensure
+            child.pop_style_scope(scope_prev)
+          end
         else
           yield child
         end
@@ -3514,6 +3817,10 @@ module Egui
           pos = @ctx.input.pointer_pos
           hovered = !pos.nil? && outer.contains?(pos) && @clip.contains?(pos)
           @ctx.memory.set_box_hover(hsid, hovered)
+          # m2-gc, retained subtrees: записать сенс в лог захвата —
+          # реплей пересчитает вердикт по транслированному ректу (сам
+          # код бокса на реплее не работает).
+          @ctx.note_box_sense(hsid, outer, @clip)
         end
         outer_rect = outer
       ensure
@@ -3588,6 +3895,58 @@ module Egui
         # Пул-регион (m2-gc): всё, что читалось из child выше, уже
         # прочитано — возвращаем объект в ui_pool.
         pool.release(child)
+      end
+    end
+
+    # The flex-interception branch of #horizontal (see there; m2-gc —
+    # env кложуры рождается здесь, только на flex-пути).
+    private def horizontal_as_flex_item(f : Flex, wrap : Bool,
+                                        seed : Float64?,
+                                        &block : Ui ->) : Nil
+      f.child { |cell| cell.horizontal(wrap: wrap, seed: seed, &block) }
+    end
+
+    # The flex-interception branch of #box (see there): `f.child`'s
+    # closure re-calls #box with all the item's chrome arguments, so
+    # it captures them all — the env is born HERE, on the flex path
+    # only (m2-gc, see #box's comment).
+    private def box_as_flex_item(f : Flex, direction : Symbol, wrap : Bool,
+                                 fill : Color32 | Gradient?, stroke : Color32?,
+                                 rounding : Float64, margin : Vec2?,
+                                 stroke_width : Float64 | StyleBox | Nil,
+                                 style_class : String?,
+                                 stroke_sides : StrokeSides?,
+                                 corners : CornerRadii?,
+                                 stroke_style : Symbol,
+                                 shadow : BoxShadowSpec?,
+                                 appear : String | Symbol?,
+                                 appear_delay : Float64?,
+                                 transform : String | CssTransform | Affine2?,
+                                 transform_origin : String?,
+                                 overflow : Symbol?, position : Symbol?,
+                                 top : Float64 | Int32 | String?,
+                                 right : Float64 | Int32 | String?,
+                                 bottom : Float64 | Int32 | String?,
+                                 left : Float64 | Int32 | String?,
+                                 z : Int32?,
+                                 width : Float64 | Int32 | String?,
+                                 height : Float64 | Int32 | String?,
+                                 bg_image : BackgroundLayer?,
+                                 css_margin : StyleBox?,
+                                 &block : Ui ->) : Nil
+      f.child do |cell|
+        cell.box(direction: direction, wrap: wrap, fill: fill,
+          stroke: stroke, rounding: rounding, margin: margin,
+          stroke_width: stroke_width, style_class: style_class,
+          stroke_sides: stroke_sides, corners: corners,
+          stroke_style: stroke_style, shadow: shadow,
+          appear: appear,
+          appear_delay: appear_delay, transform: transform,
+          transform_origin: transform_origin, overflow: overflow,
+          position: position, top: top,
+          right: right, bottom: bottom, left: left, z: z,
+          width: width, height: height, bg_image: bg_image,
+          css_margin: css_margin, &block)
       end
     end
 
@@ -3835,9 +4194,12 @@ module Egui
     def horizontal(wrap : Bool = true, seed : Float64? = nil,
                    tight : Bool = false, &block : Ui ->) : self
       # Flex interception (see #flex_capture): the row becomes one
-      # flex item of the captured Flex.
+      # flex item of the captured Flex. m2-gc: тело — в отдельном
+      # методе (замыкание env строится компилятором до ветки — тот же
+      # hoisting, что у #box; здесь env маленький, но на каждый
+      # #horizontal без флексa).
       if (f = @flex_capture)
-        f.child { |cell| cell.horizontal(wrap: wrap, seed: seed, &block) }
+        horizontal_as_flex_item(f, wrap, seed, &block)
         return self
       end
       row_rect = if @layout.horizontal?
@@ -3987,8 +4349,17 @@ module Egui
     # box's padding/background onto the child box, and a mechanically
     # converted HTML div must not inherit its container's chrome (CSS
     # classes do not cascade that way).
+    # m2-gc: интерн, как Widget#class_paths — свежий ["*", cls] на
+    # каждый #box на каждый кадр (3 аллокации; уловлено alloc-логом).
+    # КОНТРАКТ: массив иммутабелен — потребители только читают
+    # (resolve_chain хеширует его как ключ кэша).
+    STYLE_CHAIN_STAR = ["*"] of String
+    STYLE_CHAIN_CACHE = {} of String? => Array(String)
+
     private def style_chain_paths(style_class : String?) : Array(String)
-      style_class ? ["*", style_class] : ["*"]
+      return STYLE_CHAIN_STAR unless style_class
+      (STYLE_CHAIN_CACHE[style_class]? ||
+        (STYLE_CHAIN_CACHE[style_class] = ["*", style_class]))
     end
 
     # An explicit `width:`/`height:` box argument: a px number or a
@@ -4229,7 +4600,15 @@ module Egui
       clip_from = painter.clip_mark
       begin
         if (sc = style_class)
-          child.with_style_scope(sc) { |c| yield c }
+          # m2-gc: без кложуры — см. #push_style_scope (замыкание
+          # `{ |c| yield c }` тащило весь живой фрейм #placed_box в
+          # heap-env).
+          scope_prev = child.push_style_scope(sc)
+          begin
+            yield child
+          ensure
+            child.pop_style_scope(scope_prev)
+          end
         else
           yield child
         end

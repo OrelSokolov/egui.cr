@@ -44,6 +44,11 @@ module Egui
       end
 
       def build : String
+        # GC=gogc: no fork-compiler cross targets (gogc.cr) — the
+        # desktop HostBuilder is the only gogc path.
+        if Gogc.enabled?
+          raise "GC=gogc: ios cross builds are bdwgc-only (no gogc cross targets) — run octo build desktop for the gogc binary"
+        end
         sdk = Cmd.capture("xcrun", "--sdk", device ? "iphoneos" : "iphonesimulator",
                            "--show-sdk-path").strip
         # fail fast: signing inputs are validated BEFORE the multi-minute

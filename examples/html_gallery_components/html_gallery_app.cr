@@ -16,9 +16,14 @@ class HtmlGalleryApp < Egui::App
     getter ecss : String
     getter exml : String
     getter render : Egui::Ui ->
+    # Focus ids of the three readonly code panels, built once — the
+    # per-frame "code:#{title}:#{i}" interpolation was pure churn
+    # (m2-gc alloc log).
+    getter code_focus_ids : Array(String)
 
     def initialize(@title : String, @crystal : String, @ecss : String,
                    @exml : String, &@render : Egui::Ui ->)
+      @code_focus_ids = (0..2).map { |i| "code:#{@title}:#{i}" }
     end
 
     def matches?(needle : String) : Bool
@@ -42,6 +47,11 @@ class HtmlGalleryApp < Egui::App
   # Search string (cards are filtered by it against their code text).
   @query = ""
   @rules_ready = false
+  # The page div's inline style ("padding-x: <pad>; padding-y: 16"),
+  # rebuilt only when the centered pad changes — a stable width paints
+  # the same string every frame (m2-gc alloc log).
+  @page_style = "padding-x: 16; padding-y: 16"
+  @page_pad = 16.0
   # `--only <needle>` (or `--only=<needle>`): show ONLY the cards whose
   # section/demo title matches the needle — for oracle screenshots of a
   # single widget. The search bar is hidden in this mode, so the shot
@@ -58,7 +68,7 @@ class HtmlGalleryApp < Egui::App
   @checked = Egui::Signal(Bool).new(true)
   @vol     = Egui::Signal(Float64).new(40.0)
   @ta      = Egui::Signal(String).new("line one\nline two\nline three\nline four")
-  @radio   = 0
+  @radio   = Egui::Signal(Int32).new(0)
   @dlg_open = false
 
   # canvas2d gradient demos — ops recorded once, baked per version.
@@ -80,10 +90,22 @@ class HtmlGalleryApp < Egui::App
   def update(ctx : Egui::Context) : Nil
     setup_rules(ctx) unless @rules_ready
 
-    needle = @query.strip.downcase
-    only = @only.try &.strip.downcase
+    # Steady state (no query, no --only): zero string work — no
+    # strip/downcase copies, no per-section select arrays, all demos
+    # match (the counting/filtering loop below short-circuits).
+    only_raw = @only
+    if (only = only_raw)
+      only = only.strip.downcase
+      needle = ""
+    elsif @query.empty?
+      needle = ""
+    else
+      needle = @query.strip.downcase
+    end
+    unfiltered = needle.empty? && !only
     total = sections.sum(&.demos.size)
-    visible = sections.sum { |s| s.demos.count { |d| card_matches?(s, d, only, needle) } }
+    visible = unfiltered ? total :
+      sections.sum { |s| s.demos.count { |d| card_matches?(s, d, only, needle) } }
 
     # The HTML `#top` bar: a real search strip (~60px, not egui's thin
     # one-line default), the title at 16px, the input a 480px field
@@ -118,10 +140,15 @@ class HtmlGalleryApp < Egui::App
         # so nothing draws at the viewport edges) — the overlay
         # scrollbar still rides the window edge like the browser's.
         pad = {(scroll.available_width - 1100.0) / 2.0, 16.0}.max
-        scroll.div(style: "padding-x: #{pad}; padding-y: 16") do |page|
+        if pad != @page_pad
+          @page_pad = pad
+          @page_style = "padding-x: #{pad}; padding-y: 16"
+        end
+        scroll.div(style: @page_style) do |page|
           any = false
           sections.each do |sec|
-            demos = sec.demos.select { |d| card_matches?(sec, d, only, needle) }
+            demos = unfiltered ? sec.demos :
+              sec.demos.select { |d| card_matches?(sec, d, only, needle) }
             next if demos.empty?
             any = true
             # The HTML `h2`: small, dim, uppercase — not a heading-scale
@@ -131,7 +158,7 @@ class HtmlGalleryApp < Egui::App
               .size(page.style.font_size * 0.9).weak(page.style.visuals))
             page.separator
             demos.each do |d|
-              page.virtual_row(d.title) { |card| render_card(card, d) }
+              page.virtual_row(d.title, retained: true) { |card| render_card(card, d) }
             end
           end
           page.label("(no cards match #{only || @query})") unless any
@@ -238,15 +265,26 @@ class HtmlGalleryApp < Egui::App
   # The wrapper class picks the per-mode text color from the sheet (the
   # `.code textarea` / `.code textarea.ecss` / `.code textarea.exml`
   # colors of the HTML reference).
+  # Static caption/class tuples — a per-frame Array of three heap
+  # tuples per card was pure churn (m2-gc alloc log).
+  CODE_PANEL_LABELS = {"Crystal", "ECSS", "EXML"}
+  CODE_PANEL_CLASSES = {"code-cr", "code-ecss", "code-exml"}
+
   private def code_panels(ui : Egui::Ui, demo : Demo) : Nil
-    [{"Crystal", demo.crystal, "code-cr"}, {"ECSS", demo.ecss, "code-ecss"},
-     {"EXML", demo.exml, "code-exml"}].each_with_index do |(label, code, cls), i|
+    3.times do |i|
+      label = CODE_PANEL_LABELS.unsafe_fetch(i)
+      cls = CODE_PANEL_CLASSES.unsafe_fetch(i)
+      code = case i
+             when 0 then demo.crystal
+             when 1 then demo.ecss
+             else        demo.exml
+             end
       ui.rich(Egui::RichText.new(label)
         .size(ui.style.font_size * 0.7).weak(ui.style.visuals))
       rows = {code.count('\n') + 1, 8}.min
       ui.div(classes: cls) do |d|
         d.add(Egui::TextArea.new(code, nil, rows, true,
-          focus_id: "code:#{demo.title}:#{i}",
+          focus_id: demo.code_focus_ids.unsafe_fetch(i),
           cursor_blinks: false, readonly: true))
       end
     end
@@ -976,8 +1014,8 @@ class HtmlGalleryApp < Egui::App
         %(ui.radio(@sel == 0, "First")\nui.radio(@sel == 1, "Second")\n# state through changed? blocks),
         %(radio { text_color: text }),
         %(<combo bind="sel" options="First|Second"/>)) do |ui|
-        ui.radio(@radio == 0, "First").tap { |r| @radio = 0 if r.changed? }
-        ui.radio(@radio == 1, "Second").tap { |r| @radio = 1 if r.changed? }
+        ui.radio(@radio.value == 0, "First").tap { |r| @radio.value = 0 if r.changed? }
+        ui.radio(@radio.value == 1, "Second").tap { |r| @radio.value = 1 if r.changed? }
       end,
       Demo.new("input[type=range] slider",
         %(ui.slider(@vol, 0.0..100.0, "Volume") { |v| @vol = v }),

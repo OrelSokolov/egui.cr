@@ -69,11 +69,27 @@ module Egui
   module ReactiveTracking
     @@stack = [] of ComputedBase
 
+    # Retained-subtree read log (m2-gc): while a Ui#cached_subtree
+    # capture is open, signal reads land here — the capture's
+    # APP-STATE dependency set (the engine half is IdTypeMap's read
+    # log; a row whose render read a signal replays only while that
+    # signal's version holds). Class-level like @@stack: signals are
+    # app-held objects with no Context handle; frames are
+    # single-threaded.
+    @@subtree_reads : Array(ReactiveNode)? = nil
+
     def self.read(node : ReactiveNode) : Nil
+      @@subtree_reads.try &.push(node)
       reader = @@stack.last?
       return unless reader
       node.subscribe(reader)
       reader.deps << node unless reader.deps.includes?(node)
+    end
+
+    def self.swap_subtree_reads(log : Array(ReactiveNode)?) : Array(ReactiveNode)?
+      old = @@subtree_reads
+      @@subtree_reads = log
+      old
     end
 
     def self.push(computed : ComputedBase) : Nil

@@ -7,8 +7,15 @@
 #
 # The structs mirror ONLY the fields the demo reads, padded to the
 # x86_64 offsets of the installed headers (libavformat 61 /
-# libavcodec 61 / libavutil 59 — see the offset table in each struct).
-# Everything else stays opaque; all handles are C-owned pointers.
+# libavcodec 61 / libavutil 59 — FFmpeg 7.1, the version the Windows
+# vendored SDK and the Android static build pin). Everything else stays
+# opaque; all handles are C-owned pointers. The fields whose offsets
+# DRIFT between ABI versions (AVFrame.best_effort_timestamp/hw_frames_ctx,
+# the AVCodecContext geometry/colour block) are read through the C
+# accessors in backend/video_pool.c (LibVideoPool.frame_* / cctx_*),
+# compiled against the linked headers — never through the struct.
+# When adding a field: check it with offsetof against BOTH 7.1 and the
+# current system FFmpeg before reading it here.
 
 @[Link("avformat")]
 @[Link("avcodec")]
@@ -79,21 +86,24 @@ lib LibFF
 
   # AVCodecContext (offsets: pkt_timebase=92, width=116, height=120,
   # pix_fmt=140, get_format=192, hw_frames_ctx=552, hw_device_ctx=560,
-  # extra_hw_frames=572, thread_count=656,
-  # thread_type=660 — probed against the installed libavcodec 61)
+  # extra_hw_frames=572, thread_count=656, thread_type=660 — probed
+  # against libavcodec 61). The hw/thread/get_format/pkt_timebase block
+  # is STABLE through libavcodec 63; the geometry/colour block (width,
+  # height, pix_fmt, color_*) sits 4 bytes EARLIER on 63 — read those
+  # through LibVideoPool.cctx_* only.
   struct AVCodecContext
     av_class : UInt8*      # 0
     pad0 : UInt8[84]       # 8..91
     pkt_timebase : AVRational # 92
     pad1 : UInt8[16]       # 100..115
-    width : Int32          # 116
-    height : Int32         # 120
+    width : Int32          # 116 (libavcodec 61) — DO NOT read: ABI-drifting, LibVideoPool.cctx_width
+    height : Int32         # 120 — DO NOT read: LibVideoPool.cctx_height
     pad2 : UInt8[16]       # 124..139
-    pix_fmt : Int32        # 140
+    pix_fmt : Int32        # 140 (libavcodec 61) — DO NOT read: ABI-drifting (unused by the player)
     pad3a : UInt8[8]       # 144..151
-    color_trc : Int32      # 152
-    colorspace : Int32     # 156 (1 = bt709, 5 = bt470bg/smp170m-ish 601)
-    color_range : Int32    # 160 (1 = limited, 2 = full/pc)
+    color_trc : Int32      # 152 — DO NOT read: ABI-drifting (unused by the player)
+    colorspace : Int32     # 156 (1 = bt709, 5 = bt470bg/smp170m-ish 601) — DO NOT read: LibVideoPool.cctx_colorspace
+    color_range : Int32    # 160 (1 = limited, 2 = full/pc) — DO NOT read: LibVideoPool.cctx_color_range
     pad3b : UInt8[28]      # 164..191
     get_format : (AVCodecContext*, Int32*) -> Int32 # 192
     pad4 : UInt8[352]      # 200..551
@@ -107,7 +117,10 @@ lib LibFF
   end
 
   # AVFrame (offsets: data=0, linesize=64, width=104, height=108,
-  # format=116, pts=136, best_effort_timestamp=320, hw_frames_ctx=352)
+  # format=116, pts=136 — STABLE across libavutil 59→61; buf=200,
+  # best_effort_timestamp=320, hw_frames_ctx=352 — libavutil 59 ONLY,
+  # 61 moves them to 184/304/328: buf is unused, the two others are read
+  # through LibVideoPool.frame_best_pts / frame_hwctx)
   struct AVFrame
     data : UInt8*[8]   # 0
     linesize : Int32[8] # 64
@@ -125,9 +138,9 @@ lib LibFF
     # data[3] is (player.cr zc export-once cache keys on that)
     buf : UInt8*[4]         # 200..231
     pad2 : UInt8[88]   # 232..319
-    best_effort_timestamp : Int64 # 320
+    best_effort_timestamp : Int64 # 320 (libavutil 59) — DO NOT read: ABI-drifting, LibVideoPool.frame_best_pts
     pad3 : UInt8[24]   # 328..351
-    hw_frames_ctx : UInt8* # 352 (AVBufferRef* on hw-decoded frames)
+    hw_frames_ctx : UInt8* # 352 (libavutil 59) — DO NOT read: ABI-drifting, LibVideoPool.frame_hwctx
   end
 
   # AVPacket (offsets: pts=8, dts=16, data=24, size=32,

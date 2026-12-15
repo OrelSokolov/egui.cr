@@ -16,6 +16,7 @@
 
 require "file_utils"
 require "./config"
+require "./gogc"
 
 module Egui
   module Cmd
@@ -130,9 +131,14 @@ module Egui
     # sokol_app/Cocoa frameworks on macOS, -Dexecution_context there
     # for the detached AppKit loop). A bare binary is the desktop
     # artifact on purpose (console stdio, no bundle ceremony).
+    # GC=gogc swaps the compiler (the GOGC_CRYSTAL fork), compiles
+    # through the gcry-first wrapper and suffixes the binary _gogc —
+    # see gogc.cr.
     class HostBuilder < Builder
       def build : String
-        bin_path = File.join(project_dir, "bin", config.name)
+        gogc = Gogc.enabled?
+        bin_path = File.join(project_dir, "bin",
+                             gogc ? "#{config.name}_gogc" : config.name)
         Dir.mkdir_p(File.dirname(bin_path))
 
         native = File.join(framework_dir, "lib", "libegui_cr_sokol.a")
@@ -144,11 +150,17 @@ module Egui
         args = ["build"]
         args << "--release" if release
         args << "-Dexecution_context" if macos?
-        args << "-o" << bin_path << config.entry
+        args.concat(Gogc::FLAGS) if gogc
+        args << "-o" << bin_path
+        # GC=gogc: the app compiles through the generated wrapper (gcry
+        # required before the app) — the entry itself stays unchanged.
+        args << (gogc ? Gogc.wrapper(project_dir, config.entry) : config.entry)
         args << "--link-flags" << host_link_flags
 
-        Cmd.run_args(Cmd.crystal, args, cwd: project_dir,
-                     env: {"CRYSTAL_PATH" => crystal_path})
+        env = gogc ? Gogc.build_env(framework_dir, project_dir)
+                   : {"CRYSTAL_PATH" => crystal_path}
+        Cmd.run_args(gogc ? Gogc.crystal : Cmd.crystal, args, cwd: project_dir,
+                     env: env)
         # Assets ride with the artifact (Egui::Assets.path resolves
         # <exe dir>/assets) — the desktop twin of the APK/bundle pack.
         if (stage = asset_stage("host"))
@@ -166,6 +178,25 @@ module Egui
       private def host_link_flags : String
         flags = [File.join(framework_dir, "lib", "libegui_cr_sokol.a"),
                  "-L#{File.join(framework_dir, "lib")}"]
+        # The project's own C (octo.yml host_libs): host twin of
+        # android_libs/ios_libs. Entries starting with "-" pass
+        # verbatim (linker flags — e.g. -l/-L for the project's
+        # libraries); everything else is a path relative to the
+        # project root, expanded ABSOLUTE (crystal spawns the final
+        # cc from a different cwd — the android_libs lesson) and
+        # checked. -l/-L belong here too when a host_libs object
+        # needs its shared libs: the flags reach the compile-time
+        # macro_run sublinks, which get --link-flags but NOT the
+        # pkg-config auto-adds the final binary gets.
+        config.host_libs.each do |l|
+          if l.starts_with?("-")
+            flags << l
+          else
+            path = File.expand_path(l, project_dir)
+            raise "host_libs entry not found: #{path}" unless File.file?(path)
+            flags << path
+          end
+        end
         if macos?
           # The Rakefile's darwin set (metal default — see METAL.md):
           # Cocoa (sokol_app), the render backend framework (Metal +

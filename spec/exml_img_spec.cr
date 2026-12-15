@@ -165,6 +165,54 @@ describe "exml <img>" do
     end
   end
 
+  it "re-decodes for a LARGER box (quality upgrade), answers same/smaller from the cache" do
+    dir = File.join("/tmp", "exml_img_spec_upgrade_#{Process.pid}")
+    Dir.mkdir_p(dir)
+    FileUtils.cp(IMG_SLOW, File.join(dir, "photo.jpg"))
+    path = File.join(dir, "photo.jpg")
+    begin
+      registry = ImgSpecRegistry.new
+      ctx = Egui::Context.new
+      ctx.textures = registry
+      # grid-tile box: the 1510×2048 source comes back 1/4 (378×512 —
+      # the largest step that still covers 256×256)
+      200.times do
+        ctx.load_image_async(path, 256, 256)
+        break if ctx.async_image_state(path) == :ready
+        sleep 5.milliseconds
+      end
+      ctx.async_image_state(path).should eq(:ready)
+      registry.uploads.should eq([{378, 512}])
+
+      # same/smaller box — the cached slot answers, no new job
+      ctx.load_image_async(path, 256, 256)
+      ctx.load_image_async(path, 100, 100)
+      registry.uploads.size.should eq(1)
+
+      # LARGER box — the quality upgrade: the slot re-loads and, while
+      # the bigger decode is in flight, still returns the ready
+      # (smaller) texture id — progressive quality, never a blank slot
+      ctx.load_image_async(path, 1200, 1200)
+      ctx.async_image_state(path).should eq(:loading)
+      ctx.load_image_async(path, 1200, 1200).should eq(1_u64)
+      200.times do
+        ctx.load_image_async(path, 1200, 1200)
+        break if ctx.async_image_state(path) == :ready
+        sleep 5.milliseconds
+      end
+      ctx.async_image_state(path).should eq(:ready)
+      # 1/2 (755×1024) doesn't cover 1200×1200 → full frame
+      registry.uploads.should eq([{378, 512}, {1510, 2048}])
+      ctx.async_image_size(path).should eq(Egui::Vec2.new(1510.0, 2048.0))
+      # steady state: resubmitting the same box decodes nothing
+      sleep 20.milliseconds
+      ctx.load_image_async(path, 1200, 1200)
+      registry.uploads.size.should eq(2)
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
   it "caches a failed path and paints the gray placeholder" do
     dir = File.join("/tmp", "exml_img_spec_fail_#{Process.pid}")
     Dir.mkdir_p(dir)

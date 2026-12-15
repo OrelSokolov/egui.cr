@@ -65,6 +65,14 @@ module Egui
       end
     end
 
+    # A recorded box-hover SENSE (Ui#box's `:hover`-ruled class branch,
+    # m2-gc): the box's own tail computes the verdict from the final
+    # rect — code that never runs on a replay. The capture logs the
+    # sense (id + rect + ambient clip); the replay re-runs the verdict
+    # against the translated rect, so a retained subtree keeps sensing
+    # (and the state fold below turns the flip into a re-render).
+    record BoxSense, id : Id, rect : Rect, clip : Rect
+
     class Entry
       getter id : Id
       # Child-counter span the widget consumed (see replay above).
@@ -91,6 +99,31 @@ module Egui
       # a replay and on a real run. Nil = interact covered the whole
       # widget (the common case).
       getter sense_rect : Rect?
+      # Retained-subtree volatile inputs (m2-gc): replay is valid only
+      # while this fold of engine-side state holds — interaction states
+      # of the recorded interact ids (hover/active flips would repaint),
+      # box-hover verdicts of the recorded senses, and the Memory data
+      # cells the block READ (scroll offsets and other widget-local
+      # state; see IdTypeMap's read log). A lookup-time mismatch treats
+      # the hit as a miss: re-render live under capture, refresh the
+      # entry — the same invalidation recipe exml folds into its row
+      # keys, computed automatically from the capture.
+      getter state_fold : UInt64 = 0_u64
+      getter read_ids : Array(Id) = [] of Id
+      getter box_senses : Array(BoxSense) = [] of BoxSense
+      # The signals/computeds the block READ during capture (see
+      # ReactiveTracking's subtree read log) — their versions ride the
+      # state fold: an app-state change re-renders the subtree, no app
+      # key needed. Entry holds node references (bounded by the STALE
+      # eviction like everything else here).
+      getter reactive_reads : Array(ReactiveNode) = [] of ReactiveNode
+      # Self-animating subtree (m2-gc): the block requested a repaint
+      # during the capture — its own request is what keeps its frames
+      # coming, and a replay never runs it. While the paint cache's
+      # generation is at or below this stamp the entry does not replay
+      # (one live frame per request; a settled one-shot re-stores clean
+      # and replay resumes, a looping animation keeps extending).
+      property live_until_gen : Int32 = 0
       property last_gen : Int32
 
       def initialize(@id : Id, @ids_consumed : Int32, @size : Vec2,
@@ -99,7 +132,13 @@ module Egui
                      @layers : Array(Int32), @last_gen : Int32,
                      @interacts : Array(Interact) = [] of Interact,
                      @cursor : Pos2? = nil, @min_rect : Rect? = nil,
-                     @sense_rect : Rect? = nil)
+                     @sense_rect : Rect? = nil,
+                     @state_fold : UInt64 = 0_u64,
+                     @read_ids : Array(Id) = [] of Id,
+                     @box_senses : Array(BoxSense) = [] of BoxSense,
+                     @reactive_reads : Array(ReactiveNode) =
+                       [] of ReactiveNode,
+                     @live_until_gen : Int32 = 0)
       end
     end
 
@@ -166,6 +205,10 @@ module Egui
       @gen += 1
       @entries.reject! { |_, e| @gen - e.last_gen > STALE }
     end
+
+    # The frame generation (see #tick) — the live_until_gen clock of
+    # self-animating subtree entries.
+    getter gen : Int32
 
     def size : Int32
       @entries.size

@@ -56,6 +56,14 @@
 #define SH_VIDEO_MTL 1
 #elif defined(SOKOL_GLCORE) && defined(__APPLE__)
 #define SH_VIDEO_NV12 1
+#elif defined(SOKOL_GLES3) && defined(__ANDROID__)
+// Android: MediaCodec (ffmpeg's *_mediacodec wrapper, byte-buffer
+// copy-back) hands the decoder CPU NV12 frames — the plane-upload path
+// (R8/RG8, YUV→RGB in the video shader) needs no platform plumbing
+// beyond sokol's, and the shader already carries a #version 300 es
+// twin. sws + RGBA upload per frame inside the UI tick could not hold
+// 60 fps on a 120 Hz phone (conv 20 ms + upload 12 ms per frame).
+#define SH_VIDEO_NV12 1
 #elif defined(_WIN32)
 // Windows zero-copy: D3D11VA decodes on the ONE D3D11 device the GL
 // context reaches through WGL_NV_DX_interop2; the ID3D11VideoProcessor
@@ -1088,6 +1096,49 @@ int egui_cr_android_alarm_play(const char* path) {
     return j.ok;
 }
 
+// Prime the ring sound path (EguiCrActivity.alarmSetSoundPath →
+// EguiCrAlarmService.setSoundPath): the app publishes the file the
+// service must play at delivery — fire-and-forget, the FGS rings on
+// its own in onStartCommand.
+int egui_cr_android_alarm_sound_path(const char* path) {
+    sh_str2b_t j = { path, "alarmSetSoundPath", 0 };
+    sh_jni_run(sh_str2b_run, &j);
+    return j.ok;
+}
+
+// Battery optimization exemption (SOFT recommendation surface, see
+// EguiCrActivity.batteryIgnored): batteryIgnored ()I mirrors
+// alarmStatus, batteryRequest ()Z mirrors alarmRequest.
+static void sh_battery_ignored_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "batteryIgnored",
+        "()I") : NULL;
+    if (m) j->ok = (*env)->CallStaticIntMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_battery_ignored(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_battery_ignored_run, &j);
+    return j.ok;
+}
+
+static void sh_battery_request_run(JNIEnv* env, void* ctx) {
+    sh_void2b_t* j = (sh_void2b_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "batteryRequest",
+        "()Z") : NULL;
+    if (m) j->ok = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+    if ((*env)->ExceptionCheck(env)) { j->ok = 0; (*env)->ExceptionClear(env); }
+}
+
+int egui_cr_android_battery_request(void) {
+    sh_void2b_t j = { 0 };
+    sh_jni_run(sh_battery_request_run, &j);
+    return j.ok;
+}
+
 int egui_cr_android_alarm_sound_stop(void) {
     sh_void2b_t j = { 0 };
     sh_jni_run(sh_alarm_sound_stop_run, &j);
@@ -1702,6 +1753,191 @@ char* egui_cr_android_tree_rename(const char* uri, const char* name) {
     return j.out;
 }
 
+// --- SystemPorts::Android.media_images*: MediaStore list + permission gate ----
+// The gallery's fast list: ONE indexed query instead of the SAF walk
+// (treeList per folder + a FUSE stat per file = seconds on a phone).
+// Own job shapes (same section as the tree VFS, no shared state): the
+// perm gates follow the camera/mic poll-request pattern, the list call
+// takes an int and returns a malloc'd utf8 wire (free with
+// egui_cr_mem_free); NULL = no permission / query failed.
+
+typedef struct { int r; } sh_media_perm_t;
+
+static void sh_media_perm_run(JNIEnv* env, void* ctx) {
+    sh_media_perm_t* j = (sh_media_perm_t*)ctx;
+    jclass cls = sh_act_class(env);
+    if (!cls) return;
+    jmethodID m = (*env)->GetStaticMethodID(env, cls,
+        "hasMediaImagesPermission", "()Z");
+    if (!m) return;
+    j->r = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+}
+
+int egui_cr_media_perm(void) {
+    sh_media_perm_t j = { -1 };
+    sh_jni_run(sh_media_perm_run, &j);
+    return j.r;
+}
+
+static void sh_media_perm_req_run(JNIEnv* env, void* ctx) {
+    (void)ctx;
+    jclass cls = sh_act_class(env);
+    if (!cls) return;
+    jmethodID m = (*env)->GetStaticMethodID(env, cls,
+        "requestMediaImagesPermission", "()V");
+    if (!m) return;
+    (*env)->CallStaticVoidMethod(env, cls, m);
+}
+
+void egui_cr_media_perm_request(void) {
+    sh_jni_run(sh_media_perm_req_run, NULL);
+}
+
+typedef struct { int limit; char* out; } sh_media_list_t;
+
+static void sh_media_list_run(JNIEnv* env, void* ctx) {
+    sh_media_list_t* j = (sh_media_list_t*)ctx;
+    jclass cls = sh_act_class(env);
+    if (!cls) return;
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, "mediaImages",
+        "(I)Ljava/lang/String;");
+    if (!m) return;
+    jstring s = (jstring)(*env)->CallStaticObjectMethod(env, cls, m,
+        (jint)j->limit);
+    if ((*env)->ExceptionCheck(env)) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "mediaImages: pending java exception:");
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        s = NULL;
+    }
+    if (!s) { j->out = NULL; return; }
+    jsize n = (*env)->GetStringLength(env, s);
+    char* out = (char*)malloc((size_t)n * 4 + 1);
+    if (out) {
+        out[0] = 0;
+        sh_ime_jstr_utf8(env, s, out, (size_t)n * 4 + 1);
+    }
+    (*env)->DeleteLocalRef(env, s);
+    j->out = out;
+}
+
+char* egui_cr_android_media_images(int limit) {
+    sh_media_list_t j = { limit, NULL };
+    sh_jni_run(sh_media_list_run, &j);
+    return j.out;
+}
+
+// READ_MEDIA_VIDEO gate (API 33+; on older devices the images gate
+// covers video too — the Java side answers for both). Same poll-request
+// pair as the images gate; an app that only lists images never calls it.
+typedef struct { int r; } sh_media_vperm_t;
+
+static void sh_media_vperm_run(JNIEnv* env, void* ctx) {
+    sh_media_vperm_t* j = (sh_media_vperm_t*)ctx;
+    jclass cls = sh_act_class(env);
+    if (!cls) return;
+    jmethodID m = (*env)->GetStaticMethodID(env, cls,
+        "hasMediaVideoPermission", "()Z");
+    if (!m) return;
+    j->r = (*env)->CallStaticBooleanMethod(env, cls, m) ? 1 : 0;
+}
+
+int egui_cr_media_video_perm(void) {
+    sh_media_vperm_t j = { -1 };
+    sh_jni_run(sh_media_vperm_run, &j);
+    return j.r;
+}
+
+static void sh_media_vperm_req_run(JNIEnv* env, void* ctx) {
+    (void)ctx;
+    jclass cls = sh_act_class(env);
+    if (!cls) return;
+    jmethodID m = (*env)->GetStaticMethodID(env, cls,
+        "requestMediaVideoPermission", "()V");
+    if (!m) return;
+    (*env)->CallStaticVoidMethod(env, cls, m);
+}
+
+void egui_cr_media_video_perm_request(void) {
+    sh_jni_run(sh_media_vperm_req_run, NULL);
+}
+
+// openMediaFd(uri) → a DETACHED read fd for a content uri (-1 =
+// refused). The app owns the fd — a file-path player opens
+// "/proc/self/fd/<n>" while it lives; closed with close(2) from Crystal
+// (Storage#release_playback_path), Java never touches it again.
+typedef struct { const char* uri; int fd; } sh_media_fd_t;
+
+static void sh_media_fd_run(JNIEnv* env, void* ctx) {
+    sh_media_fd_t* j = (sh_media_fd_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, j->uri);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "openMediaFd",
+        "(Ljava/lang/String;)I") : NULL;
+    if (m && ju) {
+        jint fd = (*env)->CallStaticIntMethod(env, cls, m, ju);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); fd = -1; }
+        j->fd = (int)fd;
+    } else {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+}
+
+int egui_cr_android_media_fd(const char* uri) {
+    sh_media_fd_t j = { uri, -1 };
+    sh_jni_run(sh_media_fd_run, &j);
+    return j.fd;
+}
+
+// mediaThumbnail(uri, w, h, out_len): JPEG bytes of the OS's cached
+// miniature (loadThumbnail; malloc'd, free with egui_cr_mem_free);
+// NULL = none (not a media uri / provider refused) — the caller falls
+// back to the full file read.
+typedef struct {
+    const char* uri;
+    int w, h;
+    char* out;
+    long long out_len;
+} sh_media_thumb_t;
+
+static void sh_media_thumb_run(JNIEnv* env, void* ctx) {
+    sh_media_thumb_t* j = (sh_media_thumb_t*)ctx;
+    jclass cls = sh_act_class(env);
+    jstring ju = sh_utf8_to_jstr(env, j->uri);
+    jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "mediaThumbnail",
+        "(Ljava/lang/String;II)[B") : NULL;
+    if (m && ju) {
+        jbyteArray arr = (*env)->CallStaticObjectMethod(env, cls, m, ju,
+            (jint)j->w, (jint)j->h);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); arr = NULL; }
+        if (arr) {
+            jsize n = (*env)->GetArrayLength(env, arr);
+            j->out = (char*)malloc((size_t)(n > 0 ? n : 1));
+            if (j->out) {
+                if (n > 0)
+                    (*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte*)j->out);
+                j->out_len = (long long)n;
+            }
+            (*env)->DeleteLocalRef(env, arr);
+        }
+    } else {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+}
+
+char* egui_cr_android_media_thumbnail(const char* uri, int w, int h,
+                                      long long* out_len) {
+    if (out_len) *out_len = 0;
+    if (!uri) return NULL;
+    sh_media_thumb_t j = { uri, w, h, NULL, 0 };
+    sh_jni_run(sh_media_thumb_run, &j);
+    if (out_len) *out_len = j.out_len;
+    return j.out;
+}
+
 // treeCreate(parentUri, name, mime): 3-String form — own job shape.
 typedef struct { const char* a, *b, *c; char* out; } sh_tree3_t;
 
@@ -1933,6 +2169,273 @@ Java_com_eguicr_ime_EguiCrActivity_nativeClipboardChanged(JNIEnv* env,
     sh_clip_cache_set(buf);
     free(buf);
 }
+#endif
+
+// egui_cr_desktop_media_thumbnail(path, w, h, out_len): JPEG bytes of
+// the OS's thumbnail for a desktop file (malloc'd, free with
+// egui_cr_mem_free); NULL = none (the OS refused / no thumbnail / not a
+// desktop build) — the image loader parks the path as :failed and never
+// reads the file (a video tile's job is thumbnail-only). The desktop
+// twin of egui_cr_android_media_thumbnail: the OS's own cache instead
+// of a video decode of our own.
+//   macOS  — QuickLook (QLThumbnailGenerator: the Finder cache; a miss
+//            is generated through quicklookd and cached). The framework
+//            is dlopen'd and its classes looked up BY NAME: the shim is
+//            one big object, a hard reference would make every macOS
+//            link need -framework QuickLookThumbnailing. JPEG through
+//            AppKit. Blocks the calling thread (an image-loader worker)
+//            on a semaphore; a 5s wait bounds a stuck quicklookd.
+//   Windows — the Shell thumbnail cache (IThumbnailCache: the
+//            thumbcache_*.db Explorer fills; a miss is extracted by the
+//            shell's own provider and cached), HBITMAP → BGRA through
+//            GetDIBits → JPEG through WIC. The COM interfaces are
+//            spelled out like the dialog's GUIDs: no uuid.lib, no
+//            windowscodecs.lib in the final link.
+// Linux/iOS — NULL.
+#if defined(_SAPP_MACOS)
+
+#import <objc/message.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+
+char* egui_cr_desktop_media_thumbnail(const char* path, int w, int h,
+                                      long long* out_len) {
+    if (out_len) *out_len = 0;
+    if (!path || !*path) return NULL;
+    // The framework is not linked (one big shim object): load it before
+    // the class lookup, or NSClassFromString finds nothing (0 ms, nil).
+    static int loaded = 0;
+    if (!loaded) {
+        loaded = 1;
+        if (!dlopen("/System/Library/Frameworks/QuickLookThumbnailing.framework/QuickLookThumbnailing",
+                    RTLD_LAZY | RTLD_LOCAL))
+            return NULL;
+    }
+    Class gen_cls = NSClassFromString(@"QLThumbnailGenerator");
+    Class req_cls = NSClassFromString(@"QLThumbnailGenerationRequest");
+    if (!gen_cls || !req_cls) return NULL;
+    @autoreleasepool {
+        @try {
+            id gen = ((id (*)(id, SEL))objc_msgSend)(
+                gen_cls, sel_registerName("sharedGenerator"));
+            NSURL* url = [NSURL fileURLWithPath:
+                [NSString stringWithUTF8String:path]];
+            CGSize size = CGSizeMake((double)w, (double)h);
+            // Thumbnail only (1 << 2): no file-type icon fallback — a
+            // nil representation means "no frame", the tile keeps its glyph.
+            id req = ((id (*)(id, SEL, id, CGSize, CGFloat, NSUInteger))objc_msgSend)(
+                [req_cls alloc],
+                sel_registerName("initWithFileAtURL:size:scale:representationTypes:"),
+                url, size, (CGFloat)1.0, (NSUInteger)(1 << 2));
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block CGImageRef img = NULL;
+            ((void (*)(id, SEL, id, void*))objc_msgSend)(
+                gen, sel_registerName("generateBestRepresentationForRequest:completionHandler:"),
+                req,
+                ^(id rep, NSError* err) {
+                    if (rep)
+                        img = ((CGImageRef (*)(id, SEL))objc_msgSend)(
+                            rep, sel_registerName("CGImage"));
+                    if (img) CFRetain(img); // outlives the representation
+                    dispatch_semaphore_signal(sem);
+                });
+            long r = dispatch_semaphore_wait(sem,
+                dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_release(sem);
+            [req release];
+            if (r != 0 || !img) return NULL;
+            NSBitmapImageRep* brep =
+                [[NSBitmapImageRep alloc] initWithCGImage:img];
+            CFRelease(img);
+            if (!brep) return NULL;
+            NSData* jpeg = [brep representationUsingType:NSBitmapImageFileTypeJPEG
+                properties:@{NSImageCompressionFactor: @0.9}];
+            [brep release];
+            if (!jpeg || ![jpeg length]) return NULL;
+            char* out = (char*)malloc([jpeg length]);
+            if (out) {
+                memcpy(out, [jpeg bytes], [jpeg length]);
+                if (out_len) *out_len = (long long)[jpeg length];
+            }
+            return out;
+        } @catch (NSException* e) {
+            return NULL;
+        }
+    }
+}
+
+#elif defined(_WIN32)
+
+// IThumbnailCache / ISharedBitmap (thumbcache.h's Vista layout — the
+// first two / five methods are all a caller needs; Windows 7 appends
+// behind them, never in front).
+typedef enum sh_WTS_FLAGS {
+    SH_WTS_EXTRACT = 0x0 // extract through the shell when not cached, cache it
+} sh_WTS_FLAGS;
+typedef struct { BYTE rgbKey[16]; } sh_WTS_THUMBNAILID;
+typedef struct sh_IThumbnailCacheVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void* This, REFIID riid, void** ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void* This);
+    ULONG (STDMETHODCALLTYPE *Release)(void* This);
+    HRESULT (STDMETHODCALLTYPE *GetThumbnail)(void* This, IShellItem* item,
+        UINT size, sh_WTS_FLAGS flags, void** bitmap, int* out_flags,
+        sh_WTS_THUMBNAILID* id);
+    HRESULT (STDMETHODCALLTYPE *GetThumbnailByID)(void* This,
+        sh_WTS_THUMBNAILID id, UINT size, void** bitmap, int* out_flags);
+} sh_IThumbnailCacheVtbl;
+typedef struct { sh_IThumbnailCacheVtbl* lpVtbl; } sh_IThumbnailCache;
+typedef struct sh_ISharedBitmapVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void* This, REFIID riid, void** ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void* This);
+    ULONG (STDMETHODCALLTYPE *Release)(void* This);
+    // The cache's own handle: read-only, NOT ours to DeleteObject.
+    HRESULT (STDMETHODCALLTYPE *GetSharedBitmap)(void* This, HBITMAP* phbm);
+} sh_ISharedBitmapVtbl;
+typedef struct { sh_ISharedBitmapVtbl* lpVtbl; } sh_ISharedBitmap;
+
+static const CLSID sh_CLSID_ThumbnailCache =
+    {0x50ef4544,0xac9f,0x4a8e,{0xb2,0x1b,0x8a,0x26,0x18,0x0d,0xb1,0x3f}};
+static const IID sh_IID_IThumbnailCache =
+    {0xf676c15d,0x596a,0x4ce2,{0x82,0x34,0x33,0x99,0x6f,0x44,0x5d,0xb1}};
+static const CLSID sh_CLSID_WICImagingFactory =
+    {0xcacaf262,0x9370,0x4615,{0xa1,0x3b,0x9f,0x55,0x39,0xda,0x4c,0x0a}};
+static const IID sh_IID_IWICImagingFactory =
+    {0xec5ec8a9,0xc395,0x4314,{0x9c,0x77,0x54,0xd7,0xa9,0x35,0xff,0x70}};
+static const GUID sh_GUID_ContainerFormatJpeg =
+    {0x19e4a5aa,0x5662,0x4fc5,{0xa0,0xc0,0x17,0x58,0x02,0x8e,0x10,0x57}};
+static const GUID sh_GUID_WICPixelFormat32bppBGRA =
+    {0x6fddc324,0x4e03,0x4bfe,{0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0f}};
+static const GUID sh_GUID_WICPixelFormat24bppBGR =
+    {0x6fddc324,0x4e03,0x4bfe,{0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0c}};
+
+#include <wincodec.h>
+
+// BGRA (top-down, opaque) → JPEG bytes in a HGLOBAL stream.
+static char* sh_wic_jpeg_bgra(const BYTE* px, UINT w, UINT h, long long* out_len) {
+    IWICImagingFactory* fac = NULL;
+    IStream* stm = NULL;
+    IWICBitmapEncoder* enc = NULL;
+    IWICBitmapFrameEncode* frame = NULL;
+    char* out = NULL;
+    if (FAILED(CoCreateInstance(&sh_CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                &sh_IID_IWICImagingFactory, (void**)&fac)) || !fac) goto done;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stm)) || !stm) goto done;
+    if (FAILED(fac->lpVtbl->CreateEncoder(fac, &sh_GUID_ContainerFormatJpeg, NULL, &enc)) || !enc) goto done;
+    if (FAILED(enc->lpVtbl->Initialize(enc, stm, WICBitmapEncoderNoCache))) goto done;
+    if (FAILED(enc->lpVtbl->CreateNewFrame(enc, &frame, NULL)) || !frame) goto done;
+    if (FAILED(frame->lpVtbl->Initialize(frame, NULL))) goto done;
+    if (FAILED(frame->lpVtbl->SetSize(frame, w, h))) goto done;
+    WICPixelFormatGUID fmt = sh_GUID_WICPixelFormat32bppBGRA;
+    frame->lpVtbl->SetPixelFormat(frame, &fmt); // may be swapped for one the encoder takes
+    if (IsEqualGUID(fmt, sh_GUID_WICPixelFormat32bppBGRA)) {
+        if (FAILED(frame->lpVtbl->WritePixels(frame, h, w * 4, w * h * 4, (BYTE*)px))) goto done;
+    } else if (IsEqualGUID(fmt, sh_GUID_WICPixelFormat24bppBGR)) {
+        BYTE* bgr = (BYTE*)malloc((size_t)w * h * 3);
+        if (!bgr) goto done;
+        for (UINT i = 0; i < w * h; i++) {
+            bgr[i * 3 + 0] = px[i * 4 + 0];
+            bgr[i * 3 + 1] = px[i * 4 + 1];
+            bgr[i * 3 + 2] = px[i * 4 + 2];
+        }
+        HRESULT hr = frame->lpVtbl->WritePixels(frame, h, w * 3, w * h * 3, bgr);
+        free(bgr);
+        if (FAILED(hr)) goto done;
+    } else {
+        goto done;
+    }
+    if (FAILED(frame->lpVtbl->Commit(frame))) goto done;
+    if (FAILED(enc->lpVtbl->Commit(enc))) goto done;
+    HGLOBAL hg = NULL;
+    if (FAILED(GetHGlobalFromStream(stm, &hg)) || !hg) goto done;
+    SIZE_T n = GlobalSize(hg);
+    void* p = n ? GlobalLock(hg) : NULL;
+    if (p) {
+        out = (char*)malloc(n);
+        if (out) {
+            memcpy(out, p, n);
+            if (out_len) *out_len = (long long)n;
+        }
+        GlobalUnlock(hg);
+    }
+done:
+    if (frame) frame->lpVtbl->Release(frame);
+    if (enc) enc->lpVtbl->Release(enc);
+    if (stm) stm->lpVtbl->Release(stm);
+    if (fac) fac->lpVtbl->Release(fac);
+    return out;
+}
+
+char* egui_cr_desktop_media_thumbnail(const char* path, int w, int h,
+                                      long long* out_len) {
+    if (out_len) *out_len = 0;
+    if (!path || !*path || w <= 0 || h <= 0) return NULL;
+    int wl = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wl <= 0) return NULL;
+    wchar_t* wpath = (wchar_t*)malloc((size_t)wl * sizeof(wchar_t));
+    if (!wpath) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wl);
+    // The caller is an image-loader worker: nothing initialized COM on
+    // it yet. MTA (no hidden window); S_FALSE = already up, balanced
+    // the same way; RPC_E_CHANGED_MODE = the thread is STA — leave it be.
+    HRESULT hr_init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IShellItem* item = NULL;
+    sh_IThumbnailCache* cache = NULL;
+    sh_ISharedBitmap* sb = NULL;
+    HBITMAP hbmp = NULL;
+    BYTE* px = NULL;
+    HDC hdc = NULL;
+    char* out = NULL;
+    if (FAILED(SHCreateItemFromParsingName(wpath, NULL, &sh_IID_IShellItem, (void**)&item)) || !item) goto done;
+    if (FAILED(CoCreateInstance(&sh_CLSID_ThumbnailCache, NULL, CLSCTX_INPROC_SERVER,
+                                &sh_IID_IThumbnailCache, (void**)&cache)) || !cache) goto done;
+    {
+        sh_WTS_THUMBNAILID tid;
+        int cf = 0;
+        if (FAILED(cache->lpVtbl->GetThumbnail(cache, item, (UINT)w, SH_WTS_EXTRACT,
+                                               (void**)&sb, &cf, &tid)) || !sb) goto done;
+    }
+    if (FAILED(sb->lpVtbl->GetSharedBitmap(sb, &hbmp)) || !hbmp) goto done;
+    {
+        BITMAP bm;
+        if (!GetObject(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) goto done;
+        UINT bw = (UINT)bm.bmWidth, bh = (UINT)bm.bmHeight;
+        BITMAPINFO bi;
+        ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = (LONG)bw;
+        bi.bmiHeader.biHeight = -(LONG)bh; // top-down: row 0 first
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        px = (BYTE*)malloc((size_t)bw * bh * 4);
+        hdc = CreateCompatibleDC(NULL);
+        if (!px || !hdc) goto done;
+        if (GetDIBits(hdc, hbmp, 0, bh, px, &bi, DIB_RGB_COLORS) != bh) goto done;
+        // A thumbnail is opaque RGB; a 24-bpp source leaves alpha at 0 —
+        // force it, JPEG drops the channel anyway.
+        for (UINT i = 3; i < bw * bh * 4; i += 4) px[i] = 0xFF;
+        out = sh_wic_jpeg_bgra(px, bw, bh, out_len);
+    }
+done:
+    if (hdc) DeleteDC(hdc);
+    free(px);
+    if (sb) sb->lpVtbl->Release(sb);
+    if (cache) cache->lpVtbl->Release(cache);
+    if (item) item->lpVtbl->Release(item);
+    if (SUCCEEDED(hr_init)) CoUninitialize();
+    free(wpath);
+    return out;
+}
+
+#else
+
+char* egui_cr_desktop_media_thumbnail(const char* path, int w, int h,
+                                      long long* out_len) {
+    (void)path; (void)w; (void)h;
+    if (out_len) *out_len = 0;
+    return NULL;
+}
+
 #endif
 
 static cr_init_cb   g_init;
@@ -7473,6 +7976,20 @@ static void sh_video_flush_mtl(sh_video_t* v) {
 }
 #endif // SH_VIDEO_MTL
 
+// Plane-upload cost accumulator (diagnostics): the two sg_update_image
+// calls of the last flushes, summed; egui_cr_video_plane_upload_ms reads
+// and resets it. Lives in begin_pass — outside the player's advance
+// timing, so the app needs its own window into it.
+#if !defined(_WIN32)
+#include <time.h>
+#endif
+static double g_video_plane_up_ms;
+static double sh_video_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+}
+
 // Flush the newest pending NV12/P010 frame into the plane images (the
 // Metal upload FALLBACK — see sh_video_flush_mtl for the fast path).
 static void sh_video_flush_upload(sh_video_t* v) {
@@ -7532,11 +8049,13 @@ static void sh_video_flush_upload(sh_video_t* v) {
     memset(&d, 0, sizeof d);
     d.mip_levels[0].ptr = ypx;
     d.mip_levels[0].size = (size_t)f->w * f->h * bpp;
+    double up_t0 = sh_video_now_ms();
     sg_update_image(v->y, &d);
     d.mip_levels[0].ptr = uvpx;
     d.mip_levels[0].size =
         (size_t)((f->w + 1) / 2) * uvh * 2 * bpp; // RG8/RG16: 2 B/sample
     sg_update_image(v->uv, &d);
+    g_video_plane_up_ms += sh_video_now_ms() - up_t0;
     // _sg_gl_update_image rebinds textures behind the state cache's
     // back (see sh_tex_upload) — reset it or the next draw samples a
     // stale slot. (Harmless no-op-ish on Metal.)
@@ -7731,6 +8250,26 @@ static void sh_draw_sdf(int apply_clip, float cx, float cy, float cw,
 // buffer, every later one only draws) then the raw batch stashed at L.
 // One batch per layer, so paint order is preserved exactly.
 
+// The scissor sgl currently holds: the last rect the shim queued
+// (every sgl_scissor_rectf in this file goes through sh_sgl_scissor).
+// sgl applies scissor rects only as COMMANDS and keeps no queryable
+// state, so a stashed segment that sets its own scissor for a raw draw
+// (video/blur/SDF/csh — sg_apply_scissor_rectf is immediate) must put
+// THIS rect back afterwards; otherwise every sgl draw after the segment
+// inherits its clip until the next scissor command. That is how the
+// gallery's video page lost its control bar: the video quad clipped to
+// the picture area, the controls painted below it — outside that clip
+// — and sgl never re-issued the page clip (it had not changed).
+// Framebuffer px, top-left origin (what sgl_draw_layer applies).
+static struct { float x, y, w, h; bool top_left; } g_sgl_sc = {
+    0.0f, 0.0f, 0.0f, 0.0f, true};
+static void sh_sgl_scissor(float x, float y, float w, float h,
+                           bool origin_top_left) {
+    g_sgl_sc.x = x; g_sgl_sc.y = y; g_sgl_sc.w = w; g_sgl_sc.h = h;
+    g_sgl_sc.top_left = origin_top_left;
+    sgl_scissor_rectf(x, y, w, h, origin_top_left);
+}
+
 #define SH_SDF_MAX_SEGS 4096
 typedef struct {
     int layer;       // sgl segment drawn BEFORE this batch
@@ -7749,7 +8288,36 @@ typedef struct {
     float buv[4];    // kind 4 (blur): uv window u0,v0,u1,v1
     float blur_radius; // kind 4 (blur): radius, framebuffer px
     sg_view blur_out; // kind 4 (blur): the chain's RT_0 (pre-pass phase)
+    // the sgl scissor current at stash time (g_sgl_sc) — restored after
+    // the segment's raw draw, see sh_sgl_scissor
+    float scx, scy, scw, sch;
+    bool sc_top_left;
 } sh_sdf_seg_t;
+
+// Snapshot the current sgl scissor into a fresh segment (every stash
+// site calls this right after its memset).
+static void sh_seg_save_scissor(sh_sdf_seg_t* s) {
+    s->scx = g_sgl_sc.x; s->scy = g_sgl_sc.y;
+    s->scw = g_sgl_sc.w; s->sch = g_sgl_sc.h;
+    s->sc_top_left = g_sgl_sc.top_left;
+}
+
+// Undo a segment's own scissor (set when it drew with apply_clip): put
+// sgl's rect back so the sgl layers drawn after it keep their clip. A
+// never-commanded rect (0×0 — a stash before any sgl scissor of the
+// frame) is left alone: the GPU then still holds the pass default.
+static void sh_seg_restore_scissor(const sh_sdf_seg_t* s) {
+    if (!s->apply_clip) return;
+    if (getenv("EGUI_CLIP_DEBUG") && s->kind == 3)
+        fprintf(stderr, "[restore] seg saved=(%.0f,%.0f %.0fx%.0f) fb=%dx%d\n",
+                s->scx, s->scy, s->scw, s->sch, g_fb_w, g_fb_h);
+    if (!(s->scw > 0.0f && s->sch > 0.0f)) return;
+    if (getenv("EGUI_SCISSOR_FULL")) {
+        sg_apply_scissor_rectf(0.0f, 0.0f, (float)g_fb_w, (float)g_fb_h, true);
+        return;
+    }
+    sg_apply_scissor_rectf(s->scx, s->scy, s->scw, s->sch, s->sc_top_left);
+}
 static sh_sdf_seg_t g_sdf_segs[SH_SDF_MAX_SEGS];
 static int g_sdf_segs_n;
 static int g_sdf_layer; // layer of the sgl segment being recorded
@@ -7859,6 +8427,7 @@ static void sh_sdf_stash(int apply_clip, float cx, float cy, float cw,
     }
     sh_sdf_seg_t* s = &g_sdf_segs[g_sdf_segs_n++];
     memset(s, 0, sizeof *s);
+    sh_seg_save_scissor(s);
     s->layer = g_sdf_layer;
     s->apply_clip = apply_clip;
     s->cx = cx; s->cy = cy; s->cw = cw; s->ch = ch;
@@ -7879,6 +8448,7 @@ static void sh_clip_stash(int kind, int apply_clip, float x, float y,
     if (g_sdf_segs_n >= SH_SDF_MAX_SEGS) return; // drop, keep drawing
     sh_sdf_seg_t* s = &g_sdf_segs[g_sdf_segs_n++];
     memset(s, 0, sizeof *s);
+    sh_seg_save_scissor(s);
     s->layer = g_sdf_layer;
     s->apply_clip = apply_clip;
     s->kind = kind;
@@ -8180,6 +8750,7 @@ static void sh_blur_stash(int apply_clip, float x, float y, float w,
     if (g_sdf_segs_n >= SH_SDF_MAX_SEGS) return; // drop, keep drawing
     sh_sdf_seg_t* s = &g_sdf_segs[g_sdf_segs_n++];
     memset(s, 0, sizeof *s);
+    sh_seg_save_scissor(s);
     s->layer = g_sdf_layer;
     s->apply_clip = apply_clip;
     s->kind = 4;
@@ -8236,6 +8807,10 @@ static void sh_draw_video(const sh_sdf_seg_t* s, float w_pts, float h_pts) {
     mvp[15] = 1.0f;
     sh_video_vbuf_ensure();
     if (!g_video_vbuf.id) return;
+    if (getenv("EGUI_CLIP_DEBUG"))
+        fprintf(stderr, "[video seg] rect=(%.0f,%.0f %.0fx%.0f) clip=(%.0f,%.0f %.0fx%.0f) apply=%d saved=(%.0f,%.0f %.0fx%.0f) layer=%d\n",
+                s->rtl, s->rtr, s->rbr, s->rbl, s->cx, s->cy, s->cw, s->ch,
+                s->apply_clip, s->scx, s->scy, s->scw, s->sch, s->layer);
     // unit quad, two CCW triangles over the unit square; uv mirrors
     // pos — the full frame samples [0,1]² (v-flip happens in the mvp's
     // y scale, not here)
@@ -8356,6 +8931,7 @@ static void sh_video_stash(int apply_clip, float x, float y, float w,
     if (g_sdf_segs_n >= SH_SDF_MAX_SEGS) return;
     sh_sdf_seg_t* s = &g_sdf_segs[g_sdf_segs_n++];
     memset(s, 0, sizeof *s);
+    sh_seg_save_scissor(s);
     s->layer = g_sdf_layer;
     s->apply_clip = apply_clip;
     s->kind = 3;
@@ -8474,6 +9050,18 @@ int egui_cr_video_failed(void) {
     return (int)g_video_fail;
 #else
     return 0;
+#endif
+}
+
+// Diagnostics: plane-upload (sg_update_image Y/UV) milliseconds
+// accumulated since the previous call; resets the accumulator.
+double egui_cr_video_plane_upload_ms(void) {
+#if defined(SH_VIDEO_UPLOAD)
+    double s = g_video_plane_up_ms;
+    g_video_plane_up_ms = 0.0;
+    return s;
+#else
+    return 0.0;
 #endif
 }
 
@@ -8636,9 +9224,12 @@ void egui_cr_video_frame_cvpixelbuffer(uint32_t id, const void* cvb,
 // is legal), then painted per frame (egui_cr_shader_quad) like an
 // ImageCmd — the rect/clip ride the same deferred sgl-layer interleave
 // as the SDF batches and the video quads, so z-order with the
-// surrounding UI is exact. Only GL/GLES3 compile runtime GLSL; the
-// Vulkan backend answers 0 on create (it ships SPIR-V only — a custom
-// shader would need a baked blob per shader, see `rake shaders`).
+// surrounding UI is exact. GL backends compile the body as runtime
+// GLSL; Metal translates the documented dialect to MSL at materialize
+// time and runtime-compiles that (the SDF/video twins' route — see
+// sh_csh_glsl_to_msl); the Vulkan backend answers 0 on create (it
+// ships SPIR-V only — a custom shader would need a baked blob per
+// shader, see `rake shaders`).
 //
 // The fragment source is a complete GLSL unit written ON TOP of a fixed
 // prelude (define main() and helpers as usual):
@@ -8654,6 +9245,145 @@ void egui_cr_video_frame_cvpixelbuffer(uint32_t id, const void* cvb,
 // live no matter which the shader uses.
 // (Slot state/globals live with the deferred-SDF declarations above —
 // sh_sdf_reset drains destroys at frame start.)
+
+#if defined(SOKOL_METAL)
+// ── Metal twin: the app GLSL body is TRANSLATED to MSL and runtime-
+// compiled (the SDF/video twins' route — sg_make_shader with MSL
+// sources, entry "_main"). No GLSL→MSL compiler exists on-device, so
+// the seam translates the DOCUMENTED DIALECT itself:
+//   vecN/matN  → floatN/floatNxN            (token rename)
+//   atan(y, x) → atan2(y, x)                (two-arg occurrences only,
+//                                             found by paren matching)
+//   mod        → struct method (GLSL's positive mod; MSL has fmod)
+// GLSL file-scope uniforms have no MSL equivalent, so the translated
+// body is wrapped in a struct (csh_body): helper functions become
+// METHODS, the prelude names (u_p0..u_p8, v_uv, frag_color) become
+// members/macros over the members and stay visible inside every
+// helper — the exact visibility model the GL body was written against.
+// Dialect limits (bodies must not use): textures/samplers, gl_*,
+// discard, ivec/uvec/bvec, matrix constructors, function-scope const
+// arrays with initializers.
+static char* sh_csh_glsl_to_msl(const char* body) {
+    // pass 1: find two-arg atan( occurrences in the ORIGINAL text —
+    // the identifier start offsets, so pass 2 can emit atan2 for them
+    // (args may nest calls; matching parens, top-level comma count)
+    #define SH_CSH_ATAN_MAX 64
+    int atan2_off[SH_CSH_ATAN_MAX];
+    int atan2_n = 0;
+    for (const char* p = body; *p; p++) {
+        if (!(p == body || !isalnum((unsigned char)p[-1]) && p[-1] != '_'))
+            continue;
+        if (strncmp(p, "atan", 4) != 0) continue;
+        if (p[4] && (isalnum((unsigned char)p[4]) || p[4] == '_')) continue;
+        const char* q = p + 4;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != '(') continue; // atan used as an identifier, not a call
+        int depth = 0, commas = 0;
+        for (; *q && *q != '\n'; q++) { // one line, like the GL dialect
+            if (*q == '(') depth++;
+            else if (*q == ')') {
+                depth--;
+                if (depth == 0) break;
+            } else if (*q == ',' && depth == 1) commas++;
+        }
+        if (commas == 1 && atan2_n < SH_CSH_ATAN_MAX)
+            atan2_off[atan2_n++] = (int)(p - body);
+    }
+    // pass 2: emit prelude + token-translated body + entry wrapper
+    size_t cap = 4096 + strlen(body) * 2 + 512;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    char* w = out;
+    #define SH_EMIT(...) do { \
+        w += snprintf(w, (size_t)(out + cap - w), __VA_ARGS__); \
+    } while (0)
+    SH_EMIT(
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "\n"
+        "struct csh_uniforms_t {\n"
+        "    float4 u_p0; float4 u_p1; float4 u_p2; float4 u_p3;\n"
+        "    float4 u_p4; float4 u_p5; float4 u_p6; float4 u_p7;\n"
+        "    float4 u_p8;\n"
+        "};\n"
+        "// mirrors SH_CSH_VS_MTL's declaration (separate MTLLibraries)\n"
+        "struct csh_vs_out {\n"
+        "    float4 pos [[position]];\n"
+        "    float2 v_uv;\n"
+        "};\n"
+        "struct csh_fs_out { float4 frag_color [[color(0)]]; };\n"
+        "\n"
+        "// body scope: GLSL helpers become METHODS, prelude names become\n"
+        "// members/macros — visible inside every helper like GLSL globals\n"
+        "#define u_p0 (u->u_p0)\n"
+        "#define u_p1 (u->u_p1)\n"
+        "#define u_p2 (u->u_p2)\n"
+        "#define u_p3 (u->u_p3)\n"
+        "#define u_p4 (u->u_p4)\n"
+        "#define u_p5 (u->u_p5)\n"
+        "#define u_p6 (u->u_p6)\n"
+        "#define u_p7 (u->u_p7)\n"
+        "#define u_p8 (u->u_p8)\n"
+        "#define u_res  u_p0.xy\n"
+        "#define u_time u_p0.z\n"
+        "struct csh_body {\n"
+        "    constant csh_uniforms_t* u;\n"
+        "    float2 v_uv;\n"
+        "    float4 frag_color;\n"
+        "    // GLSL mod (positive), MSL has only fmod\n"
+        "    float mod(float x, float y) { return x - y * floor(x / y); }\n"
+        "    float2 mod(float2 x, float y) { return x - y * floor(x / y); }\n"
+        "    float3 mod(float3 x, float y) { return x - y * floor(x / y); }\n"
+        "#define main sh_main\n");
+    const char* p = body;
+    while (*p) {
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char* id = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            size_t len = (size_t)(p - id);
+            // u_p0..u_p8 are macros already — leave untouched
+            if (len == 2 && id[0] == 'u' && id[1] == '_') { SH_EMIT("%.*s", (int)len, id); continue; }
+            if (len == 4 && !strncmp(id, "vec2", 4)) { SH_EMIT("float2"); continue; }
+            if (len == 4 && !strncmp(id, "vec3", 4)) { SH_EMIT("float3"); continue; }
+            if (len == 4 && !strncmp(id, "vec4", 4)) { SH_EMIT("float4"); continue; }
+            if (len == 4 && !strncmp(id, "mat2", 4)) { SH_EMIT("float2x2"); continue; }
+            if (len == 4 && !strncmp(id, "mat3", 4)) { SH_EMIT("float3x3"); continue; }
+            if (len == 4 && !strncmp(id, "mat4", 4)) { SH_EMIT("float4x4"); continue; }
+            if (len == 4 && !strncmp(id, "atan", 4)) {
+                int two = 0;
+                for (int i = 0; i < atan2_n; i++)
+                    if (atan2_off[i] == (int)(id - body)) two = 1;
+                SH_EMIT("%s", two ? "atan2" : "atan");
+                continue;
+            }
+            SH_EMIT("%.*s", (int)len, id);
+            continue;
+        }
+        if (w - out >= (ptrdiff_t)(cap - 8)) { // never trip on sane input
+            free(out);
+            return NULL;
+        }
+        *w++ = *p++;
+    }
+    SH_EMIT(
+        "\n#undef main\n"
+        "};\n"
+        "fragment csh_fs_out _main(csh_vs_out in [[stage_in]],\n"
+        "                          constant csh_uniforms_t& ub [[buffer(1)]]) {\n"
+        "    csh_body b;\n"
+        "    b.u = &ub;\n"
+        "    b.v_uv = in.v_uv;\n"
+        "    b.frag_color = float4(0.0);\n"
+        "    b.sh_main();\n"
+        "    csh_fs_out o;\n"
+        "    o.frag_color = b.frag_color;\n"
+        "    return o;\n"
+        "}\n");
+    #undef SH_EMIT
+    #undef SH_CSH_ATAN_MAX
+    return out;
+}
+#endif // Metal translation
 
 #if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
 // Prelude the app source is compiled on top of — plain named uniforms
@@ -8759,8 +9489,10 @@ static void sh_csh_materialize(sh_csh_t* c) {
     sg_pipeline_desc pd;
     memset(&pd, 0, sizeof pd);
     pd.shader = c->shd;
+    pd.layout.buffers[0].stride = 16;
     pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
     pd.layout.attrs[1].format = SG_VERTEXFORMAT_FLOAT2;
+    pd.layout.attrs[1].offset = 8;
     pd.index_type = SG_INDEXTYPE_NONE;
     pd.sample_count = sc.sample_count;
     pd.depth.pixel_format = sc.depth_format;
@@ -8776,6 +9508,93 @@ static void sh_csh_materialize(sh_csh_t* c) {
     c->pip = sg_make_pipeline(&pd);
     c->state = c->pip.id ? 1 : -1;
 }
+#endif // GL runtime shaders
+
+// Fixed MSL vertex twin of the GL csh vertex shader: the unit quad
+// placed by the same ortho mvp the video quads use. Entry "_main" —
+// sokol's Metal default (see _sg_shader_desc_defaults), same as the
+// SDF/video MSL twins.
+#if defined(SOKOL_METAL)
+static const char SH_CSH_VS_MTL[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct csh_vs_t { float4x4 u_mvp; };\n"
+    "struct csh_vs_in {\n"
+    "    float2 position  [[attribute(0)]];\n"
+    "    float2 texcoord0 [[attribute(1)]];\n"
+    "};\n"
+    "struct csh_vs_out {\n"
+    "    float4 pos [[position]];\n"
+    "    float2 v_uv;\n"
+    "};\n"
+    "vertex csh_vs_out _main(csh_vs_in in [[stage_in]],\n"
+    "                        constant csh_vs_t& um [[buffer(0)]]) {\n"
+    "    csh_vs_out o;\n"
+    "    o.v_uv = in.texcoord0;\n"
+    "    o.pos = um.u_mvp * float4(in.position, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+// Render thread (Metal): translate + runtime-compile the slot, the
+// SDF twins' route. Formats come from sglue_environment() — NOT
+// sglue_swapchain(): this runs mid-frame, a second swapchain acquire
+// asserts (see the SDF section). The bind layout mirrors the GL twin's
+// sg_apply_uniforms(0/1) pair in sh_draw_csh: VS mvp at buffer(0), the
+// FS uniform block at buffer(1).
+static void sh_csh_materialize(sh_csh_t* c) {
+    if (c->state) return;
+    char* fs = sh_csh_glsl_to_msl(c->body);
+    if (!fs) { c->state = -1; return; }
+    if (getenv("SH_CSH_DEBUG")) {
+        fprintf(stderr, "[csh] MSL source (%d bytes):\n%s\n",
+                (int)strlen(fs), fs);
+    }
+    sg_shader_desc sd;
+    memset(&sd, 0, sizeof sd);
+    sd.uniform_blocks[0].stage = SG_SHADERSTAGE_VERTEX;
+    sd.uniform_blocks[0].size = 64;
+    sd.uniform_blocks[0].msl_buffer_n = 0;
+    sd.uniform_blocks[1].stage = SG_SHADERSTAGE_FRAGMENT;
+    sd.uniform_blocks[1].size = SH_CSH_UFLOATS * 4;
+    sd.uniform_blocks[1].msl_buffer_n = 1;
+    sd.vertex_func.source = SH_CSH_VS_MTL;
+    sd.fragment_func.source = fs;
+    sd.label = "egui-cr-csh-shader";
+    c->shd = sg_make_shader(&sd);
+    free(fs);
+    if (c->shd.id == 0) { c->state = -1; return; }
+    c->usize = SH_CSH_UFLOATS * 4;
+    sg_environment env = sglue_environment();
+    sg_pipeline_desc pd;
+    memset(&pd, 0, sizeof pd);
+    pd.shader = c->shd;
+    pd.layout.buffers[0].stride = 16;
+    pd.layout.attrs[0].format = SG_VERTEXFORMAT_FLOAT2;
+    pd.layout.attrs[1].format = SG_VERTEXFORMAT_FLOAT2;
+    pd.layout.attrs[1].offset = 8;
+    pd.index_type = SG_INDEXTYPE_NONE;
+    pd.sample_count = env.defaults.sample_count;
+    pd.depth.pixel_format = env.defaults.depth_format;
+    pd.colors[0].pixel_format = env.defaults.color_format;
+    pd.colors[0].blend.enabled = true;
+    pd.colors[0].blend.src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA;
+    pd.colors[0].blend.dst_factor_rgb =
+        SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    pd.colors[0].blend.src_factor_alpha = SG_BLENDFACTOR_ONE;
+    pd.colors[0].blend.dst_factor_alpha =
+        SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    pd.label = "egui-cr-csh-pipeline";
+    c->pip = sg_make_pipeline(&pd);
+    c->state = c->pip.id ? 1 : -1;
+}
+#endif // Metal materialize
+
+// Vulkan and friends: no runtime shader compilation — create answers
+// 0, so nothing is ever stashed or drawn; the stub keeps the seam's
+// common draw path compilable (GL/Metal define their own above).
+#if !defined(SOKOL_GLCORE) && !defined(SOKOL_GLES3) && !defined(SOKOL_METAL)
+static void sh_csh_materialize(sh_csh_t* c) { (void)c; }
+#endif
 
 static void sh_csh_quad_ensure(void) {
     if (g_csh_quad.id) return;
@@ -8796,7 +9615,6 @@ static void sh_csh_quad_ensure(void) {
         .label = "egui-cr-csh-quad",
     });
 }
-#endif // GL runtime shaders
 
 // Stash one custom-shader quad at the current sgl layer (see
 // sh_clip_stash). Geometry/clip in POINTS; uniforms are 36 floats —
@@ -8826,6 +9644,7 @@ static void sh_csh_stash(int apply_clip, float x, float y, float w,
     }
     sh_sdf_seg_t* s = &g_sdf_segs[g_sdf_segs_n++];
     memset(s, 0, sizeof *s);
+    sh_seg_save_scissor(s);
     s->layer = g_sdf_layer;
     s->apply_clip = apply_clip;
     s->kind = 5; // custom shader quad
@@ -8837,9 +9656,10 @@ static void sh_csh_stash(int apply_clip, float x, float y, float w,
 }
 
 // Draw one stashed custom-shader quad (draw phase, render thread).
-// Geometry in POINTS — the same ortho the video quad places itself with.
+// Geometry in POINTS — the same ortho the video quad places itself
+// with. Backend-common: materialize compiles per backend (GL runtime
+// GLSL / Metal runtime MSL — the translation twin above).
 static void sh_draw_csh(const sh_sdf_seg_t* s, float w_pts, float h_pts) {
-#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
     sh_csh_t* c = sh_csh_get(s->view);
     if (!c) return;
     if (w_pts <= 0.0f || h_pts <= 0.0f) return;
@@ -8880,14 +9700,13 @@ static void sh_draw_csh(const sh_sdf_seg_t* s, float w_pts, float h_pts) {
     sg_apply_uniforms(1, &u1);
     sg_apply_bindings(&b);
     sg_draw(0, 6, 1);
-#endif
 }
 
 // Register a custom fragment shader (A thread). `body` is a complete
 // GLSL unit on top of the prelude (see the section comment). Returns a
 // shader id (0 = failure / unsupported backend).
 uint32_t egui_cr_shader_create(const char* body) {
-#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3) || defined(SOKOL_METAL)
     if (!body || !*body) return 0;
     SH_LAZY_LOCK();
     uint32_t id = 0;
@@ -8913,7 +9732,7 @@ uint32_t egui_cr_shader_create(const char* body) {
 // on the render thread's next frame start (sh_sdf_reset), after any
 // frame still drawing it has presented.
 void egui_cr_shader_destroy(uint32_t id) {
-#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3) || defined(SOKOL_METAL)
     SH_LAZY_LOCK();
     if (sh_csh_get(id)) {
         int seen = 0;
@@ -8931,7 +9750,7 @@ void egui_cr_shader_destroy(uint32_t id) {
 void egui_cr_shader_quad(uint32_t id, float x, float y, float w, float h,
                          float cx, float cy, float cw, float ch,
                          const float* u, int ucount) {
-#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3) || defined(SOKOL_METAL)
     if (!sh_csh_get(id)) return;
     float u36[SH_CSH_UFLOATS];
     memset(u36, 0, sizeof u36);
@@ -9048,6 +9867,23 @@ static void sh_sdf_frame(float w_pts, float h_pts) {
     }
     sh_sdf_ensure();
     g_sdf_drawn = 0;
+    if (getenv("EGUI_CLIP_DEBUG")) {
+        static int vframes = 0;
+        int has_video = 0;
+        for (int i = 0; i < g_sdf_segs_n; i++)
+            if (g_sdf_segs[i].kind == 3) has_video = 1;
+        if (has_video && vframes < 3) {
+            vframes++;
+            fprintf(stderr, "[walk] layers=%d segs=%d w=%.0f h=%.0f\n",
+                    g_sdf_layer, g_sdf_segs_n, w_pts, h_pts);
+            for (int i = 0; i < g_sdf_segs_n; i++) {
+                const sh_sdf_seg_t* s = &g_sdf_segs[i];
+                fprintf(stderr, "  seg%d layer=%d kind=%d clip=(%.0f,%.0f %.0fx%.0f) apply=%d count=%d\n",
+                        i, s->layer, s->kind, s->cx, s->cy, s->cw, s->ch,
+                        s->apply_clip, s->count);
+            }
+        }
+    }
     // Only kind-0 batches consume append capacity (mask edges ride
     // uniforms); the ring grows lazily in sh_draw_sdf when every slot
     // is full — no per-frame precount needed under sg_append_buffer.
@@ -9059,27 +9895,31 @@ static void sh_sdf_frame(float w_pts, float h_pts) {
 #if defined(SH_VIDEO)
             if (s->kind == 3) {
                 sh_draw_video(s, w_pts, h_pts);
+                sh_seg_restore_scissor(s);
                 continue;
             }
 #endif
 #if !defined(SOKOL_VULKAN)
             if (s->kind == 4) {
                 sh_draw_blur(s, w_pts, h_pts);
+                sh_seg_restore_scissor(s);
                 continue;
             }
 #endif
             if (s->kind == 5) {
                 sh_draw_csh(s, w_pts, h_pts);
+                sh_seg_restore_scissor(s);
                 continue;
             }
-            if (s->kind)
+            if (s->kind) {
                 sh_draw_seg_mask(s, w_pts, h_pts);
-            else {
+            } else {
                 sh_draw_sdf(s->apply_clip, s->cx, s->cy, s->cw, s->ch,
                             s->inst, s->count, w_pts, h_pts, s->stencil,
                             s->view);
                 g_sdf_drawn++;
             }
+            sh_seg_restore_scissor(s);
         }
     }
     g_sdf_segs_n = 0; // the arena rides until the next reset
@@ -9378,7 +10218,7 @@ void egui_cr_sgl_ortho(float l, float r, float b, float t, float n, float f) {
 void egui_cr_sgl_scissor_rectf(float x, float y, float w, float h,
                                bool origin_top_left) {
     if (!sh_run_direct()) { egui_cr_pkt_scissor(x, y, w, h); return; }
-    sgl_scissor_rectf(x, y, w, h, origin_top_left);
+    sh_sgl_scissor(x, y, w, h, origin_top_left);
 }
 void egui_cr_sgl_begin_quads(void) {
     if (!sh_run_direct()) { egui_cr_pkt_begin_quads(); return; }
@@ -9488,7 +10328,7 @@ void egui_cr_sgl_ortho(float l, float r, float b, float t, float n, float f) {
 }
 void egui_cr_sgl_scissor_rectf(float x, float y, float w, float h,
                                bool origin_top_left) {
-    sgl_scissor_rectf(x, y, w, h, origin_top_left);
+    sh_sgl_scissor(x, y, w, h, origin_top_left);
 }
 void egui_cr_sgl_begin_quads(void) { sgl_begin_quads(); }
 void egui_cr_sgl_end(void) { sgl_end(); }
@@ -13942,7 +14782,7 @@ static void sh_bench_overlay(sh_packet_t* p) {
 
     sgl_layer(++g_sdf_layer); // above every replay-pass layer
     sgl_viewport(0, 0, p->fb_w, p->fb_h, true);
-    sgl_scissor_rectf(0.0f, 0.0f, (float)p->fb_w, (float)p->fb_h, true);
+    sh_sgl_scissor(0.0f, 0.0f, (float)p->fb_w, (float)p->fb_h, true);
     // The ortho of the (last) replay pass still maps points 1:1 — the
     // bars below are in point space.
     sgl_push_pipeline();
@@ -14074,10 +14914,10 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
     sgl_matrix_mode_modelview();
     sgl_load_identity();
     if (strip == 1) { // right: window px right of the packet's edge
-        sgl_scissor_rectf((float)p->fb_w, 0.0f,
+        sh_sgl_scissor((float)p->fb_w, 0.0f,
                           (float)vp_w - (float)p->fb_w, (float)vp_h, true);
     } else if (strip == 2) { // bottom: full width below the packet's edge
-        sgl_scissor_rectf(0.0f, (float)p->fb_h,
+        sh_sgl_scissor(0.0f, (float)p->fb_h,
                           (float)vp_w, (float)vp_h - (float)p->fb_h, true);
     }
 
@@ -14121,7 +14961,7 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
                 if (sh < 0.0f) sh = 0.0f;
             }
             if (!strip) {
-                sgl_scissor_rectf(x * sx, y * sy, sw * sx, sh * sy, true);
+                sh_sgl_scissor(x * sx, y * sy, sw * sx, sh * sy, true);
             }
             op += 4;
             break;
@@ -14464,7 +15304,7 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
             }
             if (w2 < 0.0f) w2 = 0.0f;
             if (h2 < 0.0f) h2 = 0.0f;
-            sgl_scissor_rectf(x * sx, y * sy, w2 * sx, h2 * sy, true);
+            sh_sgl_scissor(x * sx, y * sy, w2 * sx, h2 * sy, true);
             // uv: the RT covers the WHOLE content in content-local coords
             // (independent of the baked offset); the window's top-left
             // shows local (ax, ay).
@@ -14494,7 +15334,7 @@ static void sh_replay_pass(sh_packet_t* p, int vp_w, int vp_h, int strip) {
             sgl_disable_texture();
             sgl_pop_pipeline();
             // leave clean state for the ops that follow
-            sgl_scissor_rectf(0.0f, 0.0f, (float)vp_w, (float)vp_h, true);
+            sh_sgl_scissor(0.0f, 0.0f, (float)vp_w, (float)vp_h, true);
             break;
         }
         default: // corrupted stream — drop the rest of the frame
@@ -14898,7 +15738,7 @@ static void sh_resize_dbg_check(sh_packet_t* pkt) {
     sgl_ortho(0.0f, pw, ph, 0.0f, -1.0f, 1.0f);
     sgl_matrix_mode_modelview();
     sgl_load_identity();
-    sgl_scissor_rectf(0.0f, 0.0f, (float)cw, (float)ch, true);
+    sh_sgl_scissor(0.0f, 0.0f, (float)cw, (float)ch, true);
     sgl_disable_texture();
     sgl_begin_quads();
     if (ww > pw) { // right strip: tl, tr, br, bl (same order as #quad)

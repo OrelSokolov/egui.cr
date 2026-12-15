@@ -81,17 +81,25 @@ module Egui
     # (see the file header), C provider first under -Degui_img_c (dev
     # builds — stb's JPEG at any opt level; the images.cr layer stays
     # the fallback for dev-headless runs without a provider).
+    #
+    # `out_buf` — optional caller-owned output buffer (the reusable-object
+    # contract): the images.cr JPEG layer decodes INTO it when it fits
+    # — the frame's rgba is a view, zero allocation (see ImageLoader's
+    # buffer pool). Layers without an into-API ignore it and
+    # self-allocate; a too-small buffer self-allocates too, never
+    # fails.
     def self.decode_with_engine(bytes : Bytes, box_w : Int32? = nil,
-                                box_h : Int32? = nil) : Decoded?
+                                box_h : Int32? = nil,
+                                out_buf : Bytes? = nil) : Decoded?
       {% if flag?(:egui_img_c) %}
       if (frame = implementation.decode(bytes))
         return Decoded.new(frame, :c)
       end
-      if (frame = images_decode(bytes, box_w, box_h))
+      if (frame = images_decode(bytes, box_w, box_h, out_buf))
         return Decoded.new(frame, :crystal)
       end
       {% else %}
-      if (frame = images_decode(bytes, box_w, box_h))
+      if (frame = images_decode(bytes, box_w, box_h, out_buf))
         return Decoded.new(frame, :crystal)
       end
       if (frame = implementation.decode(bytes))
@@ -115,13 +123,15 @@ module Egui
     # headless builds (no sokol shim → no stb provider) decode
     # raster images too: the WPT runner's support PNGs, specs and
     # screenshot tools. The box goes to decode_at_least — the scaled
-    # step that still covers it.
+    # step that still covers it; `out_buf` — the caller-owned buffer
+    # (JPEG decodes into it when it fits, see #decode_with_engine).
     private def self.images_decode(bytes : Bytes, box_w : Int32?,
-                                   box_h : Int32?) : Frame?
+                                   box_h : Int32?,
+                                   out_buf : Bytes? = nil) : Frame?
       frame = if box_w && box_h
-        Images.decode_at_least(bytes, box_w, box_h)
+        Images.decode_at_least(bytes, box_w, box_h, out_buf)
       else
-        Images.decode(bytes)
+        out_buf ? Images.decode(bytes, out_buf: out_buf) : Images.decode(bytes)
       end
       if frame
         Frame.new(width: frame.width, height: frame.height, rgba: frame.rgba)

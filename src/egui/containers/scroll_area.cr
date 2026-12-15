@@ -473,6 +473,16 @@ module Egui
       kbd_view_h = {viewport.height - kbd_cut, 0.0}.max
 
       offset = memory.data.get_vec2(id, Vec2.zero)
+      # Pin the offset cell: frames this scroll doesn't render (a route
+      # covering its page) would prune it — the back nav must land on
+      # the SAME scroll position (see Memory#pin / Memory#pinned).
+      memory.pin(id)
+      # …and the content-size cell: a returning frame that lost it
+      # reads the never-measured sentinel, max_offset_prev collapses
+      # to 0 — and on overscroll targets (touch) #glide then reads the
+      # deep offset as a stretched rubber band and #spring_back walks
+      # it to the top edge (the scroll "resets" on back nav).
+      memory.pin(id.child(CONTENT_SALT))
       # Host-API slot: the viewport size for max_offset readers.
       memory.data.set_vec2(id.child(VIEWPORT_SALT), viewport.size)
       memory.use_id(id.child(VIEWPORT_SALT)) # survives the end-frame prune

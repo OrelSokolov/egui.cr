@@ -2,11 +2,15 @@
 // wake-and-ring FGS. The receiver (EguiCrAlarmReceiver) starts it on
 // AlarmManager delivery; the service posts the alarm notification —
 // IMPORTANCE_HIGH + a full-screen intent, so with the screen locked the
-// app's ring surface comes up over the lockscreen — then fires the
-// alarm id into Crystal (nativeAlarmFire → sys ring → Alarm.fire) and
-// stays foreground while the app-side sound plays. The CPU hold lives
-// on the receiver's static wakelock; teardown ("complete" from the
-// app, or onDestroy) releases it.
+// app's ring surface comes up over the lockscreen — plays the ring
+// sound ITSELF right away (the path is primed at arm time: a delivery
+// can land while the app process is cold-booting or its loop parked —
+// the ring must never wait for a frame), then fires the alarm id into
+// Crystal (nativeAlarmFire → sys ring → Alarm.fire) so the app-side
+// ring state and the ringing route wake up when the loop does, and
+// stays foreground while the ring lives. The CPU hold lives on the
+// receiver's static wakelock; teardown ("complete" from the app, or
+// onDestroy) releases it.
 //
 // The FGS type is mediaPlayback (manifest template): the ring is sound
 // playback by any OS definition, and the typed start is what keeps the
@@ -56,6 +60,17 @@ public class EguiCrAlarmService extends Service {
     // играли): без adb это единственная видимость сбоя MediaPlayer на
     // устройстве — читается JNI-гетом egui_cr_android_alarm_last_error.
     private static String sLastError;
+
+    // The ring sound path primed by the app at arm time (alarm_arm →
+    // EguiCrActivity.alarmSetSoundPath → here): onStartCommand plays it
+    // immediately — the ring must not depend on the app's frame loop
+    // being alive at delivery (cold-booted or parked process included).
+    // Cleared never — a stale path only matters if the app re-primes it.
+    private static volatile String sSoundPath;
+
+    public static void setSoundPath(String path) {
+        sSoundPath = path;
+    }
 
     public static boolean playSound(String path) {
         stopSound();
@@ -231,10 +246,18 @@ public class EguiCrAlarmService extends Service {
             return START_NOT_STICKY;
         }
         sLive = true;
+        // Ring NOW: the service is the one component guaranteed alive at
+        // delivery — the app process may be cold-booting (killed between
+        // arm and fire) or its loop parked. playSound is idempotent, and
+        // the app-side ring start skips its own alarm_play while this
+        // player runs (the frame only watches/restarts it).
+        String ring = sSoundPath;
+        if (ring != null && !ring.isEmpty()) playSound(ring);
         // After startForeground: the fire lands in Crystal's sys ring
         // (and wakes the loop's doorbell) — the frame whose pump drains
-        // it runs the port's job, which starts the sound. Never call
-        // Crystal from here directly (UI thread discipline).
+        // it runs the port's job: ring state, the ringing route, the
+        // dismiss slider. Never call Crystal from here directly (UI
+        // thread discipline).
         EguiCrActivity.nativeAlarmFire(id == null ? "" : id);
         // One-shot delivery: a process restart must not re-ring a
         // fired alarm (the port owns re-arming after that).

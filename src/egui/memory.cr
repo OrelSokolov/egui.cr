@@ -92,6 +92,14 @@ module Egui
     # map is pruned against widget ids, and a widget that stops being
     # hovered shouldn't forget when it started (egui tooltip delay).
     getter tooltip_starts : Hash(Id, Float64)
+    # Pinned widget ids: IdTypeMap cells that must survive frames their
+    # widget doesn't render — the scroll offset of a page COVERED by a
+    # pushed route (the page renders nothing, its ids go unused,
+    # keep_only would eat the offset, and the back nav would land at
+    # the top). ScrollArea pins its id every frame it renders; PIN_TTL
+    # bounds the map (a dynamic scroll id that stops rendering at all
+    # dies with its pin).
+    getter pinned : Hash(Id, Int64)
     # Which root menu is open (""/nil = none) — outside IdTypeMap for
     # the same pruning reason (MenuState in upstream Memory).
     property menu_open : String?
@@ -300,6 +308,8 @@ module Egui
       @interact_fold = 0_u64
     @popups_opened_this_frame = Set(Id).new
     @tooltip_starts = {} of Id => Float64
+    @pinned = {} of Id => Int64
+    @pin_gen = 0_i64
     @menu_open = nil
     @layer_sizes = {} of Id => Vec2
     @virtual_rows = {} of Id => Hash(UInt64, Tuple(Float64, UInt64))
@@ -664,6 +674,12 @@ module Egui
       # Оба хэша переиспользуются (swap + clear, не новые {}). 
       @box_hovers, @box_hovers_next = @box_hovers_next, @box_hovers
       @box_hovers_next.clear
+      # Pinned ids (see #pin): exempt from the prune below — the scroll
+      # offset of a page covered by a pushed route survives the round
+      # trip. The pin map itself is TTL-evicted a generation at a time.
+      @pin_gen += 1
+      @pinned.reject! { |_, t| @pin_gen - t > PIN_TTL }
+      @pinned.each_key { |k| @used_ids.add(k) }
       # Prune per-widget state of widgets that no longer exist (egui
       # `Memory::end_pass(used_ids)`).
       @data.keep_only(@used_ids)
@@ -771,6 +787,15 @@ module Egui
       # must not appear in #widget_rects).
       i = ensure_slot(id)
       @cur_used[i] = @geo_gen
+    end
+
+    # Pin a widget's IdTypeMap cells past the end-frame prune (see
+    # #pinned): the widget calls this every frame it renders; frames it
+    # doesn't (a route covering its page), the cells survive up to
+    # PIN_TTL after the last touch.
+    PIN_TTL = 180_000_i64 # ~50 минут при 60 fps — стек роутов живёт долго
+    def pin(id : Id) : Nil
+      @pinned[id] = @pin_gen
     end
 
     # Register a scroll sink. `can_v`/`can_h` say which axes the sink
