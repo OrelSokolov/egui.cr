@@ -119,6 +119,7 @@ typedef _Atomic int SH_ATOMIC_INT;
 #include "stb_image.h"
 
 #include <stdlib.h> // getenv/strtol (EGUI_MSAA, EGUI_NOVSYNC overrides)
+#include <stdatomic.h> // atomic_int (sh_rr_hz — Android refresh sampler)
 #if !defined(_WIN32)
 #include <poll.h> // poll (egui_cr_poll_fd — A-loop doorbell wait)
 #endif
@@ -2565,8 +2566,26 @@ void egui_cr_set_frame_divisor(int n) {
 
 // Monitor refresh rate in Hz; 60 when the platform can't tell (or the
 // mode reports 0/1 — some drivers do for variable refresh).
+// Android: MEASURED, from the Choreographer tick cadence — the R
+// thread's frame_cb entries (sh_rr_tick, called unconditionally at the
+// top of sh_rt_frame_cb: the choreographer callback re-posts itself,
+// so ticks keep arriving at the display's CURRENT rate even while the
+// idle gate skips swaps). The A loop's fixed-timestep grid keys off
+// this number (sokol.cr FrameBench.grid_dt); the old hardcoded 60 ran
+// the produce grid at half the display's 120 Hz — content updated
+// every 2nd refresh with a drifting produce phase, reading on screen
+// as trembling scroll while every average stayed green. Measuring the
+// tick interval also tracks MIUI's DynamicFPS idle/active switches
+// (60↔120) with no Java: the grid ends up locked to exactly what the
+// display is actually doing this second. 0 until 16 samples warm up
+// (→ the 60 fallback); intervals > 50 ms (pause/resume gaps) are
+// excluded, the median over the last 33 resists short stalls.
+static atomic_int sh_rr_hz = 0;
 int egui_cr_refresh_rate(void) {
-#if defined(_SAPP_MACOS)
+#if defined(__ANDROID__)
+    int hz = atomic_load(&sh_rr_hz);
+    return (hz >= 30 && hz <= 500) ? hz : 60;
+#elif defined(_SAPP_MACOS)
     const NSInteger fps = _sapp_macos_max_fps();
     return fps > 1 ? (int)fps : 60;
 #elif defined(_WIN32)
@@ -16224,7 +16243,49 @@ static void sh_present_log_tick(sh_packet_t* before) {
     fflush(f);
 }
 
+// Android refresh-rate sampler (see egui_cr_refresh_rate): the ring of
+// the last SH_RR_N tick intervals, fed at every sh_rt_frame_cb entry.
+// Every 8th sample R re-sorts a copy (insertion sort, 33 doubles) and
+// publishes the median as integer Hz — the atomic A reads above.
+// R-only state: no locks, no torn values cross threads (the Hz int
+// is the only shared word).
+#define SH_RR_N 33
+static double sh_rr_iv[SH_RR_N];
+static double sh_rr_last;
+static int sh_rr_n, sh_rr_i, sh_rr_cnt;
+
+static void sh_rr_tick(void) {
+    double now = sh_now();
+    if (sh_rr_last > 0.0) {
+        double iv = now - sh_rr_last;
+        if (iv > 0.0 && iv < 0.05) { // pause/resume gaps excluded
+            sh_rr_iv[sh_rr_i] = iv;
+            sh_rr_i = (sh_rr_i + 1) % SH_RR_N;
+            if (sh_rr_n < SH_RR_N) sh_rr_n++;
+            if ((++sh_rr_cnt & 7) == 0 && sh_rr_n >= 16) {
+                double tmp[SH_RR_N];
+                memcpy(tmp, sh_rr_iv, (size_t)sh_rr_n * sizeof(double));
+                for (int a = 1; a < sh_rr_n; a++) { // insertion sort
+                    double v = tmp[a];
+                    int b = a - 1;
+                    while (b >= 0 && tmp[b] > v) { tmp[b + 1] = tmp[b]; b--; }
+                    tmp[b + 1] = v;
+                }
+                double med = tmp[sh_rr_n / 2];
+                int hz = (int)(1.0 / med + 0.5);
+                atomic_store(&sh_rr_hz, hz);
+            }
+        }
+    }
+    sh_rr_last = now;
+}
+
 static void sh_rt_frame_cb(void) {
+    // refresh-rate sampling BEFORE everything (Android grid clock —
+    // see egui_cr_refresh_rate): runs on every tick, bench or not.
+#if defined(__ANDROID__)
+    sh_rr_tick();
+#endif
 #if defined(SH_IOS)
     // Before anything paints/replays: re-sync the live dims from the VIEW
     // (rotation — see the legacy twin in sh_frame_cb) and refresh the
