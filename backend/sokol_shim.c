@@ -3960,6 +3960,44 @@ static void sh_event_cb(const sapp_event* ev) {
 static sapp_desc g_main_desc;
 
 #if defined(__ANDROID__)
+// Android MSAA boot preference (the debug settings' «MSAA 4×» toggle):
+// EGL is configured here in sokol_main, before the Crystal runtime
+// boots — the run(msaa:) parameter cannot reach this point, so the
+// DebugPage's Prefs FILE is the channel: <data>/files/egui/msaa,
+// "on"/"off" (written by the debug page, same flag family as the HUD
+// toggles). The data dir comes from /proc/self/cmdline (the package
+// name — the process already runs under the app uid at sokol_main
+// time); both the /data/data and /data/user/0 spellings are tried.
+// DEFAULT OFF: 4x multi-sample coverage resolves quad edges at
+// quarter-pixels (vs whole-pixel stepping at sub-px-per-frame fling
+// tails), but it did NOT fix the visible scroll judder on the test
+// phone while it multiplies swapchain bandwidth — an opt-in debug
+// experiment now (PERFECT_SCROLL 2026-12-17).
+static bool sh_android_msaa_pref(void) {
+    char pkg[128];
+    FILE* cmd = fopen("/proc/self/cmdline", "r");
+    if (!cmd) return false;
+    size_t n = fread(pkg, 1, sizeof(pkg) - 1, cmd);
+    fclose(cmd);
+    if (n == 0) return false;
+    pkg[n] = 0; // cmdline is NUL-separated: the first field is the name
+    const char* dirs[] = { "/data/user/0/%s/files/egui/msaa",
+                           "/data/data/%s/files/egui/msaa" };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        char path[256];
+        snprintf(path, sizeof(path), dirs[i], pkg);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            char v[8] = {0};
+            size_t got = fread(v, 1, sizeof(v) - 1, f);
+            fclose(f);
+            if (got > 0 && strncmp(v, "on", 2) == 0) return true;
+            return false; // file exists and says off (or garbage)
+        }
+    }
+    return false;
+}
+
 // sokol_app entry point on Android: called synchronously from its own
 // ANativeActivity_onCreate. The Crystal runtime CANNOT boot here: it
 // would land on the activity's main thread, while every callback
@@ -3976,11 +4014,13 @@ sapp_desc sokol_main(int argc, char* argv[]) {
         .event_cb = sh_event_cb,
         .cleanup_cb = sh_cleanup_cb,
         .high_dpi = true,
-        // MSAA off: eglChooseConfig with ES3 + samples>0 returns no
-        // config on many devices/emulators, and _sapp_android_init_egl
-        // asserts on that. GLES 3.0 exactly — sokol's Android default
-        // asks for 3.1, which older translators reject.
-        .sample_count = 1,
+        // MSAA: the debug settings' file decides (see sh_android_msaa_pref
+        // above); the EGL fallback in _sapp_android_init_egl handles
+        // drivers without multisample configs and syncs the desc to the
+        // config's ACTUAL sample count.
+        .sample_count = sh_android_msaa_pref() ? 4 : 1,
+        // GLES 3.0 exactly — sokol's Android default asks for 3.1, which
+        // older translators reject.
         .gl = { .major_version = 3, .minor_version = 0 },
         .logger.func = slog_func,
     };

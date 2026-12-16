@@ -68,6 +68,64 @@ module Egui
   end
 end
 
+# The built-in debug page's bench bridge (egui/debug_page.cr): the
+# headless core is driver-free, so the page reads/writes the bench
+# flags through the seam — here the sokol side wires them to
+# FrameBench. Semantics copied from the apps' settings toggles:
+# «Показывать FPS» = full HUD (full= also enables the overlay itself,
+# off also clears @@on); the rest are their own flags.
+class Egui::DebugPage::SokolBench < Egui::DebugPage::BenchBridge
+  def hud? : Bool
+    Egui::Driver::Sokol::FrameBench.full?
+  end
+
+  def hud=(v : Bool) : Nil
+    Egui::Driver::Sokol::FrameBench.full = v
+    Egui::Driver::Sokol::FrameBench.on = false unless v
+  end
+
+  def realfps? : Bool
+    Egui::Driver::Sokol::FrameBench.realfps?
+  end
+
+  def realfps=(v : Bool) : Nil
+    Egui::Driver::Sokol::FrameBench.realfps = v
+  end
+
+  def overlay? : Bool
+    Egui::Driver::Sokol::FrameBench.overlay?
+  end
+
+  def overlay=(v : Bool) : Nil
+    Egui::Driver::Sokol::FrameBench.overlay = v
+  end
+
+  def graph? : Bool
+    Egui::Driver::Sokol::FrameBench.graph?
+  end
+
+  def graph=(v : Bool) : Nil
+    Egui::Driver::Sokol::FrameBench.graph = v
+  end
+
+  def real_fps : Float64?
+    Egui::Driver::Sokol::FrameBench.real_fps?
+  end
+
+  def cpu_fps : Int32?
+    Egui::Driver::Sokol::FrameBench.cpu_fps
+  end
+
+  # Фактический MSAA свопчейна: EGL-конфиг выбирается в sokol_main до
+  # Crystal (Android — boot-файл files/egui/msaa, см. DebugPage
+  # «MSAA 4×»); фактическое число сэмплов синхронизирует чузер.
+  def sample_count : Int32
+    Egui::Driver::Sokol.sample_count
+  end
+end
+
+Egui::DebugPage.bench = Egui::DebugPage::SokolBench.new
+
 # Startup-crash report (egui/crash_report.cr): a raise before the
 # frame loop exists — typically the App constructor, e.g. a missing
 # asset when launched from a file manager with a foreign cwd —

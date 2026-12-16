@@ -145,6 +145,9 @@ lib LibEguiCr
                                   width : Int32, height : Int32,
                                   borderless : Int32, transparent : Int32,
                                   msaa : Int32, swap_interval : Int32)
+  # фактическое MSAA свопчейна (Android: решается boot-файлом до Crystal,
+  # см. DebugPage «MSAA 4×» и sh_android_msaa_pref в шиме)
+  fun sapp_sample_count = sapp_sample_count : Int32
   fun gfx_init = egui_cr_gfx_init
   fun begin_pass = egui_cr_begin_pass(w : Int32, h : Int32)
   fun end_pass = egui_cr_end_pass
@@ -699,6 +702,14 @@ module Egui
 
       def self.natural_scheduler? : Bool
         @@natural_scheduler
+      end
+
+      # Фактический MSAA свопчейна (сэмплов на пиксель, 1 = выкл):
+      # EGL-конфиг выбирается до Crystal-рана (Android — boot-файлом
+      # files/egui/msaa из DebugPage «MSAA 4×», см. sh_android_msaa_pref
+      # в шиме); чузер синхронизирует desc с фактическим числом сэмплов.
+      def self.sample_count : Int32
+        LibEguiCr.sapp_sample_count
       end
 
       # The window is on-screen and key: the 1 fps idle gate

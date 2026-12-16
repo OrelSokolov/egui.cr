@@ -11029,37 +11029,68 @@ _SOKOL_PRIVATE bool _sapp_android_init_egl(void) {
     bool wants_depth = _sapp.desc.depth_format != SAPP_PIXELFORMAT_NONE;
     bool wants_stencil = _sapp.desc.depth_format == SAPP_PIXELFORMAT_DEPTH_STENCIL;
 
-    EGLint sample_buffers = wants_msaa ? 1 : 0;
-    EGLint sample_count = wants_msaa ? _sapp.desc.sample_count : 0;
-    EGLint alpha_size = wants_alpha ? 8 : 0;
-    EGLint depth_size = wants_depth ? 24 : 0;
-    EGLint stencil_size = wants_stencil ? 8 : 0;
-    const EGLint cfg_attributes[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        // ES2-bit config + ES3 context (below) is the widespread Android
-        // pattern: several drivers/translator stacks reject configs with
-        // the ES3 bit but happily create ES3 contexts on ES2 configs.
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, alpha_size,
-        EGL_DEPTH_SIZE, depth_size,
-        EGL_STENCIL_SIZE, stencil_size,
-        EGL_SAMPLE_BUFFERS, sample_buffers,
-        EGL_SAMPLES, sample_count,
-        EGL_NONE,
-    };
+    // egui-cr patch (MSAA with fallback): try the requested sample count,
+    // then 2x, then single-sample — a strict samples>0 query returns no
+    // config on some drivers (the old reason Android hard-coded MSAA off
+    // here). Whatever config the query lands on, write its ACTUAL
+    // EGL_SAMPLES back into desc.sample_count: sapp_sample_count() (and
+    // through it every sgl/sg pipeline) then matches the surface and no
+    // sample-count validation trips.
+    EGLint try_list[3];
+    int try_n = 0;
+    if (wants_msaa) {
+        try_list[try_n++] = (EGLint)_sapp.desc.sample_count;
+        if (_sapp.desc.sample_count != 2) try_list[try_n++] = 2;
+    }
+    try_list[try_n++] = 0;
+
     EGLConfig available_cfgs[32];
-    EGLint cfg_count;
-    eglChooseConfig(display, cfg_attributes, available_cfgs, 32, &cfg_count);
+    EGLint cfg_count = 0;
+    for (int attempt = 0; attempt < try_n; attempt++) {
+        EGLint try_samples = try_list[attempt];
+        EGLint sample_buffers = try_samples > 1 ? 1 : 0;
+        EGLint sample_count = try_samples > 1 ? try_samples : 0;
+        EGLint alpha_size = wants_alpha ? 8 : 0;
+        EGLint depth_size = wants_depth ? 24 : 0;
+        EGLint stencil_size = wants_stencil ? 8 : 0;
+        const EGLint cfg_attributes[] = {
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+            // ES2-bit config + ES3 context (below) is the widespread Android
+            // pattern: several drivers/translator stacks reject configs with
+            // the ES3 bit but happily create ES3 contexts on ES2 configs.
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, alpha_size,
+            EGL_DEPTH_SIZE, depth_size,
+            EGL_STENCIL_SIZE, stencil_size,
+            EGL_SAMPLE_BUFFERS, sample_buffers,
+            EGL_SAMPLES, sample_count,
+            EGL_NONE,
+        };
+        eglChooseConfig(display, cfg_attributes, available_cfgs, 32, &cfg_count);
+        if (cfg_count > 0) {
+            if (try_samples > 1 && attempt + 1 < try_n) {
+                __android_log_print(ANDROID_LOG_INFO, "sokol_app",
+                    "EGL: %dx MSAA config available", (int)try_samples);
+            }
+            break;
+        }
+    }
     if (cfg_count <= 0) {
         __android_log_print(ANDROID_LOG_ERROR, "sokol_app",
             "eglChooseConfig failed: 0x%x (alpha=%d depth=%d stencil=%d)",
-            (int)eglGetError(), (int)alpha_size, (int)depth_size, (int)stencil_size);
+            (int)eglGetError(), (int)(wants_alpha ? 8 : 0),
+            (int)(wants_depth ? 24 : 0), (int)(wants_stencil ? 8 : 0));
         return false;
     }
     SOKOL_ASSERT(cfg_count <= 32);
+
+    // the attrs the winning query used (for the exact-match pass below)
+    EGLint alpha_size = wants_alpha ? 8 : 0;
+    EGLint depth_size = wants_depth ? 24 : 0;
+    EGLint stencil_size = wants_stencil ? 8 : 0;
 
     /* find config with 8-bit rgb buffer if available, ndk sample does not trust egl spec */
     EGLConfig config = available_cfgs[0];
@@ -11076,11 +11107,24 @@ _SOKOL_PRIVATE bool _sapp_android_init_egl(void) {
             (r == 8) && (g == 8) && (b == 8) &&
             (a == alpha_size) &&
             (d == depth_size) &&
-            (s == stencil_size) &&
-            (n == sample_count))
+            (s == stencil_size))
         {
             config = c;
             break;
+        }
+    }
+    // egui-cr patch cont.: sync desc.sample_count with the chosen config's
+    // REAL sample count (single-sample configs report 0).
+    {
+        EGLint actual = 0;
+        if (eglGetConfigAttrib(display, config, EGL_SAMPLES, &actual) == EGL_TRUE) {
+            int was = _sapp.desc.sample_count;
+            _sapp.desc.sample_count = actual > 1 ? actual : 1;
+            if (was != _sapp.desc.sample_count) {
+                __android_log_print(ANDROID_LOG_INFO, "sokol_app",
+                    "EGL: MSAA requested %dx, using %dx",
+                    was, (int)_sapp.desc.sample_count);
+            }
         }
     }
 
