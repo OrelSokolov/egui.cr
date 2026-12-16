@@ -170,10 +170,27 @@ module Egui
     end
 
     # Subpixel draw-offset switch (see the draw_offset comment in
-    # #render): false = whole-pixel snap (default, text-friendly);
-    # true = fractional offset (browser-style motion, debug A/B).
-    # EGUI_SUBPIXEL_SCROLL=1 at boot; ScrollArea.subpixel= at runtime.
-    @@subpixel : Bool = ENV["EGUI_SUBPIXEL_SCROLL"]? == "1"
+    # #render): false = whole-pixel snap; true = fractional offset
+    # (browser-style motion). EGUI_SUBPIXEL_SCROLL=0/1 at boot;
+    # ScrollArea.subpixel= at runtime.
+    #
+    # DEFAULT ON for the touch-first targets (the overscroll flag's
+    # family): a whole-pixel draw offset strobes at sub-pixel-per-frame
+    # speeds — the fling tail's 0.5 px/frame advances 0,1,0,1 — visible
+    # as trembling exactly when a decelerating scroll looks slowest,
+    # while the kinetics themselves are a perfect exponential (measured
+    # PERFECT_SCROLL 2026-12-17: produce-side ratio 0.983, the wobble is
+    # pure rasterization). Fractional quads sample bilinearly — a
+    # blended edge, not a pop; glyphs and strokes glide fractionally
+    # while the area MOVES (subpixel_text! latch) and snap back to the
+    # crisp pixel grid at rest. Desktops keep the snap by default
+    # (text-first, notchless ppp).
+    @@subpixel : Bool = if ENV["EGUI_SUBPIXEL_SCROLL"]? == "0"
+      false
+    else
+      {{ flag?(:android) || flag?(:ios) }} ||
+        ENV["EGUI_SUBPIXEL_SCROLL"]? == "1"
+    end
 
     def self.subpixel=(v : Bool) : Nil
       @@subpixel = v
