@@ -1265,9 +1265,13 @@ public class EguiCrActivity extends NativeActivity {
         });
     }
 
-    // mediaImages(limit) → "name\tsize\tmtime\turi" per line — images
-    // AND videos (media_type 1/3) through the Files collection, newest
-    // first. uri — the typed media uri (content://media/external/
+    // mediaImages(limit, sort) → "name\tsize\tmtime\turi" per line — images
+    // AND videos (media_type 1/3) through the Files collection, `sort`
+    // (SystemPorts::Storage::MediaSort value: 0 newest, 1 largest,
+    // 2 smallest) picks the ORDER BY — the sort is the index's, so pages
+    // by offset are globally ordered, not per page. _ID is the
+    // tie-break: equal keys must not drift between offset pages. uri —
+    // the typed media uri (content://media/external/
     // {images,video}/media/<id>): treeStat/treeRead/openMediaFd accept
     // plain content uris, loadThumbnail keys on the typed form, so the
     // app's decode path keeps working. null = no permission / query
@@ -1275,7 +1279,7 @@ public class EguiCrActivity extends NativeActivity {
     // NOTE: no "LIMIT n" suffix in the sortOrder — MIUI's MediaProvider
     // rejects it ("Invalid token LIMIT"); the limit is applied by
     // stopping the cursor early (rows stream lazily anyway).
-    public static String mediaImages(int limit) {
+    public static String mediaImages(int limit, int sort) {
         EguiCrActivity a = instance;
         if (a == null) return null;
         long t0 = android.os.SystemClock.elapsedRealtime();
@@ -1286,19 +1290,30 @@ public class EguiCrActivity extends NativeActivity {
             }
             Uri images = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             Uri videos = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+            String size = android.provider.MediaStore.Files.FileColumns.SIZE;
+            String id = android.provider.MediaStore.Files.FileColumns._ID;
+            String order;
+            if (sort == 1) {
+                order = size + " DESC, " + id + " DESC";
+            } else if (sort == 2) {
+                order = size + " ASC, " + id + " ASC";
+            } else {
+                order = android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED
+                        + " DESC, " + id + " DESC";
+            }
             android.database.Cursor c = a.getContentResolver().query(
                     android.provider.MediaStore.Files.getContentUri("external"),
                     new String[]{
                             android.provider.MediaStore.Files.FileColumns._ID,
                             android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE,
                             android.provider.MediaStore.Files.FileColumns.DISPLAY_NAME,
-                            android.provider.MediaStore.Files.FileColumns.SIZE,
+                            size,
                             android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED},
                     android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE + " IN ("
                             + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE + ","
                             + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")",
                     null,
-                    android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED + " DESC");
+                    order);
             if (c == null) return null;
             StringBuilder sb = new StringBuilder();
             int n = 0;

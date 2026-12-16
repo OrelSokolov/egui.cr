@@ -1793,17 +1793,17 @@ void egui_cr_media_perm_request(void) {
     sh_jni_run(sh_media_perm_req_run, NULL);
 }
 
-typedef struct { int limit; char* out; } sh_media_list_t;
+typedef struct { int limit; int sort; char* out; } sh_media_list_t;
 
 static void sh_media_list_run(JNIEnv* env, void* ctx) {
     sh_media_list_t* j = (sh_media_list_t*)ctx;
     jclass cls = sh_act_class(env);
     if (!cls) return;
     jmethodID m = (*env)->GetStaticMethodID(env, cls, "mediaImages",
-        "(I)Ljava/lang/String;");
+        "(II)Ljava/lang/String;");
     if (!m) return;
     jstring s = (jstring)(*env)->CallStaticObjectMethod(env, cls, m,
-        (jint)j->limit);
+        (jint)j->limit, (jint)j->sort);
     if ((*env)->ExceptionCheck(env)) {
         __android_log_print(ANDROID_LOG_INFO, "egui_cr",
                             "mediaImages: pending java exception:");
@@ -1822,12 +1822,13 @@ static void sh_media_list_run(JNIEnv* env, void* ctx) {
     j->out = out;
 }
 
-char* egui_cr_android_media_images(int limit) {
-    sh_media_list_t j = { limit, NULL };
+// sort — Storage::MediaSort value (0 newest, 1 largest, 2 smallest);
+// the Java side maps it to the MediaStore ORDER BY.
+char* egui_cr_android_media_images(int limit, int sort) {
+    sh_media_list_t j = { limit, sort, NULL };
     sh_jni_run(sh_media_list_run, &j);
     return j.out;
 }
-
 // READ_MEDIA_VIDEO gate (API 33+; on older devices the images gate
 // covers video too — the Java side answers for both). Same poll-request
 // pair as the images gate; an app that only lists images never calls it.

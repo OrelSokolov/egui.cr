@@ -347,6 +347,124 @@ module Egui
         end
       end
 
+      # ── media library: globally sorted pages ────────────────────────
+
+      # Порядок медиа-ленты. Глобальный — по всему источнику, а не по
+      # загруженной странице: адаптер отдаёт страницы уже в этом порядке.
+      enum MediaSort
+        Newest   # свежие сверху (mtime убыв.)
+        Largest  # большие сверху (size убыв.)
+        Smallest # маленькие сверху (size возр.)
+      end
+
+      # Адаптер держит индекс системной медиатеки, и #media_page листает
+      # его независимо от handle источника (Android: MediaStore при
+      # выданных правах — галерея показывает «всё медиа» устройства).
+      def self.media_library? : Bool
+        {% if flag?(:android) %}
+          Android.media_images_perm?
+        {% else %}
+          false
+        {% end %}
+      end
+
+      # Страница медиа источника: `limit` записей с `offset` в порядке
+      # `sort`, только прошедшие предикат `media` (адаптеры с индексом ОС
+      # предикат не применяют — индекс уже отобрал медиа). nil — адаптер
+      # не даёт глобально отсортированный список (Android без прав:
+      # остаётся постраничный walk приложения). `rescan` — первая
+      # страница нового скана: файловый адаптер пересобирает индекс,
+      # страницы дозагрузки идут из кэша.
+      #
+      # Android: порядок задаёт SQL индекса MediaStore (ORDER BY); курсор
+      # течёт с начала, поэтому запрашиваем offset + limit и берём хвост
+      # (лишние строки курсор прокручивает, поля не читая).
+      # Файловая система: полный обход источника — скрытые записи и
+      # пакеты медиатек (`.photoslibrary` — сотни тысяч файлов)
+      # пропускаются, глубина ограничена (обход всегда конечен); один
+      # раз на источник до rescan, сортировка в памяти, страница — срез.
+      def self.media_page(root_handle : String, sort : MediaSort,
+                          offset : Int32, limit : Int32, rescan : Bool = false,
+                          &media : Entry -> Bool) : Array(Entry)?
+        # захват ДО макро-ветки: внутри {% if %} блочный параметр не виден
+        predicate = media
+        {% if flag?(:android) %}
+          return nil unless Android.media_images_perm?
+          media = Android.media_images(offset + limit, sort)
+          return nil unless media
+          media_sort!(media, sort)
+          media[offset..]? || [] of Entry
+        {% else %}
+          media_fs_page(root_handle, sort, offset, limit, rescan, predicate)
+        {% end %}
+      end
+
+      # Общий порядок ленты: ключ сортировки, при равенстве — handle
+      # (детерминированно: страницы по offset не должны «плыть»).
+      # Сортирует список в памяти — страницы адаптеров без полного
+      # индекса (постраничный walk) выравнивают им тем же порядком.
+      def self.media_sort!(items : Array(Entry), sort : MediaSort) : Nil
+        items.sort! { |a, b| media_cmp(a, b, sort) }
+      end
+
+      private def self.media_cmp(a : Entry, b : Entry, sort : MediaSort) : Int32
+        key = if sort.newest?
+                b.mtime <=> a.mtime
+              elsif sort.largest?
+                b.size <=> a.size
+              else
+                a.size <=> b.size
+              end
+        key.zero? ? (a.handle <=> b.handle) : key
+      end
+
+      {% unless flag?(:android) %}
+        # Индекс файлового адаптера: полный обход источника → медиа-
+        # записи (ключ — handle корня). Пересобирается только по rescan.
+        @@media_index = {} of String => Array(Entry)
+        @@media_index_mx = Mutex.new
+
+        # Глубина обхода от корня (0 — дети корня): скан всегда конечен.
+        MEDIA_WALK_DEPTH = 16
+
+        private def self.media_fs_page(root_handle : String, sort : MediaSort,
+                                       offset : Int32, limit : Int32, rescan : Bool,
+                                       predicate : Entry -> Bool) : Array(Entry)
+          @@media_index_mx.synchronize do
+            @@media_index.delete(root_handle) if rescan
+            list = @@media_index[root_handle]?
+            unless list
+              list = media_fs_walk(root_handle, predicate)
+              @@media_index[root_handle] = list
+            end
+            sorted = list.dup
+            media_sort!(sorted, sort)
+            sorted[offset, limit]? || [] of Entry
+          end
+        end
+
+        private def self.media_fs_walk(root_handle : String,
+                                       predicate : Entry -> Bool) : Array(Entry)
+          items = [] of Entry
+          root = stat(root_handle)
+          return items unless root && root.dir
+          stack = Deque({Entry, Int32}).new
+          stack.push({root, 0})
+          while cur = stack.pop?
+            entries(cur[0].handle).try &.each do |e|
+              next if e.name.starts_with?('.')
+              if e.dir
+                next if e.name.ends_with?(".photoslibrary")
+                stack.push({e, cur[1] + 1}) if cur[1] < MEDIA_WALK_DEPTH
+              elsif predicate.call(e)
+                items << e
+              end
+            end
+          end
+          items
+        end
+      {% end %}
+
       # Ensure `/a/b` exists under the root (mkdir_p semantics): the
       # deepest dir's handle, or nil.
       def self.mkdir_rel(root_handle : String, rel : String) : String?

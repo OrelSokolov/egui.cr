@@ -88,7 +88,7 @@ module Egui
           fun media_perm_request = egui_cr_media_perm_request : Void
           fun media_video_perm = egui_cr_media_video_perm : Int32
           fun media_video_perm_request = egui_cr_media_video_perm_request : Void
-          fun media_images = egui_cr_android_media_images(limit : Int32) : UInt8*
+          fun media_images = egui_cr_android_media_images(limit : Int32, sort : Int32) : UInt8*
           fun media_fd = egui_cr_android_media_fd(uri : UInt8*) : Int32
           fun media_thumbnail = egui_cr_android_media_thumbnail(uri : UInt8*, w : Int32, h : Int32, out_len : Int64*) : UInt8*
           fun tray_start = egui_cr_android_tray_start(title : UInt8*, text : UInt8*, actions : UInt8*) : Int32
@@ -335,14 +335,15 @@ module Egui
           LibAndroidSys.media_video_perm_request
         end
 
-        # Изображения И видео устройства из индекса, свежие сверху,
-        # `limit` строк: "name\tsize\tmtime\turi" (uri — content://media/
+        # Изображения И видео устройства из индекса в порядке `sort`
+        # (Storage::MediaSort — ORDER BY задаёт SQL MediaStore), `limit`
+        # строк с начала: "name\tsize\tmtime\turi" (uri — content://media/
         # external/{images,video}/media/<id>: treeStat/treeRead принимают
         # plain document uri, так что путь декода не меняется; видео —
         # только при выданном media_video_perm?). nil — нет прав / запрос
         # не удался.
-        def self.media_images(limit : Int32) : Array(Storage::Entry)?
-          ptr = LibAndroidSys.media_images(limit)
+        def self.media_images(limit : Int32, sort : Storage::MediaSort = :newest) : Array(Storage::Entry)?
+          ptr = LibAndroidSys.media_images(limit, sort.value)
           return nil if ptr.null?
           raw = begin
             String.new(ptr)
@@ -357,6 +358,7 @@ module Egui
               parts[1].to_i64? || 0_i64, parts[2].to_i64? || 0_i64, parts[3])
           end.compact
         end
+
 
         # Отделённый read-fd для content-uri (nil — провайдер отказал /
         # не медиа): fd принадлежит вызывающему, закрыть close(2) —

@@ -833,3 +833,48 @@ describe Egui::SystemPorts::Network do
     (SPNET.wifi_enabled?.nil? || SPNET.wifi_enabled?.is_a?(Bool)).should be_true
   end
 end
+
+# Media library pages — the filesystem adapter (the Android one is the
+# MediaStore SQL bridge, exercised on the device).
+{% unless flag?(:android) %}
+# Storage shorthand + media predicate for the describe below.
+SPST = Egui::SystemPorts::Storage
+SPST_MEDIA = ->(e : Egui::SystemPorts::Storage::Entry) { e.name.ends_with?(".jpg") }
+
+describe Egui::SystemPorts::Storage do
+  it "media_page sorts the whole source by size and serves pages from the index" do
+    dir = File.join(Dir.tempdir, "egui_media_page_#{Random.rand(1_000_000)}")
+    FileUtils.mkdir_p(File.join(dir, "sub"))
+    FileUtils.mkdir_p(File.join(dir, ".photoslibrary"))
+    FileUtils.mkdir_p(File.join(dir, ".hidden"))
+    File.write(File.join(dir, "a.jpg"), "x" * 300)
+    File.write(File.join(dir, "sub", "b.jpg"), "x" * 100)
+    File.write(File.join(dir, "sub", "c.jpg"), "x" * 200)
+    File.write(File.join(dir, "notes.txt"), "x" * 900)
+    File.write(File.join(dir, ".photoslibrary", "huge.jpg"), "x" * 900)
+    File.write(File.join(dir, ".hidden", "d.jpg"), "x" * 900)
+
+    largest = SPST.media_page(dir, :largest, 0, 10, rescan: true, &SPST_MEDIA).not_nil!
+    largest.map(&.name).should eq(["a.jpg", "c.jpg", "b.jpg"])
+    SPST.media_page(dir, :smallest, 0, 10, &SPST_MEDIA).not_nil!
+           .map(&.name).should eq(["b.jpg", "c.jpg", "a.jpg"])
+    # pages by offset over the sorted index; past the end — empty
+    SPST.media_page(dir, :largest, 0, 2, &SPST_MEDIA).not_nil!
+           .map(&.name).should eq(["a.jpg", "c.jpg"])
+    SPST.media_page(dir, :largest, 2, 2, &SPST_MEDIA).not_nil!
+           .map(&.name).should eq(["b.jpg"])
+    SPST.media_page(dir, :largest, 5, 2, &SPST_MEDIA).not_nil!.should be_empty
+    # the index holds until rescan
+    File.write(File.join(dir, "new.jpg"), "x" * 999)
+    SPST.media_page(dir, :largest, 0, 10, &SPST_MEDIA).not_nil!.size.should eq(3)
+    SPST.media_page(dir, :largest, 0, 10, rescan: true, &SPST_MEDIA).not_nil!
+           .first.name.should eq("new.jpg")
+    # missing root — an empty page, not a raise
+    SPST.media_page(File.join(dir, "nope"), :newest, 0, 10, &SPST_MEDIA)
+           .not_nil!.should be_empty
+    SPST.media_library?.should be_false
+  ensure
+    FileUtils.rm_rf(dir) if dir
+  end
+end
+{% end %}
