@@ -1265,6 +1265,13 @@ public class EguiCrActivity extends NativeActivity {
         });
     }
 
+    // Отбор медиа индекса — общий для mediaImages (страницы) и mediaCount
+    // (знаменатель «показано X/Y»): расходиться не должны.
+    private static final String MEDIA_SELECTION =
+            android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE + " IN ("
+                    + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE + ","
+                    + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")";
+
     // mediaImages(limit, sort) → "name\tsize\tmtime\turi" per line — images
     // AND videos (media_type 1/3) through the Files collection, `sort`
     // (SystemPorts::Storage::MediaSort value: 0 newest, 1 largest,
@@ -1309,9 +1316,7 @@ public class EguiCrActivity extends NativeActivity {
                             android.provider.MediaStore.Files.FileColumns.DISPLAY_NAME,
                             size,
                             android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED},
-                    android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE + " IN ("
-                            + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE + ","
-                            + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")",
+                    MEDIA_SELECTION,
                     null,
                     order);
             if (c == null) return null;
@@ -1338,6 +1343,29 @@ public class EguiCrActivity extends NativeActivity {
         } catch (Exception e) {
             android.util.Log.i("egui_cr", "mediaImages failed: " + e);
             return null;
+        }
+    }
+
+    // mediaCount() → rows in the media index (MEDIA_SELECTION, no sort, one
+    // column): the gallery's "shown X of Y". The count comes with the bulk
+    // cursor the provider fills on query — no row is read here. -1 = no
+    // permission / query failed.
+    public static int mediaCount() {
+        EguiCrActivity a = instance;
+        if (a == null) return -1;
+        try {
+            if (!hasMediaImagesPermission()) return -1;
+            android.database.Cursor c = a.getContentResolver().query(
+                    android.provider.MediaStore.Files.getContentUri("external"),
+                    new String[]{android.provider.MediaStore.Files.FileColumns._ID},
+                    MEDIA_SELECTION,
+                    null,
+                    null);
+            if (c == null) return -1;
+            try { return c.getCount(); } finally { c.close(); }
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "mediaCount failed: " + e);
+            return -1;
         }
     }
 

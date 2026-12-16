@@ -399,6 +399,20 @@ module Egui
         {% end %}
       end
 
+      # Общее число медиа источника — знаменатель «показано X/Y»; отбор
+      # тот же, что у #media_page. nil — адаптер не знает (Android без
+      # прав). Android: счётчик индекса MediaStore, отдельный запрос.
+      # Файловая система: размер индекса #media_page (если его ещё не
+      # было — обход источника, в следующий раз из кэша).
+      def self.media_count(root_handle : String, &media : Entry -> Bool) : Int32?
+        predicate = media
+        {% if flag?(:android) %}
+          Android.media_count
+        {% else %}
+          @@media_index_mx.synchronize { media_fs_index(root_handle, false, predicate).size }
+        {% end %}
+      end
+
       # Общий порядок ленты: ключ сортировки, при равенстве — handle
       # (детерминированно: страницы по offset не должны «плыть»).
       # Сортирует список в памяти — страницы адаптеров без полного
@@ -431,16 +445,23 @@ module Egui
                                        offset : Int32, limit : Int32, rescan : Bool,
                                        predicate : Entry -> Bool) : Array(Entry)
           @@media_index_mx.synchronize do
-            @@media_index.delete(root_handle) if rescan
-            list = @@media_index[root_handle]?
-            unless list
-              list = media_fs_walk(root_handle, predicate)
-              @@media_index[root_handle] = list
-            end
-            sorted = list.dup
+            sorted = media_fs_index(root_handle, rescan, predicate).dup
             media_sort!(sorted, sort)
             sorted[offset, limit]? || [] of Entry
           end
+        end
+
+        # Индекс источника — из кэша, по rescan — полный обход заново.
+        # Только под @@media_index_mx.
+        private def self.media_fs_index(root_handle : String, rescan : Bool,
+                                        predicate : Entry -> Bool) : Array(Entry)
+          @@media_index.delete(root_handle) if rescan
+          list = @@media_index[root_handle]?
+          unless list
+            list = media_fs_walk(root_handle, predicate)
+            @@media_index[root_handle] = list
+          end
+          list
         end
 
         private def self.media_fs_walk(root_handle : String,

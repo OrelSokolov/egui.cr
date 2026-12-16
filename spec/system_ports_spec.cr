@@ -876,5 +876,22 @@ describe Egui::SystemPorts::Storage do
   ensure
     FileUtils.rm_rf(dir) if dir
   end
+
+  it "media_count is the whole-source size with media_page's selection" do
+    dir = File.join(Dir.tempdir, "egui_media_count_#{Random.rand(1_000_000)}")
+    FileUtils.mkdir_p(File.join(dir, "sub"))
+    File.write(File.join(dir, "a.jpg"), "x" * 300)
+    File.write(File.join(dir, "sub", "b.jpg"), "x" * 100)
+    File.write(File.join(dir, "notes.txt"), "x" * 900)
+
+    # after a page — from the index; before any page — walks the source
+    SPST.media_page(dir, :newest, 0, 1, rescan: true, &SPST_MEDIA).not_nil!
+    SPST.media_count(dir, &SPST_MEDIA).should eq(2)
+    SPST.media_count(File.join(dir, "sub"), &SPST_MEDIA).should eq(1)
+    # missing root — 0, not a raise
+    SPST.media_count(File.join(dir, "nope"), &SPST_MEDIA).should eq(0)
+  ensure
+    FileUtils.rm_rf(dir) if dir
+  end
 end
 {% end %}

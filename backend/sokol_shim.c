@@ -1829,6 +1829,33 @@ char* egui_cr_android_media_images(int limit, int sort) {
     sh_jni_run(sh_media_list_run, &j);
     return j.out;
 }
+
+// Row count of the media index (same selection as the list) — the
+// gallery's "shown X of Y". -1 = no permission / query failed.
+typedef struct { int r; } sh_media_count_t;
+
+static void sh_media_count_run(JNIEnv* env, void* ctx) {
+    sh_media_count_t* j = (sh_media_count_t*)ctx;
+    jclass cls = sh_act_class(env);
+    if (!cls) return;
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, "mediaCount", "()I");
+    if (!m) return;
+    j->r = (int)(*env)->CallStaticIntMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) {
+        __android_log_print(ANDROID_LOG_INFO, "egui_cr",
+                            "mediaCount: pending java exception:");
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        j->r = -1;
+    }
+}
+
+int egui_cr_android_media_count(void) {
+    sh_media_count_t j = { -1 };
+    sh_jni_run(sh_media_count_run, &j);
+    return j.r;
+}
+
 // READ_MEDIA_VIDEO gate (API 33+; on older devices the images gate
 // covers video too — the Java side answers for both). Same poll-request
 // pair as the images gate; an app that only lists images never calls it.

@@ -89,6 +89,7 @@ module Egui
           fun media_video_perm = egui_cr_media_video_perm : Int32
           fun media_video_perm_request = egui_cr_media_video_perm_request : Void
           fun media_images = egui_cr_android_media_images(limit : Int32, sort : Int32) : UInt8*
+          fun media_count = egui_cr_android_media_count : Int32
           fun media_fd = egui_cr_android_media_fd(uri : UInt8*) : Int32
           fun media_thumbnail = egui_cr_android_media_thumbnail(uri : UInt8*, w : Int32, h : Int32, out_len : Int64*) : UInt8*
           fun tray_start = egui_cr_android_tray_start(title : UInt8*, text : UInt8*, actions : UInt8*) : Int32
@@ -359,6 +360,13 @@ module Egui
           end.compact
         end
 
+        # Число строк в индексе медиатеки — тот же отбор, что у media_images
+        # (изображения и видео); счётчик отдаёт сам курсор, строки не
+        # читаются. nil — нет прав / запрос не удался.
+        def self.media_count : Int32?
+          n = LibAndroidSys.media_count
+          n < 0 ? nil : n
+        end
 
         # Отделённый read-fd для content-uri (nil — провайдер отказал /
         # не медиа): fd принадлежит вызывающему, закрыть close(2) —
