@@ -13267,6 +13267,19 @@ typedef struct {
 static sh_packet_t* g_build;    // A-side builder (between publishes)
 static sh_packet_t* g_pkt;      // mailbox slot: latest, maybe unconsumed
 static sh_packet_t* g_pkt_last; // R-owned: replay source
+// PERFECT_SCROLL (produce-window margin): A is inside produce_frame
+// right now (set around the a_loop's produce block). R's packet take
+// waits on the mailbox cv up to 2 ms when this is set: the produce
+// window — ack (tick end) to the next tick entry, ≈6.3 ms at 120 Hz —
+// is marginal against a 5-6 ms produce, and a packet published a hair
+// late otherwise misses its tick (a frozen refresh + a doubled step:
+// the depth-growing scroll jerks). Plain relaxed atomics: R only
+// polls "likely producing", never counts on it.
+static sh_atom_i g_a_producing = 0;
+
+void egui_cr_a_producing(int on) {
+    sh_ai_store(&g_a_producing, on ? 1 : 0);
+}
 static sh_mutex g_pkt_mx = SH_MUTEX_STATIC_INIT;
 static sh_cond g_pkt_cv;        // signalled on publish: R's resize wait
 static int g_pkt_cv_ready;      // lazy init under g_pkt_mx (no static
@@ -16076,6 +16089,28 @@ static sh_atom_i sh_pos_valid;
 static sh_atom_i sh_fs_valid;
 static sh_atom_i sh_fs_state;
 
+// DIAG PERFECT_SCROLL (рывки при движении): безусловные крошки тика R —
+// тик длиннее 9 мс (бюджет 8.33 на 120 Гц) с разбивкой tex (аплоады
+// sg_update_image в sh_rt_frame ниже), и пропуск рефреша >12 мс
+// (sh_rr_tick). Логкат, тег egui_cr; не чаще строки в 100 мс.
+static double g_dbg_tex = 0.0;
+static double g_dbg_tick_log_at = 0.0;
+
+// PERFECT_SCROLL (2026-12-17, «рывки растут с глубиной скролла»):
+// бюджет аплоадов текстур на тик. Замер: бёрст плиточных
+// sg_update_image на входе новых рядов съедал тик ЦЕЛИКОМ (R tick
+// 49.2 мс, tex 48.8 мс) → Choreographer пропускал рефреш → видимый
+// рывок; глубже скролл — больше новых плиток — рывки «в середине и
+// дальше везде». Отложенные аплоады паркуются в FIFO и доезжают
+// следующими тиками; плитка до аплоада рисуется белым фолбэком
+// (SH_OP_TEX unknown-id — контракт асинхронного лоадера). Только
+// пиксельные create/update юзерских текстур: глиф-атлас (r8),
+// видео-кадры (fd) и стриминговые поверхности не паркуются.
+#define SH_TEX_BUDGET_S 0.003
+#define SH_TEX_DEFER_MAX 64
+static sh_texop_t g_defer[SH_TEX_DEFER_MAX];
+static int g_defer_n = 0;
+
 static void sh_rt_frame(void) {
     sh_cmds_run(); // A→R window commands, on R's connection
 
@@ -16128,9 +16163,43 @@ static void sh_rt_frame(void) {
     }
 
     sh_mx_lock(&g_pkt_mx);
+    // PERFECT_SCROLL (produce-window margin): bounded wait for an
+    // in-flight produce — see g_a_producing above. 2 ms cap keeps the
+    // tick inside its budget even if A stalls (GC): we present what we
+    // have, same as today.
+    if (!g_pkt && sh_ai_load(&g_a_producing)) {
+        double deadline = sh_now() + 0.002;
+        while (!g_pkt && sh_now() < deadline)
+            sh_cv_wait_until(&g_pkt_cv, &g_pkt_mx, deadline);
+    }
     sh_packet_t* fresh = g_pkt;
     g_pkt = NULL;
     sh_mx_unlock(&g_pkt_mx);
+
+    // ── upload budget (PERFECT_SCROLL): отложенные аплоады доезжают
+    // первыми — порядок тот же, ОДНО общее окно бюджета с pre-ops ниже
+    // (два отдельных окна дали 3+3=6 мс tex на тик — хуже рывков, чем
+    // сам бёрст).
+    double tex_bt = sh_now();
+    {
+        while (g_defer_n > 0 && sh_now() - tex_bt <= SH_TEX_BUDGET_S) {
+            sh_texop_t* op = &g_defer[0];
+            double t0 = sh_now();
+            sh_tex_run(op);
+            double op_ms = (sh_now() - t0) * 1000.0;
+#if defined(__ANDROID__)
+            if (op_ms > 3.0) // DIAG: кто медленный?
+                __android_log_print(3, "egui_cr",
+                    "texop(defer) kind=%d id=%u %dx%d r8=%d %.1fms",
+                    (int)op->kind, op->id, op->w, op->h, op->r8, op_ms);
+#endif
+            sh_texop_free(op);
+            memmove(&g_defer[0], &g_defer[1],
+                    (size_t)(g_defer_n - 1) * sizeof(sh_texop_t));
+            g_defer_n--;
+        }
+    }
+    g_dbg_tex += sh_now() - tex_bt; // DIAG
 
     if (fresh) {
         if (getenv("EGUI_FRAME_DEBUG"))
@@ -16147,14 +16216,36 @@ static void sh_rt_frame(void) {
             g_post_pending = NULL;
             g_post_pending_n = 0;
             if (sh_b_on > 0) sh_b_tex_acc += sh_now() - bt;
+            g_dbg_tex += sh_now() - bt; // DIAG: always, not just bench
         }
         double bt = sh_now();
         for (int i = 0; i < fresh->pre_n; i++) {
-            sh_tex_run(&fresh->pre[i]);
-            sh_texop_free(&fresh->pre[i]);
-            fresh->pre[i].data = NULL;
+            sh_texop_t* op = &fresh->pre[i];
+            // бюджет исчерпан и это пиксельный аплоад юзерской текстуры —
+            // паркуем в FIFO (владение данными переезжает с пакетом
+            // очереди; слот пакета зануляем, чтобы free не двойной)
+            if (op->data && !op->r8 && !op->stream &&
+                (op->kind == SH_TEX_CREATE || op->kind == SH_TEX_UPDATE) &&
+                sh_now() - tex_bt > SH_TEX_BUDGET_S &&
+                g_defer_n < SH_TEX_DEFER_MAX) {
+                g_defer[g_defer_n++] = *op;
+                op->data = NULL;
+                continue;
+            }
+            double t0 = sh_now();
+            sh_tex_run(op);
+            double op_ms = (sh_now() - t0) * 1000.0;
+#if defined(__ANDROID__)
+            if (op_ms > 3.0) // DIAG: кто медленный?
+                __android_log_print(3, "egui_cr",
+                    "texop kind=%d id=%u %dx%d r8=%d %.1fms",
+                    (int)op->kind, op->id, op->w, op->h, op->r8, op_ms);
+#endif
+            sh_texop_free(op);
+            op->data = NULL;
         }
         if (sh_b_on > 0) sh_b_tex_acc += sh_now() - bt;
+        g_dbg_tex += sh_now() - bt; // DIAG: always
         // GPU scroll: bake the texture brackets BEFORE the packet becomes
         // the replay source — the pre-ops (textures) already ran, no pass
         // is open (image create/destroy legal), and the spliced stream is
@@ -16294,10 +16385,14 @@ static double sh_rr_iv[SH_RR_N];
 static double sh_rr_last;
 static int sh_rr_n, sh_rr_i, sh_rr_cnt;
 
+// DIAG: g_dbg_tex/g_dbg_tick_log_at объявлены у sh_rt_frame (выше).
 static void sh_rr_tick(void) {
     double now = sh_now();
     if (sh_rr_last > 0.0) {
         double iv = now - sh_rr_last;
+        if (iv > 0.012 && iv < 0.05) { // skipped refresh, not a pause
+            __android_log_print(3, "egui_cr", "R gap %.1fms", iv * 1000.0);
+        }
         if (iv > 0.0 && iv < 0.05) { // pause/resume gaps excluded
             sh_rr_iv[sh_rr_i] = iv;
             sh_rr_i = (sh_rr_i + 1) % SH_RR_N;
@@ -16325,6 +16420,8 @@ static void sh_rt_frame_cb(void) {
     // see egui_cr_refresh_rate): runs on every tick, bench or not.
 #if defined(__ANDROID__)
     sh_rr_tick();
+    g_dbg_tex = 0.0; // DIAG: tex-время этого тика (см. sh_rt_frame)
+    double dbg_enter = sh_now();
 #endif
 #if defined(SH_IOS)
     // Before anything paints/replays: re-sync the live dims from the VIEW
@@ -16448,6 +16545,18 @@ static void sh_rt_frame_cb(void) {
         g_pkt_last ? sapp_width() : 0, g_pkt_last ? sapp_height() : 0);
 #endif
     if (slot >= 0) sh_b_tick[slot] = sh_now() - enter;
+#if defined(__ANDROID__)
+    // DIAG PERFECT_SCROLL: тик R перерасходовал бюджет (8.33 на 120 Гц)
+    // — вероятный источник рывка; tex = время sg_update_image.
+    {
+        double tick = sh_now() - dbg_enter;
+        if (tick > 0.009 && sh_now() - g_dbg_tick_log_at > 0.1) {
+            g_dbg_tick_log_at = sh_now();
+            __android_log_print(3, "egui_cr",
+                "R tick %.1fms tex %.1fms", tick * 1000.0, g_dbg_tex * 1000.0);
+        }
+    }
+#endif
     // Present-ack: sokol swaps right after this callback returns, so
     // this byte lands ~one present later. It paces A's frame
     // production to the actual present rate (the display's vsync) —

@@ -148,6 +148,10 @@ lib LibEguiCr
   # фактическое MSAA свопчейна (Android: решается boot-файлом до Crystal,
   # см. DebugPage «MSAA 4×» и sh_android_msaa_pref в шиме)
   fun sapp_sample_count = sapp_sample_count : Int32
+  # A-тред внутри produce_frame прямо сейчас (PERFECT_SCROLL:
+  # R ждёт пакет на cv ≤2мс, чтобы опоздавший на волос produce не
+  # пропускал тик — см. g_a_producing в шиме)
+  fun a_producing = egui_cr_a_producing(on : Int32)
   fun gfx_init = egui_cr_gfx_init
   fun begin_pass = egui_cr_begin_pass(w : Int32, h : Int32)
   fun end_pass = egui_cr_end_pass
@@ -3699,6 +3703,10 @@ module Egui
                   # Watchdog bracket: a hang inside produce_frame (update,
                   # layout, rasterize — the logos-free class of bug) is
                   # invisible to Crystal — see #spawn_frame_watchdog.
+                  # A-produce flag: R's packet take waits ≤2 ms for the
+                  # publish when this is set (the produce window is
+                  # marginal against the tick — g_a_producing in the shim).
+                  LibEguiCr.a_producing(1)
                   wd_frame_begin
                   LibEguiCr.watchdog_produce_begin
                   Egui::Phase.produce_open!
@@ -3710,6 +3718,7 @@ module Egui
                     Egui::Phase.produce_close!
                     LibEguiCr.watchdog_produce_end
                     wd_frame_end
+                    LibEguiCr.a_producing(0)
                   end
                   ack_seen = false # consumed by this produce
                   last_grid = grid_time
