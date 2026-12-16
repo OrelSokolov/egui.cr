@@ -5900,8 +5900,10 @@ static const char SH_SDF_FS[] =
     "    frag_color = vec4(color.rgb, color.a * cov * cm);\n"
     "}\n";
 #elif defined(SOKOL_GLES3)
-// Same shader for GLES3 (Android/iOS direct path): layout(location) on
-// vertex inputs and flat varyings are both ES 3.00 features.
+// Same shader for GLES3 (Android/iOS direct path). layout(location) is
+// ES 3.00-legal on VERTEX INPUTS and fragment outputs ONLY — never on
+// varyings (strict compilers like Kirin's Maleoon reject it with
+// "Qualifier 'location' is not allowed"; Adreno merely tolerates it).
 static const char SH_SDF_VS[] =
     "#version 300 es\n"
     "layout(location = 0) in vec2 corner;\n"
@@ -6615,7 +6617,7 @@ static const char SH_VIDEO_VS[] =
     "uniform mat4 mvp;\n"
     "layout(location = 0) in vec2 pos;\n"
     "layout(location = 1) in vec2 uv0;\n"
-    "layout(location = 0) out vec2 v_uv;\n"
+    "out vec2 v_uv;\n"
     "void main() { v_uv = uv0; gl_Position = mvp * vec4(pos, 0.0, 1.0); }\n";
 static const char SH_VIDEO_FS[] =
 #if defined(SOKOL_GLCORE)
@@ -6633,7 +6635,7 @@ static const char SH_VIDEO_FS[] =
     "uniform vec4 range;\n"
     "uniform sampler2D y_smp;\n"
     "uniform sampler2D uv_smp;\n"
-    "layout(location = 0) in vec2 v_uv;\n"
+    "in vec2 v_uv;\n"
     "layout(location = 0) out vec4 frag_color;\n"
     "void main() {\n"
     "    float y = texture(y_smp, v_uv).r * range.x + range.y;\n"
@@ -6649,7 +6651,7 @@ static const char SH_VIDEO_FS[] =
 static const char SH_VIDEO_FS_RGB[] =
     "#version 410\n"
     "uniform sampler2D rgb_smp;\n"
-    "layout(location = 0) in vec2 v_uv;\n"
+    "in vec2 v_uv;\n"
     "layout(location = 0) out vec4 frag_color;\n"
     "void main() { frag_color = texture(rgb_smp, v_uv); }\n";
 #endif
@@ -6877,7 +6879,7 @@ static const char SH_BLUR_VS[] =
     "uniform mat4 mvp;\n"
     "layout(location = 0) in vec2 pos;\n"
     "layout(location = 1) in vec2 uv0;\n"
-    "layout(location = 0) out vec2 v_uv;\n"
+    "out vec2 v_uv;\n"
     "void main() { v_uv = uv0; gl_Position = mvp * vec4(pos, 0.0, 1.0); }\n";
 static const char SH_BLUR_FS[] =
 #if defined(SOKOL_GLCORE)
@@ -6891,7 +6893,7 @@ static const char SH_BLUR_FS[] =
     "uniform vec4 u_uv;\n"   // window: xy=min, zw=max
     "uniform vec4 u_taps;\n" // xy: kernel offsets (uv), z: mode, w: dither
     "uniform sampler2D tex_smp;\n"
-    "layout(location = 0) in vec2 v_uv;\n"
+    "in vec2 v_uv;\n"
     "layout(location = 0) out vec4 frag_color;\n"
     "void main() {\n"
     "    vec2 base = u_uv.xy + v_uv * (u_uv.zw - u_uv.xy);\n"
@@ -7844,8 +7846,7 @@ static void sh_video_entry_destroy(sh_video_t* v) {
     if (v->uv.id) sg_destroy_image(v->uv);
     v->y = (sg_image){0};
     v->uv = (sg_image){0};
-    free(v->pend);
-    v->pend = NULL;
+    free(__atomic_exchange_n(&v->pend, NULL, __ATOMIC_ACQ_REL));
     v->w = v->h = v->tenbit = 0;
     v->id = 0;
 }
@@ -8021,9 +8022,9 @@ static double sh_video_now_ms(void) {
 // Flush the newest pending NV12/P010 frame into the plane images (the
 // Metal upload FALLBACK — see sh_video_flush_mtl for the fast path).
 static void sh_video_flush_upload(sh_video_t* v) {
-    sh_video_nv12_t* f = v->pend;
+    // take ownership of the pending frame (see egui_cr_video_frame_nv12)
+    sh_video_nv12_t* f = __atomic_exchange_n(&v->pend, NULL, __ATOMIC_ACQ_REL);
     if (!f) return;
-    v->pend = NULL;
 #if defined(SH_VIDEO_MTL)
     // Fallback won: stop sampling the stale zero-copy wrap and drop the
     // whole import cache — its CFRetains would pin the decoder's surface
@@ -9182,8 +9183,13 @@ void egui_cr_video_frame_nv12(uint32_t id, int w, int h,
     size_t urow = (size_t)((w + 1) / 2) * 2 * bpp;
     for (int r = 0; r < (h + 1) / 2; r++)
         memcpy(duv + (size_t)r * urow, suv + (size_t)r * uv_stride, urow);
-    free(v->pend); // superseded pending — newest wins
-    v->pend = f;
+    /* Superseded pending — newest wins. ATOMIC exchange: the pending
+       slot is a cross-thread mailbox (the producer runs the player's
+       decode thread, the flush runs on the render thread) — a plain
+       read/free on both sides double-freed the superseded frame
+       (Scudo: corrupted chunk header, sh_video_flush). Exactly one
+       owner per frame now: whoever swaps the pointer frees it. */
+    free(__atomic_exchange_n(&v->pend, f, __ATOMIC_ACQ_REL));
 #else
     (void)id; (void)w; (void)h; (void)y; (void)y_stride;
     (void)uv; (void)uv_stride; (void)tenbit; (void)cmat; (void)range;
@@ -9436,7 +9442,7 @@ static char* sh_csh_build_fs(const char* body) {
         "uniform vec4 u_p8;\n"
         "#define u_res u_p0.xy\n"
         "#define u_time u_p0.z\n"
-        "layout(location = 0) in vec2 v_uv;\n"
+        "in vec2 v_uv;\n"
         "layout(location = 0) out vec4 frag_color;\n"
         "#define main sh_main\n"; // wrapper main() comes after the body
     static const char* post =
@@ -9475,7 +9481,7 @@ static void sh_csh_materialize(sh_csh_t* c) {
         "layout(location = 0) in vec2 position;\n"
         "layout(location = 1) in vec2 texcoord0;\n"
         "uniform mat4 u_mvp;\n"
-        "layout(location = 0) out vec2 v_uv;\n"
+        "out vec2 v_uv;\n"
         "void main() {\n"
         "    v_uv = texcoord0;\n"
         "    gl_Position = u_mvp * vec4(position, 0.0, 1.0);\n"
