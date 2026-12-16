@@ -912,7 +912,15 @@ module Egui
       # The frame's simulation time on the fixed grid — both loop
       # flavors call this where they used to read the raw clock
       # (produce_frame / on_frame_inner). PAUSE freezes it at 5.0.
-      private def self.frame_clock : Float64
+      # min_quanta: an ACK-driven produce (a_loop, present-ack pacing)
+      # passes 1 — the ack IS a frame boundary (vsync-locked), so the
+      # quantum is consumed even when wall time hasn't quite rolled it
+      # (wake jitter). The difference is borrowed: grid_acc goes
+      # NEGATIVE and the next wall-quantum wait pays it back — the
+      # sim stays 1 quantum per ack, i.e. per presented frame, with no
+      # drift. Without it an ack arriving a hair before the wall
+      # rollover would defer the produce a whole tick (0/2× judder).
+      private def self.frame_clock(min_quanta : Int32 = 0) : Float64
         real = (Time.instant - @@start).total_seconds
         return 5.0 if @@pause
         dt = grid_dt
@@ -924,7 +932,8 @@ module Egui
             quanta = GRID_MAX_QUANTA
             @@grid_acc = 0.0 # drop the backlog: slow down, don't spiral
           else
-            @@grid_acc -= quanta * dt
+            quanta = min_quanta.to_f64 if quanta < min_quanta
+            @@grid_acc -= quanta * dt # ack-borrow may go negative, self-repaying
           end
           @@grid_t += quanta * dt
         end
@@ -3453,6 +3462,10 @@ module Egui
           last_produce = Time.instant - 1.second
           last_grid = -1e9
           busy = false
+          # A present-ack doorbell (SH_WAKE_PRESENT=4) arrived since the
+          # last produce — the ack-pace gate's input (see the produce
+          # block below): one ack = one frame boundary, vsync-locked.
+          ack_seen = false
           {% if flag?(:win32) %}
             # Win32: the doorbell read must NOT carry a read timeout.
             # Crystal 1.21's IOCP runtime cancels a timed-out overlapped
@@ -3508,7 +3521,9 @@ module Egui
               end
               n = pipe.read(doorbell)
               break if n.zero?                          # R died
-              break if doorbell[0, n].includes?(3_u8)    # QUIT
+              tg = doorbell_tags(doorbell, n)
+              break if tg[:quit]                         # QUIT
+              ack_seen ||= tg[:present]                  # PRESENT-ack
             {% else %}
               wait = busy ? (last_produce + fallback.seconds - Time.instant) : 1.hour
               # Replay schedule: wake exactly when the next injected
@@ -3541,7 +3556,9 @@ module Egui
                 if readable == 1
                   n = fd.read(doorbell)
                   break if n.zero?                        # R died
-                  break if doorbell[0, n].includes?(3_u8)  # QUIT
+                  tg = doorbell_tags(doorbell, n)
+                  break if tg[:quit]                       # QUIT
+                  ack_seen ||= tg[:present]                # PRESENT-ack
                 end
                 Fiber.yield
               else
@@ -3558,14 +3575,18 @@ module Egui
                 begin
                   n = fd.read(doorbell)
                   break if n.zero?                        # R died
-                  break if doorbell[0, n].includes?(3_u8)  # QUIT
+                  tg = doorbell_tags(doorbell, n)
+                  break if tg[:quit]                       # QUIT
+                  ack_seen ||= tg[:present]                # PRESENT-ack
                 rescue IO::TimeoutError
                   # fall through to the fallback produce below
                 end
               end
             {% end %}
             # Keep doorbells from filling the pipe during busy runs.
-            break if drain_doorbells_raw(handle, doorbell)
+            tg = drain_doorbells_raw(handle, doorbell)
+            break if tg[:quit]
+            ack_seen ||= tg[:present]
             events_n = drain_events(records)
             # Scroll-oracle replay (scroll_recorder.cr): inject the
             # loaded foreign recording's due events into the same bus
@@ -3652,16 +3673,26 @@ module Egui
                 # then shows a frozen offset on a tick that had motion
                 # (the every-other-tick judder). PAUSE bypasses: the
                 # frozen clock never advances, gating would stall.
-                if @@pause || frame_clock_peek > last_grid
+                #
+                # ACK PACE: a present-ack (SH_WAKE_PRESENT — R finished
+                # a tick) is itself a frame boundary, vsync-locked to
+                # the render grid. Producing on it (not on the wall
+                # quantum, whose phase drifts against the present grid
+                # — the 0/2× on-screen judder, PERFECT_SCROLL
+                # 2026-12-17) publishes at a fixed phase before the
+                # next R tick; frame_clock takes the quantum on credit
+                # (min_quanta=1) so a wake landing a hair before the
+                # wall rollover can't defer the produce a whole tick.
+                if @@pause || ack_seen || frame_clock_peek > last_grid
                   last_produce = Time.instant
                   # Watchdog bracket: a hang inside produce_frame (update,
-                  # layout, rasterize — the logos-freeze class of bug) is
+                  # layout, rasterize — the logos-free class of bug) is
                   # invisible to Crystal — see #spawn_frame_watchdog.
                   wd_frame_begin
                   LibEguiCr.watchdog_produce_begin
                   Egui::Phase.produce_open!
                   begin
-                    produce_frame
+                    produce_frame(ack_seen ? 1 : 0)
                   rescue ex : Exception
                     frame_crash(ex)
                   ensure
@@ -3669,17 +3700,21 @@ module Egui
                     LibEguiCr.watchdog_produce_end
                     wd_frame_end
                   end
+                  ack_seen = false # consumed by this produce
                   last_grid = grid_time
                   busy = app.ctx.needs_repaint?
                 else
                   # Deferred to the next quantum — the present-ack (or
                   # the busy fallback deadline) wakes us into it.
+                  ack_seen = false # stale: a fresh ack re-fires within a tick
                   busy = true
                 end
               else
+                ack_seen = false # throttled — the ack will re-fire
                 busy = true # throttled — retry on the 1 Hz deadline
               end
             else
+              ack_seen = false # idle: acks keep arriving, none pending
               busy = false
               dbg_frame("idle") { "moves=#{@@dbg_moves} repaint=#{app.ctx.needs_repaint?}" }
               {% if flag?(:ios) %}
@@ -3870,17 +3905,39 @@ module Egui
         # after seconds). The loop's own #read consumes every pending byte
         # each iteration there anyway (TCP buffer pressure is not a
         # concern at ~60 one-byte acks/s), so the C drain stays off.
-        private def self.drain_doorbells_raw(handle : Int64, buf : Bytes) : Bool
+        # Tags in one doorbell read (QUIT=3 / PRESENT-4): the a_loop's
+        # ack-pace gate needs to SEE present-acks, not just QUIT — one
+        # ack per R tick is the vsync-locked frame boundary produces
+        # ride on (see the produce gate in #a_loop).
+        private def self.doorbell_tags(buf : Bytes, n : Int32) : NamedTuple(quit: Bool, present: Bool)
+          quit = false
+          present = false
+          n.times do |i|
+            case buf[i]
+            when 3_u8 then quit = true    # QUIT
+            when 4_u8 then present = true # PRESENT-ack
+            end
+          end
+          {quit: quit, present: present}
+        end
+
+        private def self.drain_doorbells_raw(handle : Int64, buf : Bytes) : NamedTuple(quit: Bool, present: Bool)
           {% if flag?(:win32) %}
-            false
+            {quit: false, present: false}
           {% else %}
             quit = false
+            present = false
             loop do
               n = LibEguiCr.doorbell_drain(handle, buf, buf.size)
               break if n <= 0
-              quit = true if buf[0, n].includes?(3_u8)
+              n.times do |i|
+                case buf[i]
+                when 3_u8 then quit = true    # QUIT
+                when 4_u8 then present = true # PRESENT-ack (R tick done)
+                end
+              end
             end
-            quit
+            {quit: quit, present: present}
           {% end %}
         end
 
@@ -3957,7 +4014,7 @@ module Egui
         # tessellate → publish. Painting is #paint_frame unchanged —
         # every draw call it makes lands in the packet builder instead
         # of GL (see the shim's routing).
-        private def self.produce_frame : Nil
+        private def self.produce_frame(min_quanta : Int32 = 0) : Nil
           return if screenshot_delivery?
           selftest_poll
           # Self-healing QoS: the produce fiber may migrate between the
@@ -4014,7 +4071,9 @@ module Egui
 
           # Fixed-timestep grid clock (see #frame_clock): input.dt is a
           # whole grid quantum multiple, never the raw produce spacing.
-          time = frame_clock
+          # min_quanta=1 comes from the ack-driven produce path (the
+          # ack is a frame boundary — see a_loop).
+          time = frame_clock(min_quanta)
           {% if flag?(:android) %}
             # IME records queued by the Java InputConnection (UI thread) —
             # the #on_frame_inner twin: must land in @@events BEFORE the
