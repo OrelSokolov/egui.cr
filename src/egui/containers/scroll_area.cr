@@ -75,12 +75,15 @@ module Egui
     # path hands scrollingDeltaY over AS-IS (the ÷10 "lines" convention
     # is emscripten/win32 — the old 4.3–7 values compensated a ×0.1
     # REPLAY injection that entered the pipeline below the touchpad).
-    # The oracle is unambiguous per phase: the finger gesture applies
-    # 1:1 (y = Σdeltas exactly, both reference gestures), and the OS
-    # momentum tail never lands as position — #momentum_release decays
-    # it (see KineticScroller#momentum_release). Identity it is.
+    # PRECISE_SCALE is a plain SPEED multiplier on that stream: the
+    # native 1:1 (NSScrollView) feel proved too slow, so every precise
+    # delta — the finger gesture, the OS momentum tail, the release
+    # ges_delta — scales by the same factor, keeping position and
+    # velocity consistent (the momentum tail still never lands as
+    # position — #momentum_release decays it, see
+    # KineticScroller#momentum_release).
     # scroll_speed (px per notch) stays a mouse-wheel-only knob.
-    PRECISE_SCALE = 1.0
+    PRECISE_SCALE = 4.0
 
     # Детект на стороне КОМАНД отрисовки (NO_MUTATIONS/scroll_sweep):
     # пока контент скроллится, полоса обязана присутствовать в
@@ -611,8 +614,8 @@ module Egui
                        PRECISE_SCALE)
         elsif input.scroll_precise?
           # Trackpad FINGER stream (the momentum tail routed above):
-          # native points, applied 1:1 like NSScrollView does (see
-          # PRECISE_SCALE). scroll_speed is the per-NOTCH mouse-wheel
+          # native points ×PRECISE_SCALE (the trackpad speed knob —
+          # see the constant). scroll_speed is the per-NOTCH mouse-wheel
           # knob and must not touch this path. While the fingers are
           # on the glass this also STRETCHES the rubber band past an
           # edge — the hold the release below respects.

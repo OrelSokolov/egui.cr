@@ -283,8 +283,8 @@ module Egui
       if memory.active_scroll_area? == scroll_id && !input.scroll.y.zero?
         if input.scroll_precise?
           # Trackpad precise stream: direct application, no kinetic
-          # extrapolation (see KineticScroller#direct) — native points,
-          # 1:1 like NSScrollView (see ScrollArea::PRECISE_SCALE).
+          # extrapolation (see KineticScroller#direct) — native points
+          # ×PRECISE_SCALE (see ScrollArea::PRECISE_SCALE).
           kin.direct(input.scroll.y * ScrollArea::PRECISE_SCALE, max_offset)
         else
           kin.input(input.scroll.y * style.scroll_speed, input.time,

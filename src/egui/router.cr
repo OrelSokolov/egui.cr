@@ -590,8 +590,10 @@ module Egui
 
     # Trackpad swipe tuning: the backend delivers precise deltas as
     # sapp units (points ×0.1 — sokol's hasPreciseScrollingDeltas
-    # scaling), so the router scales them back to points; ScrollArea
-    # does the same via PRECISE_SCALE. The commit thresholds live in
+    # scaling), so the router scales them back to points. ScrollArea's
+    # PRECISE_SCALE is a separate knob (its scroll SPEED multiplier)
+    # and does NOT apply here: the back/forward gesture must commit on
+    # physical finger travel. The commit thresholds live in
     # NavGesture (THRESHOLD / FLICK / RELEASE).
     SWIPE_SCALE = 10.0 # sapp units → points
 
