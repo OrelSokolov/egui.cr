@@ -261,6 +261,27 @@ class VideoPlayer
   @a_clk_consumed : UInt64 = 0_u64
   @a_clk_live : Bool = false      # anchor valid (nil-able flag)
   CLOCK_EXTRAP_CAP = 0.25
+  # Smoothing of the master clock. The raw line above STEPS on every
+  # re-anchor: the callback period on Android is tens of ms (85+ on
+  # AAudio), the anchor lands at OBSERVATION time (a UI tick AFTER the
+  # callback ran — the extrapolated value overshoots by that delay), and
+  # burst delivery bunches consumed by whole periods. Measured on a
+  # 60 fps clip over a steady 60 Hz loop (Huawei): 2-4 ticks/s where
+  # the clock jumps 25+ ms — the decode gate opens for two frames, #blit
+  # shows only the newest, the skipped frame is the visible judder.
+  # The smooth line chases the raw one: advance by wall time with a
+  # speed offset (slew) aimed at the residual error, clamped to
+  # ±CLOCK_SLEW — the correction spreads over seconds (±1% of speed,
+  # below perception) and the clock itself never steps. Residuals past
+  # CLOCK_RESYNC snap instead of chasing (a real discontinuity —
+  # seek/play re-anchor, a device that died — must not turn into
+  # minutes of drift).
+  @a_sm_pts : Float64 = 0.0  # smooth line at @a_sm_wall
+  @a_sm_wall : Float64 = 0.0 # when the smooth line was last advanced
+  @a_sm_slew : Float64 = 0.0 # chase speed offset, ±CLOCK_SLEW
+  @a_sm_live : Bool = false  # smooth line valid (nil-able flag)
+  CLOCK_SLEW = 0.01          # max chase speed offset: ±1% of realtime
+  CLOCK_RESYNC = 0.08        # snap threshold: a real discontinuity
   @video_eof : Bool = false
   # output volume (applies to the ring; re-applied when a new ring opens)
   @volume : Float32 = 1.0f32
@@ -319,7 +340,8 @@ class VideoPlayer
 
   # The audio master clock: media seconds corresponding to the frame the
   # device is playing right now (underrun silence keeps it contiguous).
-  # Linear by wall time between device readings (see @a_clk_pts).
+  # Linear by wall time between device readings (see @a_clk_pts), then
+  # slew-limited smoothing of that line (see @a_sm_pts).
   private def audio_clock : Float64
     ring = @ring
     return @shown_pts unless ring
@@ -336,7 +358,33 @@ class VideoPlayer
       @a_clk_pts = pts
       @a_clk_wall = now
     end
-    @a_clk_pts + {(now - @a_clk_wall), CLOCK_EXTRAP_CAP}.min
+    # the raw line: reading + capped wall extrapolation (the clock of the
+    # pre-smoothing design — the chase target)
+    raw = @a_clk_pts + {(now - @a_clk_wall), CLOCK_EXTRAP_CAP}.min
+    unless @a_sm_live
+      @a_sm_live = true
+      @a_sm_pts = raw
+      @a_sm_wall = now
+      @a_sm_slew = 0.0
+      return raw
+    end
+    pred = @a_sm_pts + (now - @a_sm_wall) * (1.0 + @a_sm_slew)
+    if (raw - pred).abs > CLOCK_RESYNC ||
+       ((now - @a_clk_wall) >= CLOCK_EXTRAP_CAP && pred >= raw)
+      # discontinuity beyond the chase budget, or a device that stopped
+      # delivering callbacks (the raw line is pinned at the cap and the
+      # smooth one has caught up — freeze with it): snap, stop chasing
+      @a_sm_pts = raw
+      @a_sm_wall = now
+      @a_sm_slew = 0.0
+      return raw
+    end
+    # chase: keep the wall-time advance, re-aim the slew at the residual
+    # error (clamped — the correction lands over err/CLOCK_SLEW seconds)
+    @a_sm_pts = pred
+    @a_sm_wall = now
+    @a_sm_slew = (raw - pred).clamp(-CLOCK_SLEW, CLOCK_SLEW)
+    pred
   end
 
   # Drop the extrapolation anchor: the next #audio_clock reading
@@ -344,6 +392,7 @@ class VideoPlayer
   # clock, a stale line would extrapolate from the old position.
   private def reset_audio_clock_anchor : Nil
     @a_clk_live = false
+    @a_sm_live = false
   end
 
   # Current playback position in seconds (audio clock while playing with

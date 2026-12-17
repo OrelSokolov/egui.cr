@@ -33,7 +33,28 @@ module Egui
     module Storage
       # One node of a proxied tree: display name, kind, size (files),
       # mtime (unix seconds, 0 unknown) and the handle to address it.
-      record Entry, name : String, dir : Bool, size : Int64, mtime : Int64, handle : String
+      # `taken` — when the media was SHOT / first appeared (unix
+      # seconds), 0 = unknown: a gallery sorts and groups by it where
+      # the platform knows it better than mtime (MediaStore DATE_TAKEN;
+      # the filesystem's birth time), falling back to mtime — see
+      # `taken_time`. mtime alone misplaces a library: an edited photo
+      # is "modified" today and jumps to the top.
+      record Entry, name : String, dir : Bool, size : Int64, mtime : Int64, handle : String,
+             taken : Int64 = 0_i64
+
+      struct Entry
+        # The date a gallery sorts and groups by: the capture date
+        # where known, else mtime.
+        def taken_time : Int64
+          taken.zero? ? mtime : taken
+        end
+
+        # A copy with the capture date set (records are values; the
+        # scanner replaces the listing's entry with it).
+        def with_taken(t : Int64) : Entry
+          Entry.new(name, dir, size, mtime, handle, t)
+        end
+      end
 
       # Default bounded piece for chunked reads.
       CHUNK = 64 * 1024
@@ -352,7 +373,7 @@ module Egui
       # Порядок медиа-ленты. Глобальный — по всему источнику, а не по
       # загруженной странице: адаптер отдаёт страницы уже в этом порядке.
       enum MediaSort
-        Newest   # свежие сверху (mtime убыв.)
+        Newest   # свежие сверху (taken_time убыв.: дата съёмки, иначе mtime)
         Largest  # большие сверху (size убыв.)
         Smallest # маленькие сверху (size возр.)
       end
@@ -415,6 +436,9 @@ module Egui
 
       # Общий порядок ленты: ключ сортировки, при равенстве — handle
       # (детерминированно: страницы по offset не должны «плыть»).
+      # «Свежие» — по Entry#taken_time (индекс медиатеки знает дату
+      # съёмки; файловый адаптер — более ранняя из даты создания и mtime),
+      # не по одному mtime: отредактированное фото иначе прыгает наверх.
       # Сортирует список в памяти — страницы адаптеров без полного
       # индекса (постраничный walk) выравнивают им тем же порядком.
       def self.media_sort!(items : Array(Entry), sort : MediaSort) : Nil
@@ -423,7 +447,7 @@ module Egui
 
       private def self.media_cmp(a : Entry, b : Entry, sort : MediaSort) : Int32
         key = if sort.newest?
-                b.mtime <=> a.mtime
+                b.taken_time <=> a.taken_time
               elsif sort.largest?
                 b.size <=> a.size
               else
@@ -478,12 +502,37 @@ module Egui
                 next if e.name.ends_with?(".photoslibrary")
                 stack.push({e, cur[1] + 1}) if cur[1] < MEDIA_WALK_DEPTH
               elsif predicate.call(e)
-                items << e
+                items << media_dated(e)
               end
             end
           end
           items
         end
+
+        # Дата записи файловой системы — только то, что уже знает stat,
+        # без чтения файла: более ранняя из даты СОЗДАНИЯ (birth time,
+        # macOS; в File::Info её нет — LibC.stat) и mtime. Правило
+        # закрывает оба типичных сбоя mtime: отредактированное фото
+        # (mtime сегодня, создано раньше) и копию без сохранения
+        # времени (birth time — время копии, mtime — оригинал). birth
+        # time недоступна или не раньше mtime — taken = 0 → mtime.
+        private def self.media_dated(e : Entry) : Entry
+          {% if flag?(:darwin) %}
+            birth = media_birth(e.handle)
+            return e unless birth && birth > 0 && birth < e.mtime
+            e.with_taken(birth)
+          {% else %}
+            e
+          {% end %}
+        end
+
+        {% if flag?(:darwin) %}
+          private def self.media_birth(handle : String) : Int64?
+            st = LibC::Stat.new
+            return nil unless LibC.stat(handle, pointerof(st)) == 0
+            st.st_birthtimespec.tv_sec.to_i64
+          end
+        {% end %}
       {% end %}
 
       # Ensure `/a/b` exists under the root (mkdir_p semantics): the

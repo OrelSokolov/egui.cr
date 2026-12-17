@@ -147,9 +147,12 @@ widget "img" do |node, ui, ctx, rt, r|
   box_h = declared ? (box.y * ctx.pixels_per_point).ceil.to_i32 : nil
 
   # submit (the loader dedups per box — the same box is a no-op) +
-  # drain-finished (the poll) + the cached texture id
+  # drain-finished (the poll) + the cached texture id. The size and
+  # state queries carry the SAME box: with a declared box they must
+  # answer the box slot (a path can hold a landed full frame in its
+  # own slot — a different decode, wrong aspect for this quad).
   tex = ctx.load_image_async(path, box_w, box_h)
-  if tex > 0 && (sz = ctx.async_image_size(path))
+  if tex > 0 && (sz = ctx.async_image_size(path, box_w, box_h))
     # `filter: blur(Rpt)` (CSS): the Gaussian blur pipeline — the
     # source texture blurs, the framebuffer is never read back. The
     # radius comes from the `blur` attr or the class's
@@ -181,7 +184,7 @@ widget "img" do |node, ui, ctx, rt, r|
       blur > 0.0 ? painter.image_blur(tex, rect, uv, blur) :
         painter.image(rect, tex, uv)
     end
-  elsif ctx.async_image_state(path) == :failed
+  elsif ctx.async_image_state(path, box_w, box_h) == :failed
     # alt semantics adapted: gray placeholder, no text
     painter.rect(rect, 0.0, Egui::Exml::IMG_PLACEHOLDER)
   else

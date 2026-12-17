@@ -1818,6 +1818,12 @@ module Egui
         # outline/buttons. @@full picks the form: the phase table or the
         # counter pill.
         def self.show(ctx : Context) : Nil
+          # DEBUG MODE badge — BEFORE the early return: unlike the bench
+          # HUD (opt-in), it is unconditional in every debug-built app
+          # and every frame; a --release build compiles the call away.
+          {% unless flag?(:release) %}
+            show_debug_badge(ctx)
+          {% end %}
           hud = @@on && @@frames > 0
           return unless hud || @@overlay || @@realfps
           # Keep full frames coming while an overlay is up — an idle
@@ -1913,6 +1919,63 @@ module Egui
             Color32.rgba(16, 16, 24, 208), Color32.rgba(90, 90, 110, 255), 1.0)
           painter.text(Pos2.new(x0 + pad_x, y0 + pad_y + REAL_PT * 0.8),
             text, REAL_PT, Color32.rgba(90, 200, 250, 255), bold: true)
+        end
+
+        # DEBUG MODE badge — the compile-time build marker: every app
+        # built WITHOUT --release wears a small amber pill in the
+        # TOP-RIGHT corner, always, in every frame. The debug binary
+        # looks and quacks like the release one on the phone, but is
+        # a different animal (unoptimized codegen: numeric loops run
+        # 10-20× slower, an APK deployed from builds/ by `octo deploy
+        # --now` carries no visible sign) — the badge is that sign.
+        # Release builds compile the call out (see #show). Amber to
+        # tell it from the HUD pills (all top-left): blue real-fps,
+        # green frame counter, white CPU estimate.
+        DEBUG_PT = 15.0
+
+        private def self.show_debug_badge(ctx : Context) : Nil
+          screen = ctx.input.screen_rect
+          painter = ctx.painter
+          painter.layer = POPUP_LAYER_Z - 1
+          painter.clip = screen
+          text = "DEBUG MODE"
+          w = hud_width(ctx, text, DEBUG_PT)
+          insets = ctx.safe_area
+          # top-right — the mirror of the HUD pills' top-left anchor:
+          # same chrome/safe-area insets, anchored at the right edge
+          # (the HUD pills never come here).
+          x1 = screen.max.x - 8.0 - insets.right
+          y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
+          pad_x = 10.0
+          pad_y = 6.0
+          pill_h = DEBUG_PT + pad_y * 2
+          # TextCmd#pos.y is the em-box CENTER, not a baseline — paint_text
+          # derives the baseline as pos.y + (asc+desc)/2 (desc NEGATIVE).
+          # The big HUD pills' "PT * 0.8" anchor assumes baseline
+          # semantics and sits an all-caps line LOW; anchor by ink
+          # instead: center the CAP band (≈0.72em, an all-caps string
+          # has no descenders) on the pill — baseline = pill center +
+          # cap/2, then back up the em-center by (asc+desc)/2 (the same
+          # expression paint_text uses; real face metrics via
+          # Fonts#metrics_at).
+          asc, desc = ctx.fonts.metrics_at(DEBUG_PT)
+          baseline = y0 + pill_h / 2.0 + DEBUG_PT * 0.36
+          yc = baseline - (asc + desc) / 2.0
+          # #show sets the bench font family around the HUD pills; the
+          # badge runs before that switch — render with whatever the
+          # app's default stack is (measure and paint use the same
+          # ctx.fonts, so the box fits the text either way).
+          saved_family = painter.text_family
+          painter.text_family = nil
+          begin
+            painter.rect(Rect.from_min_size(Pos2.new(x1 - w - pad_x * 2, y0),
+              Vec2.new(w + pad_x * 2, pill_h)), 6.0,
+              Color32.rgba(16, 16, 24, 208), Color32.rgba(90, 90, 110, 255), 1.0)
+            painter.text(Pos2.new(x1 - w - pad_x, yc),
+              text, DEBUG_PT, Color32.rgba(255, 170, 30, 255), bold: true)
+          ensure
+            painter.text_family = saved_family
+          end
         end
 
         # "999 999" — a space every three digits, left to right.
@@ -2434,6 +2497,21 @@ module Egui
           frames = w.last[1] - w.first[1]
           "real %.1f fps avg (last #{REAL_WINDOW_S.to_i}s) — %d new frames / %.1f s" %
             {frames.to_f / dt, frames, dt}
+        end
+
+        # The built-in debug page (Egui::DebugPage) reads the same
+        # numbers: the live content frame rate and the CPU-side frame
+        # estimate (last frame's 1000/ms). nil until sampled.
+        def self.real_fps? : Float64?
+          real_fps
+        end
+
+        def self.cpu_fps : Int32?
+          a = @@ns["frame"]?
+          return nil if a.nil? || a.empty?
+          frame_ms = a.last / 1_000_000.0
+          return nil if frame_ms <= 0.001
+          (1000.0 / frame_ms).round.to_i
         end
 
         # The same phase table as show_table, but to an IO — for devices

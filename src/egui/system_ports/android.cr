@@ -338,11 +338,14 @@ module Egui
 
         # Изображения И видео устройства из индекса в порядке `sort`
         # (Storage::MediaSort — ORDER BY задаёт SQL MediaStore), `limit`
-        # строк с начала: "name\tsize\tmtime\turi" (uri — content://media/
-        # external/{images,video}/media/<id>: treeStat/treeRead принимают
-        # plain document uri, так что путь декода не меняется; видео —
-        # только при выданном media_video_perm?). nil — нет прав / запрос
-        # не удался.
+        # строк с начала: "name\tsize\tmtime\turi\ttaken" (uri —
+        # content://media/external/{images,video}/media/<id>: treeStat/
+        # treeRead принимают plain document uri, так что путь декода не
+        # меняется; видео — только при выданном media_video_perm?).
+        # taken — дата СЪЁМКИ в мс (тот же ключ, которым «Свежие»
+        # отсортировал курсор: DATE_TAKEN из EXIF, откат на дату
+        # добавления/изменения; 0 — неизвестна) → Entry#taken в секундах.
+        # nil — нет прав / запрос не удался.
         def self.media_images(limit : Int32, sort : Storage::MediaSort = :newest) : Array(Storage::Entry)?
           ptr = LibAndroidSys.media_images(limit, sort.value)
           return nil if ptr.null?
@@ -355,8 +358,10 @@ module Egui
           raw.split('\n').map do |line|
             parts = line.split('\t')
             next nil unless parts.size >= 4
+            taken = parts[4]?.try(&.to_i64?).try { |ms| ms // 1000 } || 0_i64
             Storage::Entry.new(parts[0], false,
-              parts[1].to_i64? || 0_i64, parts[2].to_i64? || 0_i64, parts[3])
+              parts[1].to_i64? || 0_i64, parts[2].to_i64? || 0_i64, parts[3],
+              taken)
           end.compact
         end
 

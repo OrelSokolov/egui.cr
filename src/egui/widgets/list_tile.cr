@@ -36,6 +36,26 @@ module Egui
       @trailing = nil
     end
 
+    # The settings-list spelling: the leading icon sits in a rounded
+    # chip (.row-ic) and an optional hairline tops the row (.row's
+    # border-bottom). Both off by default — the bare tile keeps its
+    # current look; the built-in debug page (Egui::DebugPage) and the
+    # apps' settings cards turn them on.
+    def initialize(@title : String, @subtitle : String? = nil,
+                   @leading_icon : Symbol? = nil, id : String? = nil,
+                   @chip : Bool = false, @divider : Bool = false,
+                   &trailing : Ui ->)
+      @id_name = id
+      @trailing = trailing
+    end
+
+    def initialize(@title : String, @subtitle : String? = nil,
+                   @leading_icon : Symbol? = nil, id : String? = nil,
+                   @chip : Bool = false, @divider : Bool = false)
+      @id_name = id
+      @trailing = nil
+    end
+
     def style_class : String?
       "list_tile"
     end
@@ -53,6 +73,12 @@ module Egui
         StyleProp.new("subtitle_font_size", :number, min: 0.0),
         StyleProp.new("side_padding", :number, min: 0.0),
         StyleProp.new("inner_gap", :number, min: 0.0),
+        StyleProp.new("rounding", :number, min: 0.0),
+        StyleProp.new("chip_background", :color),
+        StyleProp.new("chip_icon_color", :color),
+        StyleProp.new("chip_size", :number, min: 0.0),
+        StyleProp.new("chip_rounding", :number, min: 0.0),
+        StyleProp.new("divider_color", :color),
       ]
     end
 
@@ -81,20 +107,32 @@ module Egui
       # 48 for the bare title row.
       floor = vars.f64("height",
         (@leading_icon || sub) ? 56.0 : 48.0)
-      content_h = {title_size.y, sub_h, @leading_icon ? icon : 0.0}.max
+      content_h = {title_size.y, sub_h,
+        @leading_icon ? (@chip ? vars.f64("chip_size", 38.0) : icon) : 0.0}.max
       h = {floor, content_h + 12.0}.max
+      h += 1.0 if @divider
       rect = ui.allocate_at_least(Vec2.new(ui.available_width, h))
       rect = Rect.from_min_size(rect.min,
         Vec2.new(ui.available_width, rect.height))
       response = ui.interact(rect, id, Sense.click)
 
-      # Pressed feedback: a faint fill while the finger is down (the
-      # ripple's poor cousin — a real ripple is out of v1 scope).
+      # Pressed feedback: a faint rounded fill while the finger is down
+      # (the ripple's poor cousin — a real ripple is out of v1 scope).
+      # `rounding` styles the fill — the settings rows are rounded 12.
       bg = vars.color?("background")
       if bg
-        ui.painter.rect(rect, 0.0, bg)
+        ui.painter.rect(rect, vars.f64("rounding", 0.0), bg)
       elsif response.active?
-        ui.painter.rect(rect, 0.0, visuals.button_fill(true, false))
+        ui.painter.rect(rect, vars.f64("rounding", 0.0),
+          visuals.button_fill(true, false))
+      end
+
+      # Hairline divider between the rows of a list card (.row
+      # border-bottom): 1px of `divider_color` on top of the row.
+      if @divider
+        ui.painter.rect(
+          Rect.from_min_size(rect.min, Vec2.new(rect.width, 1.0)), 0.0,
+          vars.color("divider_color", Color32.rgb(0xF0, 0xF1, 0xF5)))
       end
 
       # Vertical band the text stack centers in.
@@ -102,11 +140,29 @@ module Egui
       text_top = rect.center.y - text_h / 2.0
       x = rect.left + pad
       if (lead = @leading_icon)
-        lc = vars.color("leading_color", visuals.text_color)
-        Icons.draw(ui.painter, lead,
-          Rect.from_min_size(Pos2.new(x, rect.center.y - icon / 2.0),
-            Vec2.new(icon, icon)), lc)
-        x += icon + gap
+        if @chip
+          # The leading glyph in a rounded chip (.row-ic of the mobile
+          # design system): chip_size square, chip_rounding corners.
+          chip = vars.f64("chip_size", 38.0)
+          chip_rect = Rect.from_min_size(
+            Pos2.new(x, rect.center.y - chip / 2.0), Vec2.new(chip, chip))
+          ui.painter.rect(chip_rect, vars.f64("chip_rounding", 11.0),
+            vars.color("chip_background", visuals.panel_fill))
+          lc = vars.color("chip_icon_color",
+            vars.color("leading_color", visuals.text_color))
+          Icons.draw(ui.painter, lead,
+            Rect.from_min_size(
+              Pos2.new(chip_rect.center.x - icon / 2.0,
+                chip_rect.center.y - icon / 2.0),
+              Vec2.new(icon, icon)), lc)
+          x += chip + gap
+        else
+          lc = vars.color("leading_color", visuals.text_color)
+          Icons.draw(ui.painter, lead,
+            Rect.from_min_size(Pos2.new(x, rect.center.y - icon / 2.0),
+              Vec2.new(icon, icon)), lc)
+          x += icon + gap
+        end
       end
       tc = vars.color("title_color", visuals.text_color)
       ui.painter.text(Pos2.new(x, text_top + title_size.y / 2.0), @title,
@@ -155,15 +211,20 @@ class Egui::Ui
   # the block (if given) draws the trailing element in a right-aligned
   # strip of the row (switch/chevron/badge — its widgets keep their
   # own ids/hit targets). A tap on the row reports `changed?`.
+  # `chip:` puts the leading icon in a rounded chip, `divider:` tops
+  # the row with a hairline — the settings-list spelling.
   def list_tile(title : String, subtitle : String? = nil,
-                leading_icon : Symbol? = nil, id : String? = nil) : Response
-    add(ListTile.new(title, subtitle, leading_icon, id: id))
+                leading_icon : Symbol? = nil, id : String? = nil,
+                chip : Bool = false, divider : Bool = false) : Response
+    add(ListTile.new(title, subtitle, leading_icon, id: id,
+      chip: chip, divider: divider))
   end
 
   def list_tile(title : String, subtitle : String? = nil,
                 leading_icon : Symbol? = nil, id : String? = nil,
+                chip : Bool = false, divider : Bool = false,
                 &trailing : Ui ->) : Response
-    add(ListTile.new(title, subtitle, leading_icon, id: id) { |row|
-      trailing.call(row) })
+    add(ListTile.new(title, subtitle, leading_icon, id: id,
+      chip: chip, divider: divider) { |row| trailing.call(row) })
   end
 end

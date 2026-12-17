@@ -14897,45 +14897,63 @@ static void sh_bench_overlay(sh_packet_t* p) {
     // Legend strip under the bars (baked Noto Sans atlas, see
     // bench_font.h / scripts/make_bench_font.py). Text y is the
     // ascender line: caps span roughly ly+3 .. ly+12, so the 5pt color
-    // swatches sit mid-x-height at ly+2.
+    // swatches sit mid-x-height at ly+2. The entries WRAP inside the
+    // panel width — a portrait frame's graph is ~half the screen and
+    // one row never fits, so the strip flows onto as many leg_h rows
+    // as needed (a phone typically gets two: the phase colors, then
+    // the budget lines). Budget lines carry their frame rate next to
+    // the ms: 60/90/200 fps.
     const float leg_h = 18.0f;
-    sh_bench_quad(x0 - 4.0f, y0 - 4.0f, graph_w + 8.0f,
-                  gh + 8.0f + leg_h + 4.0f, 16, 16, 24, 200);
-    float lx = x0;
-    const float ly = y0 + gh + 6.0f;
     const float gap = 10.0f;
-    // green = replay
-    sh_bench_quad(lx, ly + 2.0f, 5.0f, 5.0f, 90, 220, 120, 255);
-    sh_bench_text(lx + 7.0f, ly, "replay", 220, 220, 230, 255);
-    lx += 7.0f + sh_bench_text_w("replay") + gap;
-    // yellow = tex uploads
-    sh_bench_quad(lx, ly + 2.0f, 5.0f, 5.0f, 235, 200, 60, 255);
-    sh_bench_text(lx + 7.0f, ly, "tex", 220, 220, 230, 255);
-    lx += 7.0f + sh_bench_text_w("tex") + gap;
-    // blue = wait + swap (time outside the frame callback)
-    sh_bench_quad(lx, ly + 2.0f, 5.0f, 5.0f, 90, 140, 235, 255);
-    sh_bench_text(lx + 7.0f, ly, "wait+swap", 220, 220, 230, 255);
-    lx += 7.0f + sh_bench_text_w("wait+swap") + gap;
-    // red line = 16.7 ms frame budget (60 Hz), orange = 11.1 ms (90 Hz)
-    sh_bench_quad(lx, ly + 5.0f, 5.0f, 1.0f, 235, 80, 80, 255);
-    sh_bench_text(lx + 7.0f, ly, "16.7ms", 220, 220, 230, 255);
-    lx += 7.0f + sh_bench_text_w("16.7ms") + gap;
-    sh_bench_quad(lx, ly + 5.0f, 5.0f, 1.0f, 255, 150, 50, 255);
-    sh_bench_text(lx + 7.0f, ly, "11.1ms", 220, 220, 230, 255);
-    lx += 7.0f + sh_bench_text_w("11.1ms") + gap;
-    sh_bench_quad(lx, ly + 5.0f, 5.0f, 1.0f, 60, 220, 235, 255);
-    sh_bench_text(lx + 7.0f, ly, "5.0ms", 220, 220, 230, 255);
-    lx += 7.0f + sh_bench_text_w("5.0ms") + gap;
-    // purple = GPU execution of the sokol_gfx frame (GL_TIME_ELAPSED,
-    // see sh_gpu_* above) + its live value in ms
-    sh_bench_quad(lx, ly + 2.0f, 5.0f, 5.0f, 170, 120, 255, 255);
-    float lx2 = sh_bench_text(lx + 7.0f, ly, "gpu", 220, 220, 230, 255);
-    if (sh_gpu_supported()) {
-        char gv[16];
-        snprintf(gv, sizeof gv, "%.1f ms",
+    char gpu_v[16] = "";
+    if (sh_gpu_supported())
+        snprintf(gpu_v, sizeof gpu_v, "%.1f ms",
                  sh_b_gpu[(sh_b_head + SH_BN - 1) % SH_BN] * 1e3);
-        sh_bench_text(lx2 + 4.0f, ly, gv, 220, 220, 230, 255);
+    struct leg_ent { const char* label; float r, g, b, sw_h;
+                     const char* value; };
+    const struct leg_ent ents[] = {
+        {"replay",        90, 220, 120, 5.0f, NULL},
+        {"tex",          235, 200,  60, 5.0f, NULL},
+        {"wait+swap",     90, 140, 235, 5.0f, NULL},
+        {"60fps 16.7ms", 235,  80,  80, 1.0f, NULL},
+        {"90fps 11.1ms", 255, 150,  50, 1.0f, NULL},
+        {"200fps 5.0ms",  60, 220, 235, 1.0f, NULL},
+        {"gpu",          170, 120, 255, 5.0f, gpu_v},
+    };
+    const int n_ents = (int)(sizeof ents / sizeof ents[0]);
+    // entry advance: 5pt swatch + 2pt gap + label (+ live value) + gap
+    #define SH_LEG_W(e) (7.0f + sh_bench_text_w((e)->label) + \
+                         ((e)->value ? 4.0f + sh_bench_text_w((e)->value) \
+                                     : 0.0f) + gap)
+    // wrap pass: count rows against the panel's inner right edge
+    const float panel_w = graph_w + 8.0f;
+    const float panel_r = x0 - 4.0f + panel_w - 6.0f;
+    int rows = 1;
+    float lx = x0;
+    for (int i = 0; i < n_ents; i++) {
+        float w = SH_LEG_W(&ents[i]);
+        if (lx > x0 && lx + w - gap > panel_r) { rows++; lx = x0; }
+        lx += w;
     }
+    sh_bench_quad(x0 - 4.0f, y0 - 4.0f, panel_w,
+                  gh + 8.0f + (float)rows * leg_h + 4.0f, 16, 16, 24, 200);
+    // draw pass: same wrap arithmetic, entries flow left to right
+    lx = x0;
+    float ly = y0 + gh + 6.0f;
+    for (int i = 0; i < n_ents; i++) {
+        const struct leg_ent* e = &ents[i];
+        float w = SH_LEG_W(e);
+        if (lx > x0 && lx + w - gap > panel_r) { ly += leg_h; lx = x0; }
+        // line-style swatches (1pt) sit on the x-height, boxes mid
+        sh_bench_quad(lx, ly + (e->sw_h > 1.0f ? 2.0f : 5.0f), 5.0f,
+                      e->sw_h, (unsigned char)e->r, (unsigned char)e->g,
+                      (unsigned char)e->b, 255);
+        float lx2 = sh_bench_text(lx + 7.0f, ly, e->label, 220, 220, 230, 255);
+        if (e->value)
+            sh_bench_text(lx2 + 4.0f, ly, e->value, 220, 220, 230, 255);
+        lx += w;
+    }
+    #undef SH_LEG_W
     // Bars oldest → newest. Vertex y grows down: replay (green) at the
     // bottom, tex (yellow) above it, wait+swap (blue) on top, and the
     // GPU time (purple) above that — it overlaps CPU time (the GPU

@@ -110,7 +110,10 @@ module Egui
 
     # Parse `main/settings#widget` → window/page/fragment. A single
     # segment ("settings") means the main window. The legacy window
-    # name "root" is an alias for "main". Nil for anything unparsable —
+    # name "root" is an alias for "main". The page part may itself be
+    # a slash path — a nested page (`main/settings/debug`, e.g. the
+    # engine's built-in debug page) parses with page "settings/debug",
+    # page_id "main/settings/debug". Nil for anything unparsable —
     # including windows other than "main" (one window today;
     # multi-window is a separate plan).
     #
@@ -149,8 +152,9 @@ module Egui
       case (parts = addr.split('/')).size
       when 1 then window, page = "main", parts[0]
       when 2 then window, page = parts[0], parts[1]
-      else        return nil
+      else        window, page = parts[0], parts[1..].join("/")
       end
+      return nil if parts.any? &.empty?
       window = "main" if window == "root" # legacy alias
       return nil if window != "main" || page.empty?
       new(window, page, frag.presence)
@@ -446,6 +450,14 @@ module Egui
     # routed frame.
     def page_ids : Array(String)
       @decls.keys.dup
+    end
+
+    # Any page declared this frame? Context#routes decides whether the
+    # engine's built-in debug page is worth injecting — an app that
+    # declared nothing this frame keeps the old "no pages → no render"
+    # behavior (see Egui::DebugPage).
+    def declared_pages? : Bool
+      !@decls.empty?
     end
 
     # The window title the router last applied (see the file header —
@@ -859,6 +871,11 @@ module Egui
       r = router
       r.begin_frame
       yield r
+      # Встроенная страница «Отладка» (main/settings/debug) — доступна в
+      # каждом приложении по умолчанию; только когда приложение вообще
+      # объявило страницы (иначе сохраняем старое «нет страниц — нет
+      # рендера»). См. egui/debug_page.cr.
+      DebugPage.declare(r) if r.declared_pages?
       r.render
     end
 

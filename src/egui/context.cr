@@ -1406,9 +1406,13 @@ module Egui
     #
     # `box_w/box_h` — the display box in px: pass it ALWAYS when the
     # caller knows it (the scaled-decode contract, image_loader.cr);
-    # nil = full-frame. A box LARGER than the path's cached decode
-    # re-submits it (quality upgrade, image_loader.cr) — the old
-    # texture id keeps returning until the bigger one lands.
+    # nil = full-frame. The two are SEPARATE loader slots: a box
+    # submit answers from the path's box slot (a LARGER box
+    # re-submits it — the quality upgrade, the old texture id keeps
+    # returning until the bigger one lands), a nil-box submit hits
+    # the path's full-frame slot and never displaces the tile. A
+    # caller showing the full frame while it flies draws the box
+    # slot's texture itself (the viewer's fallback).
     #
     # `thumb_only` — the OS thumbnail is the ONLY source (video tiles:
     # no image decoder for the file, and reading it is megabytes for
@@ -1420,35 +1424,70 @@ module Egui
       loader.bind(self)
       loader.submit(path, box_w, box_h, thumb_only)
       loader.poll(self)
-      loader.textures[path]? || 0_u64
+      if box_w && box_h
+        loader.box_textures[path]? || 0_u64
+      else
+        loader.full_textures[path]? || 0_u64
+      end
     end
 
     # Lifecycle of a #load_image_async slot: :loading (decode in
     # flight), :ready, :failed (unreadable/undecodable — cached, no
-    # retry), or :idle for a path never asked for.
-    def async_image_state(path : String) : Symbol
-      @image_loader.state[path]? || :idle
+    # retry), or :idle for a path never asked for. Box args select
+    # the BOX slot; without them the FULL-FRAME slot answers when
+    # the path has one (the viewer's quality), else the box slot.
+    def async_image_state(path : String, box_w : Int32? = nil,
+                          box_h : Int32? = nil) : Symbol
+      l = @image_loader
+      if box_w && box_h
+        l.box_state[path]? || :idle
+      elsif (st = l.full_state[path]?)
+        st
+      else
+        l.box_state[path]? || :idle
+      end
     end
 
     # Decoded pixel size of a ready async image (the box for
-    # object-fit); nil otherwise.
-    def async_image_size(path : String) : Vec2?
-      @image_loader.sizes[path]?
+    # object-fit); nil otherwise. Same slot routing as
+    # #async_image_state: with box args the BOX slot answers, without
+    # them a LANDED full frame wins (the best size known for the
+    # path — the intrinsic-size callers) with the box slot as the
+    # in-flight fallback.
+    def async_image_size(path : String, box_w : Int32? = nil,
+                         box_h : Int32? = nil) : Vec2?
+      l = @image_loader
+      if box_w && box_h
+        l.box_sizes[path]?
+      else
+        l.full_sizes[path]? || l.box_sizes[path]?
+      end
     end
 
-    # Release a #load_image_async slot: the texture is destroyed
-    # (end-of-frame on graphical backends — a quad already emitted for
-    # the current frame survives the pass), the path's caches drop,
-    # a decode still in flight is discarded on landing. The next
-    # #load_image_async re-decodes from scratch. Viewers leaving their
-    # page sweep the full-frame paths (see #async_full_frame_paths) —
-    # otherwise every viewed image stays in GPU memory forever.
+    # Release a path's #load_image_async slots — BOTH the box decode
+    # and the full frame: the textures are destroyed (end-of-frame on
+    # graphical backends — a quad already emitted for the current
+    # frame survives the pass), the caches drop, decodes still in
+    # flight are discarded on landing. The next #load_image_async
+    # re-decodes from scratch. Viewers leaving their page usually
+    # want #unload_full_frame_async instead (keeps the tile).
     def unload_image_async(path : String) : Nil
       @image_loader.unload(path, self)
     end
 
-    # Paths whose async decode targets the FULL frame (nil box — the
-    # viewer's quality; image tiles always carry a display box).
+    # Release ONLY the path's full-frame (nil-box) slot — the
+    # viewer-exit sweep: the tens-of-MB frame goes, the BOX slot
+    # (the grid's tile) stays ready, so the grid redraws without a
+    # re-decode spinner. Callers sweeping #async_full_frame_paths
+    # want exactly this.
+    def unload_full_frame_async(path : String) : Nil
+      @image_loader.unload_full(path, self)
+    end
+
+    # Paths with a full-frame (nil-box) slot — the viewer's quality
+    # decodes; box slots (image tiles) are a separate family this
+    # list never mentions. A viewer-exit sweep evicts exactly these
+    # (see #unload_full_frame_async).
     def async_full_frame_paths : Array(String)
       @image_loader.full_frame_paths
     end
@@ -1463,13 +1502,13 @@ module Egui
     end
 
     # Idle-eviction TTL for box-decode slots (image tiles): seconds a
-    # texture may stay undrawn (no #load_image_async ping) before the
-    # loader unloads it; 0 disables eviction (the pre-eviction
-    # forever-cache). Nil-box (viewer-quality) slots are exempt — the
-    # app's #async_full_frame_paths sweep owns those. A grid re-pings
-    # its visible tiles every frame, so only tiles that scrolled away
-    # (or whose page stopped rendering) age out; a revisit re-decodes
-    # through the cheap thumbnail paths.
+    # texture may stay undrawn (no box-side #load_image_async ping)
+    # before the loader unloads it; 0 disables eviction (the
+    # pre-eviction forever-cache). The full-frame family has no TTL —
+    # the app's #async_full_frame_paths sweep owns those. A grid
+    # re-pings its visible tiles every frame, so only tiles that
+    # scrolled away (or whose page stopped rendering) age out; a
+    # revisit re-decodes through the cheap thumbnail paths.
     def async_image_ttl=(seconds : Float64) : Nil
       @image_loader.idle_ttl = seconds
     end

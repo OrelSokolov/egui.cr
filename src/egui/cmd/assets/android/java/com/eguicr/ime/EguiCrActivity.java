@@ -1272,12 +1272,21 @@ public class EguiCrActivity extends NativeActivity {
                     + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE + ","
                     + android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")";
 
-    // mediaImages(limit, sort) → "name\tsize\tmtime\turi" per line — images
-    // AND videos (media_type 1/3) through the Files collection, `sort`
-    // (SystemPorts::Storage::MediaSort value: 0 newest, 1 largest,
+    // mediaImages(limit, sort) → "name\tsize\tmtime\turi\ttaken" per line —
+    // images AND videos (media_type 1/3) through the Files collection,
+    // `sort` (SystemPorts::Storage::MediaSort value: 0 newest, 1 largest,
     // 2 smallest) picks the ORDER BY — the sort is the index's, so pages
     // by offset are globally ordered, not per page. _ID is the
-    // tie-break: equal keys must not drift between offset pages. uri —
+    // tie-break: equal keys must not drift between offset pages. taken —
+    // unix ms of WHEN THE MEDIA WAS SHOT (0 = unknown), the same key
+    // "newest" orders by: DATE_TAKEN is what MediaProvider read out of
+    // EXIF; media it has no shot date for falls back to DATE_ADDED, then
+    // DATE_MODIFIED (both stored in seconds → ×1000). The cursor is
+    // ordered by that coalesced key written out in the sortOrder, and the
+    // wire value is coalesced in Java by the same rule (the projection
+    // takes plain columns only — see below). DATE_MODIFIED alone
+    // misplaces a library: a photo restored from a backup or saved by a
+    // messenger is "modified" today and would jump to the top. uri —
     // the typed media uri (content://media/external/
     // {images,video}/media/<id>): treeStat/treeRead/openMediaFd accept
     // plain content uris, loadThumbnail keys on the typed form, so the
@@ -1299,23 +1308,36 @@ public class EguiCrActivity extends NativeActivity {
             Uri videos = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
             String size = android.provider.MediaStore.Files.FileColumns.SIZE;
             String id = android.provider.MediaStore.Files.FileColumns._ID;
+            String dateTaken = android.provider.MediaStore.MediaColumns.DATE_TAKEN;
+            String dateAdded = android.provider.MediaStore.Files.FileColumns.DATE_ADDED;
+            // The gallery's "newest" is the SHOT date (see the method
+            // comment). MediaProvider validates projection columns
+            // against its own list — an expression there is rejected
+            // ("Invalid column COALESCE(...)", Android 14) — while the
+            // sortOrder takes any SQL. So the ORDER BY carries the
+            // coalesced key, and the wire's `taken` is coalesced in Java
+            // by the same rule (below).
+            String sortKey = "COALESCE(" + dateTaken + ", " + dateAdded
+                    + "*1000, " + android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED
+                    + "*1000)";
             String order;
             if (sort == 1) {
                 order = size + " DESC, " + id + " DESC";
             } else if (sort == 2) {
                 order = size + " ASC, " + id + " ASC";
             } else {
-                order = android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED
-                        + " DESC, " + id + " DESC";
+                order = sortKey + " DESC, " + id + " DESC";
             }
             android.database.Cursor c = a.getContentResolver().query(
                     android.provider.MediaStore.Files.getContentUri("external"),
                     new String[]{
-                            android.provider.MediaStore.Files.FileColumns._ID,
+                            id,
                             android.provider.MediaStore.Files.FileColumns.MEDIA_TYPE,
                             android.provider.MediaStore.Files.FileColumns.DISPLAY_NAME,
                             size,
-                            android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED},
+                            android.provider.MediaStore.Files.FileColumns.DATE_MODIFIED,
+                            dateTaken,
+                            dateAdded},
                     MEDIA_SELECTION,
                     null,
                     order);
@@ -1330,10 +1352,16 @@ public class EguiCrActivity extends NativeActivity {
                             ? videos : images;
                     Uri uri = android.content.ContentUris.withAppendedId(base, c.getLong(0));
                     if (sb.length() > 0) sb.append('\n');
+                    // taken — the ORDER BY key in ms, coalesced by the
+                    // same rule as `sortKey` (DATE_ADDED/DATE_MODIFIED are
+                    // stored in seconds)
+                    long taken = !c.isNull(5) ? c.getLong(5)
+                            : (!c.isNull(6) ? c.getLong(6) * 1000L : c.getLong(4) * 1000L);
                     sb.append(name.replace('\t', ' ').replace('\n', ' '))
                       .append('\t').append(c.getLong(3))
                       .append('\t').append(c.getLong(4))
-                      .append('\t').append(uri.toString());
+                      .append('\t').append(uri.toString())
+                      .append('\t').append(taken);
                     n++;
                 }
             } finally { c.close(); }

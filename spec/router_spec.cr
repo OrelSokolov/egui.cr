@@ -69,11 +69,27 @@ describe Egui::Route do
     Egui::Route.parse("root/root").should eq(Egui::Route.root)
   end
 
+  it "parses nested page paths (main/settings/debug)" do
+    r = Egui::Route.parse("main/settings/debug#top").not_nil!
+    r.window.should eq("main")
+    r.page.should eq("settings/debug")
+    r.fragment.should eq("top")
+    r.page_id.should eq("main/settings/debug")
+    r.to_s.should eq("main/settings/debug#top")
+
+    # "settings/debug" (2 segments) is window "settings" — a foreign
+    # window, rejected; the nested page address is always
+    # "main/settings/debug".
+    Egui::Route.parse("settings/debug").should be_nil
+  end
+
   it "rejects garbage and foreign windows (soft — nil, never raise)" do
     Egui::Route.parse("").should be_nil
-    Egui::Route.parse("a/b/c").should be_nil
+    Egui::Route.parse("a/b/c").should be_nil # window "a", one window today
     Egui::Route.parse("win2/settings").should be_nil # one window today
     Egui::Route.parse("main/").should be_nil
+    Egui::Route.parse("main//debug").should be_nil # empty segment
+    Egui::Route.parse("main/settings//debug").should be_nil
   end
 
   it "== compares by value" do

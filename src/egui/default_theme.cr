@@ -273,6 +273,117 @@ module Egui
       sheet.rule("text_edit:invalid", StyleVars{
         "stroke" => invalid_stroke(v.text_color),
       })
+
+      # Mobile settings design system — the shared skin of the apps'
+      # settings pages (gallery/quick-sync/evaalarm carry the same rules
+      # in their .ecss; values are the light palette those files use:
+      # screen #F4F5F9, cards #FFFFFF r18, indigo accent #4F46E5, text
+      # #111827, meta #6B7280). Hardcoded HERE so the built-in debug
+      # page (Egui::DebugPage) — and any app without its own .ecss —
+      # gets the same look for free; an app's .ecss merges ON TOP, so
+      # themed apps keep their palette (evaalarm's blue accent etc.).
+      # The dark presets derive the same geometry from the theme's
+      # visuals instead of the hardcoded light palette.
+      if theme.dark?
+        screen_fill  = v.window_fill
+        card_fill    = v.panel_fill
+        text_c       = v.text_color
+        meta_c       = v.fade_color(v.text_color)
+        title_c      = v.text_color
+        divider_c    = v.separator_color
+        chip_bg      = v.window_fill.lerp(v.text_color, 0.08)
+        chip_ic      = v.text_color
+        card_stroke  = v.separator_color
+        section_c    = v.fade_color(v.text_color, 0.7)
+        accent       = v.selection_fill
+        track_off    = v.separator_color
+      else
+        screen_fill  = Color32.rgb(0xF4, 0xF5, 0xF9)
+        card_fill    = Color32.rgb(0xFF, 0xFF, 0xFF)
+        text_c       = Color32.rgb(0x11, 0x18, 0x27)
+        meta_c       = Color32.rgb(0x6B, 0x72, 0x80)
+        title_c      = Color32.rgb(0x11, 0x18, 0x27)
+        divider_c    = Color32.rgb(0xF0, 0xF1, 0xF5)
+        chip_bg      = Color32.rgb(0xEE, 0xF1, 0xF7)
+        chip_ic      = Color32.rgb(0x4B, 0x55, 0x63)
+        card_stroke  = Color32.rgb(0xE8, 0xEA, 0xF0)
+        section_c    = Color32.rgb(0x9C, 0xA3, 0xAF)
+        accent       = Color32.rgb(0x4F, 0x46, 0xE5)
+        track_off    = Color32.rgb(0xC7, 0xCB, 0xD6)
+      end
+      sheet.rule("app_bar", StyleVars{
+        "background"       => screen_fill,
+        "text_color"       => text_c,
+        "icon_color"       => text_c,
+        "font_size"        => 19.0,
+        "font_weight"      => 700.0,
+        "height"           => 63.0,
+        "icon_size"        => 20.0,
+      })
+      sheet.rule("card", StyleVars{
+        "background"       => card_fill,
+        "rounding"         => 18.0,
+        "padding.top"      => 14.0,
+        "padding.bottom"   => 14.0,
+        "padding.left"     => 16.0,
+        "padding.right"    => 16.0,
+        "stroke"           => card_stroke,
+        "stroke_width"     => 1.0,
+        "shadow.color"     => Color32.rgba(0x11, 0x18, 0x27, 0x0A),
+        "shadow.blur"      => 2.0,
+        "shadow.y"         => 1.0,
+      })
+      # .card.card-list — the list card of a settings page: rows run
+      # full width (their side_padding is the inset), the card keeps
+      # no side padding of its own.
+      sheet.rule("card-list", StyleVars{
+        "padding.top"      => 6.0,
+        "padding.bottom"   => 6.0,
+        "padding.left"     => 0.0,
+        "padding.right"    => 0.0,
+      })
+      sheet.rule("list_tile", StyleVars{
+        "title_color"      => title_c,
+        "subtitle_color"   => meta_c,
+        "font_size"        => 14.5,
+        "subtitle_font_size" => 12.0,
+        "leading_color"    => chip_ic,
+        "icon_size"        => 20.0,
+        "side_padding"     => 16.0,
+        "rounding"         => 12.0,
+        "inner_gap"        => 12.0,
+        "height"           => 60.0,
+        "trailing_gap"     => 10.0,
+        "divider_color"    => divider_c,
+        "chip_background"  => chip_bg,
+        "chip_icon_color"  => chip_ic,
+        "chip_size"        => 38.0,
+        "chip_rounding"    => 11.0,
+      })
+      # .section-title — 11.5px 800 uppercase gray, the caption above
+      # a settings card.
+      sheet.rule("section-title", StyleVars{
+        "text_color"       => section_c,
+        "font_size"        => 11.5,
+        "font_weight"      => 800.0,
+        "padding.top"      => 8.0,
+        "padding.left"     => 2.0,
+        "padding.right"    => 2.0,
+      })
+      # The settings switch: accent when on (NOT green), 50×30 track.
+      sheet.rule("switch", StyleVars{
+        "on_color"         => accent,
+        "off_color"        => track_off,
+        "thumb_color"      => card_fill,
+        "thumb_ratio"      => 0.8,
+        "track_width"      => 50.0,
+        "tumbler_size"     => 30.0,
+      })
+      # .note-line — the muted footnote under the last card.
+      sheet.rule("note-line", StyleVars{
+        "text_color"       => meta_c,
+        "font_size"        => 12.0,
+      })
     end
   end
 end

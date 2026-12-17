@@ -681,6 +681,22 @@ describe Egui::SystemPorts::Storage do
     end
   end
 
+  it "carries the capture date: taken defaults to unknown, taken_time falls back to mtime" do
+    storage_tmpdir do |dir|
+      path = File.join(dir, "a.txt")
+      File.write(path, "hello")
+      e = SPSTORAGE.stat(path).not_nil!
+      e.taken.should eq(0)
+      e.taken_time.should eq(e.mtime)
+      d = e.with_taken(1_600_000_000_i64)
+      d.taken_time.should eq(1_600_000_000_i64)
+      d.name.should eq(e.name)
+      d.handle.should eq(e.handle)
+      d.size.should eq(e.size)
+      e.taken.should eq(0) # a record is a value: the original is untouched
+    end
+  end
+
   it "reads in chunks and writes/appends" do
     storage_tmpdir do |dir|
       path = File.join(dir, "f.bin")
@@ -893,5 +909,32 @@ describe Egui::SystemPorts::Storage do
   ensure
     FileUtils.rm_rf(dir) if dir
   end
+
+  # The filesystem's own shot-date leg: the earlier of the file's birth
+  # time and mtime (macOS; File::Info carries no birth time — LibC.stat).
+  {% if flag?(:darwin) %}
+    it "media_page :newest dates a file by the earlier of birth time and mtime" do
+      dir = File.join(Dir.tempdir, "egui_media_taken_#{Random.rand(1_000_000)}")
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, "edited.jpg"), "x" * 10)
+      File.write(File.join(dir, "older.jpg"), "x" * 10)
+      # "edited": an edit stamps the file with a fresh mtime while it was
+      # created earlier — by mtime alone it is dated a day ahead; "older":
+      # an mtime OLDER than the birth time (a copy that kept its time) —
+      # the earlier of the two is the mtime itself
+      File.utime(Time.local + 1.day, Time.local + 1.day, File.join(dir, "edited.jpg"))
+      File.utime(Time.local - 1.hour, Time.local - 1.hour, File.join(dir, "older.jpg"))
+
+      page = SPST.media_page(dir, :newest, 0, 10, rescan: true, &SPST_MEDIA).not_nil!
+      page.map(&.name).should eq(["edited.jpg", "older.jpg"])
+      edited = page[0]
+      edited.taken.should be > 0 # the birth time won over the +1 day mtime
+      (Time.local.to_unix - edited.taken_time).abs.should be < 60
+      page[1].taken.should eq(0) # nothing earlier than the mtime → unknown
+      page[1].taken_time.should eq(page[1].mtime)
+    ensure
+      FileUtils.rm_rf(dir) if dir
+    end
+  {% end %}
 end
 {% end %}

@@ -67,31 +67,54 @@ module Egui
       ENV["EGUI_IMG_LOG"]? == "1"
     end
 
-    # path → lifecycle: :loading (in flight), :ready, :failed.
-    # Touched only by the frame thread (submit/poll) — the workers
-    # communicate through the mutex-guarded mailboxes.
-    getter state = {} of String => Symbol
-    # path → texture id (ready images).
-    getter textures = {} of String => UInt64
-    # path → decoded pixel size (ready images — SCALED size when the
-    # submit carried a box, see #submit).
-    getter sizes = {} of String => Vec2
-    # path → the display box the path's CURRENT decode targets (a nil
-    # side = full frame). Latest submit wins — the quality upgrade:
-    # a :ready/:loading slot asked for a LARGER box re-decodes (the
-    # viewer over a grid's 256px tile); the smaller texture keeps
-    # drawing until the bigger one lands. Frame-thread-only, like the
-    # three maps above.
+    # TWO slot families per path, deliberately separate:
+    #
+    #   * the BOX slot — a scaled decode for a display box (a grid
+    #     tile's 256px, an exml <img>'s declared box). One per path;
+    #     a submit with a LARGER box upgrades it (the quality
+    #     upgrade), a same-or-smaller box answers from it;
+    #   * the FULL-FRAME slot — the nil-box decode, the viewer's
+    #     quality (the whole original, tens of MB). Own maps, own
+    #     texture: a viewer NEVER upgrades the box slot, and the
+    #     app's viewer-exit sweep (#unload_full, #full_frame_paths)
+    #     releases exactly these — the grid's tile survives a viewer
+    #     round-trip untouched (no re-decode, no spinner).
+    #
+    # path → lifecycle of the BOX slot: :loading (in flight),
+    # :ready, :failed. Touched only by the frame thread
+    # (submit/poll) — the workers communicate through the
+    # mutex-guarded mailboxes.
+    getter box_state = {} of String => Symbol
+    # path → texture id (ready box decodes).
+    getter box_textures = {} of String => UInt64
+    # path → decoded pixel size (ready box decodes — the SCALED
+    # size when the submit carried a box, see #submit).
+    getter box_sizes = {} of String => Vec2
+    # path → the display box the path's CURRENT box decode targets.
+    # Latest submit wins — the quality upgrade: a :ready/:loading
+    # slot asked for a LARGER box re-decodes (an <img> growing its
+    # declared box); the smaller texture keeps drawing until the
+    # bigger one lands. Frame-thread-only, like the three maps
+    # above.
     @boxes = {} of String => {Int32?, Int32?}
-    # path → seq of the path's NEWEST submitted job. Every submit
-    # bumps the global @seq and stamps the job; #poll accepts a
-    # result only when its seq IS the newest — this one map replaces
-    # both the old box-supersede heuristic and the unload mark:
+    # The same four, the FULL-FRAME family (nil box only). No
+    # upgrades here — nothing is larger than a full frame; one
+    # decode per path until #unload_full releases it.
+    getter full_state = {} of String => Symbol
+    getter full_textures = {} of String => UInt64
+    getter full_sizes = {} of String => Vec2
+    @full_latest = {} of String => Int64
+    # path → seq of the path's NEWEST submitted job (the box slot's
+    # jobs; @full_latest mirrors it for the full-frame family).
+    # Every submit bumps the global @seq and stamps the job; #poll
+    # accepts a result only when its seq IS the newest — this one
+    # map replaces both the old box-supersede heuristic and the
+    # unload mark:
     #   * a quality upgrade re-submits → the old job's result is
     #     stale (seq mismatch) exactly like before;
     #   * #unload deletes the entry → any in-flight result for the
     #     released slot is discarded, and a RE-SUBMITTED job (the
-    #     grid asking its 256px tile back after the viewer exit)
+    #     grid asking its 256px tile back after a TTL eviction)
     #     carries a NEW seq, so its result registers — the old
     #     path-mark approach ate that first result and parked the
     #     tile in :loading forever.
@@ -119,7 +142,7 @@ module Egui
 
     # ── idle box-slot eviction ────────────────────────────────────────
     #
-    # Every #submit pings the path (the grid re-submits its VISIBLE
+    # Every box #submit pings the path (the grid re-submits its VISIBLE
     # tiles every frame), so "no ping for TTL seconds" means nobody is
     # drawing the texture anymore. Box slots idle past the TTL are
     # unloaded (texture destroyed, maps dropped): without this, a long
@@ -128,8 +151,10 @@ module Egui
     # back (the viewer's full frames are swept by the app; the tiles
     # had no owner). A revisit re-decodes through the cheap paths (OS
     # thumbnail / EXIF preview) while the spinner arc holds the cell.
-    # nil-box slots (viewer quality) are NOT evicted here — the app's
-    # own sweep owns those (see #full_frame_paths).
+    # The full-frame family is a separate set of maps this sweep never
+    # sees — the app's own sweep owns those (see #full_frame_paths) —
+    # and the eviction is #unload_box, so an aged-out tile leaves a
+    # live full frame (its path is in a viewer right now) alone.
     #
     # Frame-thread-only state, like the maps above.
     property idle_ttl = 15.0 # seconds; 0 disables eviction
@@ -238,67 +263,122 @@ module Egui
       @ctx = ctx
     end
 
-    # Ask for a path (frame thread). One decode per path per box:
-    # :loading/:ready/:failed answers itself — resubmitting a path
-    # for the SAME (or smaller) box is a no-op — UNLESS the new box
-    # asks for MORE pixels than the one in flight/ready: a quality
-    # upgrade that re-decodes the path (a viewer wanting the screen
-    # over a grid's 256px tile). The old texture keeps drawing until
-    # the bigger one lands (a slot the upgrade left :loading still
-    # returns its ready texture id). :failed is final — no retry
-    # storm. `box_w/box_h` — the DISPLAY box in pixels: the decode
-    # runs SCALED to it (images.cr's
+    # Ask for a path (frame thread). A box (both sides in px) → the
+    # path's BOX slot; nil box → the path's FULL-FRAME slot — a
+    # SEPARATE slot, so a viewer never displaces the grid's tile
+    # decode (see the two-family comment above). `thumb_only` is
+    # meaningful for box jobs only (nil-box ignores it — see Job).
+    def submit(path : String, box_w : Int32? = nil,
+               box_h : Int32? = nil, thumb_only : Bool = false) : Nil
+      if box_w && box_h
+        submit_box(path, box_w, box_h, thumb_only)
+      else
+        submit_full(path)
+      end
+    end
+
+    # The BOX slot. One decode per path per box: :loading/:ready/
+    # :failed answers itself — resubmitting a path for the SAME (or
+    # smaller) box is a no-op — UNLESS the new box asks for MORE
+    # pixels than the one in flight/ready: a quality upgrade that
+    # re-decodes (an <img> growing its declared box). The old
+    # texture keeps drawing until the bigger one lands (a slot the
+    # upgrade left :loading still returns its ready texture id).
+    # :failed is final — no retry storm. `box_w/box_h` — the DISPLAY
+    # box in pixels: the decode runs SCALED to it (images.cr's
     # 1/2..1/8 component-space averaging — the step that still covers
     # the box, never a smaller texture) whenever the source is
     # larger; ALWAYS pass a box when one is known — never decode a
     # full 48 MP frame to show a 300 px tile. `thumb_only` — the OS
-    # thumbnail is the only source (video tiles: see Job); without a
-    # box it is meaningless (ignored).
-    def submit(path : String, box_w : Int32? = nil,
-               box_h : Int32? = nil, thumb_only : Bool = false) : Nil
+    # thumbnail is the only source (video tiles: see Job).
+    private def submit_box(path : String, box_w : Int32, box_h : Int32,
+                           thumb_only : Bool) : Nil
       # The "still in use" ping — BEFORE the early returns, so a
       # :ready/:failed no-op resubmit counts as use (idle eviction,
-      # see #sweep_idle).
+      # see #sweep_idle). Box submits only: the TTL owns the box
+      # family; full-frame slots have no TTL (the app's sweep owns
+      # those).
       @last_ping[path] = Time.instant
       if (cur = @boxes[path]?)
-        return if @state[path]? == :failed
+        return if @box_state[path]? == :failed
         return unless box_larger?(box_w, box_h, cur)
       end
       @seq += 1
-      @state[path] = :loading
+      @box_state[path] = :loading
       @boxes[path] = {box_w, box_h}
       @latest[path] = @seq
       @mx.synchronize { @queue << Job.new(path, box_w, box_h, @seq, thumb_only) }
-      # Without execution contexts there are no worker threads: the
-      # queue is drained synchronously in #poll.
+      wake_workers
+    end
+
+    # The FULL-FRAME slot (nil box — the viewer's quality): one
+    # decode per path until #unload_full releases it (:failed is
+    # final). Separate from the box slot on purpose — the sweep that
+    # releases viewer memory (#unload_full) must not touch tiles.
+    private def submit_full(path : String) : Nil
+      return if @full_state[path]?
+      @seq += 1
+      @full_state[path] = :loading
+      @full_latest[path] = @seq
+      @mx.synchronize { @queue << Job.new(path, nil, nil, @seq) }
+      wake_workers
+    end
+
+    # Workers start lazily on the first job. The no-worker build leg
+    # (pre-1.21 / -Dwithout_mt) has no #start_workers — its #poll
+    # drains the queue synchronously.
+    private def wake_workers : Nil
       {% if compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:without_mt) %}
       start_workers
       {% end %}
     end
 
-    # Release a path's slot (frame thread): the ready texture is
-    # destroyed (end-of-frame on graphical backends — #destroy_later,
-    # the smaller quad may sit in already-emitted commands), the
-    # maps drop — including @latest, so a decode still in flight is
-    # discarded in #poll (its seq no longer matches). The next
-    # #submit stamps a NEW seq and re-decodes from scratch.
+    # Release BOTH of a path's slots (frame thread): the box decode
+    # and the full frame — textures destroyed (end-of-frame on
+    # graphical backends — #destroy_later, the smaller quad may sit
+    # in already-emitted commands), the maps drop — including the
+    # seq maps, so decodes still in flight are discarded in #poll.
+    # The next #submit re-decodes from scratch.
     def unload(path : String, ctx : Context) : Nil
-      if (id = @textures.delete(path)) && id > 0
+      unload_box(path, ctx)
+      unload_full(path, ctx)
+    end
+
+    # Release the path's BOX slot only. The idle TTL (#sweep_idle)
+    # uses this: an aged-out tile must not take a live full frame
+    # (the viewer showing it) down with it.
+    def unload_box(path : String, ctx : Context) : Nil
+      if (id = @box_textures.delete(path)) && id > 0
         ctx.textures.destroy_later(id)
       end
-      @sizes.delete(path)
-      @state.delete(path)
+      @box_sizes.delete(path)
+      @box_state.delete(path)
       @boxes.delete(path)
       @latest.delete(path)
       @last_ping.delete(path)
       @idle_marks.delete(path)
     end
 
-    # Paths whose current decode target is the FULL frame (nil box —
-    # viewer-quality decodes; image tiles always carry a display box).
-    # A caller sweeping viewer memory evicts exactly these.
+    # Release the path's FULL-FRAME slot only — the viewer-exit
+    # sweep's tool: the box slot (the grid's tile) is NOT touched,
+    # so the grid redraws its tile from the cache, no spinner. A
+    # full decode still in flight is discarded on landing (its seq
+    # no longer tracked). The next entry into a viewer re-decodes.
+    def unload_full(path : String, ctx : Context) : Nil
+      if (id = @full_textures.delete(path)) && id > 0
+        ctx.textures.destroy_later(id)
+      end
+      @full_sizes.delete(path)
+      @full_state.delete(path)
+      @full_latest.delete(path)
+    end
+
+    # Paths with a FULL-FRAME slot (any state — loading, ready,
+    # failed; their box-slot twins are a different family this list
+    # never mentions). A caller sweeping viewer memory evicts
+    # exactly these.
     def full_frame_paths : Array(String)
-      @boxes.reject { |_, box| box[0] || box[1] }.keys
+      @full_state.keys
     end
 
     # Drain finished decodes into textures (frame thread; the caller
@@ -320,13 +400,15 @@ module Egui
         break unless res
         # GENERATION check: a result answers only the path's newest
         # submit. A newer #submit superseded it (the quality upgrade),
-        # or #unload released the slot — the pixels never land; the
+        # or an #unload released the slot — the pixels never land; the
         # pooled buffer it carries goes home. (Replaces both the old
         # box-supersede heuristic and the unload path-mark: the mark
         # ate the FIRST result of a re-submitted slot — the grid
-        # asking its 256px tile back after the viewer exit — parking
+        # asking its 256px tile back after a TTL eviction — parking
         # the tile in :loading forever.)
-        unless @latest[res.path]? == res.seq
+        full = res.box_w.nil? || res.box_h.nil?
+        latest = full ? @full_latest[res.path]? : @latest[res.path]?
+        unless latest == res.seq
           give_out(res.back.not_nil!) if res.back
           next
         end
@@ -342,18 +424,24 @@ module Egui
                         "(#{res.w}x#{res.h}) → tex #{id}") if ImageLoader.log?
           end
           if id > 0_u64
-            # Quality upgrade landing: the slot's PREVIOUS texture (the
-            # smaller box decode) is orphaned by the overwrite — destroy
-            # it (end-of-frame; the old quad may sit in already-emitted
-            # commands), or every viewed image leaks its tile texture.
-            if (old = @textures[res.path]?) && old > 0 && old != id
-              ctx.textures.destroy_later(old)
+            if full
+              @full_textures[res.path] = id
+              @full_sizes[res.path] = Vec2.new(res.w.to_f64, res.h.to_f64)
+              @full_state[res.path] = :ready
+            else
+              # Quality upgrade landing: the slot's PREVIOUS texture (the
+              # smaller box decode) is orphaned by the overwrite — destroy
+              # it (end-of-frame; the old quad may sit in already-emitted
+              # commands), or every upgraded tile leaks its predecessor.
+              if (old = @box_textures[res.path]?) && old > 0 && old != id
+                ctx.textures.destroy_later(old)
+              end
+              @box_textures[res.path] = id
+              @box_sizes[res.path] = Vec2.new(res.w.to_f64, res.h.to_f64)
+              @box_state[res.path] = :ready
             end
-            @textures[res.path] = id
-            @sizes[res.path] = Vec2.new(res.w.to_f64, res.h.to_f64)
-            @state[res.path] = :ready
           else
-            @state[res.path] = :failed
+            (full ? @full_state : @box_state)[res.path] = :failed
           end
           # register_rgba consumed the pixels (memcpy is synchronous,
           # the headless registry dups) — the pooled buffer is free.
@@ -363,7 +451,7 @@ module Egui
             STDERR.puts("[img] failed #{File.basename(res.path)}: " \
                         "unreadable or undecodable") if ImageLoader.log?
           end
-          @state[res.path] = :failed
+          (full ? @full_state : @box_state)[res.path] = :failed
         end
       end
       sweep_idle(ctx)
@@ -372,8 +460,11 @@ module Egui
     # Evict box slots nobody has drawn for longer than #idle_ttl (see
     # the eviction block above). Cadence 2 s; a path must be idle at
     # TWO consecutive sweeps (the @idle_marks two-pass) — see the
-    # first-frame-after-park guard. Called from #poll only, so it runs
-    # on the frame thread with the same ownership as the maps.
+    # first-frame-after-park guard. @boxes holds the BOX family only
+    # (full-frame slots are separate maps the TTL never sees), and
+    # the eviction is #unload_box: a tile ages out without taking a
+    # live full frame down. Called from #poll only, so it runs on
+    # the frame thread with the same ownership as the maps.
     private def sweep_idle(ctx : Context) : Nil
       return if @idle_ttl <= 0.0
       now = Time.instant
@@ -382,11 +473,7 @@ module Egui
       end
       @sweep_at = now
       idle = [] of String
-      @boxes.each do |path, box|
-        # nil-box = viewer-quality slot (a side is nil) — the app's
-        # #full_frame_paths sweep owns those; evict box slots only
-        # (both sides set — callers pass both or neither).
-        next if box[0].nil? || box[1].nil?
+      @boxes.each do |path, _box|
         next unless (ping = @last_ping[path]?) &&
                     (now - ping).total_seconds > @idle_ttl
         idle << path
@@ -398,7 +485,7 @@ module Egui
           STDERR.puts("[img] evict #{File.basename(path)}: idle " \
                       "> #{@idle_ttl}s") if ImageLoader.log?
         end
-        unload(path, ctx)
+        unload_box(path, ctx)
       end
     end
 
