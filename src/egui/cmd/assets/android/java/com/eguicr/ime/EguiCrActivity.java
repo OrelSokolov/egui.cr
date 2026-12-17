@@ -257,13 +257,19 @@ public class EguiCrActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         instance = this;
-        // Alarm ring over the lockscreen: the full-screen intent of
-        // EguiCrAlarmService launches this activity with the screen off
-        // or the keyguard up — show over the keyguard and light the
-        // display, so the ring UI (the dismiss slider) is visible the
-        // moment the alarm fires, like AOSP DeskClock's AlarmActivity.
-        setShowWhenLocked(true);
-        setTurnScreenOn(true);
+        // Alarm ring over the lockscreen: ONLY the alarm service's
+        // full-screen intent (the egui_cr_alarm_ring extra) may show
+        // over the keyguard and light the display — the ring UI (the
+        // dismiss slider) must be visible the moment the alarm fires,
+        // like AOSP DeskClock's AlarmActivity. Unconditional flags leak
+        // to every app on this shared activity: after locking, the app
+        // stays on over the keyguard (HOME lands on an already-locked
+        // desktop) and EMUI disables the notification shade over the
+        // occluded keyguard — the launcher launch gets no flags.
+        if (getIntent().getBooleanExtra("egui_cr_alarm_ring", false)) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
         // System-ports bridge: mirror the system clipboard into native
         // (the only thread allowed to read it is this one). Our own sets
         // fire the listener too — the native cache is idempotent.
@@ -292,6 +298,27 @@ public class EguiCrActivity extends NativeActivity {
         // SIGSEGV in framework code on a nulled ViewRootImpl member. The
         // native probes now only READ these cached statics.
         probeHandler.post(probeRefresh);
+    }
+
+    // The alarm's full-screen intent is SINGLE_TOP: a ring landing on
+    // the already-running activity comes here, not onCreate — apply the
+    // same over-keyguard gating. A plain launcher relaunch (no extra)
+    // must also CLEAR the flags, or an activity reused after a ring
+    // keeps showing over the lockscreen forever.
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        try {
+            if (intent.getBooleanExtra("egui_cr_alarm_ring", false)) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            } else {
+                setShowWhenLocked(false);
+                setTurnScreenOn(false);
+            }
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "onNewIntent flags failed: " + e);
+        }
     }
 
     // ---- Native probe cache (written on the UI thread only) -----------

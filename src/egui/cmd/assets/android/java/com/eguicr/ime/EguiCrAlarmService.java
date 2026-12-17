@@ -281,6 +281,10 @@ public class EguiCrAlarmService extends Service {
         // USE_FULL_SCREEN_INTENT); unlocked, the notification heads-up
         // takes its place.
         Intent full = new Intent(this, EguiCrActivity.class);
+        // The extra EguiCrActivity gates its show-when-locked/turn-
+        // screen-on flags on: only this launch path may ring over the
+        // keyguard (a plain launch of the same activity must not).
+        full.putExtra("egui_cr_alarm_ring", true);
         full.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                       | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent fullPi = PendingIntent.getActivity(this, 0, full,
