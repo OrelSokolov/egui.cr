@@ -51,11 +51,15 @@ public class EguiCrTrayService extends Service {
     // buildNotification).
     static int sLockVisibility = Notification.VISIBILITY_PUBLIC;
 
-    // True while the service is running (onStartCommand/onDestroy) —
-    // setLockVisibility re-posts only then: before the first start
-    // the static is merely stored, never an FGS start of its own
-    // (that would post an empty block).
+    // True while the service is running (onCreate/onDestroy) — gates the
+    // live-update path below: before the first start the statics are
+    // merely stored, never an FGS start of their own (that would post an
+    // empty block).
     private static boolean sLive = false;
+
+    // The running service instance (onCreate/onDestroy) — the static
+    // bridge's live-update path needs it to re-post its notification.
+    private static EguiCrTrayService sInstance = null;
 
     private String mTitle = "";
     private String mText = "";
@@ -66,13 +70,14 @@ public class EguiCrTrayService extends Service {
     public static void setLockVisibility(int visibility) {
         sLockVisibility = visibility;
         if (!sLive) return;
-        EguiCrActivity a = EguiCrActivity.instance;
-        if (a == null) return;
+        // Live: re-post directly (notify, NOT startForegroundService —
+        // that re-arms the FGS obligation, see update()).
+        EguiCrTrayService s = sInstance;
+        if (s == null) return;
         try {
-            // No extras: onStartCommand keeps the stored bundle and
-            // startForeground re-posts with the new channel config.
-            a.startForegroundService(new Intent(a, EguiCrTrayService.class)
-                                         .setAction(ACTION_REFRESH));
+            NotificationManager nm = (NotificationManager)
+                s.getSystemService(NOTIFICATION_SERVICE);
+            nm.notify(NOTIFICATION_ID, s.buildNotification());
         } catch (Exception e) {
             android.util.Log.i("egui_cr",
                 "mobileTrayLockVisibility re-post failed: " + e);
@@ -104,11 +109,35 @@ public class EguiCrTrayService extends Service {
     }
 
     public static boolean update(String title, String text, String actions) {
+        // LIVE service: re-post the notification DIRECTLY. Going through
+        // startForegroundService here would RE-ARM the must-call-
+        // startForeground obligation on EVERY content change (the port
+        // pushes at ~0.5 s intervals; job scans re-post every few
+        // seconds) — in a backgrounded, cgroup-throttled process the
+        // service start lags past the 5-s deadline and the system kills
+        // the process with ForegroundServiceDidNotStartInTimeException
+        // (the observed background crash). NotificationManager.notify on
+        // the FGS's own id updates the standing block with no FGS
+        // contract at all.
+        EguiCrTrayService s = sInstance;
+        if (s != null) {
+            try {
+                s.mTitle = title;
+                s.mText = text;
+                s.mActions = actions;
+                NotificationManager nm = (NotificationManager)
+                    s.getSystemService(NOTIFICATION_SERVICE);
+                nm.notify(NOTIFICATION_ID, s.buildNotification());
+                return true;
+            } catch (Exception e) {
+                android.util.Log.i("egui_cr", "mobileTrayUpdate failed: " + e);
+                return false;
+            }
+        }
+        // Not live: the cold path — a real service start.
         EguiCrActivity a = EguiCrActivity.instance;
         if (a == null) return false;
         try {
-            // startForegroundService also while live: the service re-runs
-            // startForeground, which re-posts the refreshed notification.
             a.startForegroundService(trayIntent(a, title, text, actions, 0));
             return true;
         } catch (Exception e) {
@@ -148,13 +177,40 @@ public class EguiCrTrayService extends Service {
 
     // ── service ─────────────────────────────────────────────────────
 
+    @Override public void onCreate() {
+        super.onCreate();
+        sLive = true;
+        sInstance = this;
+        // Satisfy the FGS obligation at the EARLIEST possible moment.
+        // When the system re-delivers a start into a fresh process (the
+        // previous one died with the service started — crash, engine
+        // clean-exit, install-over-live-app), the must-call-startForeground
+        // deadline may already be expired: CreateService and the timeout
+        // exception race on the main thread. onStartCommand's startForeground
+        // is one message too late in that race; one straight from onCreate
+        // gets the binder call out first. The empty-state block lives
+        // milliseconds — the real bundle re-posts from onStartCommand.
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification());
+        } catch (Exception e) {
+            android.util.Log.i("egui_cr", "onCreate startForeground: " + e);
+        }
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         sLive = true;
         if (intent != null && ACTION_ITEM.equals(intent.getAction())) {
             int id = intent.getIntExtra("id", 0);
             android.util.Log.i("egui_cr", "mobile tray click: " + id);
             EguiCrActivity.nativeTrayClick(id);
-            return START_STICKY;
+            // NOT_STICKY (both returns): a sticky restart would re-create
+            // the service in a cold-starting process with the bundle state
+            // lost (an empty block), and the restart still owes the system
+            // a prompt startForeground — a slow cold start then trips the
+            // "did not then call Service.startForeground()" watchdog and
+            // kills the process again, a crash loop after a native crash.
+            // The app rebuilds its whole tray/BGT surface at boot anyway.
+            return START_NOT_STICKY;
         }
         if (intent != null) {
             String t = intent.getStringExtra("title");
@@ -172,7 +228,7 @@ public class EguiCrTrayService extends Service {
             android.util.Log.i("egui_cr", "startForeground failed: " + e);
             stopSelf();
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private Notification buildNotification() {
@@ -276,6 +332,7 @@ public class EguiCrTrayService extends Service {
 
     @Override public void onDestroy() {
         sLive = false;
+        sInstance = null;
         // stopService path: drop the block from the shade too.
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();

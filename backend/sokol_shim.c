@@ -979,6 +979,28 @@ void egui_cr_android_tray_stop(void) {
     (void)j.ok;
 }
 
+#if defined(__ANDROID__)
+// Clean-exit path shared by the engine-death guards (the sh_init_cb
+// re-created-activity latch below and sokol_app's MSG_DESTROY patch):
+// the tray FGS (EguiCrTrayService — also the BGT job-progress surface)
+// may be live, and a process dying with a STARTED foreground service
+// makes the system re-deliver the service start into the NEXT process
+// with the must-call-startForeground deadline already expired —
+// ForegroundServiceDidNotStartInTimeException then kills every relaunch
+// within moments (the crash loop observed after each engine death: the
+// app boots its tray, so the service is essentially always live). Stop
+// the service first — mobileTrayStop's stopService binder round-trip
+// tears the ServiceRecord down before it returns (a no-op when the
+// service is not running; EguiCrActivity.instance lives until GC, so
+// it also works mid-destroy) — give the system a beat, then exit the
+// way the engine's Android exit always does: hard, no atexit.
+void egui_cr_android_exit_clean(void) {
+    egui_cr_android_tray_stop();
+    usleep(200 * 1000);
+    _exit(0);
+}
+#endif
+
 // 1-int → void static call (mobileTrayLockVisibility &c).
 typedef struct { int v; const char* mname; } sh_int_v_t;
 
@@ -2997,8 +3019,32 @@ static void sh_redirect_stdio_to_logcat(void) {
 }
 #endif
 
+// Process-lifetime latch: sh_init_cb has already run once in THIS
+// process (see the re-created-activity guard inside it).
+static int g_engine_booted;
+
 static void sh_init_cb(void) {
 #if defined(__ANDROID__)
+    // A re-created activity in a LIVE process: the system can destroy a
+    // backgrounded/frozen app's activity without delivering onDestroy
+    // (WMS skips lifecycle calls into frozen processes), while the
+    // cached process survives. The next launch re-hosts a NEW activity
+    // in that process — ANativeActivity_onCreate runs again, _sapp_clear
+    // wipes the sokol state, and this fresh loop thread would boot a
+    // SECOND engine over the live one: egui_cr_gfx_init → sg_setup
+    // asserts !_sg.valid (SIGABRT; seen right after a hash-queue stop —
+    // the queue's FGS kept the process cached, its cancellation demoted
+    // the process and the frozen activity was destroyed server-side).
+    // One process hosts ONE engine (one _sapp, one Crystal runtime, one
+    // boot thread — same reasoning as the MSG_DESTROY patch in
+    // vendor/sokol/sokol_app.h). Exit cleanly instead: the system
+    // cold-restarts the app, an ordinary splash start — no fatal.
+    if (g_engine_booted) {
+        __android_log_print(ANDROID_LOG_WARN, "egui_cr_io",
+            "activity re-created in live process — cold restart");
+        egui_cr_android_exit_clean();
+    }
+    g_engine_booted = 1;
     // First code sokol runs on its event-loop thread: make stdout/stderr
     // visible (logcat), then boot the Crystal program. FULL_DETACHED.md
     // phase 2 — the detached boot: a dedicated raw pthread runs the

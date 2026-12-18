@@ -11628,8 +11628,22 @@ _SOKOL_PRIVATE int _sapp_android_main_cb(int fd, int events, void* data) {
                re-entering the app. Exit cleanly instead: the engine's
                normal Android exit is the same hard _exit(0) (see
                sh_cleanup_cb's comment), so a relaunch is an ordinary
-               cold start with the splash — no fatal, no white flash. */
-            _exit(0);
+               cold start with the splash — no fatal, no white flash.
+               Layer 2 (sokol_shim.c sh_init_cb, g_engine_booted): the
+               destroy can also skip on_destroy entirely (WMS drops
+               lifecycle calls into frozen processes) — then no
+               MSG_DESTROY ever reaches this case, and the re-created
+               activity's init_cb is caught by the shim-side latch. */
+            {
+                /* Both exit paths route through the shim's clean exit:
+                   it stops the tray FGS first — dying with a STARTED
+                   foreground service re-delivers the start into the
+                   next process with the start-foreground deadline
+                   already expired (ForegroundServiceDidNotStartInTime
+                   crash loop, see egui_cr_android_exit_clean). */
+                extern void egui_cr_android_exit_clean(void);
+                egui_cr_android_exit_clean();
+            }
             break;
         default:
             _SAPP_WARN(ANDROID_UNKNOWN_MSG);
