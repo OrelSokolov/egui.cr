@@ -190,6 +190,18 @@ module Egui
             ctx.memory.data.set_f64(state_id, target.call(@page))
             ctx.animate_value_with_time(state_id, target.call(@page), 0.0)
           else
+            # At rest the cell holds the SETTLED target — the state
+            # contract two comments up ("the raw finger position while
+            # dragging, the settled target otherwise"). Writing only
+            # the animation left the cell stale after a ONE-page
+            # external jump — (prev + page*step).abs == step, not >,
+            # so the snap branch above skipped it — and the next press
+            # anchored its drag from the stale offset: the strip
+            # jumped under the finger and a ZERO-travel tap released
+            # as a full-page commit (a photo-viewer tap paged the film
+            # and closed the player). The display keeps its ease; the
+            # cell is the anchor, not the animation.
+            ctx.memory.data.set_f64(state_id, target.call(@page))
             ctx.animate_value_with_time(state_id, target.call(@page), SETTLE_TIME)
           end
         end

@@ -1078,32 +1078,80 @@ public class EguiCrActivity extends NativeActivity {
         }
     }
 
+    // --- SAF read-stream cache -------------------------------------------
+    // treeRead callers read SEQUENTIALLY in chunks (SystemPorts read_bytes_
+    // into / each_chunk: 64 KB–50 MB pieces per call). Reopening the
+    // provider stream and skipping to `offset` on EVERY call made a
+    // chunked read O(n²) — a 3 MB photo cost ~48 reopens + ~72 MB of
+    // skipping through SAF IPC. The cache keeps the LAST stream per uri
+    // (cap RD_STREAM_CAP entries, arbitrary eviction): a call whose
+    // offset equals the stream position continues it; anything else
+    // falls back to reopen+skip. treeWrite/treeDelete/treeRename close
+    // the affected entries so a stale stream never outlives its file.
+    // All sys-port JNI calls are serialized on the one JNI worker
+    // thread (sh_jni_run), so the statics need no locking.
+    private static final int RD_STREAM_CAP = 8;
+    private static final java.util.HashMap<String, java.io.InputStream>
+            s_rdStreams = new java.util.HashMap<>();
+    private static final java.util.HashMap<String, Long> s_rdPos
+            = new java.util.HashMap<>();
+
+    private static void rdStreamDrop(String uri) {
+        java.io.InputStream s = s_rdStreams.remove(uri);
+        s_rdPos.remove(uri);
+        if (s != null) {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+
     public static byte[] treeRead(String uri, long offset, int len) {
         EguiCrActivity a = instance;
         if (a == null || len <= 0) return null;
         try {
-            InputStream in = a.getContentResolver().openInputStream(Uri.parse(uri));
-            if (in == null) return null;
-            try {
+            java.io.InputStream in = s_rdStreams.get(uri);
+            if (in != null && s_rdPos.get(uri) == null) {
+                rdStreamDrop(uri); // torn entry — never happens, be safe
+                in = null;
+            }
+            if (in != null && s_rdPos.get(uri).longValue() != offset) {
+                // non-sequential offset: reopen and skip (the old way)
+                rdStreamDrop(uri);
+                in = null;
+            }
+            if (in == null) {
+                in = a.getContentResolver().openInputStream(Uri.parse(uri));
+                if (in == null) return null;
                 long skipped = 0;
                 while (skipped < offset) {
                     long n = in.skip(offset - skipped);
                     if (n <= 0) break;
                     skipped += n;
                 }
-                if (skipped < offset) return new byte[0]; // EOF before offset
-                ByteArrayOutputStream bo = new ByteArrayOutputStream(
-                        Math.min(len, 64 * 1024));
-                byte[] buf = new byte[Math.min(len, 64 * 1024)];
-                int total = 0, n;
-                while (total < len && (n = in.read(buf, 0,
-                        Math.min(buf.length, len - total))) > 0) {
-                    bo.write(buf, 0, n);
-                    total += n;
+                if (skipped < offset) {
+                    in.close();
+                    return new byte[0]; // EOF before offset
                 }
-                return bo.toByteArray();
-            } finally { in.close(); }
+                if (s_rdStreams.size() >= RD_STREAM_CAP && !s_rdStreams.containsKey(uri)) {
+                    String victim = s_rdStreams.keySet().iterator().next();
+                    rdStreamDrop(victim);
+                }
+                s_rdStreams.put(uri, in);
+                s_rdPos.put(uri, offset);
+            }
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(
+                    Math.min(len, 64 * 1024));
+            byte[] buf = new byte[Math.min(len, 64 * 1024)];
+            int total = 0, n;
+            while (total < len && (n = in.read(buf, 0,
+                    Math.min(buf.length, len - total))) > 0) {
+                bo.write(buf, 0, n);
+                total += n;
+            }
+            s_rdPos.put(uri, offset + total);
+            if (total < len) rdStreamDrop(uri); // EOF — the stream is spent
+            return bo.toByteArray();
         } catch (Exception e) {
+            rdStreamDrop(uri);
             android.util.Log.i("egui_cr", "treeRead failed: " + e);
             return null;
         }
@@ -1112,6 +1160,7 @@ public class EguiCrActivity extends NativeActivity {
     public static boolean treeWrite(String uri, byte[] data, boolean append) {
         EguiCrActivity a = instance;
         if (a == null) return false;
+        rdStreamDrop(uri); // content may change under a cached stream
         try {
             OutputStream out = a.getContentResolver().openOutputStream(
                     Uri.parse(uri), append ? "wa" : "w");
@@ -1145,6 +1194,7 @@ public class EguiCrActivity extends NativeActivity {
     public static boolean treeDelete(String uri) {
         EguiCrActivity a = instance;
         if (a == null) return false;
+        rdStreamDrop(uri); // the cached stream must not outlive the file
         try {
             return DocumentsContract.deleteDocument(
                     a.getContentResolver(), docUriOf(Uri.parse(uri)));
@@ -1157,6 +1207,7 @@ public class EguiCrActivity extends NativeActivity {
     public static String treeRename(String uri, String name) {
         EguiCrActivity a = instance;
         if (a == null) return null;
+        rdStreamDrop(uri); // the document uri changes — drop the cache
         try {
             Uri doc = DocumentsContract.renameDocument(
                     a.getContentResolver(), docUriOf(Uri.parse(uri)), name);

@@ -1,0 +1,154 @@
+<!-- gallery_widgets.exml — probe-разметка gallery-набора стандартной
+     библиотеки (Egui::Widgets + exml_gallery). Приложение — стор и
+     акции (examples/gallery_widgets.cr): сетка читает слоты,
+     тап/долгий тап/конец ленты зовут акции. Стили — inline <style>
+     (те же правила, что assets/gallery.ecss оракула ~/gallery —
+     перенесены только правила перенесённых виджетов).
+
+     Слоты (см. examples/gallery_widgets.cr):
+       strings: gallery_state, gallery_source, gallery_filter,
+                gallery_summary, gallery_empty, photo_name, photo_pos,
+                ms_value, ms_zoom_value, max_zoom
+       bools:   gallery_more
+       rows:    gallery_items (path/id/sel/video/sect/sect_label +
+                бейдж-колонки sync/cache)
+     Акции: gallery_filter_change, gallery_refresh, gallery_photo_tap
+            (долгий тап — выбор), gallery_photo_open (тап — просмотр),
+            photo_swipe, gallery_load_more, go_back, group_month/
+            group_day/group_flat, zoom_2/zoom_4/zoom_8/zoom_16. -->
+<exml>
+  <style>
+    /* кнопка-фильтр в шапке (selectboxbutton, lucide filter): чип как
+       appbar-акции (#EEF1F7, 38×38 радиус 12, глиф #111827) */
+    selectbox-button {
+      background: #EEF1F7;
+      rounding: 12;
+      size: 38;
+      icon_color: #111827;
+      icon_size: 20;
+    }
+    selectbox-button:hover { background: #E4E8F0; }
+
+    /* всплывающее меню selectboxbutton — Android context menu */
+    selectbox-menu {
+      background: #FFFFFF;
+      rounding: 16;
+      stroke_width: 0;
+      shadow.color: #11182726;
+      shadow.blur: 18;
+      shadow.y: 6;
+    }
+    selectbox-menu.item {
+      text_color: #111827;
+      font_size: 14.5;
+      font_weight: 500;
+      height: 48;
+      rounding: 12;
+      selected_background: #4F46E51A;
+      check_color: #4F46E5;
+    }
+    selectbox-menu.item:hover { background: #EEF1F7; }
+
+    gallery-grid {
+      cols: 4;
+      gap: 5;
+      rounding: 10;
+      icon_color: #FFFFFF77;
+      header_h: 30;
+      header_font_size: 13.5;
+      header_color: #111827;
+      header_bg: #F4F5F9;
+    }
+    @media (min-width: 600px) {
+      gallery-grid {
+        cols: 16;
+        gap: 4;
+        rounding: 6;
+        header_h: 26;
+      }
+    }
+
+    /* скроллбар ленты просмотрщика: дорожка у правой кромки кинозала */
+    film_scrollbar {
+      track: #3A4155;
+      fill: #C7CBD6;
+    }
+
+    /* mobile-select — строка-заголовок экспандера */
+    mobile_select {
+      title_color: #111827;
+      value_color: #6B7280;
+      font_size: 14.5;
+      value_font_size: 12;
+      side_padding: 16;
+      height: 60;
+      rounding: 12;
+      chevron_color: #4B5563;
+      chevron_size: 18;
+      divider_color: #F0F1F5;
+    }
+  </style>
+
+  <!-- ── сетка: тап — просмотр (photo-view), долгий тап — выбор;
+       конец ленты — дозагрузка страницы -->
+  <page id="main/root" title="Gallery widgets">
+    <screen nav_height="0">
+      <app-bar title="Gallery widgets" subtitle="{gallery_source}">
+        <selectboxbutton bind="gallery_filter" options="Все|Фото|Видео"
+                         on_change="gallery_filter_change" icon="filter"/>
+        <appbar-action icon="download" on_click="gallery_refresh"/>
+        <appbar-action icon="monitor" on_click="open_settings"/>
+      </app-bar>
+      <screen-body>
+        <state-present in="gallery">
+          <gallery-grid in="gallery_items" on_open="gallery_photo_open"
+                        on_click="gallery_photo_tap"
+                        on_end="gallery_load_more"/>
+          <state-loading in="gallery_more">
+            <label text="Загружаю ещё…"/>
+          </state-loading>
+          <label text="Тап — просмотр; долгий тап — выбор"/>
+          <label text="Бейджи sync/cache — колонки строк + реестр GridBadge"/>
+        </state-present>
+        <state-empty in="gallery">
+          <label text="{gallery_empty}"/>
+        </state-empty>
+      </screen-body>
+    </screen>
+  </page>
+
+  <!-- ── лента просмотра: вертикальный пейджер + зум (щипок/колесо/
+       двойной тап), FilmScrollbar у правой кромки -->
+  <page id="main/photo" title="Фото">
+    <screen nav_height="0">
+      <app-bar title="{photo_name}" subtitle="{photo_pos}" back="true"
+               on_back="go_back"/>
+      <screen-body>
+        <photo-view in="gallery_items" index="{photo_index}"
+                    on_swipe="photo_swipe"/>
+      </screen-body>
+    </screen>
+  </page>
+
+  <!-- ── настройки: mobile-select (экспандер-строка, пункты-дети
+       слайдом), второй — «Максимальный зум» просмотрщика -->
+  <page id="main/settings" title="Настройки">
+    <screen nav_height="0">
+      <app-bar title="Настройки" subtitle="Gallery widgets" back="true"
+               on_back="go_back"/>
+      <screen-body>
+        <mobile-select title="Просмотр" value="{ms_value}">
+          <list-tile title="По месяцам" on_click="group_month"/>
+          <list-tile title="По датам" on_click="group_day"/>
+          <list-tile title="Слитно" on_click="group_flat"/>
+        </mobile-select>
+        <mobile-select title="Максимальный зум" value="{ms_zoom_value}">
+          <list-tile title="2×" on_click="zoom_2"/>
+          <list-tile title="4×" on_click="zoom_4"/>
+          <list-tile title="8×" on_click="zoom_8"/>
+          <list-tile title="16×" on_click="zoom_16"/>
+        </mobile-select>
+      </screen-body>
+    </screen>
+  </page>
+</exml>

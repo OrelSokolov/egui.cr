@@ -62,6 +62,13 @@ module Egui
     # wobbles past 6px, engages drags instead of clicks, and cancels
     # the long-press.
     TOUCH_MAX_DIST    = 16.0
+    # The touch twin of CLICK_MAX_DIST for DOUBLE-TAP pairing: the two
+    # releases of a finger double-tap land tens of points apart (a
+    # mouse lands twice on the same pixel). ≈ Android's double-tap
+    # slop. Big enough that a real double-tap always pairs, small
+    # enough that two taps on DIFFERENT widgets (adjacent tiles) stay
+    # two clicks.
+    TOUCH_DOUBLE_DIST = 36.0
 
     getter data : IdTypeMap
     getter areas : Areas
@@ -517,18 +524,35 @@ module Egui
 
       # --- release: click classification (single/double/triple) ---
       if input.pointer_released?
+        # A multitouch TAKEOVER release (a second finger landed — the
+        # pinch swallowed the pointer; InputState#pointer_cancelled?):
+        # not the user lifting the finger. The press state clears, but
+        # neither a click nor drag_stopped fires — the finger's velocity
+        # at the takeover moment must not commit a swipe (a pinch
+        # starting over a pager was paging the film strip).
+        cancelled = input.pointer_cancelled?
         # A completed click gesture anywhere on screen — even when no
         # widget was hit (empty space), which is exactly the case
         # close-on-outside-click must catch. A release that ends a
         # LONG-PRESS is not a click: it must not act anywhere (not
         # close the menu it just opened, not press a button).
-        @any_click_pos = input.pointer_pos unless @moved_too_much_for_click || @long_press_done
+        @any_click_pos = input.pointer_pos if !cancelled &&
+          !@moved_too_much_for_click && !@long_press_done
         click_id = @potential_click_id
-        if click_id && !@moved_too_much_for_click && !@long_press_done &&
+        if !cancelled && click_id && !@moved_too_much_for_click &&
+           !@long_press_done &&
            rect_contains?(click_id, input.pointer_pos)
           count = 1
+          # The two taps of a FINGER double-tap land dozens of pixels
+          # apart — the mouse-tight CLICK_MAX_DIST pairing radius (6pt)
+          # split them into two singles ("double tap doesn't always
+          # fire" on a phone). The touch twin pairs them (≈ Android
+          # ViewConfiguration's double-tap slop, 100 density-px ≈ 36pt;
+          # a mouse keeps the tight radius). touch_pointer? is latched
+          # from this release's events — a finger just lifted here.
+          pair_dist = input.touch_pointer? ? TOUCH_DOUBLE_DIST : CLICK_MAX_DIST
           if (last_pos = @last_click_pos) && @last_click_time >= 0.0 &&
-             input.pointer_pos && (input.pointer_pos.not_nil! - last_pos).length <= CLICK_MAX_DIST &&
+             input.pointer_pos && (input.pointer_pos.not_nil! - last_pos).length <= pair_dist &&
              input.time - @last_click_time <= DOUBLE_CLICK_TIME
             count = @last_click_count >= 3 ? 1 : @last_click_count + 1
           end
@@ -538,7 +562,7 @@ module Egui
           @last_click_time = input.time
           @last_click_count = count
         end
-        @drag_stopped_id = @dragging_id if @dragging_id
+        @drag_stopped_id = @dragging_id if @dragging_id && !cancelled
         @dragging_id = nil
         @press_pos = nil
         @potential_click_id = nil

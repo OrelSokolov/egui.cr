@@ -602,6 +602,15 @@ module Egui
                       "#{back ? " · pooled" : ""})" \
                       " — #{result.way}") if ImageLoader.log?
         end
+        # полный декод бокс-джобы = быстрый путь #thumbnail_bytes?
+        # мимо (миниатюры ОС не было) — кандидат в дисковый кэш
+        # плиток (шов Storage.store_tile: дефолт no-op, gallery-набор
+        # кладёт 256px LRU): следующий холодный старт/TTL-ревалид
+        # прочитает килобайты вместо полного кадра. Энкод ~мс здесь —
+        # воркер лоадера, офреймово by construction; frame.rgba ещё
+        # жив (буфер вернётся в пул только в #poll)
+        Egui::SystemPorts::Storage.store_tile(job.path, stat.mtime,
+          frame.rgba, frame.width, frame.height, job.box_w, job.box_h)
         Finished.new(job.path, frame.width, frame.height, frame.rgba,
                      job.box_w, job.box_h, job.seq, back)
       else

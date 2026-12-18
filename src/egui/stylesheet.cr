@@ -26,10 +26,12 @@
 # Media conditions (CSS `@media (min-width: 600px)`): rules declared
 # with a `media:` condition live in a parallel list evaluated against
 # the viewport width (`#viewport_width=`, set from `screen_rect` by
-# `Context#begin_frame`). Matching media rules merge BETWEEN the class
-# and state layers — a media rule beats the class defaults, but a
-# pseudo-class rule still beats a media class rule (CSS: media queries
-# gate rules, they don't add specificity). `px` = logical point.
+# `Context#begin_frame`) — or the forced `#forced_media=` pair when
+# the debug «Режим оформления» override is on. Matching media rules
+# merge BETWEEN the class and state layers — a media rule beats the
+# class defaults, but a pseudo-class rule still beats a media class
+# rule (CSS: media queries gate rules, they don't add specificity).
+# `px` = logical point.
 #
 # Style scopes (`Ui#with_style_scope`) chain a widget's base class with
 # a scoped path — a Button inside scope "sidebar" reads BOTH "button"
@@ -943,6 +945,12 @@ module Egui
       # `(pointer: coarse)` and `(hover: none)` conditions match.
       # Backends flip this through `Context#pointer_coarse=`.
       @pointer_coarse = false
+      # The debug «Режим оформления» override: when set, media conditions
+      # match against THIS viewport pair instead of the live one — the
+      # whole @media layer (DefaultTheme breakpoints and app ecss alike)
+      # flips as if the window were this size. nil = live viewport
+      # (see `#forced_media=`).
+      @forced_media = nil
       # The per-rule match bits at the last viewport update — a flip
       # (a condition boundary crossed) drops the resolve cache.
       @media_bits = [] of Bool
@@ -1314,11 +1322,34 @@ module Egui
       @pointer_coarse
     end
 
+    # Force the media layer to a synthetic viewport (the debug «Режим
+    # оформления» switch): media rules match against `size` regardless
+    # of the real screen — a narrow window can show the desktop layer
+    # and vice versa. nil restores the live viewport. Flipping drops
+    # the resolve cache exactly like crossing a real breakpoint.
+    def forced_media=(size : Tuple(Float64, Float64)?) : Nil
+      return if size == @forced_media
+      @forced_media = size
+      refresh_media_matches
+    end
+
+    def forced_media : Tuple(Float64, Float64)?
+      @forced_media
+    end
+
+    # The viewport media conditions evaluate against: the forced pair
+    # when the debug override is on, the live one otherwise.
+    private def media_viewport : Tuple(Float64?, Float64?)
+      forced = @forced_media
+      forced ? {forced[0], forced[1]} : {@viewport_width, @viewport_height}
+    end
+
     # Recompute the per-rule match bits; a flip (a condition crossed)
     # invalidates every cached merge.
     private def refresh_media_matches : Nil
+      w, h = media_viewport
       bits = @media_rules.map do |entry|
-        entry.cond.matches?(@viewport_width, @viewport_height, @pointer_coarse)
+        entry.cond.matches?(w, h, @pointer_coarse)
       end
       if bits != @media_bits
         drop_resolve_cache!
@@ -1329,10 +1360,10 @@ module Egui
     # Media class rules for `path` (entry.path ∈ ancestors-or-self),
     # matching conditions only, declaration order.
     private def merge_media_class(bag : StyleVars, path : String) : Nil
+      w, h = media_viewport
       @media_rules.each do |entry|
         next if entry.state
-        next unless entry.cond.matches?(@viewport_width, @viewport_height,
-          @pointer_coarse)
+        next unless entry.cond.matches?(w, h, @pointer_coarse)
         bag.merge!(entry.vars) if applies_to?(entry.path, path)
       end
     end
@@ -1340,10 +1371,10 @@ module Egui
     # Media state rules on top of the state layer.
     private def merge_media_state(bag : StyleVars, path : String,
                                   state : String) : Nil
+      w, h = media_viewport
       @media_rules.each do |entry|
         next unless entry.state == state
-        next unless entry.cond.matches?(@viewport_width, @viewport_height,
-          @pointer_coarse)
+        next unless entry.cond.matches?(w, h, @pointer_coarse)
         bag.merge!(entry.vars) if applies_to?(entry.path, path)
       end
     end

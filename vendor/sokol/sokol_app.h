@@ -11614,6 +11614,22 @@ _SOKOL_PRIVATE int _sapp_android_main_cb(int fd, int events, void* data) {
             _sapp_android_cleanup();
             _sapp.valid = false;
             _sapp.android.is_thread_stopping = true;
+            /* egui-cr patch (white-flash crash on relaunch): this engine
+               cannot re-create an activity in a live process — global
+               _sapp + ONE Crystal runtime + one boot thread. A re-created
+               activity runs ANativeActivity_onCreate again: _sapp_clear
+               wipes the state, the new loop's first frame calls init_cb
+               → egui_cr_gfx_init → sg_setup, but !_sg.valid asserts
+               FATAL because the GL teardown never ran: on the
+               surface-dead path _sapp_android_cleanup() skips
+               cleanup_cb (the EGL surface died on TERM_WINDOW before
+               DESTROY). libc abort → dead white window → the system
+               relaunches the process — the rare "white blink" on
+               re-entering the app. Exit cleanly instead: the engine's
+               normal Android exit is the same hard _exit(0) (see
+               sh_cleanup_cb's comment), so a relaunch is an ordinary
+               cold start with the splash — no fatal, no white flash. */
+            _exit(0);
             break;
         default:
             _SAPP_WARN(ANDROID_UNKNOWN_MSG);

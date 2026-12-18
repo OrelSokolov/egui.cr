@@ -57,4 +57,14 @@ describe "built-in debug page" do
     ctx.end_frame
     Egui::Router.last_page.should eq("main/settings/debug")
   end
+
+  it "applies the «Режим оформления» as a forced media viewport" do
+    ctx = Egui::Context.new
+    Egui::DebugPage.apply_media_mode(ctx, "desktop")
+    ctx.stylesheet.forced_media.should eq(Egui::DebugPage::DESKTOP_VIEWPORT)
+    Egui::DebugPage.apply_media_mode(ctx, "mobile")
+    ctx.stylesheet.forced_media.should eq(Egui::DebugPage::MOBILE_VIEWPORT)
+    Egui::DebugPage.apply_media_mode(ctx, "auto")
+    ctx.stylesheet.forced_media.should be_nil
+  end
 end

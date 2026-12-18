@@ -3305,7 +3305,8 @@ long long egui_cr_wd_sleep_ns(void) { return 0; }
 // Detached-aware event emit (defined after the event ring, next to
 // sh_mac_pinch): legacy single-thread loop → Crystal's callback; the
 // detached loop → the ring + a doorbell wake for A's worker.
-static void sh_ios_emit(int type, float mx, float my, float sx, float sy);
+static void sh_ios_emit(int type, float mx, float my, float sx, float sy,
+                        unsigned mods);
 #endif
 
 #if defined(SH_IOS)
@@ -3360,7 +3361,7 @@ static void sh_ios_sync_dims(void) {
     // ignores the event's coordinate fields and reads the live dims).
     // Detached: into the ring (this runs on the UIKit main thread, A's
     // worker drains it) — see sh_ios_emit.
-    sh_ios_emit((int)SAPP_EVENTTYPE_RESIZED, 0.0f, 0.0f, 0.0f, 0.0f);
+    sh_ios_emit((int)SAPP_EVENTTYPE_RESIZED, 0.0f, 0.0f, 0.0f, 0.0f, 0u);
 }
 #endif
 
@@ -3423,6 +3424,15 @@ static void sh_cleanup_cb(void){
 // drag-vs-select in text fields) can follow Android semantics while
 // the desktop mouse path stays bit-identical.
 #define SH_EVENT_TOUCH_BASE 200
+// The MOUSE_UP the shims synthesize when a SECOND finger lands and the
+// pinch takes the gesture over (the pointer is "released" by the
+// multitouch takeover, not by the user lifting the finger) carries this
+// mods bit. backend/sokol.cr turns it into Event#cancelled; the
+// interaction layer then ends the drag WITHOUT the release commit (no
+// swipe flick, no click) — otherwise the finger velocity at the
+// takeover moment committed a page flip while the user was only
+// starting a zoom.
+#define SH_MOD_TOUCH_CANCEL 0x1000u
 #endif
 
 #if defined(__ANDROID__) || defined(SH_IOS)
@@ -3463,7 +3473,8 @@ static void sh_mac_pinch(float factor);
 // declared here because the touch synthesis below precedes the ring):
 // legacy single-thread loop → Crystal's callback; the detached loop →
 // the event ring + a doorbell wake for A's worker.
-static void sh_android_emit(int type, float mx, float my, float sx, float sy);
+static void sh_android_emit(int type, float mx, float my, float sx, float sy,
+                            unsigned mods);
 #endif
 
 #if defined(__ANDROID__)
@@ -3487,12 +3498,12 @@ static bool      g_tch_pan = false;
 static float     g_tch_pan_x, g_tch_pan_y; // last 2-finger centroid (fb px)
 static float     g_tch_dist = 0.0f;        // last 2-finger distance (fb px)
 
-static void sh_tch_pointer(int type, float x, float y) {
-    sh_android_emit(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f);
+static void sh_tch_pointer(int type, float x, float y, unsigned mods) {
+    sh_android_emit(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f, mods);
 }
 static void sh_tch_scroll(float dx_px, float dy_px) {
     sh_android_emit(SAPP_EVENTTYPE_MOUSE_SCROLL, 0.0f, 0.0f,
-                     dx_px / g_android_ppp, dy_px / g_android_ppp);
+                     dx_px / g_android_ppp, dy_px / g_android_ppp, 0u);
 }
 
 static void sh_handle_touch(const sapp_event* ev) {
@@ -3504,11 +3515,14 @@ static void sh_handle_touch(const sapp_event* ev) {
             g_tch_x = ev->touches[0].pos_x;
             g_tch_y = ev->touches[0].pos_y;
             g_tch_down = true;
-            sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_DOWN, g_tch_x, g_tch_y);
+            sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_DOWN, g_tch_x, g_tch_y, 0u);
         } else {
-            // second finger: release the pointer, pan takes over
+            // second finger: release the pointer, pan takes over — the
+            // CANCELLED release (SH_MOD_TOUCH_CANCEL): a takeover, not
+            // a lift; no swipe commit may ride the finger's velocity
             if (g_tch_down) {
-                sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_tch_x, g_tch_y);
+                sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_tch_x, g_tch_y,
+                               SH_MOD_TOUCH_CANCEL);
                 g_tch_down = false;
                 g_tch_id = (uintptr_t)-1;
             }
@@ -3532,7 +3546,7 @@ static void sh_handle_touch(const sapp_event* ev) {
                 float d = sh_pinch_dist(&ev->touches[0], &ev->touches[1]);
                 if (g_tch_dist > 1.0f) {
                     sh_android_emit(SH_EVENT_PINCH, cx, cy, d / g_tch_dist,
-                                    0.0f);
+                                    0.0f, 0u);
                 }
                 g_tch_dist = d;
             }
@@ -3543,12 +3557,12 @@ static void sh_handle_touch(const sapp_event* ev) {
                 g_tch_id = ev->touches[0].identifier;
                 g_tch_down = true;
                 sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_DOWN,
-                               ev->touches[0].pos_x, ev->touches[0].pos_y);
+                               ev->touches[0].pos_x, ev->touches[0].pos_y, 0u);
             }
             if (g_tch_down && ev->touches[0].identifier == g_tch_id) {
                 g_tch_x = ev->touches[0].pos_x;
                 g_tch_y = ev->touches[0].pos_y;
-                sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_MOVE, g_tch_x, g_tch_y);
+                sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_MOVE, g_tch_x, g_tch_y, 0u);
             }
         }
         break;
@@ -3559,7 +3573,7 @@ static void sh_handle_touch(const sapp_event* ev) {
                          ? 0 : n - 1;
         if (remain <= 0) {
             if (g_tch_down) {
-                sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_tch_x, g_tch_y);
+                sh_tch_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_tch_x, g_tch_y, 0u);
                 g_tch_down = false;
             }
             g_tch_id = (uintptr_t)-1;
@@ -3593,8 +3607,8 @@ static bool      g_ios_down = false;
 static bool      g_ios_pinch = false;
 static float     g_ios_dist = 0.0f;       // last 2-finger distance (fb px)
 
-static void sh_ios_pointer(int type, float x, float y) {
-    sh_ios_emit(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f);
+static void sh_ios_pointer(int type, float x, float y, unsigned mods) {
+    sh_ios_emit(type + SH_EVENT_TOUCH_BASE, x, y, 0.0f, 0.0f, mods);
 }
 
 static void sh_ios_handle_touch(const sapp_event* ev) {
@@ -3602,9 +3616,12 @@ static void sh_ios_handle_touch(const sapp_event* ev) {
     switch (ev->type) {
     case SAPP_EVENTTYPE_TOUCHES_BEGAN:
         if (n >= 2) {
-            // second finger: release the pointer, pinch takes over
+            // second finger: release the pointer, pinch takes over — the
+            // CANCELLED release (SH_MOD_TOUCH_CANCEL): a takeover, not
+            // a lift; no swipe commit may ride the finger's velocity
             if (g_ios_down) {
-                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_ios_x, g_ios_y);
+                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_ios_x, g_ios_y,
+                               SH_MOD_TOUCH_CANCEL);
                 g_ios_down = false;
                 g_ios_id = (uintptr_t)-1;
             }
@@ -3616,8 +3633,8 @@ static void sh_ios_handle_touch(const sapp_event* ev) {
             g_ios_y = ev->touches[0].pos_y;
             g_ios_down = true;
             // trailing hover-sync move first, like the desktop tap path
-            sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_MOVE, g_ios_x, g_ios_y);
-            sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_DOWN, g_ios_x, g_ios_y);
+            sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_MOVE, g_ios_x, g_ios_y, 0u);
+            sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_DOWN, g_ios_x, g_ios_y, 0u);
         }
         break;
     case SAPP_EVENTTYPE_TOUCHES_MOVED:
@@ -3626,7 +3643,7 @@ static void sh_ios_handle_touch(const sapp_event* ev) {
             float cy = (ev->touches[0].pos_y + ev->touches[1].pos_y) * 0.5f;
             float d = sh_pinch_dist(&ev->touches[0], &ev->touches[1]);
             if (g_ios_dist > 1.0f) {
-                sh_ios_emit(SH_EVENT_PINCH, cx, cy, d / g_ios_dist, 0.0f);
+                sh_ios_emit(SH_EVENT_PINCH, cx, cy, d / g_ios_dist, 0.0f, 0u);
             }
             g_ios_dist = d;
         } else if (n == 1 && !g_ios_pinch) {
@@ -3637,11 +3654,11 @@ static void sh_ios_handle_touch(const sapp_event* ev) {
                 g_ios_x = ev->touches[0].pos_x;
                 g_ios_y = ev->touches[0].pos_y;
                 g_ios_down = true;
-                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_DOWN, g_ios_x, g_ios_y);
+                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_DOWN, g_ios_x, g_ios_y, 0u);
             } else if (ev->touches[0].identifier == g_ios_id) {
                 g_ios_x = ev->touches[0].pos_x;
                 g_ios_y = ev->touches[0].pos_y;
-                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_MOVE, g_ios_x, g_ios_y);
+                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_MOVE, g_ios_x, g_ios_y, 0u);
             }
         }
         break;
@@ -3652,7 +3669,7 @@ static void sh_ios_handle_touch(const sapp_event* ev) {
                          ? 0 : n - 1;
         if (remain <= 0) {
             if (g_ios_down) {
-                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_ios_x, g_ios_y);
+                sh_ios_pointer(SAPP_EVENTTYPE_MOUSE_UP, g_ios_x, g_ios_y, 0u);
                 g_ios_down = false;
             }
             g_ios_id = (uintptr_t)-1;
@@ -10205,7 +10222,12 @@ void egui_cr_update_texture(uint32_t view_id, int w, int h, const void* rgba8) {
     if (g_sg_down) return;
 
     if (!sh_run_direct()) {
-        if (view_id) sh_texop_queue(SH_TEX_UPDATE, view_id, w, h, 0, rgba8,
+        // stream=1: a stream feed repaints the SAME image every frame —
+        // it must never park in the defer FIFO (sh_rt_frame), where it
+        // would double-update against the next packet's op and trip
+        // sokol's VALIDATE_UPDIMG_ONCE abort. Deferring it is pointless
+        // anyway: the next frame's pixels supersede it.
+        if (view_id) sh_texop_queue(SH_TEX_UPDATE, view_id, w, h, 1, rgba8,
                                     (size_t)w * h * 4, 0);
         return;
     }
@@ -12767,7 +12789,8 @@ static void sh_mac_pinch(float factor) {
 // the legacy single-thread loop, into the event ring (plus a doorbell
 // wake) when detached — this runs on the UIKit main thread either way,
 // A's worker drains the ring.
-static void sh_ios_emit(int type, float mx, float my, float sx, float sy) {
+static void sh_ios_emit(int type, float mx, float my, float sx, float sy,
+                        unsigned mods) {
     if (sh_detached()) {
         sh_event_rec_t rec;
         memset(&rec, 0, sizeof rec);
@@ -12776,11 +12799,12 @@ static void sh_ios_emit(int type, float mx, float my, float sx, float sy) {
         rec.my = my;
         rec.sx = sx;
         rec.sy = sy;
+        rec.mods = mods;
         sh_ring_push(&rec);
         sh_wake_a(SH_WAKE_EVENTS);
         return;
     }
-    if (g_event) g_event(type, mx, my, sx, sy, 0, 0, 0, 0);
+    if (g_event) g_event(type, mx, my, sx, sy, mods, 0, 0, 0);
 }
 #endif
 
@@ -12789,7 +12813,8 @@ static void sh_ios_emit(int type, float mx, float my, float sx, float sy) {
 // of sh_ios_emit): legacy — straight into Crystal's callback; the
 // detached loop — into the event ring (this runs on sokol's C loop
 // thread, A's worker drains the ring).
-static void sh_android_emit(int type, float mx, float my, float sx, float sy) {
+static void sh_android_emit(int type, float mx, float my, float sx, float sy,
+                            unsigned mods) {
     if (sh_detached()) {
         sh_event_rec_t rec;
         memset(&rec, 0, sizeof rec);
@@ -12798,11 +12823,12 @@ static void sh_android_emit(int type, float mx, float my, float sx, float sy) {
         rec.my = my;
         rec.sx = sx;
         rec.sy = sy;
+        rec.mods = mods;
         sh_ring_push(&rec);
         sh_wake_a(SH_WAKE_EVENTS);
         return;
     }
-    if (g_event) g_event(type, mx, my, sx, sy, 0, 0, 0, 0);
+    if (g_event) g_event(type, mx, my, sx, sy, mods, 0, 0, 0);
 }
 #endif
 
@@ -16124,7 +16150,18 @@ static double g_dbg_tick_log_at = 0.0;
 // (SH_OP_TEX unknown-id — контракт асинхронного лоадера). Только
 // пиксельные create/update юзерских текстур: глиф-атлас (r8),
 // видео-кадры (fd) и стриминговые поверхности не паркуются.
+//
+// БЕЛАЯ ВСПЫШКА (2026-12-17, Huawei): белый фолбэк — ок для плитки,
+// въезжающей при скролле, но НЕ ок для подмены уже видимой текстуры
+// (лестница просмотрщика: бокс 12-13 МБ приземлился, poll подменил
+// слот и снёс старую текстуру — а аплоад новой в бюджет 3 мс не
+// влезает, паркуется → кадр рисует белым, доезжает через 1-3 тика;
+// полный кадр 93 МБ белел бы ~полсекунды). Крупные аплоады (>2 МБ)
+// редки — по одному на ступень качества: их НЕ паркуем, они едут в
+// тике целиком (один пропущенный vsync вместо вспышки). Бёрсты
+// мелких плиток паркуются по-прежнему — их и лечил PERFECT_SCROLL.
 #define SH_TEX_BUDGET_S 0.003
+#define SH_TEX_DEFER_MIN_BYTES (2 * 1024 * 1024)
 #define SH_TEX_DEFER_MAX 64
 static sh_texop_t g_defer[SH_TEX_DEFER_MAX];
 static int g_defer_n = 0;
@@ -16194,6 +16231,26 @@ static void sh_rt_frame(void) {
     g_pkt = NULL;
     sh_mx_unlock(&g_pkt_mx);
 
+    // VALIDATE_UPDIMG_ONCE (sokol panic → abort): a parked upload and a
+    // NEWER op for the same id in the fresh packet would BOTH run in
+    // this tick — two sg_update_image on one image in one frame. The
+    // fresh op carries the newer pixels; drop the parked one.
+    if (fresh) {
+        for (int i = 0; i < g_defer_n; i++) {
+            int drop = 0;
+            for (int j = 0; j < fresh->pre_n; j++) {
+                if (fresh->pre[j].id == g_defer[i].id) { drop = 1; break; }
+            }
+            if (drop) {
+                sh_texop_free(&g_defer[i]);
+                memmove(&g_defer[i], &g_defer[i + 1],
+                        (size_t)(g_defer_n - i - 1) * sizeof(sh_texop_t));
+                g_defer_n--;
+                i--;
+            }
+        }
+    }
+
     // ── upload budget (PERFECT_SCROLL): отложенные аплоады доезжают
     // первыми — порядок тот же, ОДНО общее окно бюджета с pre-ops ниже
     // (два отдельных окна дали 3+3=6 мс tex на тик — хуже рывков, чем
@@ -16244,6 +16301,7 @@ static void sh_rt_frame(void) {
             // очереди; слот пакета зануляем, чтобы free не двойной)
             if (op->data && !op->r8 && !op->stream &&
                 (op->kind == SH_TEX_CREATE || op->kind == SH_TEX_UPDATE) &&
+                (size_t)op->w * op->h * 4 <= SH_TEX_DEFER_MIN_BYTES &&
                 sh_now() - tex_bt > SH_TEX_BUDGET_S &&
                 g_defer_n < SH_TEX_DEFER_MAX) {
                 g_defer[g_defer_n++] = *op;
@@ -16409,7 +16467,11 @@ static void sh_rr_tick(void) {
     if (sh_rr_last > 0.0) {
         double iv = now - sh_rr_last;
         if (iv > 0.012 && iv < 0.05) { // skipped refresh, not a pause
+#if defined(__ANDROID__)
             __android_log_print(3, "egui_cr", "R gap %.1fms", iv * 1000.0);
+#else
+            fprintf(stderr, "egui_cr: R gap %.1fms\n", iv * 1000.0);
+#endif
         }
         if (iv > 0.0 && iv < 0.05) { // pause/resume gaps excluded
             sh_rr_iv[sh_rr_i] = iv;

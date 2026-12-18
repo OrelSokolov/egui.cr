@@ -876,8 +876,10 @@ module Egui
       # Встроенная страница «Отладка» (main/settings/debug) — доступна в
       # каждом приложении по умолчанию; только когда приложение вообще
       # объявило страницы (иначе сохраняем старое «нет страниц — нет
-      # рендера»). См. egui/debug_page.cr.
-      DebugPage.declare(r) if r.declared_pages?
+      # рендера»). Там же применяется сохранённый «Режим оформления»
+      # (форс вьюпорта media-условий — с первого кадра). См.
+      # egui/debug_page.cr.
+      DebugPage.declare(r, self) if r.declared_pages?
       r.render
     end
 

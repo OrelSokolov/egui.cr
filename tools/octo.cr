@@ -16,7 +16,10 @@
 #   octo installer <android|ios|macos|…>          shippable signed artifacts
 #   octo devices list / search                    ~/.octo/devices.yml + live scan
 #   octo device add <ip|serial|udid> <name>       register a named device
-#   octo device add android <name> [ip:port] <code> pair over wifi (adb pair)
+#   octo device add android                       wifi pairing wizard (asks
+#                                                 name / ip:port / code one
+#                                                 by one, mDNS auto-detect)
+#   octo device add android <name> [ip:port] <code> the same, non-interactive
 #   octo device connect <name>                    reconnect a wifi android
 #                                                 (mDNS rediscovery + ro.serialno)
 #
@@ -66,7 +69,9 @@ module Egui
         octo devices list                             named devices + status + built-ins
         octo devices search                           scan adb/simctl/devicectl for hardware
         octo device add <ip|serial|udid> <name>       register in ~/.octo/devices.yml
-        octo device add android <name> [ip:port] <code> pair over wifi (pairing dialog)
+        octo device add android                       wifi pairing wizard (3 questions:
+                                                       name, ip:port, one-time code)
+        octo device add android <name> [ip:port] <code> the same, non-interactive
         octo device connect <name>                    reconnect a wifi android (mDNS + id)
         octo device rm <name> / serial <name>         forget one / print its id
         octo screens init                             scaffold screens/ mockup sources
@@ -309,22 +314,42 @@ module Egui
       sub = argv.shift? || raise "usage: octo device <add|rm|serial> …"
       case sub
       when "add"
-        # `octo device add android <name> [ip:port] <code>` — wifi
-        # pairing (adb pair) with the one-time code from the phone's
-        # pairing dialog; the plain 2-arg form stays as it was.
+        # `octo device add android …` — wifi pairing (adb pair) with the
+        # one-time code from the phone's pairing dialog. The full
+        # spelling `<name> <ip:port> <code> [<connect-port>]` (and the
+        # historical `<name> <code>` with mDNS auto-detect) stays
+        # non-interactive; any missing field drops into the wizard
+        # instead of a usage error — bare `octo device add android`
+        # asks for everything.
         if argv.first? == "android"
           argv.shift
-          name = argv.shift? || raise "usage: octo device add android <name> [ip:port] <code>"
-          case argv.size
-          when 0    then raise "missing pairing code — usage: octo device add android <name> [ip:port] <code>"
-          when 1    then Devices.pair_add(name, nil, argv[0])
-          when 2    then Devices.pair_add(name, argv[0], argv[1])
-          else raise "unexpected extra args: #{argv.skip(2).join(" ")}"
+          name = argv.shift?
+          case
+          when name.nil? then Devices.pair_wizard
+          when argv.empty?
+            Devices.pair_wizard(name: name)
+          when argv.size == 1
+            arg = argv[0]
+            if arg =~ /^\d{4,8}$/
+              Devices.pair_add(name, nil, arg)
+            elsif arg =~ /^(\d{1,3}\.){3}\d{1,3}:\d+$/
+              Devices.pair_wizard(name: name, pair_addr: arg)
+            else
+              raise "expected the pairing code (digits) or ip:port after <name>, got: #{arg.inspect} — or just `octo device add android` for the wizard"
+            end
+          when argv.size == 2
+            Devices.pair_add(name, argv[0], argv[1])
+          when argv.size == 3
+            port = argv[2]
+            raise "expected the connect port (digits from the phone's Wireless debugging screen), got: #{port.inspect}" unless port =~ /^\d{1,5}$/
+            Devices.pair_add(name, argv[0], argv[1], port)
+          else
+            raise "unexpected extra args: #{argv.skip(3).join(" ")}"
           end
         elsif argv.first? == "ios"
           raise "ios devices have no pairing code — add by UDID: octo device add <udid> <name>"
         else
-          addr = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
+          addr = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name> — wifi pairing: `octo device add android` (wizard)"
           name = argv.shift? || raise "usage: octo device add <ip|serial|udid> <name>"
           raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
           Devices.add(addr, name)

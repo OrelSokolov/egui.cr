@@ -21,6 +21,12 @@
 # роутов (не при показе — HUD должен висеть с первого кадра), env-
 # переменные (EGUI_BENCH и родня) при заданном значении имеют приоритет
 # над файлом.
+#
+# «Режим оформления» — переключение @media-слоя стилей на лету (см.
+# StyleSheet#forced_media=): форс подменяет вьюпорт, media-правила
+# приложения и дефолтной темы матчатся по нему — дизайн видно в любом
+# окне и на любом устройстве, выбор персистится как строка в том же
+# каталоге.
 
 module Egui
   module DebugPage
@@ -105,9 +111,12 @@ module Egui
     # участвует; регистрация стоит дёшево (страница не на стеке — не
     # рисуется). Здесь же — раз при первом вызове — применяются
     # сохранённые флаги: до первого рендера, чтобы HUD с первого кадра
-    # (контракт приложений раньше).
-    def self.declare(r : Router) : Nil
+    # (контракт приложений раньше). Сохранённый «Режим оформления»
+    # применяется так же (форс вьюпорта живёт с первого кадра, страница
+    # может ни разу не открыться).
+    def self.declare(r : Router, ctx : Context) : Nil
       boot_flags
+      apply_media_mode(ctx, media_mode)
       r.page(ADDRESS, title: TITLE, &page_block)
     end
 
@@ -147,6 +156,10 @@ module Egui
         c.add(SectionTitle.new("ДИАГНОСТИКА"))
       end
       bottom = cell(ui, x, bottom + GAP, w) { |c| diagnostics_card(c) }
+      bottom = cell(ui, x, bottom + GAP, w) do |c|
+        c.add(SectionTitle.new("ОФОРМЛЕНИЕ"))
+      end
+      bottom = cell(ui, x, bottom + GAP, w) { |c| mode_card(c) }
       bottom = cell(ui, x, bottom + GAP, w) do |c|
         c.add(SectionTitle.new("СОСТОЯНИЕ"))
       end
@@ -230,6 +243,81 @@ module Egui
       on_flip.call(!checked) if resp.clicked? && !switched
     end
 
+    # ── секция «Оформление»: режим @media-слоя стилей ─────────────────
+    # Синтетические вьюпорты форса (логические точки): мобильный — под
+    # брейкпоинтом DefaultTheme::MOBILE_MAX (600), десктоп — над; авто —
+    # живой вьюпорт окна/устройства.
+    MOBILE_VIEWPORT  = {390.0, 844.0}
+    DESKTOP_VIEWPORT = {1280.0, 800.0}
+
+    @@media_mode : String? = nil
+
+    # Текущий режим (ленивое чтение файла, дальше — память): auto /
+    # mobile / desktop.
+    def self.media_mode : String
+      @@media_mode ||= (Prefs.value?("media_mode") || "auto")
+    end
+
+    private def self.media_mode=(mode : String) : Nil
+      @@media_mode = mode
+      Prefs.write("media_mode", mode)
+    end
+
+    # Применить режим к теме контекста: форс вьюпорта media-условий
+    # (StyleSheet#forced_media=), nil = живой вьюпорт. Каждый кадр из
+    # #declare — дёшево (ранний выход при том же значении), переживает
+    # подмену темы приложением.
+    def self.apply_media_mode(ctx : Context, mode : String) : Nil
+      ctx.stylesheet.forced_media =
+        case mode
+        when "desktop" then DESKTOP_VIEWPORT
+        when "mobile"  then MOBILE_VIEWPORT
+        else                nil
+        end
+    end
+
+    private def self.mode_card(ui : Ui) : Nil
+      current = media_mode
+      card = Card.new(id: "debug_mode_card") { |inner|
+        mode_row(inner, "Авто", "настоящий вьюпорт окна/устройства",
+          current == "auto", "auto")
+        mode_row(inner, "Мобильный",
+          "узкий вьюпорт — мобильные @media-правила стилей",
+          current == "mobile", "mobile")
+        mode_row(inner, "Десктоп",
+          "широкий вьюпорт — desktop-слой @media-правил стилей",
+          current == "desktop", "desktop", last: true)
+      }
+      card.element_class = "card-list"
+      ui.add(card)
+    end
+
+    # Строка-радио режима: точка в трейлинг-слоте, тап по строке
+    # выбирает то же (radio «съедает» свой тап).
+    private def self.mode_row(ui : Ui, title : String, subtitle : String,
+                              selected : Bool, value : String,
+                              last : Bool = false) : Nil
+      picked = false
+      resp = ui.list_tile(title, subtitle, id: "debug_mode_#{value}",
+        divider: !last) do |t|
+        radio = t.radio(selected, "")
+        if radio.changed?
+          picked = true
+          media_mode_pick(ui.ctx, value)
+        end
+      end
+      media_mode_pick(ui.ctx, value) if resp.clicked? && !picked
+    end
+
+    # Выбор режима: персист + форс на лету — flip роняет кэш резолва
+    # стилей, следующий кадр перекрашивается целиком.
+    private def self.media_mode_pick(ctx : Context, value : String) : Nil
+      return if value == media_mode
+      self.media_mode = value
+      apply_media_mode(ctx, value)
+      ctx.request_repaint
+    end
+
     # ── секция «Состояние»: живые метрики ────────────────────────────
     private def self.state_card(ui : Ui) : Nil
       b = bench
@@ -284,6 +372,20 @@ module Egui
 
       def self.write(name : String, value : Bool) : Nil
         File.write(File.join(dir, name), value ? "on" : "off")
+      rescue
+        # best effort — диагностика не должна ронять приложение
+      end
+
+      # Строковое значение (не флаг): «Режим оформления» хранит
+      # auto/mobile/desktop тем же файлом в том же каталоге.
+      def self.value?(name : String) : String?
+        File.read(File.join(dir, name)).strip
+      rescue
+        nil
+      end
+
+      def self.write(name : String, value : String) : Nil
+        File.write(File.join(dir, name), value)
       rescue
         # best effort — диагностика не должна ронять приложение
       end

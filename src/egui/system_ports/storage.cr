@@ -613,6 +613,22 @@ module Egui
         {% end %}
       end
 
+      # Шов генерации дисковых плиток: ImageLoader зовёт ПОСЛЕ полного
+      # read+decode УСПЕШНОЙ бокс-джобы (миниатюра ОС не нашлась —
+      # иначе decode ушёл бы по быстрому пути #thumbnail_bytes?):
+      # хост может сохранить уменьшенную плитку, чтобы следующий
+      # холодный старт / TTL-ревалид слота прочитал килобайты вместо
+      # полного кадра. box_w/box_h — бокс джобы (хост сам решает,
+      # какой класс класть; nil — полный кадр). Дефолт — no-op:
+      # gallery-набор виджетов подменяет его дисковым LRU плиток
+      # (widgets/tile_cache.cr), приложения без набора ничего не
+      # замечают
+      def self.store_tile(path : String, mtime : Int64, rgba : Bytes,
+                          w : Int32, h : Int32, box_w : Int32?,
+                          box_h : Int32?) : Nil
+        nil
+      end
+
       # Desktop leg of #video_thumbnail_bytes?: the sokol driver wires
       # its shim's egui_cr_desktop_media_thumbnail here (macOS QuickLook /
       # Windows thumbcache → JPEG bytes, copied out of the shim's malloc).

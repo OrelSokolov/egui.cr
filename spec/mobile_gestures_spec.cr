@@ -283,6 +283,39 @@ describe Egui::Pager do
     changed.should be_false
   end
 
+  # Regression (gallery photo-viewer): a ONE-page app-driven jump
+  # (|prev + page*step| == step, not >) skipped the external-jump snap
+  # and left the finger-era offset in the Memory cell. The next press
+  # anchored its drag from the stale offset, so a ZERO-travel tap
+  # released as a full-page commit — a viewer tap paged the film and
+  # closed the player. At rest the cell must hold the settled target.
+  it "re-anchors the offset cell after a one-page jump; a zero-travel tap does not page" do
+    ctx = Egui::Context.new
+    page = 1
+    fired = [] of Int32
+    draw = ->(c : Egui::Context) do
+      c.window("demo") do |ui|
+        ui.pager(3, page, id: "cell_pg",
+          on_change: ->(i : Int32) { page = i; fired << i }) do |pu, i|
+          pu.label("Page #{i}")
+        end
+      end
+    end
+    2.times { g_run(ctx, draw) } # settle on page 1
+    page = 0                     # app-driven ONE-page jump 1 → 0
+    3.times { g_run(ctx, draw) }
+    cell = Egui::Id.from("cell_pg").child(Egui::Pager::OFFSET_SALT)
+    ctx.memory.data.get_f64(cell).should eq 0.0 # the settled target
+
+    vp = ctx.memory.widget_rects[Egui::Id.from("cell_pg")]
+    c = vp.center
+    g_run(ctx, draw, [g_moved(c), g_pressed(c)])
+    g_run(ctx, draw, [g_released(c)])
+    2.times { g_run(ctx, draw) }
+    page.should eq 0
+    fired.should be_empty
+  end
+
   it "resolves the pager class height key" do
     ctx = Egui::Context.new
     ctx.stylesheet.rule("pager", Egui::StyleVars{"height" => 120.0})

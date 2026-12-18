@@ -186,6 +186,13 @@ module Egui
     # finger contact — it cancels any OS momentum in flight. Gesture
     # widgets use it to restart a consumed gesture (see NavGesture).
     getter? scroll_began : Bool
+    # True when this RELEASE is a multitouch takeover, not the user
+    # lifting the finger (the touch shims mark the synthesized MOUSE_UP
+    # of a second finger landing — the pinch takes the gesture over;
+    # see backend/sokol_shim.c SH_MOD_TOUCH_CANCEL). The interaction
+    # layer ends the drag without the release commit: no swipe flick
+    # rides the finger's velocity, no click fires.
+    getter? cancelled : Bool
 
     def initialize(@type : Type, @pos : Pos2? = nil,
                    @button : PointerButton = :primary,
@@ -200,7 +207,8 @@ module Egui
                    @scroll_gesture : Bool = false,
                    @scroll_momentum : Bool = false,
                    @scroll_end : Bool = false,
-                   @scroll_began : Bool = false)
+                   @scroll_began : Bool = false,
+                   @cancelled : Bool = false)
     end
 
     def self.pointer_moved(pos : Pos2, from_touch : Bool = false) : Event
@@ -214,9 +222,10 @@ module Egui
     end
 
     def self.pointer_released(pos : Pos2, button : PointerButton = :primary,
-                              from_touch : Bool = false) : Event
+                              from_touch : Bool = false,
+                              cancelled : Bool = false) : Event
       new(:pointer_button_released, pos: pos, button: button,
-        from_touch: from_touch)
+        from_touch: from_touch, cancelled: cancelled)
     end
 
     def self.scroll(delta : Vec2, precise : Bool = false,
@@ -353,6 +362,13 @@ module Egui
     # the first finger event.
     getter? touch_pointer : Bool
 
+    # True when this frame's pointer release was a MULTITOUCH TAKEOVER
+    # (a second finger landed; the touch shim released the pointer — see
+    # Event#cancelled). The interaction layer skips the release
+    # classification: the drag ends with no drag_stopped (no swipe
+    # commit) and no click. A pinch starting over a pager must not page.
+    getter? pointer_cancelled : Bool
+
     # Touch-first platform (the Android/iOS backends): the initial
     # touch_pointer seed — see the getter above.
     TOUCH_FIRST = {{ flag?(:android) || flag?(:ios) }}
@@ -407,6 +423,7 @@ module Egui
                    @zoom_delta : Float64 = 1.0,
                    @zoom_pos : Pos2? = nil,
                    @touch_pointer : Bool = TOUCH_FIRST,
+                   @pointer_cancelled : Bool = false,
                    @seconds_since_activity : Float64 = 0.0,
                    @scroll_precise : Bool = false,
                    @scroll_gesture : Bool = false,
@@ -512,6 +529,7 @@ module Egui
       zoom_delta = 1.0
       zoom_pos : Pos2? = nil
       touch_pointer = @touch_pointer
+      pointer_cancelled = false
       scroll_precise = false
       scroll_gesture = false
       scroll_momentum = false
@@ -547,6 +565,7 @@ module Egui
             down = false
             released = true
             pos = e.pos unless e.pos.nil?
+            pointer_cancelled ||= e.cancelled?
           elsif e.button.secondary?
             secondary_down = false
             secondary_released = true
@@ -628,6 +647,7 @@ module Egui
       @zoom_delta = zoom_delta
       @zoom_pos = zoom_pos
       @touch_pointer = touch_pointer
+      @pointer_cancelled = pointer_cancelled
       @seconds_since_activity = seconds_since_activity
       @scroll_precise = scroll_precise
       @scroll_gesture = scroll_gesture

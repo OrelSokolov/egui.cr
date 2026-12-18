@@ -161,8 +161,15 @@ widget :screen do |node, ui, ctx, rt, r|
     # ScrollArea.offset/set_offset_y): страницы с автопрокруткой
     # (логи, чат) ведут смещение из кода приложения.
     scroll_id = Egui::ExmlMobile.attr_s(b, rt, "id")
+    # `virtual="true"` на screen-body — та же семантика, что у
+    # standalone-виджета: repeat-строки вне полосы не строятся
+    # (длинные ленты — очередь хэшей на тысячи файлов). Без этого
+    # флаг на вложенном в <screen> body молча игнорировался — список
+    # строил все строки каждый кадр.
+    virtual = Egui::ExmlMobile.attr_b(b, rt, "virtual", false)
     ui.scroll_area(max_height: body_h,
-      id: scroll_id ? Egui::Id.from(scroll_id) : nil) { |inner|
+      id: scroll_id ? Egui::Id.from(scroll_id) : nil,
+      virtual: virtual) { |inner|
       r.render_each(b, inner, ctx, rt) }
   end
   rest.each { |c| r.render(c, ui, ctx, rt) }

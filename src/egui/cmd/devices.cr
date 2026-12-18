@@ -7,10 +7,25 @@
 #   octo devices search            scan adb / simctl / devicectl for hardware
 #   octo device add <addr> <name>  register: ip, adb serial or Apple UDID
 #                                  (the platform is auto-detected)
-#   octo device add android <name> [ip:port] <code>
-#                                  wifi pairing: `adb pair` with the one-time
-#                                  code from the phone's pairing dialog, then
-#                                  register — same wifi network only
+#   octo device add android         wifi pairing wizard: asks for the
+#                                  name, the pairing ip:port (mDNS
+#                                  auto-detect when the pairing dialog
+#                                  is open) and the one-time code one
+#                                  by one — every answer is re-asked,
+#                                  never a usage error; after pairing
+#                                  it asks for the connect port (the
+#                                  Wireless debugging screen's ip:port)
+#   octo device add android <name> [ip:port] <code> [port]
+#                                  the non-interactive spelling of the
+#                                  same flow: `adb pair` with the code
+#                                  from the phone's pairing dialog,
+#                                  then register — same wifi network
+#                                  only; a missing field falls back
+#                                  into the wizard; the trailing port
+#                                  (the Wireless debugging screen's
+#                                  ip:port) is `adb connect`-ed right
+#                                  after pairing instead of the slow
+#                                  mDNS wait
 #   octo device connect <name>     force the wifi reconnect flow for one
 #                                  device (mDNS rediscovery + identity)
 #   octo device rm <name>          forget a device
@@ -562,16 +577,24 @@ module Egui
         puts "  octo deploy #{name} # release build onto live hardware"
       end
 
-      # `octo device add android <name> [<ip:port>] <code>` — pair a
-      # phone over wifi and register it. The pairing address: the
-      # explicit one, else the single `_adb-tls-pairing._tcp` service
-      # adb sees right now (the pairing dialog advertises it via mDNS —
-      # same wifi network only). Pairing and connect ports differ, so
-      # after `adb pair` the phone is waited for on its current
-      # `_adb-tls-connect._tcp` port (`adb connect`), then saved by
-      # host + model like any other wifi entry. The code is one-time
-      # and is never stored.
-      def self.pair_add(name : String, pair_addr : String?, code : String) : Nil
+      # `octo device add android <name> [<ip:port>] <code> [<port>]` —
+      # pair a phone over wifi and register it. The pairing address:
+      # the explicit one, else the single `_adb-tls-pairing._tcp`
+      # service adb sees right now (the pairing dialog advertises it
+      # via mDNS — same wifi network only). Pairing and connect ports
+      # differ, so after `adb pair` the phone is waited for on its
+      # current `_adb-tls-connect._tcp` port (`adb connect`), then
+      # saved by host + model like any other wifi entry. The code is
+      # one-time and is never stored. The optional connect port — the
+      # port half of the ip:port line on the phone's Wireless
+      # debugging main screen — is `adb connect`-ed right after
+      # pairing, skipping the slow mDNS wait (adb's mDNS backend
+      # stays empty on many macOS hosts, so the wait would time out).
+      # The wizard supplies that port via a block asked AFTER pairing:
+      # the pairing dialog covers the main screen until then, and the
+      # one-time code should be consumed first; an explicit
+      # connect_port always wins.
+      def self.pair_add(name : String, pair_addr : String?, code : String, connect_port : String? = nil, ask_port : (-> String?)? = nil) : Nil
         validate_name(name)
         raise "bad pairing code: #{code.inspect} (the digits from the phone's pairing dialog)" unless code =~ /^\d{4,8}$/
         if addr = pair_addr
@@ -594,6 +617,8 @@ module Egui
           raise "pairing failed at #{addr} — #{out.presence || "exit #{status.exit_code}"} (the code is one-time: reopen the pairing dialog on the phone and retry)"
         end
 
+        connect_port = ask_port.call if !connect_port && ask_port
+        connect_if_wifi("#{host}:#{connect_port}") if connect_port
         transport = wait_for_wifi_transport!(host)
         entries[name] = Entry.new(name, "android", ip: host,
           port: transport[:serial].split(':', 2)[1]?, model: transport[:model],
@@ -602,6 +627,113 @@ module Egui
         puts "added #{name}: android #{entries[name].addr}#{transport[:model] ? " (#{transport[:model]})" : ""}"
         puts "  octo run #{name}    # build + install + launch"
         puts "  octo deploy #{name} # release build onto live hardware"
+      end
+
+      # The interactive form of pair_add — `octo device add android`
+      # with a missing field. Three questions, one at a time, each
+      # answer validated and re-asked (a wizard must never dead-end on
+      # a usage error); the fields already given on the command line
+      # are not asked again. Ctrl-D aborts with nothing saved. The
+      # connect port is a fourth question, but it is asked by
+      # pair_add AFTER pairing succeeds — the pairing dialog covers
+      # the main screen carrying that port until it closes.
+      def self.pair_wizard(name : String? = nil, pair_addr : String? = nil) : Nil
+        puts "Wifi pairing. Keep the phone unlocked, on the same wifi"
+        puts "network as this Mac: Settings → Developer options →"
+        puts "Wireless debugging."
+        puts
+        name = ask_name unless name
+        pair_addr = ask_pair_addr unless pair_addr
+        code = ask_pair_code
+        pair_add(name, pair_addr, code, ask_port: -> { ask_connect_port })
+      end
+
+      # One wizard question: the prompt, then the typed answer. EOF
+      # (Ctrl-D / no tty) aborts — the registry is untouched.
+      private def self.ask(prompt : String) : String
+        print prompt
+        STDOUT.flush
+        line = STDIN.gets || raise "wizard cancelled (no input) — nothing was saved"
+        line.strip
+      end
+
+      private def self.ask_name : String
+        loop do
+          name = ask("1/3  Device name for this phone (later `octo run <name>`),\n     e.g. POCO:\n> ")
+          next puts Cmd.red("  type a name — letters/digits/-/_") if name.empty?
+          begin
+            validate_name(name)
+          rescue e
+            next puts Cmd.red("  #{e.message}")
+          end
+          if load[name]?
+            next puts Cmd.red("  name already used: #{name} — `octo device rm #{name}` first or another name")
+          end
+          return name
+        end
+      end
+
+      private def self.ask_pair_addr : String
+        puts %(2/3  On the phone tap "Pair device with pairing code" — the)
+        puts %(     dialog shows an ip:port and digits; keep it open.)
+        loop do
+          addr = ask("     Pairing address from that dialog (Enter = find the phone):\n> ")
+          if addr.empty?
+            if (found = scan_pair_addr?)
+              puts "  found: #{Cmd.green(found)}"
+              return found
+            end
+            next # scan_pair_addr? already said why it failed
+          end
+          return addr if addr =~ /^(\d{1,3}\.){3}\d{1,3}:\d+$/
+          puts Cmd.red("  expected ip:port like 192.168.0.143:37123, got: #{addr}")
+        end
+      end
+
+      private def self.ask_pair_code : String
+        loop do
+          code = ask("3/3  Pairing code — the digits from the same dialog:\n> ")
+          return code if code =~ /^\d{4,8}$/
+          puts Cmd.red("  expected the digits shown in the dialog, got: #{code.inspect}")
+        end
+      end
+
+      # The connect port — the port half of the ip:port line on the
+      # phone's Wireless debugging MAIN screen (a different one than
+      # the pairing dialog's; it rotates every session). Asked AFTER
+      # pairing: the pairing dialog covers that screen until it
+      # closes, and the one-time code must be consumed first. mDNS
+      # discovery of the port is unreliable (adb's backend stays
+      # empty on many macOS hosts), so typing it skips the slow
+      # post-pairing wait; Enter keeps the mDNS auto-detect.
+      private def self.ask_connect_port : String?
+        loop do
+          port = ask("Paired. Port from the phone's Wireless debugging screen\n     (the top ip:port; Enter = detect):\n> ")
+          return nil if port.empty?
+          return port if port =~ /^\d{1,5}$/
+          puts Cmd.red("  expected a port number, got: #{port.inspect}")
+        end
+      end
+
+      # The mDNS scan behind the Enter answer of ask_pair_addr: the one
+      # `_adb-tls-pairing._tcp` service visible right now. nil (with a
+      # printed reason) when nothing or several phones advertise — the
+      # caller falls back to a typed address. Scans are slow (each
+      # dns-sd browse waits seconds), so a few attempts, not ten.
+      private def self.scan_pair_addr? : String?
+        print "  looking for the pairing service (mDNS, up to ~20s)…\n"
+        STDOUT.flush
+        3.times do |i|
+          services = mdns_services.select { |s| s[:type] == "_adb-tls-pairing._tcp" }
+          return services.first[:addr] if services.size == 1
+          if services.size > 1
+            puts Cmd.red("  several phones are pairing: #{services.map(&.[:addr]).join(", ")} — type the one to keep")
+            return nil
+          end
+          sleep 1.seconds unless i == 2
+        end
+        puts Cmd.red("  no pairing service visible — the dialog is open? type its ip:port manually")
+        nil
       end
 
       # The one pairing service visible right now, when no address was

@@ -113,6 +113,28 @@ describe "media conditions" do
     sheet.resolve("button").f64("padding.top", 0.0).should eq(4.0)
   end
 
+  it "forced_media overrides the live viewport (debug «Режим оформления»)" do
+    sheet = Egui::StyleSheet.new
+    sheet.rule("button", Egui::StyleVars{"padding.top" => 4.0})
+    sheet.rule("button", Egui::StyleVars{"padding.top" => 10.0},
+               media: "(max-width: 600px)")
+    sheet.viewport_width = 1200.0 # desktop live
+    sheet.resolve("button").f64("padding.top", 0.0).should eq(4.0)
+
+    # форс «Мобильный»: media-слой видит узкий вьюпорт, живая ширина
+    # больше не участвует
+    sheet.forced_media = {390.0, 844.0}
+    sheet.resolve("button").f64("padding.top", 0.0).should eq(10.0)
+    bag = sheet.resolve("button")
+    sheet.viewport_width = 500.0 # живая ширина гуляет — форс держит
+    sheet.resolve("button").should be(bag) # тот же закэшированный bag
+    sheet.resolve("button").f64("padding.top", 0.0).should eq(10.0)
+
+    # форс снят — обратно к живому вьюпорту
+    sheet.forced_media = nil
+    sheet.resolve("button").f64("padding.top", 0.0).should eq(10.0) # 500 < 600
+  end
+
   it ".ecss @media blocks parse, apply through the cascade, round-trip" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
       button { padding.top: 4.0; }

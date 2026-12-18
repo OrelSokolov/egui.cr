@@ -47,6 +47,7 @@ require "../capybara/png" # --screenshot PNG encode
   # MobileTray surface: the ongoing-notification-over-FGS bridge (the
   # tray's mobile twin, driver/mobile_tray_android.cr).
   require "./mobile_tray_android"
+  require "./background_tasks_android"
   # Alarm ring runner: AlarmManager arming + the EguiCrAlarmService FGS
   # (driver/alarm_android.cr, system_ports/alarm.cr is the port).
   require "./alarm_android"
@@ -1923,14 +1924,16 @@ module Egui
 
         # DEBUG MODE badge — the compile-time build marker: every app
         # built WITHOUT --release wears a small amber pill in the
-        # TOP-RIGHT corner, always, in every frame. The debug binary
+        # TOP-CENTER, always, in every frame. The debug binary
         # looks and quacks like the release one on the phone, but is
         # a different animal (unoptimized codegen: numeric loops run
         # 10-20× slower, an APK deployed from builds/ by `octo deploy
         # --now` carries no visible sign) — the badge is that sign.
         # Release builds compile the call out (see #show). Amber to
         # tell it from the HUD pills (all top-left): blue real-fps,
-        # green frame counter, white CPU estimate.
+        # green frame counter, white CPU estimate. The pill's black
+        # fill is translucent so whatever it floats over (app
+        # captions, menus) stays readable through it.
         DEBUG_PT = 15.0
 
         private def self.show_debug_badge(ctx : Context) : Nil
@@ -1941,10 +1944,10 @@ module Egui
           text = "DEBUG MODE"
           w = hud_width(ctx, text, DEBUG_PT)
           insets = ctx.safe_area
-          # top-right — the mirror of the HUD pills' top-left anchor:
-          # same chrome/safe-area insets, anchored at the right edge
-          # (the HUD pills never come here).
-          x1 = screen.max.x - 8.0 - insets.right
+          # top-center — same chrome/safe-area insets as the HUD pills'
+          # top-left anchor, but horizontally centered on the screen so
+          # it never sits on the HUD pills (top-left) or app controls
+          # (top-right corners).
           y0 = screen.min.y + (Sokol.chrome_active? ? 44.0 : 8.0 + insets.top)
           pad_x = 10.0
           pad_y = 6.0
@@ -1968,10 +1971,21 @@ module Egui
           saved_family = painter.text_family
           painter.text_family = nil
           begin
-            painter.rect(Rect.from_min_size(Pos2.new(x1 - w - pad_x * 2, y0),
-              Vec2.new(w + pad_x * 2, pill_h)), 6.0,
-              Color32.rgba(16, 16, 24, 208), Color32.rgba(90, 90, 110, 255), 1.0)
-            painter.text(Pos2.new(x1 - w - pad_x, yc),
+            pill_w = w + pad_x * 2
+            x0 = screen.min.x + (screen.width - pill_w) / 2.0
+            pill = Rect.from_min_size(Pos2.new(x0, y0), Vec2.new(pill_w, pill_h))
+            # Fill and stroke as SEPARATE commands. A fill+stroke rect
+            # decomposes via .border_overlay_layers into an opaque
+            # border plate UNDER the inset background — a translucent
+            # fill would composite over that plate and the pill would
+            # read as solid (measured: fill 0,0,0,128 over the 90,90,
+            # 110 plate = 45,45,55, fully opaque). A fill-only rect
+            # blends with the app content below; the stroke rides its
+            # own stroke-only rect (a thin ring, no plate) on top.
+            painter.rect(pill, 6.0, fill: Color32.rgba(0, 0, 0, 128))
+            painter.rect(pill, 6.0,
+              stroke_color: Color32.rgba(90, 90, 110, 255), stroke_width: 1.0)
+            painter.text(Pos2.new(x0 + pad_x, yc),
               text, DEBUG_PT, Color32.rgba(255, 170, 30, 255), bold: true)
           ensure
             painter.text_family = saved_family
@@ -2960,6 +2974,13 @@ module Egui
       # SH_EVENT_PINCH) — not a sapp_event_type value. mx/my = centroid
       # in framebuffer pixels, sx = multiplicative zoom factor.
       PINCH = 100
+      # The mods bit the touch shims set on the synthesized MOUSE_UP of a
+      # multitouch takeover (backend/sokol_shim.c, SH_MOD_TOUCH_CANCEL):
+      # a second finger landed and the pinch swallowed the pointer — the
+      # "release" is not the user lifting the finger, so no swipe commit
+      # may ride the finger's velocity (Event#cancelled → InputState
+      # #pointer_cancelled?).
+      TOUCH_CANCEL_MOD = 0x1000_u32
 
       # ---- runtime frame pacing (floating_fps.md) ---------------------
       # The present-rate lever: divide the monitor refresh instead of
@@ -3306,6 +3327,13 @@ module Egui
           # process (driver/alarm_android.cr) — AlarmManager arming,
           # delivery through Android.pump → Alarm.fire.
           Egui::SystemPorts::Alarm.use(Driver::AndroidAlarmRunner.new)
+          # BackgroundTasks: the job-progress FGS riding the tray
+          # service (driver/background_tasks_android.cr) — job fibers
+          # push progress through the JNI worker with the frame loop
+          # parked; «Стоп» clicks arrive through Android.pump (routed
+          # to the surface owner, see owns_surface?).
+          Egui::SystemPorts::BackgroundTasks.use(
+            Driver::AndroidBackgroundTasks.new)
         {% end %}
         Egui::ImageCodec.use(StbImageCodec.new)
         {% if flag?(:darwin) || flag?(:android) || flag?(:linux) || flag?(:win32) %}
@@ -5134,7 +5162,8 @@ module Egui
                    else        PointerButton::Primary
                    end
           @@events << Egui::Event.pointer_released(Egui::Pos2.new(mx, my), button,
-            from_touch: from_touch)
+            from_touch: from_touch,
+            cancelled: (mods & TOUCH_CANCEL_MOD) != 0)
         when MOUSE_SCROLL
           # sapp reports scroll_y > 0 for wheel-up; egui.cr's convention
           # is positive = content scrolls down → negate. The shim marks

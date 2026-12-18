@@ -589,8 +589,16 @@ module Egui
                   AsyncDialogs.note_delivered # force a frame to drain it
                   Events.enqueue(Events::RotationChanged.new(orientation))
                 end
-              when 4 # MobileTray action click (EguiCrTrayService button)
-                SystemPorts::MobileTray.enqueue_click(r.value)
+              when 4 # MobileTray action click (EguiCrTrayService
+                     # button). The service is shared: clicks belong
+                     # to whichever port currently owns the surface —
+                     # BackgroundTasks while it posts job progress,
+                     # MobileTray otherwise.
+                if SystemPorts::BackgroundTasks.owns_surface?
+                  SystemPorts::BackgroundTasks.enqueue_click(r.value)
+                else
+                  SystemPorts::MobileTray.enqueue_click(r.value)
+                end
               when 5 # Alarm fire (EguiCrAlarmService after AlarmManager
                      # delivery, a freshly woken Doze process included)
                 id = String.new(r.path.to_unsafe)
