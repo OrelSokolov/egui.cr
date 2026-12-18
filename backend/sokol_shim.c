@@ -16200,12 +16200,23 @@ static sh_atom_i sh_pos_valid;
 static sh_atom_i sh_fs_valid;
 static sh_atom_i sh_fs_state;
 
-// DIAG PERFECT_SCROLL (рывки при движении): безусловные крошки тика R —
-// тик длиннее 9 мс (бюджет 8.33 на 120 Гц) с разбивкой tex (аплоады
-// sg_update_image в sh_rt_frame ниже), и пропуск рефреша >12 мс
-// (sh_rr_tick). Логкат, тег egui_cr; не чаще строки в 100 мс.
+// DIAG PERFECT_SCROLL (рывки при движении): крошки тика R — тик длиннее
+// 9 мс (бюджет 8.33 на 120 Гц) с разбивкой tex (аплоады sg_update_image
+// в sh_rt_frame ниже), и пропуск рефреша >12 мс (sh_rr_tick). Логкат,
+// тег egui_cr; не чаще строки в 100 мс. Отладочные: включаются env-флагом
+// EGUI_R_DIAG (любое непустое значение), по умолчанию ВЫКЛЮЧЕНЫ.
 static double g_dbg_tex = 0.0;
 static double g_dbg_tick_log_at = 0.0;
+static int g_dbg_r_on = -1; // кэш EGUI_R_DIAG (-1 = ещё не прочитан)
+
+// Включены ли крошки тика R (R gap/R tick): getenv один раз, дальше кэш.
+static int sh_dbg_r_on(void) {
+    if (g_dbg_r_on < 0) {
+        const char* v = getenv("EGUI_R_DIAG");
+        g_dbg_r_on = (v && v[0]) ? 1 : 0;
+    }
+    return g_dbg_r_on;
+}
 
 // PERFECT_SCROLL (2026-12-17, «рывки растут с глубиной скролла»):
 // бюджет аплоадов текстур на тик. Замер: бёрст плиточных
@@ -16533,7 +16544,7 @@ static void sh_rr_tick(void) {
     double now = sh_now();
     if (sh_rr_last > 0.0) {
         double iv = now - sh_rr_last;
-        if (iv > 0.012 && iv < 0.05) { // skipped refresh, not a pause
+        if (sh_dbg_r_on() && iv > 0.012 && iv < 0.05) { // skipped refresh, not a pause
 #if defined(__ANDROID__)
             __android_log_print(3, "egui_cr", "R gap %.1fms", iv * 1000.0);
 #else
@@ -16695,7 +16706,8 @@ static void sh_rt_frame_cb(void) {
 #if defined(__ANDROID__)
     // DIAG PERFECT_SCROLL: тик R перерасходовал бюджет (8.33 на 120 Гц)
     // — вероятный источник рывка; tex = время sg_update_image.
-    {
+    // Только при EGUI_R_DIAG (по умолчанию выключено).
+    if (sh_dbg_r_on()) {
         double tick = sh_now() - dbg_enter;
         if (tick > 0.009 && sh_now() - g_dbg_tick_log_at > 0.1) {
             g_dbg_tick_log_at = sh_now();
