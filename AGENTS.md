@@ -89,7 +89,9 @@ JSON в `tmp/gc_synth/`); gogc-бинарь — при заданном `GOGC_CR
 миграция `db/migrate/` + стаб `src/models/` + вязка require/AR-зависимости,
 грамматика полей как в Rails/crails), `octo build desktop|android|ios`,
 `octo run …` (adb /
-simctl, бут эмулятора/симулятора при отсутствии). Платформенные ассеты
+simctl, бут эмулятора/симулятора при отсутствии), `octo logs <device>`
+(logcat текущего приложения: pid-фильтр, тег `egui_cr` как фолбэк,
+когда процесс не запущен — `src/egui/cmd/logs.cr`). Платформенные ассеты
 (манифест, IME-мост, Info.plist, main.c) живут в
 `src/egui/cmd/assets/`; статика iOS — `etc/aarch64-apple-ios/`
 (`scripts/build_ios_deps.sh`). Иконка приложения — `assets: appicon:`

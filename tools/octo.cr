@@ -13,6 +13,8 @@
 #   octo deploy <device>                          …addressed by name
 #   octo deploy example <name> <device>         a framework example as an app
 #   octo deploy now <platform|device>             install + launch the LAST build (no rebuild)
+#   octo logs <device>                            stream THIS app's logcat (pid-filtered; the
+#                                                 egui_cr tag when the app is not running)
 #   octo installer <android|ios|macos|…>          shippable signed artifacts
 #   octo devices list / search                    ~/.octo/devices.yml + live scan
 #   octo device add <ip|serial|udid> <name>       register a named device
@@ -38,6 +40,7 @@ require "../src/egui/cmd/ios"
 require "../src/egui/cmd/create"
 require "../src/egui/cmd/deploy"
 require "../src/egui/cmd/installer"
+require "../src/egui/cmd/logs"
 require "../src/egui/cmd/screens"
 require "../src/egui/cmd/devices"
 require "../src/egui/cmd/generate"
@@ -65,6 +68,9 @@ module Egui
                                                        app (title from the name,
                                                        default icon) on a phone
         octo deploy now <platform|device>             install+launch the last build
+        octo logs <device>                            stream THIS app's logcat from the
+                                                       device (pid-filtered; the egui_cr
+                                                       tag when the app is not running)
         octo installer <android|ios|macos|debian|…>   signed installable artifact
         octo devices list                             named devices + status + built-ins
         octo devices search                           scan adb/simctl/devicectl for hardware
@@ -104,6 +110,7 @@ module Egui
       when "build"     then build_cmd(argv)
       when "run"       then run_cmd(argv)
       when "deploy"    then deploy_cmd(argv)
+      when "logs"      then logs_cmd(argv)
       when "installer" then installer_cmd(argv)
       when "generate", "g" then generate_cmd(argv)
       when "screens"   then screens_cmd(argv)
@@ -256,6 +263,15 @@ module Egui
       else
         Deploy.deploy(target, argv, config)
       end
+    end
+
+    # octo logs <device> — logcat текущего приложения (octo.yml id)
+    # на именованном устройстве / первом подключённом.
+    private def self.logs_cmd(argv : Array(String)) : Nil
+      device = argv.shift? || raise "usage: octo logs <device> — see `octo devices list` (or `octo logs android` for the first attached device)"
+      raise "unexpected extra args: #{argv.join(" ")}" unless argv.empty?
+      config = Config.load
+      Logs.stream(device, config)
     end
 
     private def self.installer_cmd(argv : Array(String)) : Nil

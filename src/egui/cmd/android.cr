@@ -700,7 +700,7 @@ module Egui
         install_apk(serial, apk)
         Cmd.log("launching #{config.id}/#{activity_name}")
         Cmd.run(adb, "-s", serial, "shell", "am", "start", "-n", "#{config.id}/#{activity_name}")
-        puts "logcat: #{adb} -s #{serial} logcat -s egui_cr"
+        puts "logs: octo logs <device>  (raw: #{adb} -s #{serial} logcat -s egui_cr)"
       end
 
       # `adb install` fails while the phone's screen is locked (the

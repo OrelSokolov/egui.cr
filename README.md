@@ -94,6 +94,7 @@ octo device add <ip|serial|udid> <name>   # register in ~/.octo/devices.yml
 octo device connect <name>   # reconnect a wifi android (mDNS + ro.serialno id)
 octo run POCO              # build + install + launch on the named device
 octo deploy POCO           # release build onto that live hardware
+octo logs POCO             # stream THIS app's logcat from the device
 ```
 
 The app icon comes from the project's `shard.yml`
