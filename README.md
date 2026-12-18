@@ -335,6 +335,23 @@ The sheet rides on the `Theme` (`ctx.theme = …` swaps class styles
 together with the palette); the default theme's rules live in
 `default_theme.cr`.
 
+## Icons — SVG sets, compile-time or runtime
+
+Icon sets live in `icons/` as provider folders (lucide, ~1850 stroke
+icons, ISC; bootstrap, ~2000 fill icons, MIT — see
+[`icons/README.md`](icons/README.md)). Two ways to use them:
+
+```crystal
+# 1. per-icon, compile time: only referenced icons are embedded,
+#    a typo is a compile error (needs the name in the source code)
+Egui::Icon.from_file(:lucide, :save, tint: color)
+
+# 2. whole pack, runtime: names that arrive as data (exml attribute
+#    values) resolve through registered providers — spec "provider:icon"
+Egui::Icon.register(Egui::Icon.pack(:lucide))
+Egui::Icon.resolve("lucide:play", tint)  # => Svg (nil on a miss)
+```
+
 ## Declarative layouts — `.exml`
 
 Structure can be declarative too, like style: an `.exml` document

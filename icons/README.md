@@ -25,6 +25,41 @@ Icon names map to file names with `_` → `-` (`:arrow_up` →
 compile error. Adding a provider = adding a folder with `.svg` files
 and its license file.
 
+## Runtime packs (`provider:icon` specs)
+
+`from_file` needs the icon name in the SOURCE CODE — a macro can only
+embed what it sees as a literal. When names arrive as DATA (an exml
+attribute value read from markup at runtime), use a registered pack
+instead:
+
+```crystal
+# once, at startup: embed the whole lucide set (~0.75 MB of SVG
+# source) and register it under the "lucide" prefix
+Egui::Icon.register(Egui::Icon.pack(:lucide))
+
+# then, at runtime — any name from the set, no per-icon macro:
+svg = Egui::Icon.resolve("lucide:circle_play", tint)
+svg = Egui::Icon.resolve("lucide:play")        # => Svg
+Egui::Icon.resolve("lucide:nope")              # => nil (caller warns)
+Egui::Icon.resolve("bootstrap:x")              # => nil (not registered)
+```
+
+- Spec format: `provider:icon` — the part before `:` selects the
+  registered pack, the rest is the icon name (`_` → `-`, same as
+  `from_file`). A spec without `:` or with an unknown
+  provider/icon resolves to nil — warn-once and fall back on the
+  caller's side.
+- Packs are registered by the APP, not the framework: the framework
+  only ships the folders. Nothing is resolved (or embedded) until
+  `Icon.register(Icon.pack(:...))` runs.
+- Trade-off: the whole set lands in the binary (lucide ~0.75 MB,
+  bootstrap ~1 MB). `from_file` remains the lean path when the icon
+  set is known at code time; a trimmed pack (only the icons an app's
+  markup references) is a future optimization.
+- Parsing and the (provider, name, tint) Svg cache live in
+  `Egui::Icon` (`src/egui/icon.cr`) — a resolved icon is parsed once
+  per tint, same as `from_file`.
+
 ## Updating lucide
 
 ```sh
