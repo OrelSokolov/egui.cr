@@ -52,10 +52,36 @@ Egui::Icon.resolve("bootstrap:x")              # => nil (not registered)
 - Packs are registered by the APP, not the framework: the framework
   only ships the folders. Nothing is resolved (or embedded) until
   `Icon.register(Icon.pack(:...))` runs.
-- Trade-off: the whole set lands in the binary (lucide ~0.75 MB,
-  bootstrap ~1 MB). `from_file` remains the lean path when the icon
-  set is known at code time; a trimmed pack (only the icons an app's
-  markup references) is a future optimization.
+- Whole set in the binary: lucide ~0.75 MB, bootstrap ~1 MB.
+  `from_file` remains the lean path when the icon set is known at
+  code time.
+
+### Trimmed pack for release
+
+`pack` can collect the icon list from the app's markup and validate
+it at COMPILE time — a typo in a literal `icon="…"` value (or in
+`only:`/`skip:` drift) breaks the build instead of rendering a
+missing glyph:
+
+```crystal
+Egui::Icon.register(Egui::Icon.pack(:lucide,
+  from_exml: {"assets/app.exml"},  # literal *icon*="…" values
+  only: {"video"},                 # data-driven slot values ({h.kind}
+                                   # interpolations are invisible to
+                                   # the scan)
+  skip: {"close", "chevron"},      # names resolved by the app's alias
+                                   # dict — the pack skips them
+  full: {{ !flag?(:release) }}))   # debug: validate + embed the whole
+                                   # set; release: only the wanted files
+```
+
+The scan reads every attribute whose name contains `icon`;
+`{slot}` values are skipped (their real values belong in `only:`);
+`provider:name` values map to their provider, a foreign prefix
+being a compile error. Validation (every wanted name must exist in
+`icons/<provider>/`) runs in BOTH modes — debug keeps the full set
+but still fails the build on an unknown name.
+
 - Parsing and the (provider, name, tint) Svg cache live in
   `Egui::Icon` (`src/egui/icon.cr`) — a resolved icon is parsed once
   per tint, same as `from_file`.

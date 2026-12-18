@@ -17,7 +17,9 @@
 # at runtime — for icon names that arrive as data (exml attribute
 # values) and cannot go through a per-name macro. A miss returns
 # nil (the caller warns); the cost is the full set in the binary
-# (~0.75 MB for lucide).
+# (~0.75 MB for lucide) — `pack(:lucide, from_exml: …)` trims it to
+# the names the markup references and validates them at compile
+# time (a typo is a build error).
 #
 # `tint:` resolves the set's `currentColor` (black by default); the
 # parsed shapes are cached per (provider, name, tint), so a
@@ -74,6 +76,11 @@ module Egui
         @sources.has_key?(icon)
       end
 
+      # Число иконок в паке (логирование сборки, пробники).
+      def size : Int32
+        @sources.size
+      end
+
       # Parsed+tinted glyph for a dash-form icon name the pack holds;
       # nil for a name it does not (the caller warns, the renderer
       # falls back).
@@ -116,23 +123,88 @@ module Egui
       provider.svg(icon, tint)
     end
 
-    # Embed the WHOLE provider folder (`icons/<provider>/*.svg`) as
-    # a runtime-resolvable pack — see Provider. One macro call per
-    # app (the embedding itself is unavoidable compile-time work);
+    # Embed a provider folder (`icons/<provider>/*.svg`) as a
+    # runtime-resolvable pack — see Provider. One macro call per app
+    # (the embedding itself is unavoidable compile-time work);
     # everything after registration is runtime lookups:
     #
     #   Egui::Icon.register(Egui::Icon.pack(:lucide))
     #   Egui::Icon.resolve("lucide:play", tint) # => Svg
     #
-    # Cost: every SVG of the set lands in the binary (~0.75 MB for
-    # lucide, ~1 MB for bootstrap). TODO: a trimmed pack (only the
-    # icons an app's markup actually references) instead of the full
-    # folder.
-    macro pack(provider)
+    # Trimmed (release) shape — the icon list is collected from the
+    # app's markup and every name is VALIDATED against the folder, a
+    # typo being a compile error, not a runtime miss:
+    #
+    #   Egui::Icon.register(Egui::Icon.pack(:lucide,
+    #     from_exml: {"assets/app.exml"},   # literal *icon*="…" values
+    #     only: {"video"},                  # extra names the scan can't
+    #                                       # see (data-driven slots)
+    #     skip: {"close", "chevron"},       # names resolved by the app's
+    #                                       # alias dict, not the pack
+    #     full: {{ !flag?(:release) }}))    # debug: validate, embed all
+    #
+    # `from_exml` scans every attribute whose name contains "icon"
+    # for a literal value; `{slot}` interpolations are runtime data —
+    # their possible values belong in `only:`. "provider:name" values
+    # map to their provider (a foreign prefix is a compile error).
+    # With `from_exml`/`only` the pack embeds exactly the wanted
+    # names, `full:` flips it to the whole set — validation runs
+    # either way. Cost: ~0.75 MB for a full lucide, kilobytes for a
+    # trimmed one.
+    macro pack(provider, from_exml = nil, only = nil, skip = nil,
+               full = false)
       {% p = provider.id.stringify %}
       {% grid = p == "bootstrap" ? 16.0 : 24.0 %}
       {% dir = __DIR__ + "/../../icons/" + p %}
       {% files = `ls -1 #{dir}/*.svg`.strip.split("\n") %}
+      {% if from_exml || only %}
+        {% wanted = [] of String %}
+        {% if only %}
+          {% for n in only %}
+            {% wanted = wanted + [n.id.stringify] %}
+          {% end %}
+        {% end %}
+        {% if from_exml %}
+          {% for f in from_exml %}
+            {% raw = `grep -hoE '[A-Za-z_]*icon[A-Za-z_]*="[^"]*"' #{f}`.strip %}
+            {% values = raw.split("\n").map { |m|
+                 m.gsub(/\A.*="/, "").gsub(/"\z/, "") } %}
+            {% values = values.reject { |v| v.empty? || v.includes?('{') } %}
+            {% for v in values %}
+              {% parts = v.split(':') %}
+              {% if parts.size == 2 %}
+                {% if parts[0] == p %}
+                  {% wanted = wanted + [parts[1]] %}
+                {% else %}
+                  {% raise "icon pack " + p + ": " + f + " references " \
+                           + "provider \"" + parts[0] + "\" (\"" + v + "\")" %}
+                {% end %}
+              {% elsif parts.size == 1 %}
+                {% wanted = wanted + [v] %}
+              {% else %}
+                {% raise "icon pack " + p + ": bad icon name \"" + v +
+                         "\" in " + f %}
+              {% end %}
+            {% end %}
+          {% end %}
+        {% end %}
+        {% if skip %}
+          {% wanted = wanted - skip %}
+        {% end %}
+        {% wanted = wanted.map { |n| n.gsub(/_/, "-") }.uniq %}
+        {% base = files.map { |f|
+             f.gsub(/\A.*\//, "").gsub(/\.svg\z/, "") } %}
+        {% missing = wanted.reject { |n| base.includes?(n) } %}
+        {% if missing.size > 0 %}
+          {% raise "icon pack " + p + ": no such icons " +
+                   missing.join(", ") + " in icons/" + p + "/" +
+                   " (from_exml/only after skip)" %}
+        {% end %}
+        {% unless full %}
+          {% files = files.select { |f|
+               wanted.includes?(f.gsub(/\A.*\//, "").gsub(/\.svg\z/, "")) } %}
+        {% end %}
+      {% end %}
       Egui::Icon::Provider.new({{ p }}, {
         {% for f in files %}
           {{ f.gsub(/\A.*\//, "").gsub(/\.svg\z/, "") }} => {{ read_file(f) }},
