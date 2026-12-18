@@ -385,6 +385,10 @@ lib LibEguiCr
   # Close-to-tray policy flag (backend/sokol_shim.c g_hide_on_close):
   # 1 = QUIT_REQUESTED hides the window instead of quitting.
   fun set_hide_on_close = egui_cr_set_hide_on_close(flag : Int32)
+  # Refuse-quit policy flag (backend/sokol_shim.c g_block_quit): 1 =
+  # QUIT_REQUESTED is cancelled — background tasks keep the process
+  # alive when there is no tray to hide into.
+  fun set_block_quit = egui_cr_set_block_quit(flag : Int32)
   fun screen_size = egui_cr_screen_size(w : Int32*, h : Int32*)
   fun set_window_icon = egui_cr_set_window_icon(rgba : UInt8*, w : Int32, h : Int32)
 
@@ -758,11 +762,13 @@ module Egui
             LibEguiCr.ios_wake
           {% end %}
           # The doorbell exists in the detached-loop builds (Linux/Win32
-          # and the inverted macOS/iOS loops — see run_detached);
-          # elsewhere the loop ticks every vsync on its own and wake is
-          # a no-op.
-          {% if (flag?(:linux) && !flag?(:android)) || flag?(:win32) ||
-                  flag?(:darwin) %}
+          # and the inverted macOS/iOS/Android loops — see run_detached /
+          # run_detached_android; on Android sh_wake_a writes into the
+          # very pipe g_android_a_fd reads). Elsewhere the loop ticks
+          # every vsync on its own and wake is a no-op; the Android
+          # legacy single-thread loop (EGUI_RENDER_THREAD=0) keeps
+          # natural_scheduler? false, so the guard holds there too.
+          {% if flag?(:linux) || flag?(:win32) || flag?(:darwin) %}
             LibEguiCr.wake_main if Sokol.natural_scheduler?
           {% end %}
         end
@@ -3633,9 +3639,26 @@ module Egui
             # not keep app.update + packet production at 60 Hz. Media
             # playback keeps the full rate regardless of focus: the
             # stream's decode pump and audio feed run inside
-            # app.update, throttling them stalls playback.
-            fallback = Egui::Driver::Sokol.window_focused? ||
-                       app.ctx.media_active? ? grid_dt : 1.0
+            # app.update, throttling them stalls playback. Background
+            # jobs (BackgroundTasks.running?) get a middle cadence —
+            # and, below, the evented park instead of the C poll: a
+            # job fiber (hashing, transfers) runs on THIS context's
+            # only worker, so a C-blocked poll throttles it to the
+            # poll timeout (the observed "hashing crawls when the app
+            # goes background": 1 chunk per 1 s fallback). The evented
+            # read suspends the loop fiber and the worker returns to
+            # the scheduler — the job free-runs at full speed between
+            # wakes, the 0.1 s fallback just keeps the tray/status
+            # slices fresh.
+            jobs = Egui::SystemPorts::BackgroundTasks.running?
+            fallback = if Egui::Driver::Sokol.window_focused? ||
+                          app.ctx.media_active?
+                         grid_dt
+                       elsif jobs
+                         0.1
+                       else
+                         1.0
+                       end
             {% if flag?(:win32) %}
               fallback_mu.synchronize do
                 fallback_due = busy ? last_produce + fallback.seconds : nil
@@ -3646,7 +3669,12 @@ module Egui
               break if tg[:quit]                         # QUIT
               ack_seen ||= tg[:present]                  # PRESENT-ack
             {% else %}
-              wait = busy ? (last_produce + fallback.seconds - Time.instant) : 1.hour
+            # The park deadline is the same jobs rule: busy OR jobs —
+            # a jobs-only wake (no repaint pending) still produces at
+            # the fallback cadence (the tray/status slices), while a
+            # no-jobs idle keeps the 1-hour park.
+            wait = busy || jobs ?
+              (last_produce + fallback.seconds - Time.instant) : 1.hour
               # Replay schedule: wake exactly when the next injected
               # event is due, even from a parked idle loop.
               if (next_in = ScrollRecorder.replay_next_in)
@@ -3658,7 +3686,7 @@ module Egui
               # pin the concrete flavor this platform actually builds
               # (non-win32 doorbells are always pipe FileDescriptors).
               fd = pipe.as(IO::FileDescriptor)
-              if busy
+              if busy && !jobs
                 # Busy run: the shim's poll (egui_cr_poll_fd) — acks and
                 # input doorbells wake it instantly, and a timeout just
                 # falls through and produces below (no IO::TimeoutError
@@ -3683,14 +3711,21 @@ module Egui
                 end
                 Fiber.yield
               else
-                # Idle park: SUSPEND the fiber on the evented read — the
-                # worker thread returns to the scheduler, which services
-                # egui-a fibers while we nap, and R's doorbell write
-                # wakes us with zero latency. A C-level poll here parked
-                # the context's only worker for the whole idle window and
-                # starved it (the 70dbe85 shape; Concurrent: "a blocking
-                # fiber blocks the entire context"). The read's timeout
-                # fires once per idle window — an hour with no doorbell,
+                # Evented park — the idle case, and the background-jobs
+                # case (see the fallback comment above): SUSPEND the
+                # fiber on the evented read — the worker thread returns
+                # to the scheduler, which services egui-a fibers while
+                # we nap, and R's doorbell write wakes us with zero
+                # latency. A C-level poll here parked the context's
+                # only worker for the whole idle window and starved it
+                # (the 70dbe85 shape; Concurrent: "a blocking fiber
+                # blocks the entire context"). With jobs running this
+                # is not just cheaper — it is the FIX: the busy-path
+                # C poll would block the worker for the whole fallback
+                # window and throttle the job fiber to one pass per
+                # window; parked evented, the job free-runs between
+                # wakes. The read's timeout fires once per idle window
+                # — an hour with no doorbell, the 0.1 s jobs cadence,
                 # or the next replay tick — never on the frame path.
                 fd.read_timeout = {wait, 1.millisecond}.max
                 begin
@@ -3769,9 +3804,14 @@ module Egui
             # tray's own thread posts the wake doorbell before this) —
             # they produce immediately, bypassing the unfocused idle
             # gate like any other input. Zeroing read, so apps that
-            # never drain take_clicks cannot spin the loop.
+            # never drain take_clicks cannot spin the loop. Jobs add a
+            # third way in: their wake has no input and often no
+            # pending repaint (the hasher fiber is the busy one, not
+            # the UI), but the fallback-deadline produce below must
+            # still run — that is what keeps the tray/status fresh
+            # while the job free-runs on the parked worker.
             tray_input = Egui::SystemPorts::Tray.take_arrivals > 0
-            if tray_input || frame_pending?(app)
+            if tray_input || frame_pending?(app) || jobs
               # Unfocused gate: real input (any event) produces a frame
               # immediately — hover-wheel scroll must stay responsive;
               # background repaint runs (animations) wait out the 1 Hz
@@ -4235,6 +4275,7 @@ module Egui
           # quit interception must see the tray gate before the user
           # ever clicks close.
           sync_hide_on_close
+          sync_block_quit
           # Built-in tray tail (Hide/Show + Quit): retitle the toggle
           # when visibility changed through the intercepted close or a
           # dock/taskbar click.
@@ -5316,6 +5357,13 @@ module Egui
             Egui::SystemPorts::Window.hidden = true
             Egui::SystemPorts::Events.enqueue(
               Egui::SystemPorts::Events::VisibilityChanged.new(true))
+          elsif @@block_quit_synced
+            # Refuse-quit (see sync_block_quit): the shim cancelled the
+            # quit — background tasks keep the process alive. Tell the
+            # app the close was refused so it can explain; pending?
+            # forces the full frame that drains the event.
+            Egui::SystemPorts::Events.enqueue(
+              Egui::SystemPorts::Events::QuitRefused.new)
           end
         end
       end
@@ -5389,6 +5437,27 @@ module Egui
 
       @@hide_on_close_synced = false
 
+      # Refuse-quit: while the BackgroundTasks port has active tasks
+      # (its store works headless on every platform), a window close
+      # with NO tray to hide into is CANCELLED instead of quitting —
+      # the job fibers keep the process alive. The shim's quit
+      # interception (g_block_quit) reads the synced flag; the drained
+      # QUIT_REQUESTED event turns into Events::QuitRefused so the app
+      # can explain the dead close button. With a live tray the
+      # close-to-tray gate above wins (the window hides, the same jobs
+      # survive) — block_quit only covers the no-tray desktops.
+      private def self.sync_block_quit : Nil
+        flag = Egui::SystemPorts::BackgroundTasks.running? &&
+               !hide_on_close_effective?
+        return if @@block_quit_synced == flag
+        @@block_quit_synced = flag
+        {% if (flag?(:darwin) && !flag?(:ios)) || flag?(:win32) || flag?(:linux) %}
+          LibEguiCr.set_block_quit(flag ? 1 : 0)
+        {% end %}
+      end
+
+      @@block_quit_synced = false
+
       # Frame entry (sapp's frame_cb / the detached produce path): the
       # @@in_frame guard behind Driver::Base#gui_context? wraps the
       # whole frame, full or idle.
@@ -5404,9 +5473,13 @@ module Egui
         # this the scroll start stutters for up to a second).
         # Media playback bypasses it entirely: the stream's decode
         # pump and audio feed run inside app.update — a 1 fps gate
-        # would stall playback itself, not just the redraws.
+        # would stall playback itself, not just the redraws. So do
+        # background jobs: their fibers run on this loop's thread (the
+        # cooperative contract), and a 1 fps gate throttles the hashing/
+        # transfers with the redraws — the a_loop's jobs fix in twin.
         if @@app && !window_focused? && @@events.empty? &&
-           !@@app.try(&.ctx.media_active?)
+           !@@app.try(&.ctx.media_active?) &&
+           !Egui::SystemPorts::BackgroundTasks.running?
           done = @@last_frame_done
           return if done && (Time.instant - done) < 1.second
         end
@@ -5773,6 +5846,7 @@ module Egui
         # Close-to-tray flag sync (same per-frame slot — see
         # produce_frame's twin).
         sync_hide_on_close
+        sync_block_quit
         # Built-in tray tail (Hide/Show + Quit): retitle the toggle when
         # visibility changed through the intercepted close or a
         # dock/taskbar click (produce_frame's twin).

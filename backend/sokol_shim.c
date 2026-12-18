@@ -3953,6 +3953,14 @@ float egui_cr_keyboard_height(void) {
 // the A→R command mailbox on the detached loop, direct on the legacy
 // single-thread loop — so the plain int needs no locking.
 static int g_hide_on_close = 0;
+
+// Refuse-quit policy flag (SystemPorts::BackgroundTasks.running?,
+// synced by the driver each frame): 1 = the window-close request is
+// CANCELLED instead of quitting — background job fibers must survive,
+// and there is no tray surface to hide to (close-to-tray off/refused).
+// Same threading contract as g_hide_on_close: written on the sokol
+// loop thread only (the setter rides the A→R mailbox).
+static int g_block_quit = 0;
 void egui_cr_window_hide(void); // platform sections / stubs below
 
 // Swallow the pending quit and hide the window; returns 1 when it did.
@@ -3960,10 +3968,20 @@ void egui_cr_window_hide(void); // platform sections / stubs below
 // platform hide takes the direct path (AppKit included).
 static int sh_intercept_close(const sapp_event* ev) {
     if (ev->type != SAPP_EVENTTYPE_QUIT_REQUESTED) return 0;
-    if (!g_hide_on_close) return 0;
-    sapp_cancel_quit();
-    egui_cr_window_hide();
-    return 1;
+    if (g_hide_on_close) {
+        sapp_cancel_quit();
+        egui_cr_window_hide();
+        return 1;
+    }
+    if (g_block_quit) {
+        // Jobs are running and there is no tray to hide into: keep the
+        // window and the process alive. The forwarded QUIT_REQUESTED
+        // event reads as "quit was refused" in Crystal (its gate
+        // mirrors g_block_quit) — the app toasts why the X did nothing.
+        sapp_cancel_quit();
+        return 1;
+    }
+    return 0;
 }
 
 static void sh_event_cb(const sapp_event* ev) {
@@ -13022,6 +13040,8 @@ typedef enum {
     SH_CMD_QUIT, SH_CMD_CENTER, SH_CMD_FOCUS, SH_CMD_HIDE, SH_CMD_SHOW,
     // close-to-tray policy flag (see g_hide_on_close)
     SH_CMD_HIDE_ON_CLOSE,
+    // refuse-quit policy flag (see g_block_quit)
+    SH_CMD_BLOCK_QUIT,
     // synchronous (condvar reply)
     SH_CMD_CLIP_GET, SH_CMD_WIN_POS_GET, SH_CMD_SCREEN_SIZE,
     SH_CMD_WIN_SIZE_GET,
@@ -13160,6 +13180,7 @@ static void sh_cmd_exec(sh_cmd_t* c) {
     case SH_CMD_HIDE:         egui_cr_window_hide(); break;
     case SH_CMD_SHOW:         egui_cr_window_show(); break;
     case SH_CMD_HIDE_ON_CLOSE: g_hide_on_close = c->a; break;
+    case SH_CMD_BLOCK_QUIT:   g_block_quit = c->a; break;
     case SH_CMD_TOGGLE_FS:    sapp_toggle_fullscreen(); break;
     case SH_CMD_DRAG:         egui_cr_window_drag_start(); break;
     case SH_CMD_RESIZE:       egui_cr_window_resize_start(c->a); break;
@@ -17159,6 +17180,15 @@ void egui_cr_set_hide_on_close(int flag) {
     if (sh_run_direct()) { g_hide_on_close = flag; return; }
     sh_cmd_post_async(SH_CMD_HIDE_ON_CLOSE, flag, 0, 0, 0, 0.f, NULL, 0);
 }
+
+// Refuse-quit policy flag (SystemPorts::BackgroundTasks.running?,
+// synced by the driver each frame): 1 = the window-close request is
+// cancelled — background jobs keep the process alive. Same mailbox
+// contract as egui_cr_set_hide_on_close.
+void egui_cr_set_block_quit(int flag) {
+    if (sh_run_direct()) { g_block_quit = flag; return; }
+    sh_cmd_post_async(SH_CMD_BLOCK_QUIT, flag, 0, 0, 0, 0.f, NULL, 0);
+}
 #endif // !SH_IOS
 
 #endif // _SAPP_LINUX || _SAPP_WIN32 || _SAPP_MACOS || _SAPP_IOS
@@ -17401,6 +17431,7 @@ void egui_cr_request_quit(void) {
 // No tray surface on the mobile backends — the close-to-tray policy
 // flag is a no-op there (the QUIT_REQUESTED event never fires either).
 void egui_cr_set_hide_on_close(int flag) { (void)flag; }
+void egui_cr_set_block_quit(int flag) { (void)flag; }
 
 #if defined(SH_IOS)
 // ---------------------------------------------------------------------------

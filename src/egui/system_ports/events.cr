@@ -21,7 +21,7 @@ module Egui
   module SystemPorts
     module Events
       # Every system event kind. New kinds: a record + one more member.
-      alias Event = RotationChanged | FullscreenChanged | VisibilityChanged
+      alias Event = RotationChanged | FullscreenChanged | VisibilityChanged | QuitRefused
 
       # The window/device orientation changed (device rotation, a
       # foldable unfolding, the desktop window crossing the square
@@ -45,6 +45,13 @@ module Egui
       # clears the hidden flag on the FOCUSED event, a hidden window
       # cannot be focused).
       record VisibilityChanged, hidden : Bool
+
+      # The window close was REFUSED while background tasks run: the
+      # shim's quit interception cancelled the quit (no tray surface to
+      # hide to — see background_tasks.cr) and the app kept running.
+      # The app answers with an explanatory toast/notification: without
+      # it a swallowed close reads as a dead close button.
+      record QuitRefused
 
       # Producer side — ANY thread. Native bridges (Android.pump,
       # Ios.pump, the sokol driver) report here; the optional handler
