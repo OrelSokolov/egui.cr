@@ -1006,18 +1006,32 @@ public class EguiCrActivity extends NativeActivity {
                 Uri u = Uri.parse(uri);
                 Uri doc = DocumentsContract.isTreeUri(u) ? docUriOf(u) : u;
                 if (doc == null) return null;
-                Cursor c = a.getContentResolver().query(doc, new String[]{
-                        DocumentsContract.Document.COLUMN_MIME_TYPE,
-                        DocumentsContract.Document.COLUMN_SIZE,
-                        DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                // Media content uris: MediaStore also serves date_modified —
+                // the very column the mediaImages listing writes (seconds).
+                // stat's mtime MUST agree with the listing's: QuickSync keys
+                // its hash cache by ПУТЬ+ДАТА+РАЗМЕР, and a 0-mtime from
+                // here never validated against the listing's DATE_MODIFIED,
+                // so every other pass re-read and re-hashed cached files.
+                boolean media = uri.startsWith("content://media/");
+                Cursor c = a.getContentResolver().query(doc, media
+                        ? new String[]{
+                                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                                DocumentsContract.Document.COLUMN_SIZE,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                android.provider.MediaStore.MediaColumns.DATE_MODIFIED}
+                        : new String[]{
+                                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                                DocumentsContract.Document.COLUMN_SIZE,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME},
                         null, null, null);
                 if (c == null) return null;
                 try {
                     if (!c.moveToFirst()) return null;
                     boolean dir = DocumentsContract.Document.MIME_TYPE_DIR
                             .equals(c.getString(0));
-                    return (dir ? "D" : "F") + "\t" + c.getLong(1) + "\t0\t"
-                            + (c.isNull(2) ? "" : c.getString(2));
+                    long mtime = media ? (c.isNull(3) ? 0L : c.getLong(3)) : 0L;
+                    return (dir ? "D" : "F") + "\t" + c.getLong(1) + "\t" + mtime
+                            + "\t" + (c.isNull(2) ? "" : c.getString(2));
                 } finally { c.close(); }
             } catch (Exception e2) {
                 android.util.Log.i("egui_cr",
