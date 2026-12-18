@@ -180,6 +180,43 @@ module Egui
     end
   end
 
+  # Convention-over-configuration page controller: an app-level object
+  # bound to a page id (Router#page_controller). Its hooks fire on base
+  # page transitions (Router#render): `on_show` when the page becomes
+  # the journal's current page — push, back-to, forward-to, replace, or
+  # the first routed frame (the start page) — and `on_hide` when
+  # another page takes its place. Both are no-ops by default: a
+  # controller that doesn't define a hook simply never reacts, so pages
+  # without controllers cost nothing.
+  #
+  # Modals do not participate: an overlay on top of a page is not
+  # navigation (the journal's page stays — see #route_to), so the base
+  # page's hooks stay silent while a modal shows.
+  #
+  # The hooks run synchronously on the frame thread, BEFORE the new
+  # page's render block — the same re-entrancy contract as a modal's
+  # on_button: no navigation from inside a hook (route_to/back would
+  # mutate the journal mid-render; the transition applies next frame).
+  abstract class PageController
+    # The page became the journal's current page.
+    def on_show : Nil
+    end
+
+    # The page stopped being the journal's current page.
+    def on_hide : Nil
+    end
+  end
+
+  # Typed page controller: holds the app instance so hooks reach its
+  # state and actions. Subclass `Egui::AppPageController(MyApp)` and
+  # the `app` getter is typed — no per-class constructor boilerplate.
+  abstract class AppPageController(AppType) < PageController
+    getter app : AppType
+
+    def initialize(@app : AppType)
+    end
+  end
+
   # The route stack + per-frame page registry, drawn by `ctx.routes`.
   class Router
     getter ctx : Context
@@ -238,6 +275,16 @@ module Egui
     # #sync_window_title calls the Window port only on an actual
     # change, so a routed frame costs one string compare while idle.
     @window_title : String? = nil
+    # Page controllers by page id (Router#page_controller) — app-level
+    # objects that persist for the app's lifetime, unlike @decls (the
+    # per-frame render registry). Their on_show/on_hide fire on base
+    # page transitions (see #render / #fire_page_hooks).
+    @page_controllers : Hash(String, PageController) =
+      Hash(String, PageController).new
+    # The page id whose on_show last fired (nil = no routed frame yet).
+    # The hook diff is idempotent per page, so a re-route to the page
+    # already on top never re-fires.
+    @hooked_page : String? = nil
 
     def initialize(@ctx : Context)
       # A new Router is a new app boot: the global journal starts
@@ -387,6 +434,16 @@ module Egui
       @ctx.request_repaint
     end
 
+    # Bind a page controller to a page id (convention over
+    # configuration): the instance persists for the app's lifetime and
+    # its on_show/on_hide fire on base page transitions (see #render).
+    # Re-binding the same id replaces the controller. Register from app
+    # init — `ctx.router.page_controller("main/gallery",
+    # MyPage.new(app))`.
+    def page_controller(page_id : String, controller : PageController) : Nil
+      @page_controllers[page_id] = controller
+    end
+
     protected def arm_fragment(route : Route) : Nil
       @pending = route.fragment ? route : nil
     end
@@ -500,6 +557,7 @@ module Egui
       @@last_page = NavHistory.current.to_s
 
       base = NavHistory.page
+      fire_page_hooks(base)
       if (decl = @decls[base.page_id]?) && !decl.modal?
         sync_window_title(base, decl)
         render_page(base, decl)
@@ -519,6 +577,25 @@ module Egui
           warn_once("page not found: #{route}")
         end
       end
+    end
+
+    # Base-page transition hooks (PageController): the diff runs here —
+    # the one place every routed frame passes through, AFTER the modal
+    # self-heal — so push/back/forward/replace/reset/deep-links all
+    # fire the same. on_hide of the page leaving the top runs before
+    # on_show of the page taking it; pages without controllers are two
+    # hash lookups. The new page's on_show fires BEFORE its render
+    # block this frame (see #render).
+    private def fire_page_hooks(base : Route) : Nil
+      page_id = base.page_id
+      return if @hooked_page == page_id
+      if (old = @hooked_page) && (ctrl = @page_controllers[old]?)
+        ctrl.on_hide
+      end
+      if (ctrl = @page_controllers[page_id]?)
+        ctrl.on_show
+      end
+      @hooked_page = page_id
     end
 
     private def render_page(route : Route, decl : PageDecl) : Nil
