@@ -113,7 +113,11 @@ module Egui
     rescue e : Exception
       STDERR.puts Cmd.red("error: #{e.message}")
       # OCTO_TRACE=1 octo … — the backtrace for internal failures
-      e.backtrace?.try(&.each { |l| STDERR.puts l }) if ENV["OCTO_TRACE"]?
+      if ENV["OCTO_TRACE"]?
+        e.backtrace?.try(&.each { |l| STDERR.puts l })
+      else
+        STDERR.puts Cmd.red("set OCTO_TRACE=1 for a backtrace")
+      end
       exit 1
     end
 

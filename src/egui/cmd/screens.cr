@@ -59,7 +59,10 @@ module Egui
         args << "--link-flags=-L/opt/homebrew/lib" if Dir.exists?("/opt/homebrew/lib")
         env = {"HTML2E_APP" => app_name}
         Cmd.log(([Cmd.crystal] + args).join(" ") + "  (HTML2E_APP=#{app_name})")
-        status = Process.run(Cmd.crystal, args, env: env)
+        # inherited stdio (см. Shell.run): ошибки компилятора конвертера
+        # должны быть видны до raise, а не проглочены пайпом по умолчанию
+        status = Process.run(Cmd.crystal, args, env: env,
+          output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
         unless status.success?
           raise "command failed (exit #{status.exit_code}): #{([Cmd.crystal] + args).join(" ")}"
         end

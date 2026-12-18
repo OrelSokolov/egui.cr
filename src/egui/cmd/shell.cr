@@ -33,23 +33,29 @@ module Egui
     end
 
     # Run to completion with inherited stdio (the user sees compiler
-    # diagnostics live). Raises on a non-zero exit.
+    # diagnostics live). Raises on a non-zero exit. NOTE: Process.run
+    # PIPES (and discards) the child's stdout/stderr by default — the
+    # redirects below are what actually makes the stdio inherited; a
+    # failing crystal/clang/aapt must print WHY it failed before the
+    # raise fires.
     def self.run(*cmd : String, cwd : String? = nil,
                  env : Hash(String, String)? = nil, echo : Bool = true) : Nil
       log(cmd.join(" ")) if echo
-      status = Process.run(cmd[0], cmd[1..], chdir: cwd, env: env)
+      status = Process.run(cmd[0], cmd[1..], chdir: cwd, env: env,
+        output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
       unless status.success?
         raise "command failed (exit #{status.exit_code}): #{cmd.join(" ")}"
       end
     end
 
     # Array-args variant for commands assembled at runtime (splat call
-    # sites require literal tuples).
+    # sites require literal tuples). Same inherited stdio as #run.
     def self.run_args(cmd : String, args : Array(String),
                       cwd : String? = nil,
                       env : Hash(String, String)? = nil) : Nil
       log(([cmd] + args).join(" "))
-      status = Process.run(cmd, args, chdir: cwd, env: env)
+      status = Process.run(cmd, args, chdir: cwd, env: env,
+        output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
       unless status.success?
         raise "command failed (exit #{status.exit_code}): #{([cmd] + args).join(" ")}"
       end
@@ -62,10 +68,12 @@ module Egui
       Process.run(cmd[0], cmd[1..], chdir: cwd, env: env).success?
     end
 
-    # Capture stdout (stderr passes through). Raises on a non-zero exit.
+    # Capture stdout (stderr passes through — error: STDERR below;
+    # Process.run would otherwise pipe and discard it). Raises on a
+    # non-zero exit.
     def self.capture(*cmd : String, cwd : String? = nil) : String
       out_io = IO::Memory.new
-      status = Process.run(cmd[0], cmd[1..], chdir: cwd, output: out_io)
+      status = Process.run(cmd[0], cmd[1..], chdir: cwd, output: out_io, error: STDERR)
       unless status.success?
         raise "command failed (exit #{status.exit_code}): #{cmd.join(" ")}"
       end
