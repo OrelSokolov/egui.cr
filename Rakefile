@@ -80,6 +80,7 @@ BIN_APPS   = %w[
   pingpong
   tasksdown cosmic_planet
   gc_and_fps_counter
+  gogc_bench
   gpu_scroll
 ]
 BIN_HTML   = %w[
