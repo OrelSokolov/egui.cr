@@ -939,10 +939,21 @@ explicit id to persist element overrides"
     class Session
       getter path : String
       getter doc : Doc
+      # ecss-файлы-слои ПОД основным (конвенция компонентов: стили виджета
+      # живут в его папке, app-файл их перекрывает). Читаются тем же
+      # Assets.read? (диск → встроенная копия), применяются ДО основного
+      # документа — при совпадении селектора+ключа побеждает основной. В
+      # @doc слои НЕ попадают: «Сохранить» инспектора и #flush пишут
+      # только основной файл, слои на диск не сбрасываются.
+      getter layers : Array(String)
       @ctx : Context
       @dirty : Bool
       @last_mtime : Time?
       @last_size : Int64
+      # Разобранные документы слоёв (порядок применения = порядок @layers)
+      # и их stat-журналы для горячего перечитывания (poll).
+      @layer_docs = [] of Doc
+      @layer_stats = [] of {Time?, Int64}
       # What is currently applied to the context, with the value each
       # key had BEFORE the session first wrote it — the un-apply
       # journal a reload plays back first so keys DELETED from the file
@@ -966,7 +977,7 @@ explicit id to persist element overrides"
         session
       end
 
-      def initialize(@ctx, @path)
+      def initialize(@ctx, @path, @layers = [] of String)
         @doc = Doc.new
         @dirty = false
         @last_mtime = nil
@@ -978,12 +989,13 @@ explicit id to persist element overrides"
         # (Egui::Assets.embed — release builds without a file tree);
         # the mtime journal only tracks the real file, so an embedded
         # session simply never hot-reloads
+        load_layers
         text = Assets.read?(@path)
         return unless text
         begin
           remember_stat
           @doc = Doc.parse(text)
-          apply_doc
+          apply_all
         rescue e
           STDERR.puts "ecss: failed to load #{@path}: #{e}"
         end
@@ -1062,17 +1074,12 @@ explicit id to persist element overrides"
         end
       end
 
-      # Hot reload: stat the file; an mtime/size change since the last
-      # load/write replays the journal backwards (removing keys deleted
-      # from the file) and applies the fresh document.
+      # Hot reload: stat the main file AND every layer; an mtime/size
+      # change in any of them since the last load/write replays the
+      # journal backwards (removing keys deleted from the files) and
+      # applies the fresh documents.
       def poll : Nil
-        return unless File.exists?(@path)
-        mtime = File.info(@path).modification_time
-        size = File.size(@path)
-        return if mtime == @last_mtime && size == @last_size
-        @last_mtime = mtime
-        @last_size = size
-        reload
+        reload if stats_changed?
       end
 
       # A theme swap replaced the whole `StyleSheet` — bring the class
@@ -1080,28 +1087,74 @@ explicit id to persist element overrides"
       # Context and survive, re-applying them is an idempotent no-op).
       def reapply : Nil
         unapply
-        apply_doc
+        apply_all
       end
 
       # --- internals -----------------------------------------------------------
 
       private def reload : Nil
         unapply
+        load_layers
         @doc = Doc.parse(File.read(@path))
-        apply_doc
+        apply_all
         @ctx.request_repaint
       rescue e
         STDERR.puts "ecss: failed to reload #{@path}: #{e}"
       end
 
-      private def apply_doc : Nil
-        @doc.classes.each do |path, cls|
+      # mtime/size of any source (main or layer) changed since it was last
+      # read — missing files never count (an embedded layer hot-reloads
+      # exactly as little as an embedded main file).
+      private def stats_changed? : Bool
+        return true if changed?(@path, @last_mtime, @last_size)
+        @layers.each_with_index do |path, i|
+          stat = @layer_stats[i]?
+          return true if changed?(path, stat.try(&.[0]), stat.try(&.[1]))
+        end
+        false
+      end
+
+      private def changed?(path : String, mtime : Time?, size : Int64?) : Bool
+        return false unless File.exists?(path)
+        File.info(path).modification_time != mtime || File.size(path) != size
+      end
+
+      # (Re-)read every layer file. Broken layers warn and drop — a
+      # half-typed component file must not kill the app (same leniency
+      # as the main file).
+      private def load_layers : Nil
+        @layer_docs.clear
+        @layer_stats.clear
+        @layers.each do |path|
+          @layer_stats << layer_stat(path)
+          text = Assets.read?(path)
+          next unless text
+          begin
+            @layer_docs << Doc.parse(text)
+          rescue e
+            STDERR.puts "ecss: failed to load layer #{path}: #{e}"
+          end
+        end
+      end
+
+      private def layer_stat(path : String) : {Time?, Int64}
+        return {nil, -1_i64} unless File.exists?(path)
+        {File.info(path).modification_time, File.size(path)}
+      end
+
+      private def apply_all : Nil
+        @layer_docs.each { |doc| apply_doc(doc) }
+        apply_doc(@doc)
+      end
+
+      private def apply_doc(doc : Doc) : Nil
+        doc.classes.each do |path, cls|
           apply_class(path, nil, cls.vars)
           cls.states.each do |state, vars|
             apply_class(path, state, vars)
           end
         end
-        @doc.media.each do |cond, classes|
+        doc.media.each do |cond, classes|
           classes.each do |path, cls|
             apply_class(path, nil, cls.vars, cond.to_s)
             cls.states.each do |state, vars|
@@ -1109,13 +1162,13 @@ explicit id to persist element overrides"
             end
           end
         end
-        @doc.elements.each_value do |entry|
+        doc.elements.each_value do |entry|
           apply_element(entry.id, nil, entry.vars)
           entry.states.each do |state, vars|
             apply_element(entry.id, state, vars)
           end
         end
-        @doc.keyframes.each do |name, track|
+        doc.keyframes.each do |name, track|
           unless @applied_keyframes.any? { |n, _| n == name }
             @applied_keyframes << {name, @ctx.stylesheet.keyframe_track?(name)}
           end
