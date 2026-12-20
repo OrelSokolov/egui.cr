@@ -5533,7 +5533,12 @@ module Egui
       # 5+ minutes stale. The fiber therefore polls the suspend clock
       # the C tier exports (LibEguiCr.watchdog_sleep_ns) and shifts
       # the open bracket past the nap, mirroring egui_cr_wd_thread's
-      # re-arm.
+      # re-arm. Android's PROCESS freezer is the third case: the
+      # system stays awake (no suspend jump) while every thread of a
+      # backgrounded app is frozen — detected below via this fiber's
+      # own overslept 1 s poll and handled the same shift way, but as
+      # the distinct (swallowed) Egui::AppFrozenError, never a
+      # FrameStuckError.
       # Frame brackets: #wd_frame_begin / #wd_frame_end around both
       # frame entries (the legacy #on_frame and the detached
       # #produce_frame). EGUI_WATCHDOG=0 disables both tiers;
@@ -5580,6 +5585,7 @@ module Egui
             stuck_reported = false
             slept_at = LibEguiCr.watchdog_sleep_ns
             loop do
+              slept_from = Time.instant
               sleep 1.second
               # System-sleep awareness — the same trick the C tier's
               # re-arm plays (egui_cr_wd_thread in sokol_shim.c): a
@@ -5596,6 +5602,32 @@ module Egui
               if nap_ns > 500_000_000_i64
                 started = @@wd_frame_ns.get
                 @@wd_frame_ns.compare_and_set(started, started + nap_ns) unless started.zero?
+                reported = false
+                stuck_reported = false
+                next
+              end
+              # Process-freeze awareness (Android): the cached-app
+              # freezer (and vendor freezers like vivo's) parks every
+              # thread of a backgrounded app while the SYSTEM stays
+              # awake — no suspend-clock jump above, yet this fiber's
+              # own 1 s sleep oversleeps by the whole frozen stretch,
+              # and CLOCK_MONOTONIC ages an open bracket through it
+              # all. On thaw the frame thread simply finishes the
+              # interrupted frame: nothing hung, so a FrameStuckError
+              # here would be a false positive. Raise the distinct
+              # Egui::AppFrozenError and swallow it with an EMPTY
+              # handler — the exception happens, but it's OK — and
+              # shift the bracket past the frozen gap like a nap. A
+              # frame genuinely stuck after the thaw reports afresh.
+              frozen_ns = (Time.instant - slept_from).total_nanoseconds.to_i64! - 1_000_000_000_i64
+              if frozen_ns > 500_000_000_i64
+                begin
+                  raise Egui::AppFrozenError.new((frozen_ns // 1_000_000).to_i32)
+                rescue Egui::AppFrozenError
+                  # OK — frozen by the OS, not a hang; nothing to do.
+                end
+                started = @@wd_frame_ns.get
+                @@wd_frame_ns.compare_and_set(started, started + frozen_ns) unless started.zero?
                 reported = false
                 stuck_reported = false
                 next

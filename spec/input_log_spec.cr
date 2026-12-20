@@ -136,4 +136,16 @@ describe Egui::InputLog do
     plain.should_not contain("Last page")
     plain.should_not contain("Last input")
   end
+
+  it "AppFrozenError (process freezer) is distinct from FrameStuckError" do
+    frozen = Egui::AppFrozenError.new(3_780_000)
+    msg = frozen.message.not_nil!
+    # the freezer line a log/monitor can grep, apart from a hang
+    msg.should contain("is frozen! **")
+    msg.should contain("frozen for 3780000 ms")
+    msg.should contain("not a hang")
+    # and it is NOT a frame-stuck report — never captured either
+    msg.should_not contain("frame stuck")
+    Egui::CrashReport.captured?.should be_false
+  end
 end

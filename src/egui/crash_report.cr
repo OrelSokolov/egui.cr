@@ -44,6 +44,31 @@ module Egui
     end
   end
 
+  # The freeze-watchdog twin of FrameStuckError for the case the hang
+  # isn't a hang at all: the PROCESS was frozen by the OS — the
+  # Android cached-app freezer (and the vendor freezers layered on it:
+  # vivo's FreezeResourceManager, "setFrozenStatus <pkg> to true")
+  # parks every thread of a backgrounded app for minutes at a time
+  # while the system stays awake. CLOCK_MONOTONIC keeps ticking
+  # through a process freeze and the suspend clock
+  # (watchdog_sleep_ns) shows no nap, so an in-flight frame bracket
+  # would age by the whole frozen stretch and be misreported as
+  # FrameStuckError — a false positive the moment the app thaws (it
+  # just finishes the interrupted frame; nothing is stuck). The
+  # watchdog detects the freeze via its own overslept 1 s poll,
+  # raises THIS class — and immediately swallows it with an empty
+  # handler: the exception happens, but it's OK, and the bracket is
+  # shifted past the frozen gap exactly like a system-sleep nap. A
+  # class of its own (never captured into CrashReport) so a freeze
+  # stays distinguishable from a hang in logs and monitoring.
+  class AppFrozenError < Exception
+    def initialize(ms : Int32)
+      super("** APP: #{PROGRAM_NAME} is frozen! ** (frozen for #{ms} ms " \
+            "— the process was frozen by the OS, not a hang; distinct " \
+            "from FrameStuckError, which never fires for a freeze)")
+    end
+  end
+
   module CrashReport
     # The mid-frame capture; nil until an update raised.
     @@captured : Exception? = nil
