@@ -1,0 +1,18 @@
+# octo project — build with the octo CLI from the egui.cr
+# framework (see octo.yml `framework:`).
+name: layout_demo
+version: 0.1.0
+crystal: ">= 1.10.0"
+
+dependencies:
+  # Path dependency for local development. When the framework
+  # is published, swap to:
+  #   github: OrelSokolov/egui.cr
+  egui-cr:
+    path: /Users/oleg/egui.cr
+
+# The app icon (optional) — the carat key: carat uses it for desktop
+# launchers, octo renders the Android/iOS icon sets from it. Without
+# the key the builds fall back to the letter-icon gradient.
+# assets:
+#   appicon: assets/icon.png

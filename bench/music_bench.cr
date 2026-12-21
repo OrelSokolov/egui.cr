@@ -1,6 +1,6 @@
 # Headless benchmark of the Raven Music exml frame (the app from
-# examples/music_components/music_app.cr, what bin/clones/music_exml
-# runs) — the CPU part of a frame BEFORE any FFI/GPU work:
+# examples/apps/music/src/music_components/music_app.cr, what the
+# project's bin/music runs) — the CPU part of a frame BEFORE any FFI/GPU work:
 #
 #   crystal build bench/music_bench.cr -o bin/benchmarks/music_bench && ./bin/benchmarks/music_bench
 #   MUSIC_PAGE=album   ./bin/benchmarks/music_bench
@@ -8,7 +8,7 @@
 
 require "../src/egui"
 require "../src/egui/driver/crystalfonts"
-require "../examples/music_components/music_app"
+require "../examples/apps/music/src/music_components/music_app"
 
 WIDTH  = (ENV["BENCH_W"]? || "1360").to_f64
 HEIGHT = (ENV["BENCH_H"]? || "860").to_f64

@@ -1,0 +1,8 @@
+  # octo project file — see `octo` in the egui.cr framework.
+  name: music
+  display_name: Raven Music
+  version: 0.1.0
+  id: dev.egui.music
+  entry: src/main.cr
+  framework: ../../..
+  permissions: []

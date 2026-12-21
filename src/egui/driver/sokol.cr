@@ -364,6 +364,10 @@ lib LibEguiCr
   fun window_center = egui_cr_window_center
   fun set_window_position = egui_cr_set_window_position(x : Int32, y : Int32)
   fun set_decorations = egui_cr_set_decorations(decorated : Int32)
+  # decorations: :native — the macOS "authored app" chrome (see
+  # egui_cr_set_decorations mode 2); a plain flag write before the
+  # loop starts, applied in init_cb.
+  fun run_native_titlebar = egui_cr_run_native_titlebar(on : Int32)
   fun set_window_opacity = egui_cr_set_window_opacity(opacity : Float32)
   fun window_position = egui_cr_window_position(x : Int32*, y : Int32*) : Int32
   fun window_size = egui_cr_window_size(w : Int32*, h : Int32*) : Int32
@@ -2827,6 +2831,18 @@ module Egui
           Sokol.chrome_active = !decorated && Sokol.chrome_enabled?
         end
 
+        # macOS "authored app" chrome (shim mode 2 — see the run doc):
+        # transparent titlebar over full-size content, native traffic
+        # lights and edge resize kept. No-op elsewhere — the mode has
+        # no equivalent on X11/Win32 (there the WindowFrame path IS
+        # the custom-chrome story), and a stray 2 would read as
+        # "decorated" in their bool-typed branches.
+        def set_native_titlebar(native : Bool = true) : Nil
+          {% if flag?(:darwin) %}
+            LibEguiCr.set_decorations(native ? 2 : 1)
+          {% end %}
+        end
+
         def position : Egui::Vec2?
           x = uninitialized Int32
           y = uninitialized Int32
@@ -3045,6 +3061,14 @@ module Egui
       # * *decorations* — `false` creates a borderless window (no system
       #   title bar / frame) so the app can draw its own chrome; it can
       #   still be toggled at runtime via SystemPorts::Window.
+      #   `:native` (macOS) is the "authored app" recipe: the title-bar
+      #   machinery stays — real traffic lights, native edge resize,
+      #   native drag — but the bar itself turns invisible and the
+      #   content covers the whole window (NSFullSizeContentView +
+      #   transparent titlebar, the Xcode/Notes look). The app draws
+      #   its own top strip and keeps the top-left ~78×28 pt clear of
+      #   interactive widgets (the lights live there). On other
+      #   platforms `:native` degrades to the plain system chrome.
       # * *transparent* — per-pixel window transparency: pixels left at
       #   alpha 0 show the desktop through (splash screens, custom
       #   chrome). The backdrop is cleared to fully transparent and UI
@@ -3101,7 +3125,7 @@ module Egui
                    device_type : String | Symbol? = nil,
                    icon : NamedTuple(rgba: Bytes, width: Int32,
                      height: Int32)? = nil,
-                   decorations : Bool = true,
+                   decorations : Bool | Symbol = true,
                    transparent : Bool = false,
                    msaa : Bool | Int32 = true,
                    chrome : Bool? = nil,
@@ -3125,7 +3149,7 @@ module Egui
         # runs copies side by side). `true` keys the lock on the BINARY
         # name (File.basename(PROGRAM_NAME) — short, ASCII, stable however
         # the binary is invoked; the ecss session precedent). The title
-        # is NOT a key: it is display copy, often dynamic (chat_100k
+        # is NOT a key: it is display copy, often dynamic (the chat100k app
         # embeds its N, other apps set_title at runtime) and long
         # localized titles overflow the OS socket-path limit. Pass a
         # String for an explicit app id (renamed/copied binaries share
@@ -3167,6 +3191,22 @@ module Egui
                         "#{Egui::Device::ALL.map(&.name).join(", ")}"
           end
         end
+        # `decorations: :native` → the macOS transparent-titlebar mode
+        # (see the doc above); the flag reaches the shim before the
+        # window exists and init_cb applies it pre-first-paint. After
+        # this the option is a plain Bool — :native keeps the title-bar
+        # machinery ON, so the client-side WindowFrame stays off and
+        # the platform's own traffic lights/resize/drag do the work.
+        native_chrome = decorations == :native
+        if native_chrome
+          {% if flag?(:darwin) %}
+            LibEguiCr.run_native_titlebar(1)
+          {% end %}
+        end
+        decorations = case decorations
+                      when false then false
+                      else             true
+                      end
         width, height = Egui::Display.apply(width, height)
         @@app = app
         @@icon = icon

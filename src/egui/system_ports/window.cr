@@ -167,6 +167,17 @@ module Egui
         implementation.set_decorations(decorated)
       end
 
+      # Switch the window into (out of, with `false`) the macOS
+      # "authored app" chrome at runtime — the runtime twin of
+      # `Egui.run(decorations: :native)`: the title-bar machinery stays
+      # (real traffic lights, native edge resize, native drag) but the
+      # bar itself turns invisible and the content covers the whole
+      # window. No-op on other platforms. The default (headless)
+      # implementation is a no-op.
+      def self.set_native_titlebar(native : Bool = true) : Nil
+        implementation.set_native_titlebar(native)
+      end
+
       # Current window position — top-left corner in screen coordinates,
       # physical pixels (the units #set_position expects). Nil when the
       # platform (or headless default) cannot report it.
@@ -273,6 +284,9 @@ module Egui
         end
 
         def set_decorations(decorated : Bool) : Nil
+        end
+
+        def set_native_titlebar(native : Bool = true) : Nil
         end
 
         def position : Egui::Vec2?

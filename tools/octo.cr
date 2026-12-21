@@ -51,6 +51,11 @@ require "../src/octo/gradients"
 
 module Egui
   module Cmd
+    # Баннер вывода помощи (src/egui/cmd/assets/octo_banner.txt: осьминог
+    # красным + «TEXT», оба брайлем; ANSI-коды — в самом файле). Встраивается
+    # при компиляции макросом read_file — правится как ассет, не в коде.
+    BANNER = {{ read_file("#{__DIR__}/../src/egui/cmd/assets/octo_banner.txt") }}
+
     USAGE = <<-TEXT
       octo — egui.cr project CLI
 
@@ -117,7 +122,7 @@ module Egui
       when "mock"      then mock_cmd(argv)
       when "devices"   then devices_cmd(argv)
       when "device"    then device_cmd(argv)
-      when "help", "--help", "-h" then puts USAGE
+      when "help", "--help", "-h" then print_help
       else
         STDERR.puts Cmd.red("error: unknown command: #{command}\n\n#{USAGE}")
         exit 1
@@ -387,8 +392,13 @@ module Egui
     end
 
     private def self.usage : Nil
-      puts USAGE
+      print_help
       exit 1
+    end
+
+    private def self.print_help : Nil
+      puts BANNER
+      puts USAGE
     end
   end
 end

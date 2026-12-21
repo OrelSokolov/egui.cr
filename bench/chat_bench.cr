@@ -1,5 +1,6 @@
 # Headless benchmark of the chat's two-zone frame (the app from
-# examples/chat_components/chat_app.cr) with a 100k-entry LOG — the
+# examples/apps/chat100k/src/chat_components/chat_app.cr) with a
+# 100k-entry LOG — the
 # CPU part of a frame BEFORE any FFI/GPU work, same harness shape as
 # bench/lucide_bench.cr: Egui::Bench drives update()/end_frame, no
 # sokol backend.
@@ -22,7 +23,7 @@
 
 require "../src/egui"
 require "../src/egui/driver/crystalfonts"
-require "../examples/chat_components/chat_app"
+require "../examples/apps/chat100k/src/chat_components/chat_app"
 
 N = (ENV["N"]? || "100000").to_i
 WIDTH  = (ENV["BENCH_W"]? || "1920").to_f64

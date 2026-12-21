@@ -151,6 +151,12 @@ class VideoPlayer
   getter duration : Float64 = 0.0
   getter texture_id : UInt64 = 0_u64
   getter error : String? = nil
+
+  # аварийная запись ошибки сессии (VideoLoader's rescue path — воркер
+  # поймал исключение в open_prepare): страница должна показать причину
+  def error=(msg : String?) : Nil
+    @error = msg
+  end
   getter path : String? = nil
   getter audio_rate : Int32 = 0
   getter audio_channels : Int32 = 0
@@ -190,6 +196,15 @@ class VideoPlayer
   @fps_frames : Int32 = 0
   @fps_wall : Float64 = 0.0
   @pending_blit : Bool = false
+  # the decoder (or reader) thread is stuck inside a native call that
+  # never returns (MediaCodec dequeue on a stream the chip refuses —
+  # one bad file on a real device). Set by #dec_wait_first's timeout;
+  # #close then takes the abandon path — no joins, the thread-owned
+  # contexts leak deliberately.
+  @dec_stuck : Bool = false
+  # open_prepare succeeded, open_attach not run yet (the VideoLoader
+  # handoff: prepare runs on its worker, attach on the frame thread)
+  @attach_pending : Bool = false
   getter decode_fps : Float64 = 0.0
 
   # --- audio ---
@@ -403,7 +418,24 @@ class VideoPlayer
     t.clamp(0.0, duration > 0 ? duration : Float64::MAX)
   end
 
+  # open = prepare + attach, back to back for synchronous callers (the
+  # examples/video app, probes). The gallery goes through VideoLoader
+  # (loader.cr): #open_prepare on its worker thread, #open_attach from
+  # #poll on the frame thread.
   def open(path : String) : Bool
+    open_prepare(path) && open_attach
+  end
+
+  # The heavy half of #open, safe OFF the frame thread (VideoLoader's
+  # worker runs it): the fd-bridge resolve, both demuxer probes, the
+  # decoder init (MediaCodec NDK / VideoToolbox / VAAPI / D3D11 — all
+  # thread-neutral), the audio device, the demux/decode threads and —
+  # except the GPU-import fast paths — the first frame DECODED.
+  # Everything touching A-thread state (the stream texture, the video
+  # id, plane uploads) is deferred to #open_attach, so a prepare-only
+  # player owns no GPU objects and closes thread-neutrally (every
+  # teardown path guards on the still-zero ids).
+  def open_prepare(path : String) : Bool
     close
     fmt_ptr = Pointer(LibFF::AVFormatContext).null
     code = LibFF.avformat_open_input(pointerof(fmt_ptr), path.to_unsafe, nil, nil)
@@ -521,8 +553,8 @@ class VideoPlayer
           @nv12 = true
           STDERR.puts("video: fast path (VideoToolbox + GPU YUV)") if ENV["EGUI_VIDEO_DEBUG"]?
         end
-        @video_id = LibEguiCr.video_create
-        @video_texture_id = @video_id.to_u64
+        # the video ring id itself is #open_attach's (frame thread) —
+        # only the fast-path FLAG is decided here
       elsif {{ flag?(:windows) }} && (dev = @hw_device)
         # Windows zero-copy: D3D11VA decodes into the fixed pool (one
         # array texture), each frame runs through the hardware
@@ -547,8 +579,6 @@ class VideoPlayer
           @@hw_pool_ref = fref
           @zc = true
           @dx = true
-          @video_id = LibEguiCr.video_create
-          @video_texture_id = @video_id.to_u64
           STDERR.puts("video: zero-copy path (D3D11VA + VP), fixed pool") if ENV["EGUI_VIDEO_DEBUG"]?
         end
       elsif !{{ flag?(:android) }} && (dev = @hw_device)
@@ -575,8 +605,6 @@ class VideoPlayer
           # context (ffmpeg strips the pre-open2 attach — see HW_GET_FORMAT)
           @@hw_pool_ref = fref
           @zc = true
-          @video_id = LibEguiCr.video_create
-          @video_texture_id = @video_id.to_u64
           STDERR.puts("video: zero-copy path (Vulkan), fixed pool") if ENV["EGUI_VIDEO_DEBUG"]?
         end
       end
@@ -635,8 +663,6 @@ class VideoPlayer
       if @mc && LibEguiCr.video_supported != 0 && !@@nv12_dead &&
          ENV["EGUI_VIDEO_NV12"]? != "0"
         @nv12 = true
-        @video_id = LibEguiCr.video_create
-        @video_texture_id = @video_id.to_u64
       end
     {% end %}
 
@@ -667,13 +693,9 @@ class VideoPlayer
     unless @zc || @nv12 || @mtl_zc # fast paths own no CPU pixels — the
                                   # copy-back texture materializes lazily
                                   # on fallback
+      # prepare-side: the CPU buffer only; the stream texture (the
+      # registry is A-thread state) is #open_attach's
       @rgba = Bytes.new(@width * @height * 4)
-      @texture_id = @ctx.textures.create_stream(@width, @height)
-      if @texture_id.zero?
-        @error = "texture creation failed"
-        close
-        return false
-      end
     end
 
     open_audio(path)
@@ -691,12 +713,66 @@ class VideoPlayer
     {% if flag?(:android) %}
       dec_start # and the codec the decoder's (see @dec_q)
     {% end %}
-    unless decode_next_frame
+    # First frame: DECODED here, SHIPPED in #open_attach. The Android
+    # decode thread: wait for the frame to APPEAR in the queue
+    # (#dec_wait_first) — the pop and the plane upload are the frame
+    # thread's. The GPU-import fast paths (zc/mtl/nv12) ship inside
+    # the decode, which is A-thread state — their whole first decode
+    # moves to attach. Plain software: decode under @batch_hold — the
+    # frame parks in @hold_frame by reference, no pixels convert;
+    # #flush_hold in attach converts and blits.
+    if @dec_thread
+      ok = dec_wait_first
+    elsif @zc || @nv12 || @mtl_zc
+      ok = true
+    else
+      @batch_hold = true
+      ok = decode_next_frame
+    end
+    unless ok
       {% if flag?(:android) %}
         dec_stop_and_join
       {% end %}
       ra_stop_and_join
       return false
+    end
+    @attach_pending = true
+    true
+  end
+
+  # The frame-side half of #open (VideoLoader#poll runs it): the GPU
+  # objects and the first frame's SHIP. A-thread only — the shim's
+  # texture and video ops write the CURRENT BUILD. Bounded work: one
+  # frame's upload and the audio prebuffer.
+  def open_attach : Bool
+    return false unless @attach_pending
+    @attach_pending = false
+    if @zc || @nv12 || @mtl_zc
+      # fast paths: the video ring id — every upload below rides this
+      # thread with it
+      @video_id = LibEguiCr.video_create
+      @video_texture_id = @video_id.to_u64
+    else
+      @texture_id = @ctx.textures.create_stream(@width, @height)
+      if @texture_id.zero?
+        @error = "texture creation failed"
+        close
+        return false
+      end
+    end
+    if @hold_pending
+      # the software frame decoded (and held) in prepare → pixels +
+      # stream texture
+      flush_hold(nil)
+    else
+      unless decode_next_frame # Android pops the warmed queue; the
+        # GPU-import paths decode+import here — the codec is open either way
+        {% if flag?(:android) %}
+          dec_stop_and_join
+        {% end %}
+        ra_stop_and_join
+        return false
+      end
     end
     blit
     prebuffer_audio(@shown_pts)
@@ -950,6 +1026,10 @@ class VideoPlayer
 
   # Release everything and go back to the placeholder state.
   def close : Nil
+    if @dec_stuck
+      close_abandoned
+      return
+    end
     @ctx.media_active = false # drivers resume their idle gates
     close_audio
     zc_disable
@@ -977,6 +1057,12 @@ class VideoPlayer
       @hold_frame = nil
     end
     @hold_pending = false
+    # an aborted first-frame decode leaves @batch_hold armed — a later
+    # open would hold EVERY frame and never convert. @attach_pending: a
+    # closed player must not attach (a superseded session polls after
+    # its discard)
+    @batch_hold = false
+    @attach_pending = false
     if @packet
       pkt = @packet.not_nil!
       LibFF.av_packet_free(pointerof(pkt))
@@ -1021,6 +1107,30 @@ class VideoPlayer
     @pipe_ms = 0.0
     @probe_n = 0
     @mc = false
+  end
+
+  # Разбор застрявшей сессии (см. @dec_stuck): стоп-флаги БЕЗ join'ов —
+  # поток не вернётся, join ждал бы вечно и утянул вызывающего (воркера
+  # лоадера или кадровый поток). Аудио-контексты никому не принадлежат
+  # (аудио кормится кадровым потоком, его тут нет) — освобождаются;
+  # демуксер и кодек УМЫШЛЕННО УТЕКАЮТ: их владелец всё ещё внутри
+  # нативного вызова. Утечка ограничена одним кодеком на битый файл; поток,
+  # если всё же оживёт, увидит стоп-флаг и выйдет сам.
+  private def close_abandoned : Nil
+    @ctx.media_active = false
+    @ra_mx.synchronize do
+      @ra_stop = true
+      @ra_cv_full.broadcast
+      @ra_cv_empty.broadcast
+    end
+    @dec_mx.synchronize do
+      @dec_stop = true
+      @dec_cv_full.broadcast
+      @dec_cv_empty.broadcast
+    end
+    close_audio
+    @state = State::Closed
+    @path = nil
   end
 
   private def close_audio : Nil
@@ -2811,6 +2921,32 @@ class VideoPlayer
       @dec_cv_full.signal unless taken.null?
     end
     taken.null? ? nil : taken
+  end
+
+  # open_prepare's first-frame wait: block until the decode thread has
+  # produced a frame (or failed/EOFed/stopped) WITHOUT popping — the
+  # pop and the plane upload are #open_attach's, on the frame thread.
+  # BOUNDED: a MediaCodec wrapper can block forever inside a native
+  # dequeue on a stream the chip refuses (a corrupt 6K HEVC on a real
+  # phone — measured: the loader worker hung and every later open died
+  # with it). On timeout the player is marked @dec_stuck, the session
+  # fails, and #close routes to the no-join abandon path.
+  FIRST_FRAME_TIMEOUT = (ENV["EGUI_VIDEO_FF_TIMEOUT"]?.try &.to_f?) || 10.0
+
+  private def dec_wait_first : Bool
+    deadline = now_sec + FIRST_FRAME_TIMEOUT
+    @dec_mx.synchronize do
+      until !@dec_q.empty? || @dec_eof || @dec_stop
+        remain = deadline - now_sec
+        if remain <= 0.0
+          @dec_stuck = true
+          @error = "first frame timeout (decoder stuck)"
+          return false
+        end
+        @dec_cv_empty.wait(@dec_mx, remain.seconds) { }
+      end
+      !@dec_q.empty?
+    end
   end
 
   private def decode_next_frame(clock : Float64? = nil) : Bool

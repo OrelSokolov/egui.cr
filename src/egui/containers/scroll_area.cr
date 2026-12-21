@@ -145,7 +145,9 @@ module Egui
         return
       {% end %}
       return if ENV["EGUI_SCROLL_LOG"]? == "0"
-      @@log_path = ".#{File.basename(PROGRAM_NAME)}_scroll"
+      # .scroll_-префикс: все логи покрываются одним правилом .gitignore
+      # (".scroll_*") — имя бинарника варьируется (quick_sync, mock_app…).
+      @@log_path = ".scroll_#{File.basename(PROGRAM_NAME)}"
       # Файл и строка в stdout — СРАЗУ при старте: живой лог виден
       # без всяких условий.
       File.open(@@log_path.not_nil!, "w") do |f|
@@ -154,7 +156,7 @@ module Egui
                "EGUI_SCROLL_LOG=0"
         f.flush
       end
-      STDOUT.puts "scroll log: .#{File.basename(PROGRAM_NAME)}_scroll"
+      STDOUT.puts "scroll log: .scroll_#{File.basename(PROGRAM_NAME)}"
     end
 
     def self.log_flag!(id : Id, offset : Float64) : Nil

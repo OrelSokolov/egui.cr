@@ -65,7 +65,8 @@ GOGC_FLAGS  = "-Dgogc -Dgc_none -Dgcry_block_headers -Dgc_write_barrier"
 # header comment of each bench file.
 BIN_APPS   = %w[
   hello widgets_gallery openfiledialog font_lab logos
-  counter_reactive chat chat_100k notepad notepad_with_exml borderless
+  counter_reactive chat notepad notepad_with_exml borderless
+  borderless_native
   splash terminal win_properties_demo video inspector_demo icons_browser
   svg_rasterizer paint system_monitor markdown formulas
   crystal3d rounded_window evil_eye tableview text_input ios_demo multitouch_demo
@@ -78,9 +79,8 @@ BIN_APPS   = %w[
   unlock_slider very_long_scroll empty
   gallery_widgets
   pingpong
-  tasksdown cosmic_planet
+  cosmic_planet
   gc_and_fps_counter
-  gogc_bench
   gpu_scroll
 ]
 BIN_HTML   = %w[
@@ -88,7 +88,7 @@ BIN_HTML   = %w[
   box_shadow_wrapper partial_border css_showcase form_validation
   flex_demo transform_showcase
 ]
-BIN_CLONES = %w[theme_gallery music_exml music_gen music_widgets_manual spaces_arena]
+BIN_CLONES = %w[theme_gallery music_gen music_widgets_manual spaces_arena]
 BIN_DBG    = %w[resize_dbg glyph_dbg]
 # WebKit driver examples — macOS-only (the driver raises on other
 # platforms; the archive below is not built there either).
@@ -109,11 +109,11 @@ end
 # во ВРЕМЕННЫЙ файл (gitignored), который компилятор вшивает в бинарь.
 # Бинарь не читает .exml в рантайме — литералы всегда; живой файл
 # (hot-reload) — только явный дев-оверрайд MUSIC_EXML=…, а дев-версия
-# на живой разметке — music_exml. Ручной запуск:
-#   crystal run scripts/egui_gen.cr -- assets/music.exml out.cr --module X
+# на живой разметке — octo-проект examples/apps/music. Ручной запуск:
+#   crystal run scripts/egui_gen.cr -- examples/apps/music/app/pages/music.exml out.cr --module X
 #   name => [разметка, генерируемый файл, имя модуля]
 EXML_APPS = {
-  "music_gen" => ["assets/music.exml",
+  "music_gen" => ["examples/apps/music/app/pages/music.exml",
                   "examples/music_components/music_gen.cr", "MusicUi"],
   "mobile_gallery_exml" => ["assets/mobile_gallery.exml",
                             "examples/mobile_components/mobile_gallery_gen.cr",
@@ -512,7 +512,8 @@ end
 
 # GC=gogc: the wrapper an example compiles through. The gogc shard
 # must be required BEFORE the app (its src/gogc.cr requires gcry first
-# — the same contract chat100k's src/main.cr follows), and examples
+# — the same contract the chat100k project's src/main.cr follows
+# (examples/apps/chat100k)), and examples
 # carry no gogc require of their own: the runtime is a shard, the app
 # opts in. The example's own relative requires (../src/egui/…) resolve
 # against the example file, not the wrapper — the require is

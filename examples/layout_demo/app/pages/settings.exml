@@ -1,0 +1,9 @@
+<!-- settings.exml — страница настроек: layout задаёт контроллер в коде
+     (src/controllers/settings.cr, SettingsController: `layout :menubar`),
+     не в разметке. -->
+<page id="main/settings" title="Settings">
+  <heading text="Settings"/>
+  <label text="This page takes its layout from the controller — SettingsController declares `layout :menubar`."/>
+  <label text="Button clicks: {count}"/>
+  <button text="inc" on_click="inc"/>
+</page>

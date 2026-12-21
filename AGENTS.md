@@ -2,17 +2,52 @@
 
 ## UI: только exml + ecss
 
-Весь интерфейс примеров и приложений — декларативно: разметка
-`assets/*.exml` + стили `assets/*.ecss` (либо инлайн — блок `<style>`
-внутри exml-документа, та же грамматика ecss, применяется
-документ-широко; отдельный `.ecss`-файл остаётся для diff'ов
-инспектора). Код приложения — только стор
+Весь интерфейс приложений — декларативно, Rails-структура `app/`:
+страницы `app/pages/*.exml` (main.exml — главная, одна страница или
+группа на файл; рендерер принимает весь набор —
+`render_routes(ctx, pages, rt)`), общий хром `app/layouts/*.exml`
+(рельсовые layout'ы с `<yield/>`, резолвятся от корня проекта по
+octo.yml), компоненты `app/components/` (шаблон + класс в src/ или
+рядом). Стили — `.ecss`-файл либо инлайн — блок `<style>` внутри
+exml-документа (та же грамматика ecss, применяется документ-широко;
+отдельный `.ecss`-файл остаётся для diff'ов инспектора). `assets/` —
+только статика (иконка, шрифты). Код приложения — только стор
 (Runtime: strings/floats/bools/rows) и действия (actions). Прямые
 вызовы painter'а в коде приложений и примеров НЕ делать: painter —
 внутренность движка, путь к багам и код на выброс. Если словаря
 разметки не хватает — кастомный тег (`widget`-регистрация или
-Component в `<app>_components/`), и он тоже рисует через виджеты
-(Ui#box/label/button), не через painter.
+Component в `src/components/`), и он тоже рисует через виджеты
+(Ui#box/label/button), не через painter. Старая плоская раскладка
+(разметка в `assets/`) резолвером поддерживается; новые приложения и
+шаблон octo — только `app/`.
+
+## examples/apps/ — примеры-приложения как настоящие octo-проекты
+
+Примеры, которым нужны exml-ассеты (разметка + стили + компоненты),
+живут не плоско (`examples/<name>.cr` + `examples/<name>_components/`),
+а как полные octo-проекты в `examples/apps/<name>/` — структура как у
+`~/quick-sync`: `octo.yml` (name, display_name, id `dev.egui.<name>`,
+`entry: src/main.cr`, `framework: ../../..` — три уровня вверх до
+корня репо, БЕЗ абсолютных путей), `shard.yml` (`egui-cr:
+path: ../../..`), `src/main.cr` — только require +
+`Egui.run`, `app/pages/*.exml` — разметка, `app/pages/<name>.ecss` — стили
+(отдельный файл ради diff'ов инспектора), `assets/` — статика, README.
+Порядок programfiles у билдеров: entry-дерево `src/` типизируется ПЕРВЫМ,
+затем все `.cr` из `app/` — поэтому классы, которые entry наследует/
+инстанцирует (сам класс приложения и его type-time зависимости:
+плеер, библиотека, теги-хелперы), живут в `src/<name>_components/`,
+а в `app/components/` — компоненты рантайм-диспетчеризации по образцу
+quick-sync (регистрации `widget`, партиалы; используются рендерером
+уже после полного тайпинга). Дев-цикл:
+`cd examples/apps/<name> && ../../../bin/octo build desktop`, бинарь —
+`bin/<name>` проекта (hot-reload `app/pages/` — живое дерево в dev,
+staged-копия + `Egui::Assets.embed`-фолбэк в упаковке). Компоненты из
+`src/` проекта переиспользуются плоскими примерами (A/B-твины, бенчи,
+спеки) через относительные require; компоненты требуют фреймворк тоже
+относительно (из `src/<name>_components/x.cr` —
+`require "../../../../../src/egui"`): плоская дев-сборка идёт без
+CRYSTAL_PATH на `src/`. Поглощённые
+tmp-проекты (chat100k) удаляются целиком — дубли и бинари не копятся.
 
 ## Project plans: Taskdown
 
@@ -31,7 +66,6 @@ Plans live in `plans/*.tasks.md` in the Taskdown format
 
 Validate before committing plan changes:
 `~/myshards/taskdown validate plans` (exit 1 on errors).
-GUI board: `rake build:dev[tasksdown] && ./bin/apps/tasksdown`.
 
 ## Verification of GUI changes
 
@@ -87,7 +121,12 @@ JSON в `tmp/gc_synth/`); gogc-бинарь — при заданном `GOGC_CR
 билд-тулинг): `octo create <name> --target phone|desktop` (шаблоны в
 `templates/`), `octo g model <Name> [field:type …]` (генератор моделей:
 миграция `db/migrate/` + стаб `src/models/` + вязка require/AR-зависимости,
-грамматика полей как в Rails/crails), `octo build desktop|android|ios`,
+грамматика полей как в Rails/crails), `octo build desktop|android|ios`
+(билдеры скармливают crystal'у ВСЕ .cr под `app/` — `Builder#app_sources`:
+programfile'ами после entry, порядок по глубине пути, так что базы
+неймспейсов (файлы .cr прямо в `app/components/<ns>/`) тайпятся раньше
+компонентов в подпапках — require внутри `app/` не нужен; require уже
+перечисленных файлов — no-op),
 `octo run …` (adb /
 simctl, бут эмулятора/симулятора при отсутствии), `octo logs <device>`
 (logcat текущего приложения: pid-фильтр, тег `egui_cr` как фолбэк,

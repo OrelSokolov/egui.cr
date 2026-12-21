@@ -3,7 +3,7 @@
 # 20261101+p*977). Контрольные значения пересчитаны независимо (Python),
 # это фиксирует совпадение выдачи с Vue-оракулом.
 require "spec"
-require "../examples/music_components/music_library"
+require "../examples/apps/music/src/music_components/music_library"
 
 describe MusicLibrary do
   library = MusicLibrary::Library.new

@@ -112,7 +112,7 @@ end
 # прямо в память скролла (id LOG_SCROLL) — без машинерии ввода, меряет
 # именно рендер-путь. Прокрутка ВНИЗ от нуля: контент гарантированно
 # свежий всё окно (600·200 = 120k px < высота лога).
-require "../examples/chat_components/chat_app"
+require "../examples/apps/chat100k/src/chat_components/chat_app"
 
 class ScrollChatApp < ChatApp
   def seed_log(entries : Int32) : Nil

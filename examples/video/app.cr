@@ -33,7 +33,7 @@ class VideoSurfacePart < Egui::StyledPart
 end
 
 class VideoApp < Egui::App
-  # ── theme (Raven Music tags: examples/music_components/music_tags.cr) ──
+  # ── theme (Raven Music tags: examples/apps/music/src/music_components/music_tags.cr) ──
   BAR_BG   = Egui::Color32.rgb(0x05, 0x05, 0x08)
   # стекло хрома: полосы-оверлеи поверх видео просвечивают
   BAR_GLASS = Egui::Color32.rgba(0x05, 0x05, 0x08, 0xAA)

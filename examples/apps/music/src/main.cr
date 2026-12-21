@@ -1,10 +1,12 @@
-# music_exml.cr — Raven Music live: точка входа (класс приложения —
-# examples/music_components/music_app.cr, как у html_gallery).
-# Запуск: rake build:dev[music_exml] && ./bin/clones/music_exml
+# src/main.cr — Raven Music live: точка входа octo-проекта
+# examples/apps/music (класс приложения —
+# src/music_components/music_app.cr, разметка — app/pages/music.exml).
+# Запуск: cd examples/apps/music && ../../../bin/octo build desktop
+# && ./bin/music (дев-сборка, hot-reload разметки).
 # MUSIC_TTFB=1 — печатать время старта (парсинг exml/ecss, конец первого
 # update, момент после показа первого кадра) и выйти (MUSIC_TTFB_EXIT=1).
 MUSIC_T0 = Time.instant
-require "../src/egui/driver_selector"
+require "../../../../src/egui/driver_selector"
 require "./music_components/music_app"
 
 # обёртка с таймингом кадров для MUSIC_TTFB=1 (спекам класс нужен
@@ -18,7 +20,12 @@ class MusicExmlTimed < MusicExmlApp
       # второй update начинается после present первого кадра
       STDERR.printf("ttfb presented  %8.1f ms\n",
         (Time.instant - MUSIC_T0).total_milliseconds)
-      exit 0 if ENV["MUSIC_TTFB_EXIT"]?
+      # quit!, не exit: exit() из фибера кадра запускает C-atexit
+      # цепочку, которая дедлочит AppKit main thread (см.
+      # selftest_poll в sokol.cr) — процесс виснет до watchdog'а.
+      # quit! закрывает окно, Egui.run возвращается, процесс
+      # завершается штатно с кодом 0.
+      Egui::SystemPorts::Quit.quit! if ENV["MUSIC_TTFB_EXIT"]?
     end
     super
     if @frames == 1

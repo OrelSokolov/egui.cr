@@ -1,0 +1,24 @@
+<!-- menubar.exml — FILE layout: обёртка страниц демо layouts.
+     Root — один <layout> (id не нужен: имя = имя файла). Всё, что
+     вокруг <yield/> — общий хром страниц: меню навигации и полоса
+     заголовка. <style> в layout-файле применяется документ-широко,
+     пока layout используется. Hot-reload: правки подхватятся на лету. -->
+<layout>
+  <style>
+    .layout-strip { background: #1d1d22ff; }
+  </style>
+  <menubar>
+    <menu label="Go">
+      <item label="Home" href="main/root"/>
+      <item label="Settings" href="main/settings"/>
+      <item label="Plain (no layout)" href="main/plain"/>
+    </menu>
+    <menu label="Layout">
+      <item label="this chrome is menubar.exml" hint="shared"/>
+    </menu>
+  </menubar>
+  <box class="layout-strip">
+    <label text="— shared chrome: assets/layouts/menubar.exml —"/>
+  </box>
+  <yield/>
+</layout>

@@ -386,6 +386,18 @@ module Egui
     # Grips along the window rim: hover/drag set the resize cursor,
     # drag start hands the resize to the native loop (the compositor
     # does the tracking, same rationale as the title-bar drag).
+    # macOS exception: the native hand-off (performWindowResizeWith-
+    # Event:) needs a LIVE mouse-down NSEvent, but the drag start is
+    # detected frames after the press was consumed — AppKit gets a
+    # stale event and zooms the window to its remembered user frame
+    # instead of tracking the pointer (winit refuses to implement
+    # programmatic drag-resize on macOS for exactly this reason). So
+    # there the resize runs client-side: a ClientResize session
+    # re-derives the window rect from the pointer every frame and
+    # applies it through the Window port. Events keep flowing (no
+    # native loop swallows them), so the frame pipeline repaints live
+    # at each new size — the same redraw flow as any programmatic
+    # resize, just driven by the drag.
     def self.resize_grips(ctx : Context, screen : Rect) : Nil
       e = EDGE
       grips = {
@@ -417,10 +429,115 @@ module Egui
           rect, Sense::Drag, LayerId.background, rect)
         resp.on_hover_and_drag_cursor(icon)
         if resp.drag_started?
-          SystemPorts::Window.start_resize(edge)
+          {% if flag?(:darwin) %}
+            ClientResize.begin(edge)
+          {% else %}
+            SystemPorts::Window.start_resize(edge)
+          {% end %}
         end
       end
+      {% if flag?(:darwin) %}
+        ClientResize.tick(ctx)
+      {% end %}
     end
+
+    {% if flag?(:darwin) %}
+      # The macOS client-side edge-resize session (see .resize_grips).
+      # All math is in POINTS: on macOS the Window port's position/size
+      # speak AppKit points and ctx.input's pointer is points too, so
+      # no ppp conversion anywhere. The applied frame is cached — the
+      # port GETs are synchronous mailbox roundtrips (fine once per
+      # session, too slow every frame) — and pointer-local + applied
+      # origin = pointer on screen with no feedback loop: the origin
+      # only ever moves when THIS session moves it.
+      class ClientResize
+        # The floor while dragging: the dragged edge stops this far
+        # from the anchored one (a borderless NSWindow has no system
+        # minimum, the session must provide its own).
+        MIN_W = 200.0
+        MIN_H = 150.0
+
+        # {edge, rect actually applied last} — the rect the window is
+        # at right now, so the next frame's anchor edges and pointer
+        # translation both read the truth.
+        @@session : {Symbol, Rect}? = nil
+
+        # Drop any in-flight session (specs; a decorations toggle
+        # mid-drag would otherwise leave it orphaned).
+        def self.reset : Nil
+          @@session = nil
+        end
+
+        def self.begin(edge : Symbol) : Nil
+          return if SystemPorts::Window.fullscreen?
+          pos = SystemPorts::Window.position
+          size = SystemPorts::Window.size
+          return unless pos && size && size.x > 0.0 && size.y > 0.0
+          frame = Rect.from_min_size(Pos2.new(pos.x, pos.y), size)
+          @@session = {edge, frame}
+        end
+
+        # Pumped from .resize_grips every frame (the grips run each
+        # frame while the chrome is up): while the button is held,
+        # the dragged edges follow the pointer and the opposite edges
+        # stay anchored. A button release (or a fullscreen toggle
+        # under the drag) ends the session.
+        def self.tick(ctx : Context) : Nil
+          session = @@session
+          return unless session
+          edge, applied = session
+          input = ctx.input
+          if !input.pointer_down? || SystemPorts::Window.fullscreen?
+            @@session = nil
+            return
+          end
+          local = input.pointer_pos
+          return unless local
+          # Pointer in screen points (see the class comment).
+          px = applied.min.x + local.x
+          py = applied.min.y + local.y
+
+          left = edge == :left || edge == :top_left || edge == :bottom_left
+          right = edge == :right || edge == :top_right || edge == :bottom_right
+          top = edge == :top || edge == :top_left || edge == :top_right
+          bottom = edge == :bottom || edge == :bottom_left || edge == :bottom_right
+
+          x1 = left ? px : applied.min.x
+          x2 = right ? px : applied.max.x
+          y1 = top ? py : applied.min.y
+          y2 = bottom ? py : applied.max.y
+          # The anchored edge wins the minimum: the dragged edge is
+          # blocked, never pushed through the anchor (growing the
+          # window away from the mouse).
+          x1 = {x1, x2 - MIN_W}.min if left
+          x2 = {x2, x1 + MIN_W}.max if right
+          y1 = {y1, y2 - MIN_H}.min if top
+          y2 = {y2, y1 + MIN_H}.max if bottom
+
+          return if x1 == applied.min.x && y1 == applied.min.y &&
+                    x2 == applied.max.x && y2 == applied.max.y
+
+          # Integer coordinates (the port takes Int32): round the
+          # origin, then derive the size from it so the ANCHORED edge
+          # keeps its position within a rounding of a point.
+          nx = x1.round.to_i32
+          ny = y1.round.to_i32
+          nw = (x2 - x1).round.to_i32
+          nh = (y2 - y1).round.to_i32
+          # Position first (moves, keeps the size), then size (resizes,
+          # keeps the top-left) — the pair lands the exact rect, and
+          # both ride the same mailbox batch, applied back-to-back on
+          # the main thread before the next present.
+          SystemPorts::Window.set_position(nx, ny) if nx != applied.min.x ||
+                                                      ny != applied.min.y
+          SystemPorts::Window.set_size(nw, nh) if nw != applied.width.round ||
+                                                  nh != applied.height.round
+          @@session = {edge, Rect.new(
+            Pos2.new(nx.to_f64, ny.to_f64),
+            Pos2.new(nx.to_f64 + nw, ny.to_f64 + nh))}
+        end
+      end
+    {% end %}
 
     # ==========================================================================
     # Windows 11 (dark & light, follows ctx.theme)

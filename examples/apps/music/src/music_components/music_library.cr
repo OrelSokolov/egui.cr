@@ -6,7 +6,7 @@
 #
 # Цвета — hex-строки (как в app.js): store экзмл-рендера интерполирует
 # строки, теги красят через MusicTags.hex.
-require "../../src/egui"
+require "../../../../../src/egui"
 
 module MusicLibrary
   # ── утилиты (app.js: utils) ─────────────────────────────────────────

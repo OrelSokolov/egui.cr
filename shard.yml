@@ -64,6 +64,13 @@ dependencies:
   # обычная зависимость — резолв require "gogc" через CRYSTAL_PATH.
   gogc:
     github: OrelSokolov/gogc
+  # step — макрос именованных шагов внутри метода
+  # (github.com/OrelSokolov/step.cr): разворачивается в private def self
+  # (модуль) или private def (класс), типы аргументов выводятся из мест
+  # вызова. Реквайрится в главном src/egui.cr — доступен всем
+  # потребителям egui-cr без отдельных require.
+  step:
+    github: OrelSokolov/step.cr
 
 # Demos only (examples/ + spec/) — never pulled in when egui-cr is
 # used as a library. examples/system_monitor.cr reads RAM, CPU and

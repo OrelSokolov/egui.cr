@@ -70,6 +70,29 @@ module Egui
         File.join(project_dir, config.entry)
       end
 
+      # The app/ tree is code as much as markup (asset_stage below
+      # already packs its .exml/.ecss): every .cr under <project>/app
+      # joins the crystal invocation as a programfile AFTER the entry
+      # (all three builders). Crystal processes programfiles in
+      # command-line order and DEFERS a `require` that points at a
+      # listed programfile to its list position — so the whole entry
+      # tree (src/) is typed first, then the app/ files. Order within
+      # app/: by directory depth, then path — the components
+      # convention puts shared bases directly in the namespace dir
+      # (app/components/buttons/btn_icon.cr) and components in
+      # subdirs (buttons/chip_button/chip_button.cr), so include/
+      # superclass resolve with zero requires inside app/. Projects
+      # that require app/ files from src/ themselves lose nothing:
+      # a programfile reached through require is a no-op. Paths are
+      # project_dir-relative, like config.entry.
+      def app_sources : Array(String)
+        app = File.join(project_dir, "app")
+        return [] of String unless Dir.exists?(app)
+        Dir.glob(File.join(app, "**", "*.cr"))
+          .map { |f| f[(project_dir.size + 1)..] }
+          .sort_by { |rel| {rel.count('/'), rel} }
+      end
+
       # Rebuild `obj` when `src` (or any of `deps` — headers/includes)
       # is newer; skips otherwise. Cache-friendly without a build system.
       # Rebuild `obj` when `src` (or any of `deps` — headers/includes)
@@ -104,19 +127,32 @@ module Egui
       # The common packaging step every builder calls before packaging
       # its artifact. <project>/assets is staged verbatim into the
       # platform build dir and the ASSET_INDEX manifest is written
-      # alongside. Returns the staged path, or nil when the project has
-      # no assets dir. Delivery is the only platform-specific bit:
+      # alongside. The app/ MARKUP joins it (app/pages/*.exml,
+      # app/layouts/, component templates — everything .exml/.ecss
+      # under app/): a packaged build must carry the UI tree, while
+      # the .cr halves are already compiled in. Returns the staged
+      # path, or nil when the project has neither an assets nor an
+      # app dir. Delivery is the only platform-specific bit:
       #   AndroidBuilder → aapt -A <stage>    (APK assets/)
       #   IosBuilder     → copy next to the .app binary
       #   HostBuilder    → copy next to the artifact (bin/)
       # so every platform carries the SAME asset set + manifest.
       def asset_stage(platform : String) : String?
         src = File.join(project_dir, "assets")
-        return nil unless Dir.exists?(src)
+        app = File.join(project_dir, "app")
+        return nil unless Dir.exists?(src) || Dir.exists?(app)
         stage = File.join(build_root, platform, "assets")
         FileUtils.rm_rf(stage)
         Dir.mkdir_p(File.dirname(stage))
-        FileUtils.cp_r(src, stage)
+        FileUtils.cp_r(src, stage) if Dir.exists?(src)
+        if Dir.exists?(app)
+          Dir.glob(File.join(app, "**", "*.{exml,ecss}")).each do |f|
+            rel = f[(project_dir.size + 1)..]
+            dst = File.join(stage, rel)
+            FileUtils.mkdir_p(File.dirname(dst))
+            FileUtils.cp(f, dst)
+          end
+        end
         files = Dir.glob(File.join(stage, "**", "*"))
           .select { |f| File.file?(f) && File.basename(f) != ASSET_INDEX }
           .map { |f| f[(stage.size + 1)..] }
@@ -155,6 +191,7 @@ module Egui
         # GC=gogc: the app compiles through the generated wrapper (gcry
         # required before the app) — the entry itself stays unchanged.
         args << (gogc ? Gogc.wrapper(project_dir, config.entry) : config.entry)
+        args.concat(app_sources) # app/ code after the entry (see app_sources)
         args << "--link-flags" << host_link_flags
 
         env = gogc ? Gogc.build_env(framework_dir, project_dir)

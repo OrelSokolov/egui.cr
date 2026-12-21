@@ -26,6 +26,8 @@ class FrameWindowRecorder < Egui::SystemPorts::Window::Implementation
   getter restored = 0
   getter drags = 0
   getter resizes = [] of Symbol
+  getter positions = [] of Tuple(Int32, Int32)
+  getter sizes = [] of Tuple(Int32, Int32)
 
   def minimize : Nil
     @minimized += 1
@@ -45,6 +47,26 @@ class FrameWindowRecorder < Egui::SystemPorts::Window::Implementation
 
   def start_resize(edge : Symbol) : Nil
     @resizes << edge
+  end
+
+  # The macOS client-side resize (WindowFrame::ClientResize) reads the
+  # window frame once per session and applies rects back through the
+  # port — a fixed origin/size plus call recording is all the headless
+  # mock needs.
+  def position : Egui::Vec2?
+    Egui::Vec2.new(100.0, 100.0)
+  end
+
+  def size : Egui::Vec2?
+    Egui::Vec2.new(800.0, 600.0)
+  end
+
+  def set_position(x : Int32, y : Int32) : Nil
+    @positions << {x, y}
+  end
+
+  def set_size(width : Int32, height : Int32) : Nil
+    @sizes << {width, height}
   end
 end
 
@@ -333,6 +355,10 @@ describe Egui::WindowFrame do
   it "an edge press hands the resize to the native loop" do
     win = FrameWindowRecorder.new
     Egui::SystemPorts::Window.use(win)
+    {% if flag?(:darwin) %}
+      # A session from a previous spec would tick in the frames below.
+      Egui::WindowFrame::ClientResize.reset
+    {% end %}
 
     ctx = Egui::Context.new
     frame_draw(ctx, Egui::WindowFrame::Style::Windows,
@@ -340,6 +366,31 @@ describe Egui::WindowFrame do
     # left-edge grip (drag-only sense: the drag starts on press)
     frame_draw(ctx, Egui::WindowFrame::Style::Windows,
       [Egui::Event.pointer_pressed(Egui::Pos2.new(2.0, 300.0))], 0.032)
-    win.resizes.should eq([:left])
+    {% if flag?(:darwin) %}
+      # macOS: the drag runs client-side (see .resize_grips) — the
+      # window sits at (100,100) 800×600 (the mock's frame), so the
+      # press at local (2,300) snaps the left edge to screen x=102:
+      # one set_position + set_size per applied rect.
+      win.resizes.should be_empty
+      win.positions.should eq([{102, 100}])
+      win.sizes.should eq([{798, 600}])
+      # Drag frame: the edge follows the pointer. Window-local coords
+      # shift with the origin the session applied — the screen point
+      # is derived from the APPLIED origin, so the drag does not feed
+      # back on its own moves.
+      frame_draw(ctx, Egui::WindowFrame::Style::Windows,
+        [Egui::Event.pointer_moved(Egui::Pos2.new(30.0, 310.0))], 0.048)
+      win.positions.should eq([{102, 100}, {132, 100}])
+      win.sizes.should eq([{798, 600}, {768, 600}])
+      # The release ends the session — later frames apply nothing.
+      frame_draw(ctx, Egui::WindowFrame::Style::Windows,
+        [Egui::Event.pointer_released(Egui::Pos2.new(30.0, 310.0))], 0.064)
+      frame_draw(ctx, Egui::WindowFrame::Style::Windows,
+        [Egui::Event.pointer_moved(Egui::Pos2.new(60.0, 310.0))], 0.080)
+      win.positions.size.should eq(2)
+      Egui::WindowFrame::ClientResize.reset
+    {% else %}
+      win.resizes.should eq([:left])
+    {% end %}
   end
 end

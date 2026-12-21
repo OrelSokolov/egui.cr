@@ -2501,6 +2501,11 @@ static cr_event_cb  g_event;
 // from egui_cr_sapp_run: strip the system window chrome in init_cb,
 // before the first frame paints (custom title bar apps draw their own).
 static int g_borderless;
+// from egui_cr_run_native_titlebar / egui_cr_sapp_run decorations mode
+// 2 (macOS): apply the "authored app" chrome — invisible titlebar over
+// full-size content, native traffic lights and edge resize kept — in
+// init_cb, before the first frame paints. See egui_cr_set_decorations.
+static int g_native_titlebar;
 // from egui_cr_sapp_run: make the window per-pixel transparent (the
 // swapchain alpha becomes the window alpha — splash screens, custom
 // chrome).
@@ -3070,7 +3075,8 @@ static void sh_init_cb(void) {
     // X11 borderless is applied before the window is mapped (the
     // egui_cr_x11_pre_map_hook sokol patch); other platforms undecorate
     // here, once the window exists.
-    if (g_borderless) egui_cr_set_decorations(0);
+    if (g_native_titlebar) egui_cr_set_decorations(2);
+    else if (g_borderless) egui_cr_set_decorations(0);
     if (g_transparent) egui_cr_set_transparent();
 #if defined(_SAPP_LINUX)
     sh_x11_sync_request_init();
@@ -4107,6 +4113,13 @@ sapp_desc sokol_main(int argc, char* argv[]) {
     };
 }
 #endif
+
+// Declare the run-time native-titlebar mode (decorations: :native —
+// applied in sh_init_cb, see g_native_titlebar). A plain global write,
+// safe to call from the Crystal thread before the loop starts.
+void egui_cr_run_native_titlebar(int on) {
+    g_native_titlebar = on;
+}
 
 void egui_cr_sapp_run(cr_init_cb init, cr_frame_cb frame, cr_event_cb event,
                       cr_cleanup_cb cleanup, const char* title,
@@ -11701,10 +11714,26 @@ void egui_cr_set_decorations(int decorated) {
     if (!sh_run_direct()) { sh_post_decorations(decorated); return; }
     NSWindow* win = (NSWindow*)sapp_macos_get_window();
     if (!win) return;
-    if (decorated) {
+    if (decorated == 2) {
+        // The "authored app" chrome (Xcode/Notes recipe): keep the
+        // title-bar machinery — real traffic lights, native edge
+        // resize, native drag — but make the bar itself invisible
+        // and let the content cover the whole window
+        // (NSFullSizeContentView + transparent titlebar + hidden
+        // title). Requested via egui_cr_run_native_titlebar /
+        // egui_cr_sapp_run's decorations mode 2.
+        win.styleMask = win.styleMask | NSWindowStyleMaskTitled |
+                        NSWindowStyleMaskFullSizeContentView;
+        win.titlebarAppearsTransparent = YES;
+        win.titleVisibility = NSWindowTitleHidden;
+    } else if (decorated) {
         win.styleMask = win.styleMask | NSWindowStyleMaskTitled;
+        win.titlebarAppearsTransparent = NO;
+        win.titleVisibility = NSWindowTitleVisible;
     } else {
         win.styleMask = win.styleMask & ~NSWindowStyleMaskTitled;
+        win.titlebarAppearsTransparent = NO;
+        win.titleVisibility = NSWindowTitleVisible;
     }
 }
 
@@ -12016,6 +12045,13 @@ void egui_cr_window_drag_start(void) {
 
 void egui_cr_window_resize_start(int direction) {
     if (!sh_run_direct()) { sh_post_resize_start(direction); return; }
+    // NOTE: performWindowResizeWithEvent: needs the LIVE mouse-down
+    // NSEvent, but this arrives through the mailbox (or frames) after
+    // the press was consumed — AppKit gets a stale event and zooms a
+    // borderless window to its remembered user frame instead of
+    // tracking the pointer. The egui side no longer calls this on
+    // macOS: window_frame.cr runs a client-side resize session
+    // (set_position/set_size per frame). Kept for the port API.
     // The edge comes from the tracked event, not a direction code; the
     // borderless window keeps its resizable style bit.
     (void)direction;

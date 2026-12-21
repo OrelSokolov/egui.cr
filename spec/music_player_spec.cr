@@ -2,7 +2,7 @@
 # очередь по всей библиотеке, on_ended по трём режимам repeat, prev >3 с,
 # shuffle (start в голову), лайки с живым «Liked songs», notices, навигация.
 require "spec"
-require "../examples/music_components/music_player"
+require "../examples/apps/music/src/music_components/music_player"
 
 describe MusicPlayer do
   it "стартует с первого трека Tides в очереди альбома" do

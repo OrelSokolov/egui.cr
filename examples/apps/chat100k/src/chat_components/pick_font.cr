@@ -1,8 +1,8 @@
 # Shared entry-point helper: the monospace stack the chat apps use.
 # Lives in components so both entry points (examples/chat.cr,
-# examples/chat_100k.cr) pick the same faces; required ONLY from entry
-# points (it touches Egui::Driver::Sokol, which the headless bench
-# build never pulls in).
+# examples/apps/chat100k/src/main.cr) pick the same faces; required
+# ONLY from entry points (it touches Egui::Driver::Sokol, which the
+# headless bench build never pulls in).
 #
 # DejaVu Sans Mono primary (the terminal's own face), Noto Sans
 # Symbols2 as the fallback that owns the braille spinner glyphs (the

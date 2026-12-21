@@ -1,15 +1,17 @@
 # music_app.cr — приложение Raven Music live (NATIVE_HTML_DEMO):
 # порт поведения Vue-оракула oracle/oracle_live (плеер, акцент из
 # обложки, поиск, коллекция, остров, клавиши) на exml-разметку.
-# Слои как у оригинала: markup (assets/music.exml) — структура, геометрия
-# (assets/music.ecss) — паддинги/скругления панелей (цвета классов пишет
-# apply_look по текущему луку — как <Theme>-файлы Raven), состояние — MusicPlayer
+# Слои как у оригинала: markup (app/pages/music.exml) — структура,
+# геометрия (app/pages/music.ecss) — паддинги/скругления панелей (цвета
+# классов пишет apply_look по текущему луку — как <Theme>-файлы
+# Raven), состояние — MusicPlayer
 # (music_player.cr, порт app.js), данные — MusicLibrary
 # (music_library.cr, тот же LCG, что в library.c). Каждый кадр
 # приложение синхронизирует вычисляемые значения в store exml-рендера
 # (аналог computed у Vue); действия разметки зовут методы плеера.
-# Точка входа — examples/music_exml.cr (спекам класс нужен без Egui.run).
-require "../../src/egui"
+# Точка входа — src/main.cr octo-проекта examples/apps/music (спекам
+# класс нужен без Egui.run).
+require "../../../../../src/egui"
 require "./music_tags"
 require "./music_player"
 
@@ -20,8 +22,8 @@ require "./music_player"
 # Путь через __DIR__: read_file в макросе разрешается от CWD
 # компилятора, не от файла — абсолютный путь не зависит от того,
 # откуда запущена сборка.
-Egui::Assets.embed "music.exml", {{ read_file("#{__DIR__}/../../assets/music.exml") }}
-Egui::Assets.embed "music.ecss", {{ read_file("#{__DIR__}/../../assets/music.ecss") }}
+Egui::Assets.embed "music.exml", {{ read_file("#{__DIR__}/../../app/pages/music.exml") }}
+Egui::Assets.embed "music.ecss", {{ read_file("#{__DIR__}/../../app/pages/music.ecss") }}
 
 class MusicExmlApp < Egui::App
   getter rt : Egui::Exml::Runtime
@@ -72,13 +74,15 @@ class MusicExmlApp < Egui::App
     return ENV["MUSIC_EXML"]? || canonical_exml_path
   end
 
-  # Канонический путь: из корня проекта (music_app.cr живёт в
-  # examples/music_components) и из bin/ (дев-запуск и бинарь).
+  # Канонический путь: от корня octo-проекта (music_app.cr живёт в
+  # src/music_components, разметка — app/pages/); staged-копия у
+  # бинаря (bin/assets/app/pages) тот же суффикс — дев-запуск и
+  # упаковка находят один и тот же относительный путь.
   # Существование файла НЕ проверяем: в установленной сборке (Android)
   # файла нет — Document.load/Ecss::Session возьмут вшитую копию
   # (Egui::Assets.read? по basename), вместо падения на старте.
   def self.canonical_exml_path : String
-    File.join(File.dirname(File.dirname(__DIR__)), "assets", "music.exml")
+    File.join(File.dirname(File.dirname(__DIR__)), "app", "pages", "music.exml")
   end
 
   # Источник разметки: живой .exml через парсер (dev, hot-reload).

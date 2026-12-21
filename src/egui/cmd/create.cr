@@ -38,10 +38,10 @@ module Egui
         copy_tree(template, dest)
 
         # __NAME__/__TITLE__/__ID__ substitution in the template's text
-        # files (main.cr, README.md)
+        # files (main.cr, app.cr, README.md, main.exml)
         subs = {"__NAME__" => name, "__TITLE__" => config.display_name,
                 "__ID__" => config.id}
-        Dir.glob(File.join(dest, "**", "*.{cr,md}")).each do |path|
+        Dir.glob(File.join(dest, "**", "*.{cr,md,exml}")).each do |path|
           next if File.directory?(path)
           text = File.read(path)
           subs.each { |k, v| text = text.gsub(k, v) }

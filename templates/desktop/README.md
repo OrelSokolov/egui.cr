@@ -1,6 +1,6 @@
 # __NAME__
 
-A desktop app on [egui.cr](../../README.md) — created from the octo
+A desktop app on [egui.cr](../../../README.md) — created from the octo
 `desktop` template.
 
 ## Commands
@@ -15,9 +15,20 @@ CRYSTAL_PATH (`octo build` passes it automatically — see octo.yml
 
 ## Layout
 
+The Rails-shaped project structure:
+
+- `src/main.cr` — the entry (requires + `Egui.run`);
+- `src/app.cr` — the application class: store + actions;
+- `app/pages/main.exml` — the routed pages (one file per page group,
+  hot-reloaded on edit);
+- `app/layouts/` — shared page chrome (`<layout>` + `<yield/>`,
+  referenced as `layout="…"` / `layout :…`);
+- `app/components/` — component classes + their templates;
+- `assets/` — static files (the icon).
+
 The template app: one routed page with a movable window (heading +
-button + counter). `src/main.cr` is the whole app; `Egui.run` at the
-bottom carries the window title/size.
+button + counter). Add pages as `app/pages/<name>.exml` files and
+navigate with `href="main/<name>"` in markup or `redirect_to` in code.
 
 ## Icon
 

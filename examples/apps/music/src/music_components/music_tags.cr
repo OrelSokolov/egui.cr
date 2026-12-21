@@ -1,14 +1,14 @@
 # music_tags.cr — кастомные теги демо «Raven Music 1:1» (NATIVE_HTML_DEMO,
 # этап 2). Приложение Raven объявляет свои теги через Rxml_register_tag
 # (Icon/Cover/Visualizer/Heading); здесь тот же слой egui.cr — глобальный
-# реестр `widget` (exml.cr §Extensibility): разметка assets/music.exml
+# реестр `widget` (exml.cr §Extensibility): разметка app/pages/music.exml (octo-проект examples/apps/music)
 # состоит из встроенных тегов (row/column/box/repeat/…) и этих.
 #
 # Почти всё рисуется painter'ом по прямоугольникам — как Rcustom-виджеты
 # Raven. Отступы/геометрия — из oracle/raven_music/style.css (база —
 # Nocturne); ЦВЕТА — палитра текущего лука (см. looks/Palette ниже,
 # порт themes/*.xml Raven), номера в комментариях ссылаются на его строки.
-require "../../src/egui"
+require "../../../../../src/egui"
 require "./music_library"
 
 module MusicTags
@@ -1407,7 +1407,7 @@ widget :searchinput do |node, ui, ctx, rt, r|
   end
 end
 
-# хук поиска: перезаполняется приложением (см. music_exml.cr)
+# хук поиска: перезаполняется приложением (см. music_app.cr)
 def MusicTags.search_changed(rt, ctx) : Nil
   if (act = rt.actions["search_changed"]?)
     act.call

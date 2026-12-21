@@ -1,0 +1,31 @@
+<!-- borderless_native.exml — разметка демо нативного macOS-хрома
+     (examples/borderless_native.cr, запуск с decorations: :native).
+     Окно сохраняет титлбар-машинерию AppKit: настоящие светофоры
+     поверх левого верхнего угла, нативный ресайз за кромку и нативный
+     драг — сама полоса невидима, контент занимает всё окно
+     (NSFullSizeContentView). <titlebar> — свой drag-стрип (тег в
+     examples/borderless_native_components/native_tags.cr): левый
+     ~78pt он не интериспользует — там живут светофоры. -->
+<exml>
+  <page id="root/root">
+    <column>
+      <titlebar title="egui-cr — native chrome"/>
+      <central>
+        <column gap="10">
+          <heading text="Native macOS chrome"/>
+          <label text="The traffic lights, edge resize and window drag are AppKit's own: the window keeps its title-bar machinery, only the bar is invisible (NSFullSizeContentView)."/>
+          <row>
+            <button text="Minimize" on_click="minimize"/>
+            <button text="Zoom" on_click="zoom"/>
+            <button text="Fullscreen" on_click="fullscreen"/>
+            <button text="Center" on_click="center"/>
+          </row>
+          <separator/>
+          <label text="Drag the strip above to move the window, double-click it to zoom. Drag any window edge or corner — the resize cursor and tracking are the system's, the content repaints live."/>
+          <label text="Window: {size} · FPS: {fps}"/>
+          <button text="Quit" on_click="quit"/>
+        </column>
+      </central>
+    </column>
+  </page>
+</exml>

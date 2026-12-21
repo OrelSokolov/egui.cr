@@ -1,0 +1,16 @@
+  # octo project file — see `octo` in the egui.cr framework.
+  name: chat100k
+  display_name: Chat100k
+  version: 0.1.0
+  id: dev.egui.chat100k
+  entry: src/main.cr
+  framework: ../../..
+  permissions: []
+  # Signing (octo installer / real-device deploy). Passwords stay
+  # in the environment: OCTO_ANDROID_KEYSTORE_PASS, and the iOS
+  # identity/profile can also come from OCTO_IOS_IDENTITY /
+  # OCTO_IOS_PROFILE.
+  # android_keystore: release.keystore
+  # android_keystore_alias: key0
+  # ios_identity: "Apple Development: you@example.com (XXXXXXXXXX)"
+  # ios_profile: MyApp.mobileprovision

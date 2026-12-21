@@ -1,0 +1,16 @@
+<!-- main.exml — главная страница демо layouts + «плоская» страница.
+     main/root — layout="menubar" в РАЗМЕТКЕ (файл app/layouts/menubar.exml,
+     найден от корня проекта по octo.yml);
+     main/plain — без layout: голая страница для контраста.
+     Общий хром (меню, полоса) рисуется ОДИН раз в layout-файле, у
+     страниц — только содержимое, в точке <yield/>. -->
+<page id="main/root" layout="menubar" title="Home">
+  <heading text="Home"/>
+  <label text="This page takes its layout from layout=&quot;menubar&quot; in the markup."/>
+  <label text="Menu Go → Settings / Plain switches pages — the chrome stays."/>
+</page>
+
+<page id="main/plain" title="Plain">
+  <heading text="Plain"/>
+  <label text="No layout: the page renders bare, as pages always did."/>
+</page>

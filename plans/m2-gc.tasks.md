@@ -243,7 +243,7 @@ incremental+parallel в 8.2.2 не работает). Метрика HUD поп�
   кладёт атомиком — не сканируются), рост удвоением, `include
   Enumerable(T)`. Жизненный цикл «всё или ничего»: clear/умирает
   целиком. Спека: spec/noheap_spec.cr (5 green).
-- chat-модель (examples/chat_components/chat_app.cr + twin
+- chat-модель (examples/apps/chat100k/src/chat_components/chat_app.cr (бывш.
   tmp/chat100k): Entry → ChatMessage; @log : NoHeapStore(ChatMessage);
   rows — параллельный Array(Int32) + Фенвик; per-entry кэш
   обёрнутого текста убран (раскладку держит Fonts#layout по контенту).

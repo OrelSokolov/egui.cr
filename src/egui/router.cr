@@ -205,6 +205,42 @@ module Egui
     # The page stopped being the journal's current page.
     def on_hide : Nil
     end
+
+    # Rails-style LAYOUT — the CLASS-level declaration spelling (macro):
+    # `layout :menubar` or `layout "menubar"` (nil disables and falls
+    # back to the page's markup). Expands to the instance method below,
+    # so the two spellings are interchangeable.
+    macro layout(name)
+      {% unless name.is_a?(StringLiteral) || name.is_a?(SymbolLiteral) || name.is_a?(NilLiteral) %}
+        {% raise "layout expects a String or Symbol literal (layout \"menubar\" / layout :menubar), got: #{name}" %}
+      {% end %}
+      {% if name.is_a?(NilLiteral) %}
+        def layout : String?
+          nil
+        end
+      {% else %}
+        def layout : String?
+          {{ name.id.stringify }}
+        end
+      {% end %}
+    end
+
+    # Rails-style LAYOUT: the name of the exml wrapper this page's
+    # content renders inside — a top-level <layout> in the same
+    # document (id match) or a layout FILE resolved next to it, Rails
+    # folder semantics ("menubar" → layouts/menubar.exml; "common/my"
+    # → layouts/common/my.exml — the name is a path INTO the layouts
+    # folder; then <name>.exml beside the document as the loose
+    # fallback). The layout's <yield/> marks where the page's own
+    # markup renders; everything around it is the shared chrome
+    # (a menubar repeated on many pages lives THERE, once).
+    # Nil (the default) renders the page bare. Overrides the page's
+    # layout="..." attribute — the programmatic declaration wins,
+    # like Rails' controller `layout` call. The class-level macro
+    # above is the idiomatic spelling.
+    def layout : String?
+      nil
+    end
   end
 
   # Typed page controller: holds the app instance so hooks reach its
@@ -442,6 +478,12 @@ module Egui
     # MyPage.new(app))`.
     def page_controller(page_id : String, controller : PageController) : Nil
       @page_controllers[page_id] = controller
+    end
+
+    # The controller bound to a page id, if any (see #page_controller) —
+    # the renderer reads #layout from here when wrapping a page.
+    def page_controller(page_id : String) : PageController?
+      @page_controllers[page_id]?
     end
 
     protected def arm_fragment(route : Route) : Nil

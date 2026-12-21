@@ -53,11 +53,14 @@
 #
 # Vocabulary (lower-case elements, `name="value"` attributes):
 #
-#   page     id, title?, if?/unless?,       routed full-window page
+#   page     id, title?, layout?, if?/unless?,   routed full-window page
 #            disabled?                      (disabled — the page is OFF:
 #                                            not registered, unreachable,
 #                                            and the dead-page lint
-#                                            stays quiet about it)
+#                                            stays quiet about it;
+#                                            layout — the NAME of the
+#                                            wrapper the page's children
+#                                            render inside, see <layout>)
 #   modal    id, title?, buttons="A|B|C",   routed modal page; the
 #            delimiter?, on_button,          clicked label lands in
 #            if?/unless?, disabled?          strings["_modal_button"]
@@ -173,6 +176,46 @@
 #                                           lifted into
 #                                           Document#style_text at
 #                                           parse, never rendered.
+#   layout   id?                            the Rails layout: a named
+#                                           WRAPPER for page content,
+#                                           top-level only. A page
+#                                           declares it via
+#                                           `layout="name"` (or
+#                                           PageController#layout —
+#                                           the programmatic
+#                                           declaration wins); the
+#                                           name resolves to an
+#                                           inline <layout id="name">
+#                                           of the same document or
+#                                           a layout FILE, Rails
+#                                           folder semantics
+#                                           ("menubar" →
+#                                           layouts/menubar.exml,
+#                                           "common/my" →
+#                                           layouts/common/my.exml,
+#                                           then <name>.exml beside
+#                                           the document; the file's
+#                                           root is its single
+#                                           <layout>, id optional
+#                                           there; hot-reloadable,
+#                                           its <style> and literal
+#                                           href= edges work like
+#                                           the main document's).
+#   yield                                   the layout's content
+#                                           hole: while a layout
+#                                           wraps the page being
+#                                           rendered, the page's own
+#                                           children render at this
+#                                           spot (Rails'
+#                                           <%= yield %>). Outside a
+#                                           layout walk it renders
+#                                           nothing (warn-once).
+#   window   title?, x?, y?, width?         a movable floating
+#                                           window (ctx.window) —
+#                                           the desktop page idiom:
+#                                           children render inside,
+#                                           the title bar + resize
+#                                           grip come with it
 #
 # Widgets carrying `id="name"` register their Response in the
 # renderer's ref registry for the frame — the app reads them after
@@ -194,6 +237,25 @@
 # one partial never share widget ids (state stays independent).
 # Partial-in-partial works; cycles are detected statically and the
 # recursive branch is dropped with a warning.
+#
+# Layouts — the Rails layout: shared page CHROME (one menubar markup,
+# many pages). A page names a wrapper — `<page layout="menubar">` or
+# the controller's `layout :menubar` class macro (PageController#layout,
+# the programmatic declaration wins over the markup attr) — and its
+# children render at the wrapper's `<yield/>`:
+#
+#   <layout id="menubar">
+#     <menubar>…</menubar>
+#     <yield/>
+#   </layout>
+#   <page id="main/root" layout="menubar">…page content…</page>
+#
+# The name resolves to an inline <layout> of the same document or a
+# layout FILE (Rails folder semantics: "menubar" → layouts/menubar.exml,
+# "common/my" → layouts/common/my.exml — the name is a path INTO the
+# layouts folder; then <name>.exml beside the document as the loose
+# fallback; hot-reloadable, styles and href edges included). A page
+# without a layout renders exactly as before.
 #
 # Vue directive spellings parse as ALIASES and desugar to the
 # canonical attributes above: `v-if`/`v-show` → `if=`, `v-model` →
@@ -256,6 +318,7 @@ module Egui
       WindowFrame; WindowFrameCustom; WindowButton; Form
       Style
       State
+      Layout; Yield; Window
     end
 
     CONTAINERS = {Kind::Page, Kind::Modal, Kind::MenuBar, Kind::Menu,
@@ -332,6 +395,18 @@ module Egui
       # partial/use: Exml.parse lifts the content into
       # Document#style_text and the node never reaches the renderer.
       "style" => Kind::Style,
+      # `<layout>` — a named WRAPPER for page content (the Rails layout):
+      # top-level only, collected into Document#layouts, referenced by
+      # `<page layout="…">` or PageController#layout. `<yield/>` inside
+      # marks where the page's own children render.
+      "layout" => Kind::Layout,
+      # `<yield>` — the layout's content hole: while a layout wraps the
+      # page being rendered, its children render here (Rails' <%= yield %>).
+      "yield" => Kind::Yield,
+      # `<window>` — a movable floating window (ctx.window): the
+      # desktop page idiom in markup — children render inside
+      # (title bar, drag, resize grip come with it)
+      "window" => Kind::Window,
     } of String => Kind
 
     # One parsed element: kind + attributes + children + the stable
@@ -362,6 +437,9 @@ module Egui
       getter panel_id : String            # central/statusbar egui panel id
       # page/modal
       getter title_attr : String?
+      # page: the LAYOUT name (raw, may hold {slots}) — the wrapper the
+      # page's children render inside (see Exml layouts / Document#layouts)
+      getter layout_attr : String?
       getter buttons_list : Array(String)
       getter on_button : String?
       # `disabled` — the raw attr (bare, "true"/"false" or a `{slot}`),
@@ -463,6 +541,11 @@ module Egui
       getter frame_style : String?
       getter frame_height : Float64?
       getter button_type : String?
+      # `<window>` — the movable floating window (ctx.window): x/y
+      # (default position) and width, parse-time numbers
+      getter win_x : Float64
+      getter win_y : Float64
+      getter win_width : Float64
 
       @children_under : Hash(String, Array(Node))? = nil
       # Memoized Id of #path (push-дифф §8 (а)): handlers and the
@@ -483,6 +566,7 @@ module Egui
         @ref_name = id.try { |s| s.empty? ? nil : s }
         @panel_id = id || (@kind.central? ? "central_panel" : "bottom_panel")
         @title_attr = @attrs["title"]?
+        @layout_attr = @attrs["layout"]?
         @disabled_attr = @attrs["disabled"]?
         @list_delimiter = @attrs["delimiter"]?.try { |d| d.empty? ? nil : d }
         @buttons_list = Exml.split_list(@attrs["buttons"]?,
@@ -568,6 +652,9 @@ module Egui
         @frame_style = @attrs["style"]?
         @frame_height = @attrs["height"]?.try(&.to_f?)
         @button_type = @attrs["type"]?
+        @win_x = @attrs["x"]?.try(&.to_f?) || 24.0
+        @win_y = @attrs["y"]?.try(&.to_f?) || 24.0
+        @win_width = @attrs["width"]?.try(&.to_f?) || 380.0
       end
 
       def container? : Bool
@@ -679,14 +766,26 @@ module Egui
           end
           io << "    } of String => Egui::Exml::Node\n"
         end
-        if doc.style_text.empty?
-          io << "    Egui::Exml::Document.new(pages, partials)\n"
-        else
-          # the inline <style> CSS rides along as a string literal —
-          # Document parses it exactly like the runtime parser does
-          io << "    Egui::Exml::Document.new(pages, partials,\n"
-          io << "      style_text: " << doc.style_text.inspect << ")\n"
+        # inline <layout id> wrappers ride along like partials — the
+        # generated document resolves `layout="…"` names without a
+        # file. (Layout FILES still need the runtime tree: they load
+        # through Assets at render time.) The inline <style> CSS rides
+        # along as a string literal — Document parses it exactly like
+        # the runtime parser does.
+        args = ["pages", "partials"]
+        unless doc.layouts.empty?
+          io << "    layouts = {\n"
+          doc.layouts.each do |name, node|
+            io << "      " << name.inspect << " => " \
+              << emit_node(node, 3) << ",\n"
+          end
+          io << "    } of String => Egui::Exml::Node\n"
+          args << "layouts"
         end
+        unless doc.style_text.empty?
+          args << "style_text: " << doc.style_text.inspect
+        end
+        io << "    Egui::Exml::Document.new(" << args.join(", ") << ")\n"
         io << "  end\n\n"
         io << "  def self.document : Egui::Exml::Document\n"
         io << "    DOCUMENT\n"
@@ -742,17 +841,22 @@ module Egui
     def self.parse(text : String) : Document
       root_children = parse_tags(text)
 
-      # unwrap a single grouping element (<exml>…</exml>)
+      # unwrap a single grouping element (<exml>…</exml>) — a single
+      # <layout> root is NOT a grouping wrapper: it is the layout
+      # itself (a layout FILE's root)
       if root_children.size == 1 && !root_children[0].kind.page? &&
-         !root_children[0].kind.modal?
+         !root_children[0].kind.modal? && !root_children[0].kind.layout?
         root_children = root_children[0].children
       end
 
       # Partials: top-level <partial id="…"> definitions — templates,
-      # never rendered where defined. Everything else top-level must
-      # be a page/modal.
+      # never rendered where defined. Layouts: top-level <layout id="…">
+      # wrappers (the Rails layout, referenced by <page layout="…> /
+      # PageController#layout — see Document#layouts). Everything else
+      # top-level must be a page/modal.
       partials = {} of String => Node
       pages = [] of Node
+      layouts = {} of String => Node
       # The document's inline <style> blocks, concatenated in document
       # order (top-level and nested alike — HTML lets <style> sit in
       # head or body; exml has neither, so any depth works).
@@ -764,31 +868,39 @@ module Egui
           else
             STDERR.puts "exml: <partial> without id — ignored"
           end
+        elsif top.kind.layout?
+          # id names an INLINE layout (same-document reference); a
+          # layout FILE's single root may omit it — the file's first
+          # layout is used regardless of its key.
+          layouts[top.attrs["id"]? || ""] = top
         elsif top.kind.style?
           style_io << (top.attrs["text"]? || "") << "\n\n"
         elsif top.kind.page? || top.kind.modal?
           pages << top
         else
           STDERR.puts "exml: top-level <#{top.name}> ignored" \
-                      " (only page/modal/partial/style allowed)"
+                      " (only page/modal/partial/layout/style allowed)"
         end
       end
 
       # Lift <style> nodes out of the trees BEFORE the partial splice:
       # a style inside a partial applies once document-wide, not per
       # use site (CSS semantics — styles are not scoped to markup).
+      # Layout trees get the same treatment (a layout is markup too).
       pages.each { |p| strip_styles(p.children, style_io) }
       partials.each_value { |pt| strip_styles(pt.children, style_io) }
+      layouts.each_value { |l| strip_styles(l.children, style_io) }
 
       # <use partial="…"> → splice the partial's children here, re-pathed
       # under the use site (two uses of one partial → independent widget
       # ids → independent state). Cycles are detected statically: the
       # expansion stack holds the partials currently being expanded.
       pages.each { |p| expand(p, partials, [] of String) }
+      layouts.each_value { |l| expand(l, partials, [] of String) }
 
       # .strip: an empty <style/> block contributes nothing (the
       # "\n\n" separators never reach an empty document)
-      Document.new(pages, partials, style_text: style_io.to_s.strip)
+      Document.new(pages, partials, layouts, style_text: style_io.to_s.strip)
     end
 
     # Collect <style> node text in document order, removing the nodes
@@ -1472,6 +1584,11 @@ module Egui
     class Document
       getter pages : Array(Node)
       getter partials : Hash(String, Node)
+      # Top-level <layout id="…"> wrappers (the Rails layout: markup that
+      # AROUND a page's content, <yield/> marking the content hole).
+      # Keyed by id; a layout FILE's single root may be id-less ("" key)
+      # — the file's first layout is what a name resolves to there.
+      getter layouts : Hash(String, Node)
       getter path : String?
       # Bumps on every hot-reload (#reload_if_changed) — the subtree-key
       # memoization folds it, so re-parsed markup can never be served
@@ -1490,6 +1607,7 @@ module Egui
       @mtime : Time? = nil
 
       def initialize(@pages, @partials = {} of String => Node,
+                     @layouts = {} of String => Node,
                      @path : String? = nil, style_text : String = "")
         @style_text = style_text
         @style_doc = style_text.empty? ? nil : Ecss::Doc.parse(style_text)
@@ -1534,20 +1652,29 @@ module Egui
       end
 
       # True when the file was re-parsed (its mtime moved). Missing
-      # files just report false — the pages stay as parsed.
+      # files just report false — the pages stay as parsed. A layout
+      # file has no pages, so the emptiness guard counts layouts too.
       def reload_if_changed : Bool
         return false unless path = @path
         mtime = stat_mtime
         return false unless mtime && mtime != @mtime
         fresh = Document.load(path)
-        return false if fresh.pages.empty?
+        return false if fresh.pages.empty? && fresh.layouts.empty?
         @pages = fresh.pages
         @partials = fresh.partials
+        @layouts = fresh.layouts
         @style_text = fresh.style_text
         @style_doc = fresh.style_doc
         @mtime = mtime
         @version &+= 1u64
         true
+      end
+
+      # The layout node a NAME resolves to in this document: an inline
+      # <layout id="…"> match first, else the first layout (a layout
+      # FILE holds one wrapper, its id is decoration).
+      def layout(name : String) : Node?
+        @layouts[name]? || @layouts.first?.try(&.[1])
       end
 
       def page(id : String) : Node?
@@ -2023,7 +2150,7 @@ module Egui
     COMMON_ATTRS = %w(if unless id hotkey on_keyup on_keydown props)
 
     ATTRS_BY_KIND = {
-      Kind::Page      => %w(title disabled),
+      Kind::Page      => %w(title layout disabled),
       Kind::Modal     => %w(title buttons delimiter on_button disabled),
       Kind::MenuBar   => %w(),
       Kind::Menu      => %w(label),
@@ -2062,6 +2189,11 @@ module Egui
       Kind::WindowFrameCustom => %w(style title height),
       Kind::WindowButton => %w(type on_click),
       Kind::Style => %w(), # parse-time only — lifted into Document#style_text
+      # `<yield>` — the layout content hole; `<layout>` — the wrapper
+      # root (top-level only, id names the inline layout)
+      Kind::Yield  => %w(),
+      Kind::Layout => %w(id),
+      Kind::Window => %w(title x y width),
     } of Kind => Array(String)
 
     REQUIRED_BY_KIND = {
@@ -3544,15 +3676,26 @@ module Egui
       # dead-page lint never flags it (unreachable by design, not by a
       # missing transition — see Egui::Redirects).
       def render_routes(ctx : Context, doc : Document, rt : Runtime) : Nil
+        render_routes(ctx, {doc}, rt)
+      end
+
+      # The multi-document spelling: every page of every document
+      # registers in ONE routed frame (the app/pages convention — one
+      # exml file per page group, e.g. app/pages/{main,settings}.exml).
+      # Page ids must be unique across the set (the router is keyed by
+      # them) — then widget ids are too: a page's node path carries its
+      # id, so pages from different files never collide.
+      def render_routes(ctx : Context, docs : Enumerable(Document),
+                        rt : Runtime) : Nil
         Egui::Bench.span("exml.render_routes") do
-          render_routes_body(ctx, doc, rt)
+          render_routes_body(ctx, docs.to_a, rt)
         end
       end
 
-      private def render_routes_body(ctx : Context, doc : Document,
+      private def render_routes_body(ctx : Context, docs : Array(Document),
                                      rt : Runtime) : Nil
         @refs.clear # refs describe the frame being rendered
-        @doc_path = doc.path # file context for <img src=…> resolution
+        @doc_path = docs.first?.try(&.path) # base file context for <img src=…>
         # The router's navigation lock covers the slot idiom too: while
         # locked, the standard navigation slots are frozen — every
         # write (ios-row nav=, sub-page back=, bottom-nav bind=, app
@@ -3587,8 +3730,12 @@ module Egui
         ctx.state_debug.rt = rt
         # A hot-reloaded document invalidated every folded key and
         # every static name list — same paths may map to new markup.
-        if doc.version != @doc_version
-          @doc_version = doc.version
+        # The guard FOLDS the versions of the whole set: any document's
+        # bump invalidates (conservative — the memos are keyed by node
+        # paths, unique per page id across the set).
+        fold = docs.sum(&.version)
+        if fold != @doc_version
+          @doc_version = fold
           @key_memo.clear
           @key_names.clear
           @state_tree_memo.clear
@@ -3601,19 +3748,16 @@ module Egui
         # the memo guard above never fires for it): nil = never
         # scanned. Hot reload rescans (a removed href's edge stays
         # declared — conservative, see #scan_markup_edges).
-        if doc.version != @markup_version
-          @markup_version = doc.version
-          scan_markup_edges(doc)
+        if fold != @markup_version
+          @markup_version = fold
+          docs.each { |d| scan_markup_edges(d) }
         end
-        # The document's inline <style> rules: applied once per
+        # The documents' inline <style> rules: applied once per
         # document version (nil = never), re-applied after a hot
         # reload or a theme swap (a fresh StyleSheet). The previous
         # rules un-apply first, so a rule DELETED from the file falls
         # back to the theme/app value beneath it.
-        if doc.version != @doc_style_version ||
-           ctx.stylesheet.object_id != @doc_style_sheet
-          apply_doc_styles(ctx, doc)
-        end
+        docs.each { |d| ensure_doc_styles(ctx, d) }
         # Last frame's markup hotkeys lapse; visible nodes re-bind
         # theirs during the walk (bind_hotkey below)
         @markup_hotkeys.each { |hk| ctx.hotkeys.unbind(hk) }
@@ -3627,44 +3771,51 @@ module Egui
           pins.each { |slot, word| rt.strings[slot] = word }
         end
         ctx.routes do |r|
-          doc.pages.each do |page|
-            next unless visible?(page, rt)
-            next if page_disabled?(page, rt)
-            id = rt.interpolate(page.ref_name || "")
-            if page.kind.modal?
-              on_act = page.on_button
-              on_button = ->(label : String) {
-                rt.strings["_modal_button"] = label
-                rt.fire(on_act.not_nil!) if on_act
-              }
-              # Мемо-блок страницы (m2-gc): env замыкания r.page
-              # захватывает стабильные (page/ctx/rt/self) ссылки —
-              # создавался заново каждую страницу каждый кадр. Копия
-              # page в локал обязательна: переменная цикла живёт в
-              # слоте блока each и мутирует между итерациями.
-              p = page
-              mblock = (@page_blocks[p]? || begin
-                b = ->(ui : Egui::Ui) {
-                  record_state_debug(p, ctx, rt)
-                  render_children(p, ui, ctx, rt)
+          docs.each do |doc|
+            doc.pages.each do |page|
+              next unless visible?(page, rt)
+              next if page_disabled?(page, rt)
+              id = rt.interpolate(page.ref_name || "")
+              if page.kind.modal?
+                on_act = page.on_button
+                on_button = ->(label : String) {
+                  rt.strings["_modal_button"] = label
+                  rt.fire(on_act.not_nil!) if on_act
                 }
-                @page_blocks[p] = b
-                b
-              end)
-              r.modal(id, title: interp(page.title_attr, rt),
-                buttons: page.buttons_list,
-                on_button: on_act ? on_button : nil, &mblock)
-            else
-              p = page
-              pblock = (@page_blocks[p]? || begin
-                b = ->(ui : Egui::Ui) {
-                  record_state_debug(p, ctx, rt)
-                  render_children(p, ui, ctx, rt)
-                }
-                @page_blocks[p] = b
-                b
-              end)
-              r.page(id, title: interp(page.title_attr, rt), &pblock)
+                # Мемо-блок страницы (m2-gc): env замыкания r.page
+                # захватывает стабильные (page/ctx/rt/self) ссылки —
+                # создавался заново каждую страницу каждый кадр. Копия
+                # page в локал обязательна: переменная цикла живёт в
+                # слоте блока each и мутирует между итерациями.
+                p = page
+                mblock = (@page_blocks[p]? || begin
+                  b = ->(ui : Egui::Ui) {
+                    record_state_debug(p, ctx, rt)
+                    render_children(p, ui, ctx, rt)
+                  }
+                  @page_blocks[p] = b
+                  b
+                end)
+                r.modal(id, title: interp(page.title_attr, rt),
+                  buttons: page.buttons_list,
+                  on_button: on_act ? on_button : nil, &mblock)
+              else
+                d = doc # closure-local: the loop var mutates
+                p = page
+                pblock = (@page_blocks[p]? || begin
+                  # The page's OWN document is the file context while
+                  # it renders (<img src> resolves against it) and the
+                  # base its layout resolves from.
+                  b = ->(ui : Egui::Ui) {
+                    @doc_path = d.path
+                    record_state_debug(p, ctx, rt)
+                    render_page_body(p, d, ui, ctx, rt)
+                  }
+                  @page_blocks[p] = b
+                  b
+                end)
+                r.page(id, title: interp(page.title_attr, rt), &pblock)
+              end
             end
           end
         end
@@ -3681,63 +3832,69 @@ module Egui
       # pages, never invent them).
       private def scan_markup_edges(doc : Document) : Nil
         doc.pages.each { |page| scan_markup_edges_of(page) }
+        # Inline layouts navigate too (their href= edges join the
+        # table); layout FILES are scanned at load (#load_layout_doc).
+        doc.layouts.each_value { |l| scan_markup_edges_of(l) }
       end
 
-      # The document <style> half of the cascade: class rules into the
-      # stylesheet, #id element overrides into the Context, @keyframes
-      # tracks — the same application Ecss::Session performs for a
-      # .ecss file, with the same un-apply journal, so a hot reload
-      # that DROPS a rule restores the theme (or app) value beneath
-      # it. Called once per document version from #render_routes_body.
-      private def apply_doc_styles(ctx : Context, doc : Document) : Nil
+      # Apply a document's <style> rules when needed: the first frame,
+      # a hot reload (doc.version moved) or a theme swap (a fresh
+      # StyleSheet — the old sheet is discarded, every journal is
+      # void). The previous rules un-apply first, so a rule DELETED
+      # from the file falls back to the theme/app value beneath it.
+      # Per DOCUMENT: the main document (from #render_routes_body) and
+      # layout FILES in use (from #render_page_body) each keep their
+      # own journal — a layout's styles are document-wide like any
+      # other document's.
+      private def ensure_doc_styles(ctx : Context, doc : Document) : Nil
         if ctx.stylesheet.object_id != @doc_style_sheet
-          # A theme swap replaced the sheet — the journal's targets are
+          # A theme swap replaced the sheet — the journals' targets are
           # gone (nothing to restore on the old sheet); start over.
-          @doc_style_applied.clear
-          @doc_style_elements.clear
-          @doc_style_keyframes.clear
-        else
-          unapply_doc_styles(ctx)
+          @doc_style_sheet = ctx.stylesheet.object_id
+          @doc_styles.each_value(&.reset)
         end
-        @doc_style_sheet = ctx.stylesheet.object_id
-        @doc_style_version = doc.version
+        st = (@doc_styles[doc] ||= DocStyleState.new)
+        return if st.version == doc.version
+        unapply_doc_styles(ctx, st)
+        st.version = doc.version
         return unless style_doc = doc.style_doc
 
         style_doc.classes.each do |path, cls|
-          apply_doc_style_class(ctx, path, nil, cls.vars)
+          apply_doc_style_class(ctx, st, path, nil, cls.vars)
           cls.states.each do |state, vars|
-            apply_doc_style_class(ctx, path, state, vars)
+            apply_doc_style_class(ctx, st, path, state, vars)
           end
         end
         style_doc.media.each do |cond, classes|
           classes.each do |path, cls|
-            apply_doc_style_class(ctx, path, nil, cls.vars, cond.to_s)
+            apply_doc_style_class(ctx, st, path, nil, cls.vars, cond.to_s)
             cls.states.each do |state, vars|
-              apply_doc_style_class(ctx, path, state, vars, cond.to_s)
+              apply_doc_style_class(ctx, st, path, state, vars, cond.to_s)
             end
           end
         end
         style_doc.elements.each_value do |entry|
           entry.vars.each do |key, value|
             ctx.set_id_style(entry.id, key, value, nil)
-            @doc_style_elements << {entry.id, nil, key}
+            st.elements << {entry.id, nil, key}
           end
           entry.states.each do |state, vars|
             vars.each do |key, value|
               ctx.set_id_style(entry.id, key, value, state)
-              @doc_style_elements << {entry.id, state, key}
+              st.elements << {entry.id, state, key}
             end
           end
         end
         style_doc.keyframes.each do |name, track|
-          unless @doc_style_keyframes.any? { |n, _| n == name }
-            @doc_style_keyframes << {name, ctx.stylesheet.keyframe_track?(name)}
+          unless st.keyframes.any? { |n, _| n == name }
+            st.keyframes << {name, ctx.stylesheet.keyframe_track?(name)}
           end
           ctx.stylesheet.keyframes(name, track)
         end
       end
 
-      private def apply_doc_style_class(ctx : Context, path : String,
+      private def apply_doc_style_class(ctx : Context, st : DocStyleState,
+                                        path : String,
                                         state : String?, vars : StyleVars,
                                         media : String? = nil) : Nil
         return if vars.empty?
@@ -3746,15 +3903,15 @@ module Egui
           # Media rules never capture a prev: the media layer did not
           # exist before the document (same as Ecss::Session).
           prev = media ? nil : ctx.stylesheet.resolve(path, state)[key]?
-          @doc_style_applied << {path, state, key, media, prev}
+          st.applied << {path, state, key, media, prev}
           ctx.stylesheet.rule(selector, StyleVars{key => value}, media)
         end
       end
 
       # Put the journaled keys back: the pre-document value when there
       # was one (a theme/app rule), a plain unset otherwise.
-      private def unapply_doc_styles(ctx : Context) : Nil
-        @doc_style_applied.each do |path, state, key, media, prev|
+      private def unapply_doc_styles(ctx : Context, st : DocStyleState) : Nil
+        st.applied.each do |path, state, key, media, prev|
           selector = state ? "#{path}:#{state}" : path
           if prev
             ctx.stylesheet.rule(selector, StyleVars{key => prev})
@@ -3762,19 +3919,19 @@ module Egui
             ctx.stylesheet.unset(selector, key, media)
           end
         end
-        @doc_style_elements.each do |id, state, key|
+        st.elements.each do |id, state, key|
           ctx.clear_id_style(id, key, state)
         end
-        @doc_style_keyframes.each do |name, prev|
+        st.keyframes.each do |name, prev|
           if prev
             ctx.stylesheet.keyframes(name, prev)
           else
             ctx.stylesheet.remove_keyframes(name)
           end
         end
-        @doc_style_applied.clear
-        @doc_style_elements.clear
-        @doc_style_keyframes.clear
+        st.applied.clear
+        st.elements.clear
+        st.keyframes.clear
       end
 
       private def scan_markup_edges_of(node : Node) : Nil
@@ -3895,6 +4052,174 @@ module Egui
         return if flow_children_band2(node.path, node.children, ui, ctx, rt,
           false, ui)
         node.children.each { |c| render(c, ui, ctx, rt) }
+      end
+
+      # ── layouts (the Rails layout — see Document#layouts) ─────────────
+      #
+      # A page whose controller (#layout) or `layout=` attribute names a
+      # wrapper renders the LAYOUT's children instead of its own, with
+      # every <yield/> in that walk splicing the page's own children in
+      # place — the shared-chrome idiom (one menubar markup, many pages).
+
+      # The page node whose children <yield/> renders while a layout
+      # walk is in progress (nil = no layout wraps the frame).
+      @yield_page : Node? = nil
+      # Layout files by {page document, name}: the main doc resolves
+      # inline <layout id> first (checked fresh per frame), then files
+      # next to it — loaded once, hot-reloaded like the main document.
+      # A nil value memoizes a known-miss (re-probed for new files).
+      @layout_docs = {} of {Document, String} => Document?
+      # Names already warned about (missing layout — warn-once).
+      @warned_layouts = Set(String).new
+
+      # Render one routed page WITH its layout: the wrapper's children
+      # walk in place of the page's, <yield/> splices the page in. A
+      # page without a layout (nil name, or resolution failed —
+      # warn-once, soft) renders exactly as before.
+      private def render_page_body(page : Node, doc : Document, ui : Ui,
+                                   ctx : Context, rt : Runtime) : Nil
+        name = page_layout_name(page, ctx, rt)
+        if name && !name.empty? && (ldoc = layout_doc_for(name, doc))
+          # A layout FILE reloads itself (the app drives only the main
+          # document); an inline layout rides the main doc's reload.
+          ldoc.reload_if_changed unless ldoc.same?(doc)
+          lnode = ldoc.layout(name)
+          if lnode.nil? # a hot reload dropped the wrapper — render bare
+            render_children(page, ui, ctx, rt)
+            return
+          end
+          unless ldoc.same?(doc)
+            # A layout FILE's <style> rules apply document-wide like the
+            # main document's — the same journal machinery, per doc.
+            ensure_doc_styles(ctx, ldoc)
+          end
+          @yield_page = page
+          begin
+            render_children(lnode, ui, ctx, rt)
+          ensure
+            @yield_page = nil
+          end
+        else
+          render_children(page, ui, ctx, rt)
+        end
+      end
+
+      # The layout name for a page this frame: the bound
+      # PageController's #layout wins (programmatic declaration, the
+      # Rails rule), else the page's `layout=` attribute — both may be
+      # dynamic ({slots} interpolate like every attr). A controller
+      # with no opinion (nil) falls through to the markup.
+      private def page_layout_name(page : Node, ctx : Context,
+                                   rt : Runtime) : String?
+        if (ctrl = ctx.router?
+             .try(&.page_controller(rt.interpolate(page.ref_name || "")))) &&
+           (name = ctrl.layout)
+          return name
+        end
+        page.layout_attr.try { |raw| rt.interpolate(raw) }
+      end
+
+      # The document a layout NAME resolves to: an inline <layout id>
+      # in the page's own document first, else a layout FILE — Rails
+      # folder semantics from the PROJECT ROOT (the nearest ancestor
+      # with an octo.yml): "menubar" → app/layouts/menubar.exml (the
+      # convention), then assets/layouts/menubar.exml (the legacy
+      # home), then <name>.exml beside the root or the document's dir
+      # (the name may be a path INTO the layouts folder:
+      # "common/my" → app/layouts/common/my.exml; a .exml suffix or
+      # an absolute path is a file path as-is). Loaded once and
+      # memoized per {document, name}; hot-reloaded each frame while
+      # in use. Nil (warn-once) when nothing matches.
+      private def layout_doc_for(name : String, doc : Document) : Document?
+        return doc if doc.layouts.has_key?(name)
+        key = {doc, name}
+        if (hit = @layout_docs[key]?)
+          return hit
+        end
+        found = load_layout_doc(name, doc)
+        @layout_docs[key] = found
+        if found.nil? && @warned_layouts.add?(name)
+          Log.warn "exml: layout \"#{name}\" not found for" \
+                   " \"#{doc.path || "?"}\" — app/layouts/<name>.exml," \
+                   " assets/layouts/<name>.exml or <name>.exml at the" \
+                   " project root, or an inline" \
+                   " <layout id=\"#{name}\">; page renders bare"
+        end
+        found
+      end
+
+      # Probe the layout-file candidates for `name` and load the first
+      # that exists (Assets.read? — disk or the embedded copy). Rails
+      # semantics: the NAME may be a path INTO the layouts folder —
+      # "common/my" → app/layouts/common/my.exml. The bases: the
+      # PROJECT ROOT (the nearest ancestor with an octo.yml — the app/
+      # convention first, then the legacy assets/ home, then the loose
+      # <name>.exml) and the document's own dir (document-local
+      # <dir>/layouts, HTML document semantics like <img src>). A
+      # ".exml" suffix (or an absolute path) is a FILE path as-is.
+      # Nil when nothing matches; a loaded file without a top-level
+      # <layout> also fails (warn-once — the grammar mistake is
+      # invisible otherwise).
+      private def load_layout_doc(name : String, doc : Document) : Document?
+        return nil unless dir = doc.path.try { |p| File.dirname(p) }
+        root = layout_root(doc)
+        if name.starts_with?('/')
+          candidates = [name]
+        elsif name.ends_with?(".exml")
+          candidates = ["#{dir}/#{name}", "#{root}/#{name}"]
+        else
+          candidates = [
+            "#{root}/app/layouts/#{name}.exml",   # the convention
+            "#{root}/assets/layouts/#{name}.exml", # the assets/ home
+            "#{dir}/layouts/#{name}.exml",         # document-local
+            "#{root}/#{name}.exml",
+            "#{dir}/#{name}.exml",
+          ]
+        end
+        candidates.uniq!
+        candidates.each do |cpath|
+          next unless Assets.read?(cpath)
+          ldoc = Document.load(cpath)
+          if ldoc.layouts.empty?
+            if cpath == candidates.last &&
+               @warned_layouts.add?("nofirst:#{cpath}")
+              Log.warn "exml: layout file #{cpath} has no top-level" \
+                       " <layout> — the wrapper element is required"
+            end
+            next
+          end
+          # The layout's literal href= edges join the redirects table
+          # (a shared menubar is a shared navigation surface).
+          ldoc.layouts.each_value { |l| scan_markup_edges_of(l) }
+          return ldoc
+        end
+        nil
+      end
+
+      # The PROJECT ROOT of a document: the nearest ancestor directory
+      # (its own included) carrying an octo.yml — the octo project
+      # marker. Falls back to the document's dir when there is none
+      # (plain framework apps, spec tmp files — then only the
+      # document-local candidates apply). Memoized per document: the
+      # walk stats a handful of dirs once, not per frame.
+      @layout_roots = {} of Document => String
+
+      private def layout_root(doc : Document) : String
+        if (hit = @layout_roots[doc]?)
+          return hit
+        end
+        root = dir = File.dirname(doc.path.not_nil!)
+        8.times do
+          if File.file?(File.join(dir, "octo.yml"))
+            root = dir
+            break
+          end
+          parent = File.dirname(dir)
+          break if parent == dir
+          dir = parent
+        end
+        @layout_roots[doc] = root
+        root
       end
 
       # ── dynamic `<box>` attributes ──────────────────────────────────
@@ -4431,10 +4756,29 @@ module Egui
         in .menu?
           # a bare menu outside a menubar renders as a plain column
           render_children_of(node, ui, ctx, rt)
-        in .partial?, .use?, .template?, .style?
-          # parse-time only: spliced/lifted away above; a leftover (a
-          # partial defined mid-tree) renders nothing — the linter
-          # flags it
+        in .partial?, .use?, .template?, .style?, .layout?
+          # parse-time only: spliced/lifted/collected away above; a
+          # leftover (a partial defined mid-tree, a nested <layout>)
+          # renders nothing — the linter flags it
+        in .yield?
+          # The layout's content hole: while a layout walk wraps the
+          # page, the page's children render HERE (Rails' <%= yield %>).
+          # Clearing the slot for the duration keeps a stray <yield>
+          # in the page's own content from recursing into itself.
+          if (yp = @yield_page)
+            @yield_page = nil
+            begin
+              render_children(yp, ui, ctx, rt)
+            ensure
+              @yield_page = yp
+            end
+          else
+            if @warned_layouts.add?("yield")
+              Log.warn "exml: <yield> outside a layout — renders" \
+                       " nothing (the content hole only exists while a" \
+                       " layout wraps the page; see <layout>)"
+            end
+          end
         in .repeat?
           render_repeat(node, ui, ctx, rt)
         in .row?
@@ -4730,6 +5074,16 @@ module Egui
             frame_style_of(node, rt))
         in .window_frame_custom?
           render_window_frame_custom(node, ui, ctx, rt)
+        in .window?
+          # A movable floating window (ctx.window) — the desktop page
+          # idiom as markup: children render inside, the title bar and
+          # the resize grip come with it. The title interpolates (a
+          # {slot} for live renames); x/y/width are parse-time.
+          ctx.window(interp(node.title_attr, rt) || "",
+            Egui::Pos2.new(node.win_x, node.win_y),
+            width: node.win_width) do |wui|
+            node.children.each { |c| render(c, wui, ctx, rt) }
+          end
         in .window_button?
           # Only meaningful inside <window-frame-custom> (drawn by the
           # frame walk); reaching here means it sits elsewhere.
@@ -4880,19 +5234,34 @@ module Egui
       # The document version whose href= edges were last scanned
       # (nil = never — see #render_routes_body).
       @markup_version : UInt64? = nil
-      # The document version whose <style> rules were last applied, and
-      # the StyleSheet they were applied to (a theme swap brings a
-      # fresh sheet — the journal below is void, styles re-apply from
-      # scratch). See #apply_doc_styles.
-      @doc_style_version : UInt64? = nil
+      # Per-DOCUMENT <style> state (see #ensure_doc_styles): the version
+      # last applied and the un-apply journal — one entry per document
+      # now that layout FILES carry styles too.
+      @doc_styles = {} of Document => DocStyleState
+      # The StyleSheet the journals were applied to (a theme swap
+      # brings a fresh sheet — every journal is void, all styles
+      # re-apply from scratch). See #ensure_doc_styles.
       @doc_style_sheet : UInt64 = 0u64
-      # The un-apply journal of the document styles (the Ecss::Session
+
+      # The per-document <style> bookkeeping (the Ecss::Session
       # pattern): every class key with its pre-document value, every
       # element override, every keyframes track — restored when a hot
-      # reload drops the rule.
-      @doc_style_applied = [] of {String, String?, String, String?, StyleValue?}
-      @doc_style_elements = [] of {Id, String?, String}
-      @doc_style_keyframes = [] of {String, KeyframeTrack?}
+      # reload drops the rule. `version` is nil until first applied.
+      private class DocStyleState
+        property version : UInt64? = nil
+        property applied = [] of {String, String?, String, String?, StyleValue?}
+        property elements = [] of {Id, String?, String}
+        property keyframes = [] of {String, KeyframeTrack?}
+
+        # A theme swap voids the journal: the old sheet is discarded,
+        # there is nothing to restore — start over (re-apply).
+        def reset : Nil
+          @version = nil
+          @applied.clear
+          @elements.clear
+          @keyframes.clear
+        end
+      end
 
       private def custom_subtree_key(node : Node, ui : Ui, ctx : Context,
                                      rt : Runtime) : UInt64?

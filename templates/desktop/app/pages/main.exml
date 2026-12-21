@@ -1,0 +1,12 @@
+<!-- main.exml — the root page of the template: a movable window with
+     a heading, a button and a counter — the smallest correct desktop
+     layout. Add pages as sibling files (app/pages/<name>.exml, unique
+     page ids) and navigate with href="main/<name>" / redirect_to;
+     shared chrome goes to app/layouts/ and page layout="…". -->
+<page id="main/root">
+  <window title="__TITLE__" x="60" y="60" width="380">
+    <heading text="Hello from octo!"/>
+    <button text="Click me" on_click="inc"/>
+    <label text="Clicked {count} times"/>
+  </window>
+</page>

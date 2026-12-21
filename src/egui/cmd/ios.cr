@@ -92,6 +92,7 @@ module Egui
         args.concat(["-Dpreview_mt", "-Dexecution_context"])
         args << "--release" if release
         args << "-o" << app_o << config.entry
+        args.concat(app_sources) # app/ code after the entry (see Builder#app_sources)
         Cmd.run_args(crystal, args, cwd: project_dir,
                      env: {"CRYSTAL_PATH" => ios_crystal_path})
 

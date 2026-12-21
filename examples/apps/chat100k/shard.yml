@@ -1,0 +1,17 @@
+  # octo project — build with the octo CLI from the egui.cr
+  # framework (see octo.yml `framework:`).
+  name: chat100k
+  version: 0.1.0
+  crystal: ">= 1.10.0"
+
+  dependencies:
+    # In-repo path dependency (this project lives in the framework's
+    # examples/apps/). When the framework is published, swap to:
+    #   github: OrelSokolov/egui.cr
+    egui-cr:
+      path: ../../..
+
+  # The app icon — the carat key: carat uses it for desktop
+  # launchers, octo renders the Android/iOS icon sets from it.
+  assets:
+    appicon: assets/icon.png

@@ -1,8 +1,9 @@
 # music_widgets_manual_app.cr — Raven Music на РУЧНОЙ верстке: тот же
-# UI, что у music_exml.cr (assets/music.exml + assets/music.ecss), но
-# деревом прямых вызовов — без парсинга EXML/ECSS на старте и без
+# UI, что у octo-проекта examples/apps/music (app/pages/music.exml +
+# app/pages/music.ecss), но
+# деревом прямых вызовов — без парсирования EXML/ECSS на старте и без
 # store/interpolation. Поддерживается руками, поэтому расходится с
-# music_exml (верстка/стили/контекст) — это наглядное доказательство
+# exml-версией (верстка/стили/контекст) — это наглядное доказательство
 # против второго рендерера (plans/NativeHTML.md §6: «B — не делаем»).
 # Автоматическая альтернатива — music_gen (egui-gen, литералы того же
 # парсера). Слои: состояние — MusicPlayer (music_player.cr), данные —
@@ -17,10 +18,10 @@
 # #oslider, playround→#playround, searchinput→#search_input, island→
 # #island. Идентификаторы виджетов — стабильные строки (аналог node.path).
 require "../../src/egui"
-require "./music_tags"
-require "./music_player"
+require "../apps/music/src/music_components/music_tags"
+require "../apps/music/src/music_components/music_player"
 
-# ── запечённые ECSS-правила (assets/music.ecss) ──────────────────────
+# ── запечённые ECSS-правила (app/pages/music.ecss проекта) ──────────────────────
 # Пара (правило, :hover-правило) из music.ecss в одну структуру; переход
 # transition.background — его длительность.
 struct MwStyle
@@ -967,7 +968,7 @@ class MusicWidgetsManualApp < Egui::App
 end
 
 # ═════════════════════════════════════════════════════════════════════
-# ВЕРСТКА (структура assets/music.exml прямыми вызовами)
+# ВЕРСТКА (структура app/pages/music.exml проекта прямыми вызовами)
 # ═════════════════════════════════════════════════════════════════════
 class MusicWidgetsManualApp
   # <page id="root/root">: mesh, header, mainarea, playerbar, island

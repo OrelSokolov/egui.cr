@@ -1,0 +1,16 @@
+# octo project file — see `octo` in the egui.cr framework.
+name: layout_demo
+display_name: Layout Demo
+version: 0.1.0
+id: dev.egui.layout_demo
+entry: src/main.cr
+framework: /Users/oleg/egui.cr
+permissions: []
+# Signing (octo installer / real-device deploy). Passwords stay
+# in the environment: OCTO_ANDROID_KEYSTORE_PASS, and the iOS
+# identity/profile can also come from OCTO_IOS_IDENTITY /
+# OCTO_IOS_PROFILE.
+# android_keystore: release.keystore
+# android_keystore_alias: key0
+# ios_identity: "Apple Development: you@example.com (XXXXXXXXXX)"
+# ios_profile: MyApp.mobileprovision

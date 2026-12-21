@@ -6,7 +6,7 @@ require "spec"
 require "../src/egui"
 require "../src/egui/capybara"
 require "../src/egui/capybara/fonts"
-require "../examples/music_components/music_app"
+require "../examples/apps/music/src/music_components/music_app"
 
 def live_session
   app = MusicExmlApp.new

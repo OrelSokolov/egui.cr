@@ -106,6 +106,7 @@ module Egui
         # the archives.
         args << "--release" if release
         args << "-o" << app_o << config.entry
+        args.concat(app_sources) # app/ code after the entry (see Builder#app_sources)
         # PKG_CONFIG_PATH at the ANDROID openssl: the stdlib's
         # compile-time version probe then detects the SAME openssl the
         # .so links (3.3.2) and binds matching symbol names. Probe

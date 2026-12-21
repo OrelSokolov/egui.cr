@@ -22,10 +22,12 @@
 # The "agent" is a fiber play-acting the pipeline: think → stream →
 # tool → CI, each stage declare_active/release_active with its zone.
 #
-# Entry point: examples/chat.cr (fonts + Egui.run). Bench:
-# bench/chat_bench.cr drives this app headless over a 100k-entry log.
+# Entry points: examples/chat.cr (fonts + Egui.run) and the octo
+# project examples/apps/chat100k (src/main.cr, the 100k stress
+# variant). Bench: bench/chat_bench.cr drives this app headless over
+# a 100k-entry log.
 
-require "../../src/egui"
+require "../../../../../src/egui"
 
 class ChatApp < Egui::App
   # TUI spinner.cr FRAMES — 80 ms per step.

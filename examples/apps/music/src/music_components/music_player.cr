@@ -2,7 +2,7 @@
 # oracle/oracle_live/app.js (root component: data + methods). Плеер с
 # очередью по всей библиотеке, лайки, notices, навигация и настройки —
 # без UI, тестируется спекой (spec/music_player_spec.cr). Приложение
-# (music_exml.cr) синхронизирует это состояние в store экзмл-рендера.
+# (music_app.cr) синхронизирует это состояние в store экзмл-рендера.
 require "./music_library"
 
 class MusicPlayer
