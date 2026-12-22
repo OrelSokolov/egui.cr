@@ -152,10 +152,14 @@ describe "inspector panel rendering smoke" do
     smoke_frame(ctx) do |c|
       c.window("w") { |ui| ui.button("OK") }
     end
+    # Pick the button: the export targets the selected class (the
+    # plain default — the first theme class — is "app_bar").
+    ctx.inspector.class_sel = "button"
     snippet = ctx.inspector.export_class_snippet
-    snippet.should contain(%[ctx.stylesheet.rule("button", Egui::StyleVars{])
+    # The snippet's selectors carry the v2 CSS spelling.
+    snippet.should contain(%[ctx.stylesheet.rule(".button", Egui::StyleVars{])
     snippet.should contain(%["background" => Egui::Color32.rgb(1, 2, 3),])
-    snippet.should contain(%[ctx.stylesheet.rule("button:hover", Egui::StyleVars{])
+    snippet.should contain(%[ctx.stylesheet.rule(".button:hover", Egui::StyleVars{])
   end
 
   it "docks right by default and re-docks to the bottom strip" do

@@ -458,20 +458,28 @@ module Egui
 
     # The "Class" export: the class's own base rule plus every state
     # overlay, as `StyleSheet#rule` calls ready to paste into the app.
+    # Selectors come out in the v2 CSS spelling (`.card .label`).
     def export_class_snippet : String
       path = @class_sel || @ctx.stylesheet.classes.first?
       return "# No classes." unless path
       String.build do |s|
         s << "# Class style: #{path}\n"
         if (cls = @ctx.stylesheet[path]?) && !cls.vars.empty?
-          append_rule(s, path, cls.vars)
+          append_rule(s, css_selector(path, nil), cls.vars)
         else
           s << "# (no base rule set — everything inherits from the theme)\n"
         end
         cls.try &.states.each do |state, vars|
-          append_rule(s, "#{path}:#{state}", vars) unless vars.empty?
+          append_rule(s, css_selector(path, state), vars) unless vars.empty?
         end
       end
+    end
+
+    # The internal class path (+ optional state) as a v2 CSS selector —
+    # `rule()` accepts the spelling and compiles it back to the path.
+    private def css_selector(path : String, state : String?) : String
+      text = CssSelector.path_to_css(path)
+      state ? "#{text}:#{state}" : text
     end
 
     private def append_rule(io : IO, selector : String, vars : StyleVars) : Nil

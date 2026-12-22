@@ -8,7 +8,7 @@
 require "spec"
 require "../src/egui"
 
-LAYOUT_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero,
+EXML_LAYOUT_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero,
   Egui::Vec2.new(800.0, 600.0))
 
 # One routed frame: the renderer registers the document's pages with
@@ -17,7 +17,7 @@ LAYOUT_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero,
 def layout_frame(ctx : Egui::Context, doc : Egui::Exml::Document,
                  rt : Egui::Exml::Runtime, renderer : Egui::Exml::Renderer,
                  time : Float64 = 0.016) : Nil
-  ctx.begin_frame(Egui::RawInput.new(LAYOUT_SCREEN, [] of Egui::Event, time))
+  ctx.begin_frame(Egui::RawInput.new(EXML_LAYOUT_SCREEN, [] of Egui::Event, time))
   renderer.render_routes(ctx, doc, rt)
   ctx.end_frame
 end
@@ -291,19 +291,19 @@ describe "exml layouts" do
     renderer = Egui::Exml::Renderer.new
     ctx = Egui::Context.new
 
-    ctx.begin_frame(Egui::RawInput.new(LAYOUT_SCREEN, [] of Egui::Event, 0.016))
+    ctx.begin_frame(Egui::RawInput.new(EXML_LAYOUT_SCREEN, [] of Egui::Event, 0.016))
     renderer.render_routes(ctx, docs, rt)
     ctx.end_frame
     layout_texts(ctx).should contain("from main")
 
     ctx.router.route_to("main/settings")
-    ctx.begin_frame(Egui::RawInput.new(LAYOUT_SCREEN, [] of Egui::Event, 0.032))
+    ctx.begin_frame(Egui::RawInput.new(EXML_LAYOUT_SCREEN, [] of Egui::Event, 0.032))
     renderer.render_routes(ctx, docs, rt)
     ctx.end_frame
     layout_texts(ctx).should contain("from settings file")
 
     ctx.router.route_to("main/plain")
-    ctx.begin_frame(Egui::RawInput.new(LAYOUT_SCREEN, [] of Egui::Event, 0.048))
+    ctx.begin_frame(Egui::RawInput.new(EXML_LAYOUT_SCREEN, [] of Egui::Event, 0.048))
     renderer.render_routes(ctx, docs, rt)
     ctx.end_frame
     layout_texts(ctx).should contain("plain page")

@@ -12,7 +12,7 @@
 # Developers customize ON TOP of the defaults, two ways:
 #
 #   # 1. live, CSS-like — tweak classes of the active theme:
-#   ctx.stylesheet.rule("sidebar.tab:selected",
+#   ctx.stylesheet.rule("sidebar .tab:selected",
 #     StyleVars{"background" => Color32.rgb(255, 140, 0)})
 #
 #   # 2. derive a whole theme from the defaults:
@@ -145,39 +145,39 @@ module Egui
 
       # sidebar — navigation sections + tabs
       sheet.rule("sidebar", StyleVars{"tab_spacing" => 0.0})
-      sheet.rule("sidebar.section", StyleVars{
+      sheet.rule("sidebar .section", StyleVars{
         "font_size"  => 13.0,
         "margin.top" => 14.0,
         "margin.left" => 4.0,
         "text_color" => v.fade_color(v.text_color),
       })
-      sheet.rule("sidebar.tab", StyleVars{
+      sheet.rule("sidebar .tab", StyleVars{
         "padding.top"    => 6.0,
         "padding.right"  => 12.0,
         "padding.bottom" => 6.0,
         "padding.left"   => 12.0,
         "text_color"     => v.text_color,
       })
-      sheet.rule("sidebar.tab:hover", StyleVars{"background" => v.button_weak})
-      sheet.rule("sidebar.tab:selected", StyleVars{
+      sheet.rule("sidebar .tab:hover", StyleVars{"background" => v.button_weak})
+      sheet.rule("sidebar .tab:selected", StyleVars{
         "background" => v.selection_fill,
         "text_color" => Color32.rgba(240, 240, 240, 255),
       })
 
       # tabs — horizontal top tab strip
       sheet.rule("tabs", StyleVars{"tab_spacing" => 0.0})
-      sheet.rule("tabs.tab", StyleVars{
+      sheet.rule("tabs .tab", StyleVars{
         "padding.top"    => 6.0,
         "padding.right"  => 12.0,
         "padding.bottom" => 6.0,
         "padding.left"   => 12.0,
         "text_color"     => v.fade_color(v.text_color),
       })
-      sheet.rule("tabs.tab:hover", StyleVars{
+      sheet.rule("tabs .tab:hover", StyleVars{
         "background" => v.button_weak,
         "text_color" => v.text_color,
       })
-      sheet.rule("tabs.tab:selected", StyleVars{
+      sheet.rule("tabs .tab:selected", StyleVars{
         "background"         => v.button_hovered,
         "text_color"      => v.text_color,
         "underline_color" => v.selection_fill,
@@ -185,7 +185,7 @@ module Egui
       })
 
       # wizard — the Windows-wizard chrome (banner + footer buttons)
-      sheet.rule("wizard.header", StyleVars{
+      sheet.rule("wizard .header", StyleVars{
         "background"     => v.window_fill.lerp(v.text_color, 0.05),
         "subtitle_color" => v.text_color.lerp(v.window_fill, 0.35),
       })
@@ -200,7 +200,7 @@ module Egui
       # the content a fainter one, so the two regions read apart at
       # rest — both blend panel_fill towards text_color, which lands
       # lighter-on-dark and darker-on-light without branching.
-      sheet.rule("expander.header", StyleVars{
+      sheet.rule("expander .header", StyleVars{
         "padding.top"    => 8.0,
         "padding.right"  => 12.0,
         "padding.bottom" => 8.0,
@@ -209,9 +209,9 @@ module Egui
         "text_color"     => v.text_color,
         "background"     => v.panel_fill.lerp(v.text_color, 0.08),
       })
-      sheet.rule("expander.header:hover", StyleVars{"background" => v.button_weak})
-      sheet.rule("expander.header:active", StyleVars{"background" => v.button_hovered})
-      sheet.rule("expander.content", StyleVars{
+      sheet.rule("expander .header:hover", StyleVars{"background" => v.button_weak})
+      sheet.rule("expander .header:active", StyleVars{"background" => v.button_hovered})
+      sheet.rule("expander .content", StyleVars{
         "padding.top"    => 4.0,
         "padding.right"  => 12.0,
         "padding.bottom" => 8.0,

@@ -26,30 +26,42 @@
 # the app's own theme/user-agent rules — never a dump of the whole
 # `StyleSheet`, so later code changes to the theme are not shadowed.
 #
-# Format (see `Doc#to_s`):
+# Format (see `Doc#to_s`, v2 — ECSS_v2.md): standard CSS3 selector
+# spelling — `.class`, `tag`, `.a.b`, `#id`, descendant/child
+# combinators, `,`-groups, `:state` pseudo-classes, `::after`
+# pseudo-elements (compiled by `Egui::CssSelector` into the cascade's
+# internal class paths):
 #
-#   button {
+#   .button {
 #     background: #3d3d3dff;
-#     padding.top: 4;
+#     padding-top: 4;
 #   }
-#   button:hover {
+#   .button:hover {
 #     background: #5a5a5aff;
+#   }
+#   .card .label {
+#     text_color: white;
 #   }
 #   #save:active {          /* element override, explicit widget id */
 #     background: #ff8800ff;
 #   }
 #
-# Border keys are four-sided like padding: the scalar `stroke_width`
-# sets every side (with `stroke` the shared color), and the per-side
-# `stroke_width.top/right/bottom/left` override one side — width 0
-# turns the side off (CSS `border-style: solid none none none` is
-# `stroke_width: 1; stroke_width.right: 0; stroke_width.bottom: 0;
-# stroke_width.left: 0`). Per-side colors ride `stroke.<side>`.
+# v1 spellings (bare `button`, the scoped `card.label` dotted form,
+# `padding.top`) parse unchanged — they compile to the same internal
+# paths/keys (the v1 `button { … }` above reads as a type selector);
+# `Doc#to_s` serializes only the canonical CSS form (PROPERTY_ALIASES).
+# Border keys are four-sided like padding: the scalar `border-width`
+# sets every side (with `border-color` the shared color), and the
+# per-side `border-top/right/bottom/left-width` override one side —
+# width 0 turns the side off (CSS `border-style: solid none none none`
+# is `border-width: 1; border-right-width: 0; border-bottom-width: 0;
+# border-left-width: 0`). Per-side colors ride
+# `border-top/right/bottom/left-color`.
 #
 # Values: colors `#rgb`/`#rrggbb`/`#rrggbbaa` and the CSS named-color
 # keywords (`green`, `tomato`, `transparent`, … — case-insensitive),
-# numbers, `true`/`false`,
-# quoted strings (font families), and the `spring(…)` transition value
+# numbers, `true`/`false`, quoted strings (`font-family: "Inter Semi"`),
+# and the `spring(…)` transition value
 # (`transition: background spring(bouncy)` / `transition: width
 # spring(0.3, 0.8) 50ms`). The parser is deliberately lenient —
 # a half-typed line in a live-edited file must cost a warning on
@@ -64,8 +76,67 @@ module Egui
     # version in the `@ecss vN;` directive (first line, written by
     # `Doc#to_s`); a file claiming a NEWER version parses with a loud
     # warning — unknown syntax of future versions is skipped leniently,
-    # not a crash (files are live-edited in text editors).
-    ECSS_VERSION = 1
+    # not a crash (files are live-edited in text editors). v2 (see
+    # ECSS_v2.md) writes standard CSS selector spelling; v1 files parse
+    # as today — the v1 spellings compile to the same internal paths.
+    ECSS_VERSION = 2
+
+    # v2 canonical property spellings (ECSS_v2.md §2.2): the CSS name
+    # on the left parses INTO the internal engine key on the right
+    # (each_decl); the internal key serializes back OUT as the CSS name
+    # (KEY_TO_CSS — `Doc#to_s` / `StyleSheet#dump`), so saved files
+    # carry only the canonical CSS spelling. The engine-key spellings
+    # (`padding.top`, `stroke_width`, …) stay accepted — the lenient
+    # parse keeps every old file loadable.
+    PROPERTY_ALIASES = {
+      "padding-top"         => "padding.top",
+      "padding-right"       => "padding.right",
+      "padding-bottom"      => "padding.bottom",
+      "padding-left"        => "padding.left",
+      "margin-top"          => "margin.top",
+      "margin-right"        => "margin.right",
+      "margin-bottom"       => "margin.bottom",
+      "margin-left"         => "margin.left",
+      "border-radius"       => "rounding",
+      "border-width"        => "stroke_width",
+      "border-top-width"    => "stroke_width.top",
+      "border-right-width"  => "stroke_width.right",
+      "border-bottom-width" => "stroke_width.bottom",
+      "border-left-width"   => "stroke_width.left",
+      "border-color"        => "stroke",
+      "border-top-color"    => "stroke.top",
+      "border-right-color"  => "stroke.right",
+      "border-bottom-color" => "stroke.bottom",
+      "border-left-color"   => "stroke.left",
+      # the text/font family — CSS kebab-case names (the engine keys
+      # are snake_case); `color` is the CSS spelling of the engine's
+      # text_color (nothing else claims the key)
+      "font-size"           => "font_size",
+      "font-weight"         => "font_weight",
+      "font-family"         => "font_family",
+      "font-style"          => "font_style",
+      "color"               => "text_color",
+      "letter-spacing"      => "letter_spacing",
+      "word-spacing"        => "word_spacing",
+      "line-height"         => "line_height",
+      "text-align"          => "text_align",
+      "text-transform"      => "text_transform",
+      "text-overflow"       => "text_overflow",
+      # `cursor`, `background`, `width`, `height` — identical in both
+      # spellings, no alias needed
+    }
+
+    # The serialization direction: internal key → canonical CSS
+    # spelling (the inverse of PROPERTY_ALIASES). Keys without an entry
+    # have no CSS analog (`font_size`, `selection_fill`, …) — engine
+    # extensions over CSS, spelled as-is.
+    KEY_TO_CSS = PROPERTY_ALIASES.invert
+
+    # The canonical CSS property name of an internal key (identity for
+    # engine-specific keys) — used by every ecss/stylesheet serializer.
+    def self.css_key(key : String) : String
+      KEY_TO_CSS.fetch(key, key)
+    end
 
     # One element-override entry of the document: a widget with an
     # EXPLICIT id (serialized as `#save`) holding a base bag plus
@@ -236,18 +307,18 @@ module Egui
         io << "/* egui.cr style diff (written by the inspector's save button) */\n"
         @classes.keys.sort.each do |path|
           cls = @classes[path]
-          write_rule(io, path, cls.vars)
+          write_rule(io, css_text(path, nil), cls.vars)
           cls.states.keys.sort.each do |state|
-            write_rule(io, "#{path}:#{state}", cls.states[state])
+            write_rule(io, css_text(path, state), cls.states[state])
           end
         end
         @media.each do |cond, classes|
           io << '\n' << "@media " << cond << " {\n"
           classes.keys.sort.each do |path|
             cls = classes[path]
-            write_rule(io, path, cls.vars, "  ")
+            write_rule(io, css_text(path, nil), cls.vars, "  ")
             cls.states.keys.sort.each do |state|
-              write_rule(io, "#{path}:#{state}", cls.states[state], "  ")
+              write_rule(io, css_text(path, state), cls.states[state], "  ")
             end
           end
           io << "}\n"
@@ -270,14 +341,47 @@ module Egui
         end
       end
 
+      # The v2 selector text for an internal class path (+ optional
+      # state): every dotted segment becomes `.seg` joined by the
+      # descendant combinator — `Doc#to_s` serializes, `CssSelector`
+      # parses back to the same path (round-trip stable).
+      private def css_text(path : String, state : String?) : String
+        text = CssSelector.path_to_css(path)
+        state ? "#{text}:#{state}" : text
+      end
+
       private def write_rule(io : IO, selector : String, vars : StyleVars,
                              indent : String = "") : Nil
         return if vars.empty?
         io << '\n' << indent << selector << " {\n"
         vars.keys.sort.each do |key|
-          io << indent << "  " << key << ": " << Doc.format_value(vars[key]) << ";\n"
+          if key.starts_with?("transition.")
+            # The per-key transition serializes as the CSS shorthand
+            # (`transition: background 150ms`) — the same spelling the
+            # parser splits back into `transition.background` + ms.
+            io << indent << "  " << "transition: " << key[11..] << " " \
+              << transition_value(vars[key]) << ";\n"
+          else
+            io << indent << "  " << Ecss.css_key(key) << ": " \
+              << Doc.format_value(vars[key]) << ";\n"
+          end
         end
         io << indent << "}\n"
+      end
+
+      # The `transition: <key> <duration>` value: numeric durations
+      # gain the `ms` unit (parse round-trips through
+      # `transition_key_shorthand` back into a Float64), spring specs
+      # and time spellings stay verbatim.
+      private def transition_value(v : StyleValue) : String
+        case v
+        when Float64
+          v % 1 == 0 ? "#{v.to_i64}ms" : "#{v}ms"
+        when String
+          v.starts_with?("spring") || Doc.time_value?(v) ? v : "#{v}ms"
+        else
+          Doc.format_value(v)
+        end
       end
 
       # The value spelling: colors as `#rrggbbaa` (the same lowercase
@@ -444,36 +548,47 @@ condition — block ignored"
         end
       end
 
+      # One rule body under one (possibly `,`-grouped) selector. The
+      # selector compiles through `Egui::CssSelector` — v2 spelling
+      # (`.class`, `tag`, `.a.b`, `card .label`, `#id`, groups) AND the
+      # v1 spellings (bare `button`, dotted `card.label`) compile to the
+      # same internal class paths; `#id` targets become element
+      # overrides. Element (#id) overrides take no media condition in
+      # v1/v2 — they apply unconditionally even inside an @media block.
       private def self.parse_rule(doc : Doc, selector : String,
                                   body : String, media : String? = nil) : Nil
-        target, state = split_selector(selector)
-        if target.empty?
-          warn "empty selector — rule ignored"
+        compiled = CssSelector.compile(selector)
+        if compiled.nil?
+          warn "unparseable selector #{selector.inspect} — rule ignored"
           return
         end
-        if target.starts_with?('#')
-          name = target[1..]
-          if name.empty?
-            warn "empty element id — rule ignored"
-            return
-          end
-          if name.starts_with?("0x")
-            # Raw auto-id rules are useless in another process (an auto
-            # id only means anything in the process that minted it) —
-            # filter them out loudly so a stale file explains itself.
-            warn "auto-id rule \##{name} ignored — give the widget an \
+        compiled.each do |target|
+          if (name = target[:id])
+            if name.empty?
+              warn "empty element id — rule ignored"
+              next
+            end
+            if name.starts_with?("0x")
+              # Raw auto-id rules are useless in another process (an auto
+              # id only means anything in the process that minted it) —
+              # filter them out loudly so a stale file explains itself.
+              warn "auto-id rule \##{name} ignored — give the widget an \
 explicit id to persist element overrides"
-            return
-          end
-          id = Id.from(name)
-          each_decl(body) do |key, value|
-            doc.set_element(id, name, state, key, value)
-          end
-        else
-          each_decl(body) do |key, value|
-            # Element (#id) overrides take no media condition in v1 —
-            # they apply unconditionally even inside an @media block.
-            doc.set_class(target, state, key, value, media)
+              next
+            end
+            id = Id.from(name)
+            each_decl(body) do |key, value|
+              doc.set_element(id, name, target[:state], key, value)
+            end
+          else
+            path = target[:path].not_nil!
+            if path.empty?
+              warn "empty selector — rule ignored"
+              next
+            end
+            each_decl(body) do |key, value|
+              doc.set_class(path, target[:state], key, value, media)
+            end
           end
         end
       end
@@ -493,10 +608,11 @@ explicit id to persist element overrides"
             warn "empty property name — \"#{part.strip}\" ignored"
             next
           end
-          # The CSS spelling of the engine's `rounding` key — the
-          # same alias Html.box_style takes (`rounding: 0 8 16 2`
-          # and `border-radius: 0 8 16 2` are one key).
-          key = "rounding" if key == "border-radius"
+          # v2 canonical property spellings (ECSS_v2.md §2.2): the CSS
+          # name maps onto the engine key (`padding-top` → `padding.top`,
+          # `border-radius: 0 8 16 2` and `rounding: 0 8 16 2` are one
+          # key). The engine-key spellings stay accepted.
+          key = PROPERTY_ALIASES[key]? || key
           vs = part[(ci + 1)..].strip
           # `transition: background spring(bouncy)` — the CSS-shorthand
           # spelling: a bare leading identifier names the key the
@@ -824,7 +940,8 @@ explicit id to persist element overrides"
       # "80ms" / "0.08s" — a number with a time unit (a bare number is
       # matched earlier and means milliseconds wherever a duration is
       # expected). Kept as the raw string spelling.
-      private def self.time_value?(s : String) : Bool
+      # Public for `Doc#transition_value` (the shorthand serializer).
+      def self.time_value?(s : String) : Bool
         return false unless s.ends_with?("ms") || s.ends_with?('s')
         body = s.ends_with?("ms") ? s[0...s.size - 2] : s[0...s.size - 1]
         !body.empty? && !body.to_f64?.nil?

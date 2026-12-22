@@ -1,3 +1,4 @@
+@ecss v2;
 /* swipe_tabs.ecss — стили левой (egui.cr) половины примера
    examples/swipe_tabs_compare.cr. Твин правой половины — <style> в
    DEMO_HTML того же примера. Селекторы: "tabs"/"tabs.tab" (виджет
@@ -15,10 +16,10 @@ tabs {
 }
 
 /* ячейка: 44 высота, 15px серый текст — твин .tabs a. */
-tabs.tab {
+tabs .tab {
   height: 44;
-  font_size: 15;
-  text_color: #8e8e93;
+  font-size: 15;
+  color: #8e8e93;
 }
 
 /* активная вкладка: тёмный текст, синяя черта 3px. Ключи черты —
@@ -27,17 +28,17 @@ tabs.tab {
    правило (state-слой каскада выше базового). background гасим в
    белый — тема красит selected в button_hovered, а HTML-твин заливки
    не имеет. */
-tabs.tab:selected {
+tabs .tab:selected {
   background: #ffffff;
-  text_color: #1c1c1e;
+  color: #1c1c1e;
   underline_color: #3478f6;
   underline_width: 3;
 }
 
 /* hover тоже без заливки — у HTML-твина hover-стиля нет */
-tabs.tab:hover {
+tabs .tab:hover {
   background: #ffffff;
-  text_color: #8e8e93;
+  color: #8e8e93;
 }
 
 /* страница: твин section { padding: 16px } */
@@ -50,23 +51,23 @@ pane {
    соседей = max маржинов, item_spacing у приложения обнулён) */
 card {
   background: #ffffff;
-  rounding: 10;
+  border-radius: 10;
   padding: 14;
-  margin.bottom: 12;
+  margin-bottom: 12;
   shadow.color: #00000026;
   shadow.blur: 3;
   shadow.y: 1;
 }
 
 /* заголовок карточки: твин .card h3 { 17px / 600 / margin 0 0 4px } */
-title.label {
-  font_size: 17;
-  font_weight: 600;
-  margin.bottom: 4;
+title .label {
+  font-size: 17;
+  font-weight: 600;
+  margin-bottom: 4;
 }
 
 /* текст карточки: твин .card p { 14px #555 } */
-card.label {
-  font_size: 14;
-  text_color: #555555;
+card .label {
+  font-size: 14;
+  color: #555555;
 }

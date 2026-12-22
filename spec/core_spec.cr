@@ -3660,9 +3660,10 @@ describe "StyleSheet (CSS-like classes)" do
     io = IO::Memory.new
     sheet.dump(io)
     tree = io.to_s
-    {"sidebar", "section", "tab", ":hover", ":selected", "padding.top",
-     "padding.left", "padding.bottom", "padding.right",
-     "tab_spacing", "margin.top", "font_size"}.each do |key|
+    # dump carries the canonical CSS spellings (the ecss v2 key table)
+    {"sidebar", "section", "tab", ":hover", ":selected", "padding-top",
+     "padding-left", "padding-bottom", "padding-right",
+     "tab_spacing", "margin-top", "font_size"}.each do |key|
       tree.should contain(key)
     end
     # values render CSS-ish: colors as #rrggbbaa hex

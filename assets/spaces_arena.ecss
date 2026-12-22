@@ -1,3 +1,4 @@
+@ecss v2;
 /* spaces_arena.ecss — стили карусели афиши (порт 1:1 с CSS сайта
    mooon.by/spaces/arena; значения — из styled-components страницы:
    FilmsSlider 3b90e976 / FilmCard 78d13303 / Feature 1cd79e31 /
@@ -11,8 +12,8 @@
 /* секция: SectionBox padding-top 60; левый отступ — container
    страницы, лента справа идёт до края окна (bleed, как Swiper) */
 films {
-  padding.top: 60;
-  padding.left: 40;
+  padding-top: 60;
+  padding-left: 40;
 }
 
 /* ══ карточка фильма (FilmCard.styled, size Standard) ═══════════ */
@@ -22,7 +23,7 @@ films {
 filmcard {
   width: 330;
   height: 475;
-  rounding: 10;
+  border-radius: 10;
   padding: 1;
   background-gradient: linear-gradient(180deg, #ffffff1a 0%, #ffffff00 46.88%, #ffffff1a 100%);
 }
@@ -34,7 +35,7 @@ fc-inner {
   position: relative;
   width: 328;
   height: 473;
-  rounding: 10;
+  border-radius: 10;
   background: #262626;
 }
 
@@ -60,17 +61,17 @@ fc-features {
    фонa у egui.cr нет, компенсируем плотностью фона */
 chip {
   height: 40;
-  rounding: 10;
-  padding.left: 10;
-  padding.right: 10;
+  border-radius: 10;
+  padding-left: 10;
+  padding-right: 10;
   background: #0e0f0f99;
-  stroke: #ffffff33;
-  stroke_width: 1;
+  border-color: #ffffff33;
+  border-width: 1;
 }
-chip.label {
-  font_size: 16;
-  font_weight: 600;
-  text_color: #ffffff;
+chip .label {
+  font-size: 16;
+  font-weight: 600;
+  color: #ffffff;
 }
 
 /* CardLabels + CardLabel «Премьера»: absolute top 19 right 19,
@@ -81,17 +82,17 @@ fc-label {
   top: 19;
   right: 19;
   height: 30;
-  rounding: 0 10 0 10;
-  padding.left: 10;
-  padding.right: 10;
+  border-radius: 0 10 0 10;
+  padding-left: 10;
+  padding-right: 10;
   background: #85f4d1;
-  stroke: #ffffff1a;
-  stroke_width: 1;
+  border-color: #ffffff1a;
+  border-width: 1;
 }
-fc-label.label {
-  font_size: 16;
-  font_weight: 600;
-  text_color: #000000;
+fc-label .label {
+  font-size: 16;
+  font-weight: 600;
+  color: #000000;
 }
 
 /* InfoBox: absolute fill, градиент в цвет страницы
@@ -103,9 +104,9 @@ fc-info {
   left: 0;
   width: 328;
   height: 473;
-  padding.left: 20;
-  padding.right: 20;
-  padding.bottom: 20;
+  padding-left: 20;
+  padding-right: 20;
+  padding-bottom: 20;
   background-gradient: linear-gradient(180deg, #0f0f0f00 0%, #0f0f0f 83.85%);
 }
 
@@ -113,19 +114,19 @@ fc-info {
    слов < 15 — 30px), line-height 30, margin 0 0 12; у всех фильмов
    афиши — 30px */
 fc-title {
-  margin.bottom: 12;
+  margin-bottom: 12;
 }
-fc-title.label {
-  font_size: 30;
-  font_weight: 600;
-  text_color: #ffffff;
+fc-title .label {
+  font-size: 30;
+  font-weight: 600;
+  color: #ffffff;
 }
 
 /* ShortFilmInfo (column) + InfoItem: 16/24, white 60% */
-fc-meta-row.label {
-  font_size: 16;
-  font_weight: 500;
-  text_color: #ffffff99;
+fc-meta-row .label {
+  font-size: 16;
+  font-weight: 500;
+  color: #ffffff99;
 }
 
 /* невидимый сенсор ховера: <button class="fc-sense"> под карточкой,
@@ -134,8 +135,8 @@ fc-sense {
   width: 328;
   height: 473;
   background: #00000000;
-  stroke: #00000000;
-  stroke_width: 0;
+  border-color: #00000000;
+  border-width: 0;
   padding: 0;
 }
 
@@ -151,20 +152,20 @@ fc-hover {
   left: 0;
   width: 328;
   height: 473;
-  rounding: 10;
+  border-radius: 10;
   background: #5966f41a;
-  padding.bottom: 45;
+  padding-bottom: 45;
 }
 
 /* HoverTitle: margin auto 0 — центр по вертикали (main-axis auto) */
 fc-htitle {
-  margin.top: auto;
-  margin.bottom: auto;
+  margin-top: auto;
+  margin-bottom: auto;
 }
-fc-htitle.label {
-  font_size: 30;
-  font_weight: 600;
-  text_color: #ffffff;
+fc-htitle .label {
+  font-size: 30;
+  font-weight: 600;
+  color: #ffffff;
 }
 
 /* ButtonBox: 220, gap 10 (в разметке) */
@@ -178,13 +179,13 @@ fc-btns {
 fc-buy {
   width: 220;
   height: 50;
-  rounding: 25;
+  border-radius: 25;
   background: #f5891f;
-  stroke: #00000000;
-  stroke_width: 0;
-  font_size: 16;
-  font_weight: 600;
-  text_color: #ffffff;
+  border-color: #00000000;
+  border-width: 0;
+  font-size: 16;
+  font-weight: 600;
+  color: #ffffff;
   padding: 0;
 }
 fc-buy:hover {
@@ -196,13 +197,13 @@ fc-buy:hover {
 fc-detail {
   width: 220;
   height: 50;
-  rounding: 25;
+  border-radius: 25;
   background: #00000000;
-  stroke: #00000000;
-  stroke_width: 0;
-  font_size: 16;
-  font_weight: 600;
-  text_color: #ffffff;
+  border-color: #00000000;
+  border-width: 0;
+  font-size: 16;
+  font-weight: 600;
+  color: #ffffff;
   padding: 0;
 }
 fc-detail:hover {
@@ -219,7 +220,7 @@ navzone {
 /* блок стрелок: 114px, space-between (.bggCiT-аналог j()) */
 navbtns {
   width: 114;
-  margin.bottom: 8;
+  margin-bottom: 8;
 }
 
 /* стрелка: круглая 50px, border 1px rgba(255,255,255,.4), фон
@@ -232,10 +233,10 @@ navbtns {
 navarrow {
   width: 50;
   height: 50;
-  rounding: 25;
+  border-radius: 25;
   background: #00000000;
-  stroke: #ffffff66;
-  stroke_width: 1;
+  border-color: #ffffff66;
+  border-width: 1;
   padding: 0;
 }
 navarrow:hover {
@@ -247,8 +248,8 @@ navarrow:hover {
 arrow-off {
   width: 50;
   height: 50;
-  rounding: 25;
-  stroke: #ffffff66;
-  stroke_width: 1;
+  border-radius: 25;
+  border-color: #ffffff66;
+  border-width: 1;
   opacity: 0.3;
 }

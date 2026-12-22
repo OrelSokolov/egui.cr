@@ -55,15 +55,6 @@ dependencies:
   # (deff + fn с when:-guard'ами), pipe-пайплайн, compose/curry.
   functional:
     github: OrelSokolov/functional.cr
-  # Go-style GC runtime (дедлайн-сборка в кадре поверх -Dgc_none):
-  # GC=gogc (rake build / octo build|run desktop) компилирует через
-  # форк-компилятор (env GOGC_CRYSTAL — путь до его бинаря, stdlib
-  # рядом) + этот шард; зависимость gcry — форк sdogruyol/gcry с
-  # фиксами gogc (heap-corruption из chat100k, barrier-ring). Требуется
-  # только в gogc-сборках (require за флагом), но стоит в lib/ как
-  # обычная зависимость — резолв require "gogc" через CRYSTAL_PATH.
-  gogc:
-    github: OrelSokolov/gogc
   # step — макрос именованных шагов внутри метода
   # (github.com/OrelSokolov/step.cr): разворачивается в private def self
   # (модуль) или private def (класс), типы аргументов выводятся из мест

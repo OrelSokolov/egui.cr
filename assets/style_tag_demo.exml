@@ -14,17 +14,17 @@
     /* Классы — те же правила, что жили бы в assets/*.ecss */
     .card {
       background: #1e2430ff;
-      rounding: 10;
+      border-radius: 10;
       padding: 12;
-      stroke: #4f8cffff;
-      stroke_width: 1;
+      border-color: #4f8cffff;
+      border-width: 1;
     }
     .card:hover { background: #2a3242ff; }
 
     button { rounding: 8; }
     .cta {
       background: linear-gradient(#4f8cff, #2352d9);
-      text_color: white;
+      color: white;
     }
     .cta:hover { background: linear-gradient(#6ea0ff, #2f63e8); }
 
@@ -54,6 +54,7 @@
       animation: "pulse 900ms";
       animation.easing: ease-in-out;
     }
+
   </style>
 
   <page id="root/root">
@@ -62,6 +63,7 @@
         <!-- Второй блок — внутри самой страницы: любая глубина -->
         <style>
           .title { text_color: white; }
+
         </style>
         <heading text="&lt;style&gt; внутри exml" class="title"/>
         <label text="Стили живут в разметке. Ховер по карточкам, живой счётчик, анимация, media-условие — всё из блоков выше." class="muted"/>

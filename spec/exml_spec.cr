@@ -1980,8 +1980,12 @@ describe "exml <style> (inline document CSS)" do
     # the new rule applies…
     ctx.stylesheet.resolve("card")
       .color?("stroke").should eq(Egui::Color32.rgb(255, 0, 0))
-    # …and the removed one un-applies (nothing beneath — key gone)
-    ctx.stylesheet.resolve("card").color?("background").should be_nil
+    # …and the removed one un-applies — the key falls back to the
+    # THEME's card rule (the default theme styles .card itself), not
+    # into the void.
+    theme_card_bg = Egui::Context.new.stylesheet.resolve("card")
+      .color?("background")
+    ctx.stylesheet.resolve("card").color?("background").should eq(theme_card_bg)
     File.delete(path)
   end
 

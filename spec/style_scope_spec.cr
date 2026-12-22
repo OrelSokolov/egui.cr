@@ -77,6 +77,53 @@ describe "style scope cascade" do
     rects.size.should eq(1) # only the scoped button
   end
 
+  it "v2 multi-class element_class: .a, .b and .a.b all match, combo wins per key" do
+    ctx = Egui::Context.new
+    blue = Egui::Color32.rgb(30, 30, 200)
+    red = Egui::Color32.rgb(200, 30, 30)
+    ctx.stylesheet.rule(".btn", Egui::StyleVars{"background" => blue})
+    ctx.stylesheet.rule(".btn.primary", Egui::StyleVars{"background" => red})
+
+    scope_frame(ctx) do |c|
+      c.central_panel do |ui|
+        b = Egui::Button.new("OK")
+        b.element_class = "btn primary" # HTML class="btn primary"
+        ui.add(b)
+        ui.add(Egui::Button.new("Bare")) # no classes — no rule reaches it
+      end
+    end
+
+    rects = ctx.painter.commands.select(Egui::RectCmd)
+    # the .btn.primary combo sits after the bare .btn in the widget's
+    # path chain, so it wins per key (CSS: the 2-class rule is more
+    # specific).
+    rects.select { |r| r.fill == red }.size.should eq(1)
+    rects.select { |r| r.fill == blue }.size.should eq(0)
+  end
+
+  it "v2 scoped element class: .card .primary matches a classed widget in the scope" do
+    ctx = Egui::Context.new
+    teal = Egui::Color32.rgb(0, 160, 160)
+    ctx.stylesheet.rule(".card .primary", Egui::StyleVars{"background" => teal})
+
+    scope_frame(ctx) do |c|
+      c.central_panel do |ui|
+        ui.with_style_scope("card") do |scoped|
+          b = Egui::Button.new("In")
+          b.element_class = "primary"
+          scoped.add(b)
+        end
+        outside = Egui::Button.new("Out")
+        outside.element_class = "primary"
+        ui.add(outside) # outside the scope — the rule does not apply
+      end
+    end
+
+    rects = ctx.painter.commands.select(Egui::RectCmd)
+      .select { |r| r.fill == teal }
+    rects.size.should eq(1)
+  end
+
   it "part() names the scope segment explicitly" do
     ctx = Egui::Context.new
     cyan = Egui::Color32.rgb(0, 255, 255)

@@ -43,6 +43,190 @@ describe "ecss" do
     doc.element(Egui::Id.new(0x1a2b3c)).should be_nil
   end
 
+  it "parses v2 CSS selectors: .class, descendant, child, groups, ::after" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      .button {
+        background: #102030ff;
+      }
+      .card .label {
+        text_color: #ff0000ff;
+      }
+      .card > .label {
+        padding.top: 2;
+      }
+      .switch::after {
+        background: #00ff00ff;
+      }
+      .sidebar .button:hover {
+        background: #5a5a5aff;
+      }
+      .a, .b {
+        stroke: #112233ff;
+      }
+      *.card {
+        rounding: 4;
+      }
+    ECSS
+    # `.button` — the class form of the bare v1 spelling: the same
+    # internal path ("button"), the same bucket.
+    doc.class_vars("button", nil).not_nil!
+      .color?("background").should eq Egui::Color32.rgb(0x10, 0x20, 0x30)
+    # Descendant/child: the CSS combinator compiles to the internal
+    # dotted scope path.
+    doc.class_vars("card.label", nil).not_nil!
+      .color?("text_color").should eq Egui::Color32.rgb(255, 0, 0)
+    # Only ONE rule lands there — `>` compiles to the same path
+    # (phase-1 limitation, ECSS_v2.md), the two bodies merge per key.
+    doc.class_vars("card.label", nil).not_nil!
+      .f64?("padding.top").should eq 2.0
+    # Pseudo-element rides the state slot (the v1 convention).
+    doc.class_vars("switch", "after").not_nil!
+      .color?("background").should eq Egui::Color32.rgb(0, 255, 0)
+    doc.class_vars("sidebar.button", "hover").not_nil!
+      .color?("background").should eq Egui::Color32.rgb(90, 90, 90)
+    # `,`-group: every member becomes a rule.
+    doc.class_vars("a", nil).not_nil!.color?("stroke")
+      .should eq Egui::Color32.rgb(0x11, 0x22, 0x33)
+    doc.class_vars("b", nil).not_nil!.color?("stroke")
+      .should eq Egui::Color32.rgb(0x11, 0x22, 0x33)
+    # `*` universal compounds keep the leading tag slot.
+    doc.class_vars("*.card", nil).not_nil!
+      .f64?("rounding").should eq 4.0
+  end
+
+  it "parses v2 multi-class compounds — .a.b compiles sorted" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      .btn.primary {
+        background: #ff8800ff;
+      }
+      .primary.btn { /* reversed spelling — same rule */ }
+      .card .btn.primary {
+        padding: 8;
+      }
+      .primary {
+        rounding: 6;
+      }
+    ECSS
+    # Classes of one compound join the path in SORTED order, so both
+    # spellings hit the same bucket — the widget side (class_paths)
+    # sorts its element class list the same way.
+    doc.class_vars("btn.primary", nil).not_nil!
+      .color?("background").should eq Egui::Color32.rgb(255, 136, 0)
+    doc.class_vars("card.btn.primary", nil).not_nil!
+      .f64?("padding").should eq 8.0
+    doc.class_vars("primary", nil).not_nil!.f64?("rounding").should eq 6.0
+  end
+
+  it "v1 spellings compile to the same paths as before the migration" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      button { padding.top: 4; }
+      sidebar.tab:selected { background: #3d3d3dff; }
+      .card { stroke: #00ff00ff; }
+    ECSS
+    doc.class_vars("button", nil).not_nil!.f64?("padding.top").should eq 4.0
+    doc.class_vars("sidebar.tab", "selected").not_nil!
+      .color?("background").should eq Egui::Color32.rgb(0x3d, 0x3d, 0x3d)
+    doc.class_vars("card", nil).not_nil!
+      .color?("stroke").should eq Egui::Color32.rgb(0, 255, 0)
+  end
+
+  it "parses v2 canonical properties (padding-top, border-*) into engine keys" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      .panel {
+        padding-top: 4;
+        padding-right: 8px;
+        padding-bottom: 1.5;
+        padding-left: 0;
+        border-radius: 12;
+        border-width: 2px;
+        border-top-width: 1;
+        border-right-width: 0;
+        border-color: #112233ff;
+        border-top-color: #ff8800ff;
+      }
+    ECSS
+    base = doc.class_vars("panel", nil).not_nil!
+    base.f64?("padding.top").should eq 4.0
+    base.f64?("padding.right").should eq 8.0
+    base.f64?("padding.bottom").should eq 1.5
+    base.f64?("padding.left").should eq 0.0
+    base.f64?("rounding").should eq 12.0
+    base.f64?("stroke_width").should eq 2.0
+    base.f64?("stroke_width.top").should eq 1.0
+    base.f64?("stroke_width.right").should eq 0.0
+    base.color?("stroke").should eq Egui::Color32.rgb(0x11, 0x22, 0x33)
+    base.color?("stroke.top").should eq Egui::Color32.rgb(255, 136, 0)
+  end
+
+  it "parses the v2 text/font family: font-size, color, line-height, …" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      .body {
+        font-size: 16;
+        font-weight: 600;
+        font-family: "Inter Semi";
+        font-style: italic;
+        color: white;
+        letter-spacing: 0.5;
+        word-spacing: 1;
+        line-height: 22;
+        text-align: center;
+        text-transform: uppercase;
+        text-overflow: ellipsis;
+      }
+    ECSS
+    base = doc.class_vars("body", nil).not_nil!
+    base.f64?("font_size").should eq 16.0
+    base.f64?("font_weight").should eq 600.0
+    base.str?("font_family").should eq "Inter Semi"
+    base.str?("font_style").should eq "italic"
+    base.color?("text_color").should eq Egui::Color32.rgb(255, 255, 255)
+    base.f64?("letter_spacing").should eq 0.5
+    base.f64?("word_spacing").should eq 1.0
+    base.f64?("line_height").should eq 22.0
+    base.str?("text_align").should eq "center"
+    base.str?("text_transform").should eq "uppercase"
+    base.str?("text_overflow").should eq "ellipsis"
+    # and back out: the canonical serialization is the CSS spelling
+    text = doc.to_s
+    text.should contain("font-size: 16;")
+    text.should contain("font-weight: 600;")
+    text.should contain(%[font-family: "Inter Semi";])
+    text.should contain("color: #ffffffff;")
+    text.should contain("line-height: 22;")
+    # keyword values keep their quoted-string shape (round-trips)
+    text.should contain(%[text-align: "center";])
+  end
+
+  it "serializes canonical v2 properties and the transition shorthand" do
+    src = <<-ECSS
+      .panel {
+        padding.top: 4;
+        stroke_width: 2;
+        stroke.top: #ff8800ff;
+        rounding: 12;
+        transition.background: 150;
+        transition.transform: spring(bouncy);
+      }
+    ECSS
+    text = Egui::Ecss::Doc.parse(src).to_s
+    text.should contain("padding-top: 4;")
+    text.should contain("border-width: 2;")
+    text.should contain("border-top-color: #ff8800ff;")
+    text.should contain("border-radius: 12;")
+    text.should contain("transition: background 150ms;")
+    text.should contain("transition: transform spring(bouncy);")
+    # Old spellings parse; the canonical text round-trips to the same
+    # internal keys.
+    again = Egui::Ecss::Doc.parse(text)
+    base = again.class_vars("panel", nil).not_nil!
+    base.f64?("padding.top").should eq 4.0
+    base.f64?("stroke_width").should eq 2.0
+    base.color?("stroke.top").should eq Egui::Color32.rgb(255, 136, 0)
+    base.f64?("rounding").should eq 12.0
+    base.f64?("transition.background").should eq 150.0
+    base.str?("transition.transform").should eq "spring(bouncy)"
+  end
+
   it "parses filter: blur(Rpx) into the img blur key" do
     src = <<-ECSS
       fc-poster {
@@ -84,9 +268,11 @@ describe "ecss" do
     once = Egui::Ecss::Doc.parse(src).to_s
     twice = Egui::Ecss::Doc.parse(once).to_s
     twice.should eq once
-    twice.should contain("button:hover")
+    # v2 canonical form: classes carry the dot, paths serialize with
+    # the descendant combinator (round-trip stable).
+    twice.should contain(".button:hover")
     twice.should contain("#save:active")
-    twice.should contain("font_family: \"Inter\";")
+    twice.should contain("font-family: \"Inter\";")
   end
 
   it "parses leniently — broken pieces warn, not raise" do
@@ -196,7 +382,7 @@ describe "ecss" do
       Egui::Color32.rgb(4, 5, 6))
     s.flush
     text = File.read(path)
-    text.should contain("button:hover")
+    text.should contain(".button:hover")
     text.should contain("#save")
     text.should_not contain("deadbeef")
 
@@ -283,6 +469,10 @@ describe "ecss" do
     end
 
     draw.call([] of Egui::Event) # meta recorded ("button" class)
+    # Pick the button: the Class tab targets the picked element's class
+    # (the plain alphabetical-first default would be "app_bar" — the
+    # theme's classes join the list).
+    ctx.inspector.selected = Egui::Id.from("save")
     draw.call([] of Egui::Event) # class tab rows render, rects register
 
     # The marker checkbox renders just before its name Label — locate
@@ -309,8 +499,8 @@ describe "ecss" do
     draw.call([Egui::Event.pointer_released(save_center)])
 
     text = File.read(path)
-    text.should contain("button {")
-    text.should contain("rounding:")
+    text.should contain(".button {")
+    text.should contain("border-radius:")
 
     # Un-tick: the override row resets; after another «Сохранить» the
     # rule has left the file.
@@ -392,8 +582,12 @@ describe "ecss" do
     end
 
     draw.call([] of Egui::Event) # meta recorded
-    draw.call([] of Egui::Event) # class tab renders (defaults to the
-    # alphabetically-first class) and the header cells register rects
+    # Pick the button first — the class tab targets the picked widget's
+    # class; the plain default (alphabetically first of the theme's
+    # classes) is "app_bar", not a widget of this frame.
+    ctx.inspector.selected = Egui::Id.from("save")
+    draw.call([] of Egui::Event) # class tab renders (the picked
+    # element's class), the header cells register rects
     ctx.inspector.class_sel.should eq "button"
 
     # Pick the Checkbox — the pick itself stays on the Class tab and

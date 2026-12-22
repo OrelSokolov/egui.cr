@@ -975,7 +975,14 @@ module Egui
     def push_style_scope(name : String) : {String?, String?}
       old = @style_scope
       old_ctx = @ctx.current_style_scope
-      @style_scope = old ? "#{old}.#{name}" : name
+      # v2 class lists: a scope pushed from a multi-class box
+      # (`class="a b"`) carries an HTML class list — canonicalize to
+      # the sorted dotted combo ("a.b", the same spelling
+      # `Widget#class_paths` and `CssSelector` compile) so the chain
+      # stays one dotted path.
+      tokens = name.split(' ').reject(&.empty?)
+      canon = tokens.size > 1 ? tokens.sort.join('.') : name
+      @style_scope = old ? "#{old}.#{canon}" : canon
       @ctx.current_style_scope = @style_scope
       {old, old_ctx}
     end
@@ -4358,8 +4365,22 @@ module Egui
 
     private def style_chain_paths(style_class : String?) : Array(String)
       return STYLE_CHAIN_STAR unless style_class
-      (STYLE_CHAIN_CACHE[style_class]? ||
-        (STYLE_CHAIN_CACHE[style_class] = ["*", style_class]))
+      if style_class.includes?(' ')
+        # v2 class list (`class="a b"` on a box): each class, then the
+        # sorted combo — the canonical multi-class spelling (CssSelector
+        # compiles `.a.b` to the same path). The raw spaced string is
+        # NOT a valid path and never joins the chain.
+        (STYLE_CHAIN_CACHE[style_class]? ||
+          (STYLE_CHAIN_CACHE[style_class] = begin
+            tokens = style_class.split(' ').reject(&.empty?)
+            paths = tokens.dup
+            paths << tokens.sort.join('.') if tokens.size > 1
+            ["*"] + paths
+          end))
+      else
+        (STYLE_CHAIN_CACHE[style_class]? ||
+          (STYLE_CHAIN_CACHE[style_class] = ["*", style_class]))
+      end
     end
 
     # An explicit `width:`/`height:` box argument: a px number or a

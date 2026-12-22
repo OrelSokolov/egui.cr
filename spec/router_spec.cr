@@ -848,7 +848,8 @@ describe "router navigation lock" do
     rt.strings["page"]?.should be_nil
     # …and bound-scope echo writes (bind= write-back).
     rt.strings["bound_slot"] = "old"
-    bound = Egui::Exml::BoundRuntime.new(rt, "bound_slot")
+    bound = Egui::Exml::BoundRuntime.new(rt)
+    bound.rebind("bound_slot")
     rt.freeze("bound_slot")
     bound.strings["value"] = "new"
     rt.strings["bound_slot"].should eq("old")

@@ -154,7 +154,7 @@ module Egui
       # the full pill (`border-radius: 9999px`; the "capsule" keyword
       # names the min(w,h)/2 limit), while plain text fields keep the
       # 6pt corners above.
-      sheet.rule("search.text_edit", StyleVars{
+      sheet.rule("search .text_edit", StyleVars{
         "rounding" => "capsule",
       })
 

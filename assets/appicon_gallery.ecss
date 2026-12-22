@@ -1,3 +1,4 @@
+@ecss v2;
 /* appicon_gallery.ecss — ВЫРЕЗКА стилей оракула appicon_gallery.html
    (значения 1:1 из его CSS; селекторы — скоупы «box-class.widget»).
    Ключи — движковые: box — background, stroke, stroke_width,
@@ -7,71 +8,71 @@
 
 /* body: padding 40 32 80, max-width 1180 (окно и есть 1180) */
 body {
-  padding.top: 40;
-  padding.bottom: 80;
-  padding.left: 32;
-  padding.right: 32;
+  padding-top: 40;
+  padding-bottom: 80;
+  padding-left: 32;
+  padding-right: 32;
 }
 
 /* h1: 26px/700, letter-spacing -0.02em */
-body.heading {
-  font_size: 26;
-  font_weight: 700;
-  letter_spacing: -0.5;
-  text_color: #e8eaf0;
+body .heading {
+  font-size: 26;
+  font-weight: 700;
+  letter-spacing: -0.5;
+  color: #e8eaf0;
 }
 
 /* .sub: 14px muted, margin-top 8, line-height 1.6 */
 sub {
-  margin.top: 8;
+  margin-top: 8;
 }
-sub.label {
-  font_size: 14;
-  text_color: #8a8f9c;
+sub .label {
+  font-size: 14;
+  color: #8a8f9c;
 }
 
 /* .legend: margin 28 0, flex gap 16 (item_spacing 8 + margin 8) */
 legend {
-  margin.top: 28;
-  margin.bottom: 28;
+  margin-top: 28;
+  margin-bottom: 28;
 }
 
 /* .pill: bg card, border line, r999, padding 7 16, 13px */
 pill {
   background: #1d2027;
-  stroke: #2a2e38;
-  stroke_width: 1;
-  rounding: 999;
-  padding.top: 7;
-  padding.bottom: 7;
-  padding.left: 16;
-  padding.right: 16;
-  margin.right: 8;
+  border-color: #2a2e38;
+  border-width: 1;
+  border-radius: 999;
+  padding-top: 7;
+  padding-bottom: 7;
+  padding-left: 16;
+  padding-right: 16;
+  margin-right: 8;
 }
-pill.label {
-  font_size: 13;
-  text_color: #e8eaf0;
+pill .label {
+  font-size: 13;
+  color: #e8eaf0;
 }
 
 /* section: margin-bottom 36 */
 section {
-  margin.bottom: 36;
+  margin-bottom: 36;
 }
 
 /* .group-title: 12px/700 uppercase, ls 0.12em, muted, mb 14, pb 8,
    border-bottom 1px line */
 group-title {
-  stroke: #2a2e38;
-  stroke_width.bottom: 1;
-  padding.bottom: 8;
-  margin.bottom: 14;
+  border-color: #2a2e38;
+  border-bottom-width: 1;
+  padding-bottom: 8;
+  margin-bottom: 14;
 }
-group-title.label {
-  font_size: 12;
-  font_weight: 700;
-  text_transform: uppercase;
-  letter_spacing: 1.4;
-  text_color: #8a8f9c;
+group-title .label {
+  font-size: 12;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1.4;
+  color: #8a8f9c;
 }
 
 /* .tile: bg card, border line, r16, padding 18 14 12;
@@ -81,15 +82,15 @@ group-title.label {
    (138 + 28 паддинг + 2 рамка; оракул — border-box) */
 tile {
   background: #1d2027;
-  stroke: #2a2e38;
-  stroke_width: 1;
-  rounding: 16;
-  padding.top: 18;
-  padding.bottom: 12;
-  padding.left: 14;
-  padding.right: 14;
-  margin.right: 12;
-  margin.bottom: 12;
+  border-color: #2a2e38;
+  border-width: 1;
+  border-radius: 16;
+  padding-top: 18;
+  padding-bottom: 12;
+  padding-left: 14;
+  padding-right: 14;
+  margin-right: 12;
+  margin-bottom: 12;
   width: 138;
 }
 
@@ -101,60 +102,60 @@ icon {
 }
 
 /* буква: 44px/700; цвет — из палитры (тёмная/светлая пара меток) */
-letter-dark.label {
-  font_size: 44;
-  font_weight: 700;
-  text_color: #20242e;
+letter-dark .label {
+  font-size: 44;
+  font-weight: 700;
+  color: #20242e;
 }
-letter-light.label {
-  font_size: 44;
-  font_weight: 700;
-  text_color: #ffffff;
+letter-light .label {
+  font-size: 44;
+  font-weight: 700;
+  color: #ffffff;
 }
 
 /* .name: margin-top 12 (8+4), 13px/600 */
 name {
-  margin.top: 4;
+  margin-top: 4;
 }
-name.label {
-  font_size: 13;
-  font_weight: 600;
-  text_color: #e8eaf0;
-  text_align: center;
+name .label {
+  font-size: 13;
+  font-weight: 600;
+  color: #e8eaf0;
+  text-align: center;
   width: 100%;
 }
 
 /* .hex: margin-top 3 (≈item_spacing 8), 11px muted, mono */
-hex.label {
-  font_size: 11;
-  text_color: #8a8f9c;
-  text_align: center;
+hex .label {
+  font-size: 11;
+  color: #8a8f9c;
+  text-align: center;
   width: 100%;
-  font_family: "Liberation Mono";
+  font-family: "Liberation Mono";
 }
 
 /* .idx: absolute top 4 right 8, bg #14161b, border line, r999,
    10px, padding 1 7 */
 idx {
   background: #14161b;
-  stroke: #2a2e38;
-  stroke_width: 1;
-  rounding: 999;
-  padding.top: 1;
-  padding.bottom: 1;
-  padding.left: 7;
-  padding.right: 7;
+  border-color: #2a2e38;
+  border-width: 1;
+  border-radius: 999;
+  padding-top: 1;
+  padding-bottom: 1;
+  padding-left: 7;
+  padding-right: 7;
 }
-idx.label {
-  font_size: 10;
-  text_color: #8a8f9c;
+idx .label {
+  font-size: 10;
+  color: #8a8f9c;
 }
 
 /* footer: margin-top 24, 12px muted, line-height 1.7 */
 foot {
-  margin.top: 24;
+  margin-top: 24;
 }
-foot.label {
-  font_size: 12;
-  text_color: #8a8f9c;
+foot .label {
+  font-size: 12;
+  color: #8a8f9c;
 }

@@ -5094,11 +5094,14 @@ module Egui
           end
         in .custom?
           # No handler for this name (a registered one never reaches
-          # the case — custom dispatch runs before it)
+          # the case — custom dispatch runs before it). The stderr
+          # line is ANSI-red: an unhandled tag is a markup error, and
+          # a plain line drowns in the regular frame chatter.
           unless @warned_custom.includes?(node.name)
             @warned_custom << node.name
-            STDERR.puts "exml: no handler for <#{node.name}> — " \
-                        "register one with Renderer#on; element skipped"
+            STDERR.puts "\e[31mexml: no handler for <#{node.name}> — " \
+                        "register one with Renderer#on; element" \
+                        " skipped\e[0m"
           end
         in .menu_item?
           # a bare item outside a menu renders as a button
@@ -5303,6 +5306,10 @@ module Egui
         end
         cls = (raw = node.attrs["class"]?) ?
                 (raw.includes?('{') ? rt.interpolate(raw) : raw) : ""
+        # v2 class list: the memo key resolves the canonical combo path
+        # (sorted, dotted) — the same spelling class_paths compiles, so
+        # a class-list change flips the memo like any rule change.
+        cls = cls.split(' ').reject(&.empty?).sort.join('.') if cls.includes?(' ')
         style_ver = ctx.stylesheet.version
         if (memo = key_memo_hit?(node, rt, cls, style_ver))
           Egui::Bench.count("exml.key.memo")

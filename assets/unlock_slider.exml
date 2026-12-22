@@ -12,7 +12,7 @@
       fill: #34c759;
       knob_width: 60; knob_height: 44; knob_radius: 2;
       knob_color: #f2f2f7;
-      text_color: #ffffff; font_size: 15;
+      color: #ffffff; font_size: 15;
       visual_padding: 4;
     }
     /* 2 · скруглённый: длинная горизонтальная ручка со стрелкой,
@@ -23,7 +23,7 @@
       fill: #aeaeb2;
       knob_width: 120; knob_height: 36; knob_radius: 6;
       knob_color: #ffffff; icon_color: #8e8e93;
-      text_color: #6d6d72; font_size: 13;
+      color: #6d6d72; font_size: 13;
       visual_padding: 4;
     }
     /* 3 · капсула: круглая белая ручка на полупрозрачном фоне;
@@ -35,9 +35,10 @@
       knob_width: 48; knob_height: 48; knob_radius: 9999;
       knob_color: #ffffff; knob_color_unlock: #34c759;
       icon_color: #8e8e93; icon_color_unlock: #ffffff;
-      text_color: #ffffff; font_size: 14;
+      color: #ffffff; font_size: 14;
       visual_padding: 8;
     }
+
   </style>
   <page id="root/root" title="UnlockSlider">
     <central>

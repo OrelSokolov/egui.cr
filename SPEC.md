@@ -35,8 +35,10 @@ Mechanics pinned by the contract:
 
 - ONE merge: `WidgetStyle#merge_over` delegates to `StyleVars#apply_over`
   — the single key → Style-slot map.
-- ONE selector splitter: `StyleSheet.split_selector` (the ecss `Doc`
-  delegates to it).
+- ONE selector compiler: `Egui::CssSelector.compile` (ecss v2 —
+  `StyleSheet#rule/#unset/#cancel_rule` and the ecss `Doc` all route
+  through it; `StyleSheet.split_selector` stays for splitting an
+  already-compiled internal path into {path, state}).
 - Media rules are cancellable: `StyleSheet#cancel_rule(selector,
   media:)` drops an inherited declaration instead of re-declaring it.
 - `ctx.theme=` is the single lifecycle owner — it re-applies the live

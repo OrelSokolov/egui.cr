@@ -1,3 +1,4 @@
+@ecss v2;
 /* music.ecss — геометрия демо Raven Music (порт oracle/raven_music/
    style.css). Правила читает кастомный тег <panel class="…">:
    padding / rounding / stroke-width / transition.
@@ -7,73 +8,73 @@
 
 center {
   stroke-width: 1;
-  rounding: 12;
+  border-radius: 12;
 }
 
 nowplaying {
   stroke-width: 1;
-  rounding: 12;
+  border-radius: 12;
   padding: 16;
 }
 
 nav-box {
   stroke-width: 1;
-  rounding: 12;
-  padding.top: 10;
-  padding.right: 8;
-  padding.bottom: 10;
-  padding.left: 8;
+  border-radius: 12;
+  padding-top: 10;
+  padding-right: 8;
+  padding-bottom: 10;
+  padding-left: 8;
 }
 
 lib-box {
   stroke-width: 1;
-  rounding: 12;
+  border-radius: 12;
   padding: 10;
 }
 
 center-page {
-  padding.top: 20;
-  padding.right: 24;
-  padding.bottom: 32;
-  padding.left: 24;
+  padding-top: 20;
+  padding-right: 24;
+  padding-bottom: 32;
+  padding-left: 24;
 }
 
 col-page { }
 
 album-card {
-  rounding: 10;
+  border-radius: 10;
   padding: 10;
 }
 
 quick {
-  rounding: 6;
-  transition.background: 150;
+  border-radius: 6;
+  transition: background 150ms;
 }
 
 np-artist-card {
-  rounding: 10;
+  border-radius: 10;
   padding: 16;
 }
 
 np-queue-card {
-  rounding: 10;
+  border-radius: 10;
   padding: 14;
 }
 
 about-card {
-  rounding: 10;
+  border-radius: 10;
   padding: 18;
 }
 
 lib-row {
   padding: 4;
-  transition.background: 120;
+  transition: background 120ms;
 }
 
 lib-cards { }
 
 track-row {
-  transition.background: 120;
+  transition: background 120ms;
 }
 
 /* ── Мобильная (вертикальная) раскладка ─────────────────────────────
@@ -84,18 +85,18 @@ track-row {
 
 @media (max-width: 760px) {
   center-page {
-    padding.top: 12;
-    padding.right: 12;
-    padding.bottom: 24;
-    padding.left: 12;
+    padding-top: 12;
+    padding-right: 12;
+    padding-bottom: 24;
+    padding-left: 12;
   }
 
   album-card {
-    rounding: 8;
+    border-radius: 8;
   }
 
   quick {
-    rounding: 8;
+    border-radius: 8;
   }
 
   nowplaying {

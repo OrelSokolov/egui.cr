@@ -981,27 +981,47 @@ module Egui
       @classes[path]?
     end
 
-    # Define/extend a rule CSS-style: `rule("sidebar.tab:selected", …)`
-    # splits into class "sidebar.tab" + state "selected". Merges into
-    # whatever the selector already holds (per-key override) and drops
-    # the resolve cache. With `media` ("(min-width: 600px)") the rule
-    # lands in the media-gated list instead — applied only while the
-    # viewport matches (see `#viewport_width=`).
+    # Define/extend a rule CSS-style: the selector may carry v2 syntax
+    # (`.class`, `tag`, `.a.b`, `card .label`, `,`-groups — compiled by
+    # `Egui::CssSelector`) or the v1 spellings (`button`,
+    # `sidebar.tab:selected`) — both compile to the same internal class
+    # path + state, so a CSS-shaped stylesheet loads unchanged. Merges
+    # into whatever the selector already holds (per-key override) and
+    # drops the resolve cache. `#id` selectors are element overrides —
+    # not the sheet's model (they apply through the ecss session /
+    # `Context#set_id_style`) — they warn and drop here. With `media`
+    # ("(min-width: 600px)") the rule lands in the media-gated list
+    # instead — applied only while the viewport matches (see
+    # `#viewport_width=`).
     def rule(selector : String,
              vars : Hash(String, StyleValue), media : String? = nil) : self
-      path, state = StyleSheet.split_selector(selector)
-      if media
-        if (cond = MediaCond.parse(media))
-          @media_rules << MediaRuleEntry.new(cond, path, state,
-            StyleVars.new.merge!(vars))
-          refresh_media_matches
-        else
-          STDERR.puts "stylesheet: unsupported media condition " \
-                      "#{media.inspect} — rule #{selector.inspect} ignored"
+      compiled = CssSelector.compile(selector)
+      if compiled.nil?
+        STDERR.puts "stylesheet: unparseable selector " \
+                    "#{selector.inspect} — rule ignored"
+        return self
+      end
+      compiled.each do |target|
+        path, state = target[:path], target[:state]
+        if path.nil?
+          STDERR.puts "stylesheet: #id selector #{selector.inspect} — \
+element overrides apply through the ecss session (Context#set_id_style), \
+rule ignored"
+          next
         end
-      else
-        cls = self[path]
-        state ? cls.set(state, vars) : cls.set(vars)
+        if media
+          if (cond = MediaCond.parse(media))
+            @media_rules << MediaRuleEntry.new(cond, path, state,
+              StyleVars.new.merge!(vars))
+            refresh_media_matches
+          else
+            STDERR.puts "stylesheet: unsupported media condition " \
+                        "#{media.inspect} — rule #{selector.inspect} ignored"
+          end
+        else
+          cls = self[path]
+          state ? cls.set(state, vars) : cls.set(vars)
+        end
       end
       drop_resolve_cache!
       self
@@ -1219,25 +1239,28 @@ module Egui
 
     # Remove one key from a class/state rule (the inspector's "reset"):
     # the slot goes back to inheriting the theme. Unset keys and
-    # unknown selectors are no-ops. With `media` the key is removed
-    # from that media rule instead (same spelling as `#rule`).
+    # unknown selectors are no-ops. The selector accepts the v2 syntax
+    # (`CssSelector.compile`, `,`-groups included — every target's key
+    # is removed). With `media` the key is removed from that media rule
+    # instead (same spelling as `#rule`).
     def unset(selector : String, key : String, media : String? = nil) : self
-      path, state = StyleSheet.split_selector(selector)
-      if media
-        if (cond = MediaCond.parse(media))
-          @media_rules.each do |entry|
-            next unless entry.cond == cond && entry.path == path &&
-                        entry.state == state
-            entry.vars.delete(key)
+      unset_targets(selector).each do |path, state|
+        if media
+          if (cond = MediaCond.parse(media))
+            @media_rules.each do |entry|
+              next unless entry.cond == cond && entry.path == path &&
+                          entry.state == state
+              entry.vars.delete(key)
+            end
+            @media_rules.reject! { |entry| entry.vars.empty? }
+            refresh_media_matches
           end
-          @media_rules.reject! { |entry| entry.vars.empty? }
-          refresh_media_matches
-        end
-      elsif (cls = @classes[path]?)
-        if state
-          cls.states[state]?.try &.delete(key)
-        else
-          cls.vars.delete(key)
+        elsif (cls = @classes[path]?)
+          if state
+            cls.states[state]?.try &.delete(key)
+          else
+            cls.vars.delete(key)
+          end
         end
       end
       drop_resolve_cache!
@@ -1252,26 +1275,51 @@ module Egui
     # only that condition's rules go; without it, every declaration of
     # the selector (base, states and media-gated) is removed.
     def cancel_rule(selector : String, media : String? = nil) : self
-      path, state = StyleSheet.split_selector(selector)
-      if media
-        if (cond = MediaCond.parse(media))
-          @media_rules.reject! do |entry|
-            entry.cond == cond && entry.path == path && entry.state == state
+      unset_targets(selector).each do |path, state|
+        if media
+          if (cond = MediaCond.parse(media))
+            @media_rules.reject! do |entry|
+              entry.cond == cond && entry.path == path && entry.state == state
+            end
+            refresh_media_matches
+          else
+            STDERR.puts "stylesheet: unsupported media condition " \
+                        "#{media.inspect} — cancel #{selector.inspect} ignored"
           end
-          refresh_media_matches
         else
-          STDERR.puts "stylesheet: unsupported media condition " \
-                      "#{media.inspect} — cancel #{selector.inspect} ignored"
+          if (cls = @classes[path]?)
+            state ? cls.states.delete(state) : @classes.delete(path)
+          end
+          @media_rules.reject! { |e| e.path == path && e.state == state }
+          refresh_media_matches
         end
-      else
-        if (cls = @classes[path]?)
-          state ? cls.states.delete(state) : @classes.delete(path)
-        end
-        @media_rules.reject! { |e| e.path == path && e.state == state }
-        refresh_media_matches
       end
       drop_resolve_cache!
       self
+    end
+
+    # The compiled {path, state} targets of a selector for the mutating
+    # APIs (#unset / #cancel_rule): v2 and v1 spellings both go through
+    # `CssSelector.compile` (the same targets #rule writes); `#id`
+    # targets drop with a warning (element overrides leave through
+    # `Context#clear_id_style`, not the sheet).
+    private def unset_targets(selector : String) : Array({String, String?})
+      compiled = CssSelector.compile(selector)
+      if compiled.nil?
+        STDERR.puts "stylesheet: unparseable selector " \
+                    "#{selector.inspect} — nothing to unset"
+        return [] of {String, String?}
+      end
+      out = [] of {String, String?}
+      compiled.each do |target|
+        if (path = target[:path])
+          out << {path, target[:state]}
+        else
+          STDERR.puts "stylesheet: #id selector #{selector.inspect} — \
+element overrides clear through Context#clear_id_style, ignored here"
+        end
+      end
+      out
     end
 
     # Drop the cached merges manually (after mutating a StyleClass
@@ -1425,7 +1473,9 @@ module Egui
 
     private def dump_vars(io : IO, vars : StyleVars, indent : String) : Nil
       vars.keys.sort.each do |key|
-        io << indent << key << ": " << format_value(vars[key]) << '\n'
+        # Canonical CSS spelling (the ecss v2 key table) — `padding-top`,
+        # not `padding.top`; engine-specific keys stay as-is.
+        io << indent << Ecss.css_key(key) << ": " << format_value(vars[key]) << '\n'
       end
     end
 

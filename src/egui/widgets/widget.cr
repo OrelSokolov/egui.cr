@@ -175,7 +175,12 @@ module Egui
     # `element_class` — the widget's OWN class (HTML `class=` on the
     # element, exml `<button class="buy">`): a bare rule name appended
     # LAST, the most specific layer before states. HTML parity: an
-    # element class beats the ancestor scope for the same key.
+    # element class beats the ancestor scope for the same key. A
+    # space-separated list (`class="btn primary"`) splits — every
+    # class, the sorted combo and the tag+class forms join the chain
+    # (`class_paths`); the rule side matches `.btn`, `.primary`,
+    # `.btn.primary` and `button.btn` alike (CssSelector compiles the
+    # compound the same way).
     property element_class : String? = nil
 
     # Интерн-кэш цепочек классов: immediate mode создаёт виджеты заново
@@ -197,9 +202,20 @@ module Egui
       if (cached = CLASS_PATHS_CACHE[key]?)
         return cached
       end
+      # v2 class lists (ECSS_v2.md §2.1): style_class/element_class may
+      # carry a space-separated HTML class list (`class="a b"` on the
+      # exml element). Tokens split; the SORTED combo ("a.b") and the
+      # tag+class forms join the chain — sorting is canonical on BOTH
+      # sides (CssSelector compiles `.a.b` sorted), so they meet on one
+      # path string. A single-token base/part behaves exactly as v1.
+      base_tokens = base ? base.split(' ').reject(&.empty?) : [] of String
+      ec_tokens = ec ? ec.split(' ').reject(&.empty?).sort : [] of String
+      part_tokens = part ? part.split(' ').reject(&.empty?) : [] of String
+      base_token = base_tokens.size == 1 ? base_tokens.first : nil
+
       paths = [] of String
-      paths << base if base
-      if (s = key[1]) && part
+      paths << base_token if base_token
+      if (s = key[1]) && !part_tokens.empty?
         # Two scoped spellings, least specific first (later chain
         # entries win per key — resolve_chain):
         #   "{nearest}.{part}" — CSS descendant semantics ("a.b" +
@@ -212,14 +228,73 @@ module Egui
         #   A dotted path through #resolve_scoped lets every PREFIX
         #   pass only the INHERITED keys, so deep chains cannot leak
         #   box keys from outer scopes.
-        # Both stay in the chain so either rule spelling matches.
-        nearest = "#{s.split('.').last}.#{part}"
-        paths << nearest unless paths.includes?(nearest)
-        scoped = "#{s}.#{part}"
-        paths << scoped unless paths.includes?(scoped)
+        # Both stay in the chain so either rule spelling matches. A
+        # multi-token part (a class-list base inside a scope) gets the
+        # per-token and combo spellings of the same forms.
+        nearest_prefix = s.split('.').last
+        part_tokens.each do |p|
+          nearest = "#{nearest_prefix}.#{p}"
+          paths << nearest unless paths.includes?(nearest)
+        end
+        if part_tokens.size > 1
+          combo = part_tokens.sort.join('.')
+          paths << "#{nearest_prefix}.#{combo}" unless paths.includes?("#{nearest_prefix}.#{combo}")
+        end
+        part_tokens.each do |p|
+          scoped = "#{s}.#{p}"
+          paths << scoped unless paths.includes?(scoped)
+        end
+        if part_tokens.size > 1
+          combo = part_tokens.sort.join('.')
+          scoped = "#{s}.#{combo}"
+          paths << scoped unless paths.includes?(scoped)
+        end
       end
-      if (e = key[3]) && !paths.includes?(e)
-        paths << e
+      # A multi-class base (a `class="a b"` box) is its own element's
+      # class list: singles first, then the combo (more specific).
+      if base_tokens.size > 1
+        base_tokens.each { |t| paths << t unless paths.includes?(t) }
+        combo = base_tokens.sort.join('.')
+        paths << combo unless paths.includes?(combo)
+      end
+      # The element-class expansion, ordered by growing specificity
+      # (per-key later wins in resolve_chain): `.a`, `.b`, `.a.b`,
+      # `button.a`, `button.a.b`, then the scoped forms `.card .a`,
+      # `.card button.a` (the most specific — matches CSS, where
+      # `.card .buy` outranks `button.buy` and `.buy`).
+      unless ec_tokens.empty?
+        ec_tokens.each { |t| paths << t unless paths.includes?(t) }
+        ec_combo = ec_tokens.join('.')
+        if ec_tokens.size > 1
+          paths << ec_combo unless paths.includes?(ec_combo)
+        end
+        if base_token
+          ec_tokens.each { |t| paths << "#{base_token}.#{t}" }
+          if ec_tokens.size > 1
+            paths << "#{base_token}.#{ec_combo}"
+          end
+        end
+        if (s = key[1])
+          nearest_prefix = s.split('.').last
+          ec_tokens.each do |t|
+            paths << "#{nearest_prefix}.#{t}" unless paths.includes?("#{nearest_prefix}.#{t}")
+            paths << "#{s}.#{t}" unless paths.includes?("#{s}.#{t}")
+          end
+          if ec_tokens.size > 1
+            paths << "#{nearest_prefix}.#{ec_combo}"
+            paths << "#{s}.#{ec_combo}"
+          end
+          if base_token
+            ec_tokens.each do |t|
+              paths << "#{nearest_prefix}.#{base_token}.#{t}"
+              paths << "#{s}.#{base_token}.#{t}"
+            end
+            if ec_tokens.size > 1
+              paths << "#{nearest_prefix}.#{base_token}.#{ec_combo}"
+              paths << "#{s}.#{base_token}.#{ec_combo}"
+            end
+          end
+        end
       end
       CLASS_PATHS_CACHE[key] = paths
       paths
