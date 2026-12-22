@@ -20,17 +20,17 @@
   <style>
     /* кнопка-фильтр в шапке (selectboxbutton, lucide filter): чип как
        appbar-акции (#EEF1F7, 38×38 радиус 12, глиф #111827) */
-    selectbox-button {
+    .selectbox-button {
       background: #EEF1F7;
       border-radius: 12;
       size: 38;
       icon_color: #111827;
       icon_size: 20;
     }
-    selectbox-button:hover { background: #E4E8F0; }
+    .selectbox-button:hover { background: #E4E8F0; }
 
     /* всплывающее меню selectboxbutton — Android context menu */
-    selectbox-menu {
+    .selectbox-menu {
       background: #FFFFFF;
       border-radius: 16;
       border-width: 0;
@@ -38,7 +38,7 @@
       shadow.blur: 18;
       shadow.y: 6;
     }
-    selectbox-menu .item {
+    .selectbox-menu .item {
       color: #111827;
       font-size: 14.5;
       font-weight: 500;
@@ -47,9 +47,9 @@
       selected_background: #4F46E51A;
       check_color: #4F46E5;
     }
-    selectbox-menu .item:hover { background: #EEF1F7; }
+    .selectbox-menu .item:hover { background: #EEF1F7; }
 
-    gallery-grid {
+    .gallery-grid {
       cols: 4;
       gap: 5;
       border-radius: 10;
@@ -60,7 +60,7 @@
       header_bg: #F4F5F9;
     }
     @media (min-width: 600px) {
-      gallery-grid {
+      .gallery-grid {
         cols: 16;
         gap: 4;
         border-radius: 6;
@@ -69,13 +69,13 @@
     }
 
     /* скроллбар ленты просмотрщика: дорожка у правой кромки кинозала */
-    film_scrollbar {
+    .film_scrollbar {
       track: #3A4155;
       fill: #C7CBD6;
     }
 
     /* mobile-select — строка-заголовок экспандера */
-    mobile_select {
+    .mobile_select {
       title_color: #111827;
       value_color: #6B7280;
       font-size: 14.5;

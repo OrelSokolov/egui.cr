@@ -9,14 +9,14 @@
    (равные ячейки, текст по центру, черта под всей ячейкой) — твин
    grid-template-columns: repeat(3, 1fr). rule_color — твин
    border-bottom: 1px solid #e5e5ea, background — белый фон полосы. */
-tabs {
+.tabs {
   tab_fill: 1;
   rule_color: #e5e5ea;
   background: #ffffff;
 }
 
 /* ячейка: 44 высота, 15px серый текст — твин .tabs a. */
-tabs .tab {
+.tabs .tab {
   height: 44;
   font-size: 15;
   color: #8e8e93;
@@ -28,7 +28,7 @@ tabs .tab {
    правило (state-слой каскада выше базового). background гасим в
    белый — тема красит selected в button_hovered, а HTML-твин заливки
    не имеет. */
-tabs .tab:selected {
+.tabs .tab:selected {
   background: #ffffff;
   color: #1c1c1e;
   underline_color: #3478f6;
@@ -36,20 +36,20 @@ tabs .tab:selected {
 }
 
 /* hover тоже без заливки — у HTML-твина hover-стиля нет */
-tabs .tab:hover {
+.tabs .tab:hover {
   background: #ffffff;
   color: #8e8e93;
 }
 
 /* страница: твин section { padding: 16px } */
-pane {
+.pane {
   padding: 16;
 }
 
 /* карточка: твин .card — белая, скруглённая, с тенью.
    margin.bottom: 12 — твин gap: 12px между карточками (зазор
    соседей = max маржинов, item_spacing у приложения обнулён) */
-card {
+.card {
   background: #ffffff;
   border-radius: 10;
   padding: 14;
@@ -60,14 +60,14 @@ card {
 }
 
 /* заголовок карточки: твин .card h3 { 17px / 600 / margin 0 0 4px } */
-title .label {
+.title .label {
   font-size: 17;
   font-weight: 600;
   margin-bottom: 4;
 }
 
 /* текст карточки: твин .card p { 14px #555 } */
-card .label {
+.card .label {
   font-size: 14;
   color: #555555;
 }

@@ -116,10 +116,10 @@ end
 describe "ecss background-gradient" do
   it "parses into class rules and survives the doc round-trip" do
     src = <<-ECSS
-      panel {
+      .panel {
         background-gradient: linear-gradient(135deg, #E92236, #571DC6 60%);
       }
-      panel:hover {
+      .panel:hover {
         background-gradient: radial-gradient(circle at 50% 0%, #6d28d9, #16161c);
       }
     ECSS
@@ -140,7 +140,7 @@ describe "ecss background-gradient" do
 
   it "ignores malformed gradients (lenient parse)" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      panel {
+      .panel {
         background-gradient: linear-gradient(oops);
         background: #0d0d12;
       }

@@ -253,12 +253,12 @@ describe "appear" do
 
   it "ecss parses appear properties, including the time delay" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      card {
+      .card {
         appear: fly-right;
         appear-delay: 0.08s;
       }
-      plain { appear: none; }
-      staggered { appear-delay: 80ms; }
+      .plain { appear: none; }
+      .staggered { appear-delay: 80ms; }
     ECSS
     vars = doc.class_vars("card", nil).not_nil!
     vars["appear"].should eq "fly-right"

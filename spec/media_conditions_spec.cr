@@ -118,10 +118,10 @@ describe "media conditions" do
   it "ecss parses @media blocks with the new conditions" do
     doc = Egui::Ecss::Doc.parse(<<-'ECSS')
       @media (orientation: portrait) {
-        button { width: 100%; }
+        .button { width: 100%; }
       }
       @media (pointer: coarse) and (max-height: 500px) {
-        button { min_width: 48; }
+        .button { min_width: 48; }
       }
     ECSS
     buckets = doc.media

@@ -4356,27 +4356,41 @@ module Egui
     # box's padding/background onto the child box, and a mechanically
     # converted HTML div must not inherit its container's chrome (CSS
     # classes do not cascade that way).
+    # The style_class string is the v2 class vocabulary: space-
+    # separated class tokens plus `[attr=value]` tokens (the exml
+    # data-* bridge) — the attr tokens expand into suffixed paths the
+    # same way `Widget#class_paths` does (CssSelector.attr_forms, the
+    # one expansion the rule side compiles against).
     # m2-gc: интерн, как Widget#class_paths — свежий ["*", cls] на
     # каждый #box на каждый кадр (3 аллокации; уловлено alloc-логом).
     # КОНТРАКТ: массив иммутабелен — потребители только читают
-    # (resolve_chain хеширует его как ключ кэша).
+    # (resolve_chain хеширует его как ключ кэша). Attr-токены несут
+    # интерполированные значения: после CAP такие строки не кэшируются.
     STYLE_CHAIN_STAR = ["*"] of String
     STYLE_CHAIN_CACHE = {} of String? => Array(String)
+    private STYLE_CHAIN_ATTR_CAP = 8192
 
     private def style_chain_paths(style_class : String?) : Array(String)
       return STYLE_CHAIN_STAR unless style_class
-      if style_class.includes?(' ')
+      if style_class.includes?(' ') || style_class.includes?('[')
+        if (cached = STYLE_CHAIN_CACHE[style_class]?)
+          return cached
+        end
         # v2 class list (`class="a b"` on a box): each class, then the
         # sorted combo — the canonical multi-class spelling (CssSelector
         # compiles `.a.b` to the same path). The raw spaced string is
-        # NOT a valid path and never joins the chain.
-        (STYLE_CHAIN_CACHE[style_class]? ||
-          (STYLE_CHAIN_CACHE[style_class] = begin
-            tokens = style_class.split(' ').reject(&.empty?)
-            paths = tokens.dup
-            paths << tokens.sort.join('.') if tokens.size > 1
-            ["*"] + paths
-          end))
+        # NOT a valid path and never joins the chain. `[attr=value]`
+        # tokens split out first and expand after the plain forms.
+        tokens = style_class.split(' ').reject(&.empty?)
+        attrs = tokens.select(&.includes?('['))
+        plain = tokens.reject(&.includes?('['))
+        paths = ["*"] + plain
+        paths << plain.sort.join('.') if plain.size > 1
+        paths.concat(CssSelector.attr_forms(paths, attrs)) unless attrs.empty?
+        unless !attrs.empty? && STYLE_CHAIN_CACHE.size >= STYLE_CHAIN_ATTR_CAP
+          STYLE_CHAIN_CACHE[style_class] = paths
+        end
+        paths
       else
         (STYLE_CHAIN_CACHE[style_class]? ||
           (STYLE_CHAIN_CACHE[style_class] = ["*", style_class]))

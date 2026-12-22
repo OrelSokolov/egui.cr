@@ -60,8 +60,8 @@ end
 describe Egui::Ecss do
   it "parses the bare capsule keyword (and keeps quoting families)" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      toggle_button { rounding: capsule; }
-      label { font_family: "SF Pro"; }
+      .toggle_button { rounding: capsule; }
+      .label { font_family: "SF Pro"; }
       ECSS
     bag = doc.classes["toggle_button"].vars
     bag["rounding"].should eq "capsule"

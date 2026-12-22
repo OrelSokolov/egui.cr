@@ -163,11 +163,11 @@ describe "style transitions" do
 
   it "ecss parses spring values, including the <key> shorthand" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      button {
+      .button {
         transition: background spring(bouncy);
         transition.width: spring(0.3, 0.8) 50ms;
       }
-      chip { transition: spring(smooth); }
+      .chip { transition: spring(smooth); }
     ECSS
     vars = doc.class_vars("button", nil).not_nil!
     # The compound value lands as the per-key `transition.background`

@@ -180,7 +180,10 @@ module Egui
     # class, the sorted combo and the tag+class forms join the chain
     # (`class_paths`); the rule side matches `.btn`, `.primary`,
     # `.btn.primary` and `button.btn` alike (CssSelector compiles the
-    # compound the same way).
+    # compound the same way). The list may also carry `[attr=value]`
+    # tokens (the exml data-* bridge): they expand into
+    # attr-suffixed paths after the plain forms — `.buy` still matches,
+    # `.buy[data-state=on]` additionally (ECSS_v2.md §2.1).
     property element_class : String? = nil
 
     # Интерн-кэш цепочек классов: immediate mode создаёт виджеты заново
@@ -190,8 +193,12 @@ module Egui
     # аллоцируются (было 2–4 вызова на виджет на кадр = 8–12 Arrays +
     # ~6 строк × N). КОНТРАКТ: возвращаемый массив иммутабелен — только
     # чтение (все потребители: vars_for / resolve_chain / inspector
-    # meta — читают, не мутируют).
+    # meta — читают, не мутируют). Attr-токены в element_class несут
+    # интерполированные значения (data-state="{…}"): словарь состояний
+    # мал, но неограниченных значений быть не должно — после CAP
+    # attr-цепочки считаются без кэширования.
     private CLASS_PATHS_CACHE = {} of {String?, String?, String?, String?} => Array(String)
+    private CLASS_PATHS_ATTR_CAP = 8192
 
     protected def class_paths(scope : String?) : Array(String)
       base = style_class
@@ -208,8 +215,14 @@ module Egui
       # tag+class forms join the chain — sorting is canonical on BOTH
       # sides (CssSelector compiles `.a.b` sorted), so they meet on one
       # path string. A single-token base/part behaves exactly as v1.
+      # `[attr=value]` tokens (the data-* bridge) stay OUT of the plain
+      # forms and expand after them (CssSelector.attr_forms — the one
+      # expansion the rule side compiles against).
       base_tokens = base ? base.split(' ').reject(&.empty?) : [] of String
-      ec_tokens = ec ? ec.split(' ').reject(&.empty?).sort : [] of String
+      ec_tokens = ec ? ec.split(' ').reject(&.empty?) : [] of String
+      ec_attr_tokens = ec_tokens.select(&.includes?('['))
+      ec_tokens = ec_tokens.reject(&.includes?('['))
+      ec_tokens.sort!
       part_tokens = part ? part.split(' ').reject(&.empty?) : [] of String
       base_token = base_tokens.size == 1 ? base_tokens.first : nil
 
@@ -296,7 +309,20 @@ module Egui
           end
         end
       end
-      CLASS_PATHS_CACHE[key] = paths
+      # The attribute-suffixed forms of every plain path above (the
+      # data-* bridge): bare `[a=v]` first, then each path with the
+      # suffixes — the rule side compiles the same spellings
+      # (CssSelector.attr_forms). The plain forms stay: an attr rule
+      # ADDS a condition, it does not replace the class rules.
+      unless ec_attr_tokens.empty?
+        paths.concat(CssSelector.attr_forms(paths, ec_attr_tokens))
+      end
+      # Attr-carrying keys hold interpolated values — cache while the
+      # vocabulary stays small, compute past the cap (a boundless slot
+      # value must not grow the intern forever).
+      unless ec_attr_tokens.empty? && CLASS_PATHS_CACHE.size >= CLASS_PATHS_ATTR_CAP
+        CLASS_PATHS_CACHE[key] = paths
+      end
       paths
     end
 

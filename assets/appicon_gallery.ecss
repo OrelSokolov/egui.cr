@@ -7,7 +7,7 @@
    text_transform, letter_spacing, font_family. */
 
 /* body: padding 40 32 80, max-width 1180 (окно и есть 1180) */
-body {
+.body {
   padding-top: 40;
   padding-bottom: 80;
   padding-left: 32;
@@ -15,7 +15,7 @@ body {
 }
 
 /* h1: 26px/700, letter-spacing -0.02em */
-body .heading {
+.body .heading {
   font-size: 26;
   font-weight: 700;
   letter-spacing: -0.5;
@@ -23,22 +23,22 @@ body .heading {
 }
 
 /* .sub: 14px muted, margin-top 8, line-height 1.6 */
-sub {
+.sub {
   margin-top: 8;
 }
-sub .label {
+.sub .label {
   font-size: 14;
   color: #8a8f9c;
 }
 
 /* .legend: margin 28 0, flex gap 16 (item_spacing 8 + margin 8) */
-legend {
+.legend {
   margin-top: 28;
   margin-bottom: 28;
 }
 
 /* .pill: bg card, border line, r999, padding 7 16, 13px */
-pill {
+.pill {
   background: #1d2027;
   border-color: #2a2e38;
   border-width: 1;
@@ -49,25 +49,25 @@ pill {
   padding-right: 16;
   margin-right: 8;
 }
-pill .label {
+.pill .label {
   font-size: 13;
   color: #e8eaf0;
 }
 
 /* section: margin-bottom 36 */
-section {
+.section {
   margin-bottom: 36;
 }
 
 /* .group-title: 12px/700 uppercase, ls 0.12em, muted, mb 14, pb 8,
    border-bottom 1px line */
-group-title {
+.group-title {
   border-color: #2a2e38;
   border-bottom-width: 1;
   padding-bottom: 8;
   margin-bottom: 14;
 }
-group-title .label {
+.group-title .label {
   font-size: 12;
   font-weight: 700;
   text-transform: uppercase;
@@ -80,7 +80,7 @@ group-title .label {
    width — CONTENT-box в движке (ui.cr: definite_w + ml + mr):
    заявляем 138, чтобы визуальная карточка была 168 как в оракуле
    (138 + 28 паддинг + 2 рамка; оракул — border-box) */
-tile {
+.tile {
   background: #1d2027;
   border-color: #2a2e38;
   border-width: 1;
@@ -95,29 +95,29 @@ tile {
 }
 
 /* .icon: 92×92, r22, box-shadow 0 6px 16px rgba(0,0,0,.35) */
-icon {
+.icon {
   shadow.color: #00000059;
   shadow.y: 6;
   shadow.blur: 16;
 }
 
 /* буква: 44px/700; цвет — из палитры (тёмная/светлая пара меток) */
-letter-dark .label {
+.letter-dark .label {
   font-size: 44;
   font-weight: 700;
   color: #20242e;
 }
-letter-light .label {
+.letter-light .label {
   font-size: 44;
   font-weight: 700;
   color: #ffffff;
 }
 
 /* .name: margin-top 12 (8+4), 13px/600 */
-name {
+.name {
   margin-top: 4;
 }
-name .label {
+.name .label {
   font-size: 13;
   font-weight: 600;
   color: #e8eaf0;
@@ -126,7 +126,7 @@ name .label {
 }
 
 /* .hex: margin-top 3 (≈item_spacing 8), 11px muted, mono */
-hex .label {
+.hex .label {
   font-size: 11;
   color: #8a8f9c;
   text-align: center;
@@ -136,7 +136,7 @@ hex .label {
 
 /* .idx: absolute top 4 right 8, bg #14161b, border line, r999,
    10px, padding 1 7 */
-idx {
+.idx {
   background: #14161b;
   border-color: #2a2e38;
   border-width: 1;
@@ -146,16 +146,16 @@ idx {
   padding-left: 7;
   padding-right: 7;
 }
-idx .label {
+.idx .label {
   font-size: 10;
   color: #8a8f9c;
 }
 
 /* footer: margin-top 24, 12px muted, line-height 1.7 */
-foot {
+.foot {
   margin-top: 24;
 }
-foot .label {
+.foot .label {
   font-size: 12;
   color: #8a8f9c;
 }

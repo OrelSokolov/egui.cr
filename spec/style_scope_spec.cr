@@ -211,4 +211,56 @@ describe "style scope cascade" do
       .color?("background").should eq orange
     ctx.current_style_scope = nil
   end
+
+  it "v2 attr tokens in element_class: .buy[data-state=on] matches, plain .buy still applies" do
+    ctx = Egui::Context.new
+    blue = Egui::Color32.rgb(30, 30, 200)
+    green = Egui::Color32.rgb(30, 200, 30)
+    red = Egui::Color32.rgb(200, 30, 30)
+    ctx.stylesheet.rule(".buy", Egui::StyleVars{"background" => blue})
+    ctx.stylesheet.rule(".buy[data-state=on]", Egui::StyleVars{"background" => green})
+    ctx.stylesheet.rule("[data-state=off]", Egui::StyleVars{"background" => red})
+
+    scope_frame(ctx) do |c|
+      c.central_panel do |ui|
+        on = Egui::Button.new("On")
+        on.element_class = "buy [data-state=on]" # class + data-* token
+        ui.add(on)
+        off = Egui::Button.new("Off")
+        off.element_class = "[data-state=off]" # attr-only selector target
+        ui.add(off)
+        plain = Egui::Button.new("Plain")
+        plain.element_class = "buy"
+        ui.add(plain)
+      end
+    end
+
+    rects = ctx.painter.commands.select(Egui::RectCmd)
+    # the attr-suffixed path sits after the plain .buy in the widget's
+    # chain, so it wins per key; the plain rule still colors the
+    # attr-less button; a bare [data-state=off] rule reaches the
+    # attr-only element.
+    rects.count { |r| r.fill == green }.should eq(1)
+    rects.count { |r| r.fill == red }.should eq(1)
+    rects.count { |r| r.fill == blue }.should eq(1)
+  end
+
+  it "v2 attr tokens in a box style_class resolve through the box chain" do
+    ctx = Egui::Context.new
+    gray = Egui::Color32.rgb(90, 90, 90)
+    amber = Egui::Color32.rgb(200, 160, 30)
+    ctx.stylesheet.rule(".card", Egui::StyleVars{"background" => gray})
+    ctx.stylesheet.rule(".card[data-state=open]", Egui::StyleVars{"background" => amber})
+
+    scope_frame(ctx) do |c|
+      c.central_panel do |ui|
+        ui.box(style_class: "card [data-state=open]", width: 120, height: 40) { }
+        ui.box(style_class: "card", width: 120, height: 40) { }
+      end
+    end
+
+    rects = ctx.painter.commands.select(Egui::RectCmd)
+    rects.count { |r| r.fill == amber }.should eq(1)
+    rects.count { |r| r.fill == gray }.should eq(1)
+  end
 end

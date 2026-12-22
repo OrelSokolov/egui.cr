@@ -5,8 +5,10 @@
 # textually):
 #
 #   * selector lines — the v1 dotted scope path becomes the CSS
-#     descendant combinator (`card.label {` → `card .label {`; a
-#     leading class dot stays; `#id`/`:state`/`::after` untouched);
+#     descendant combinator with a class dot on EVERY segment
+#     (`card.label {` → `.card .label {`; the bare type-selector
+#     spelling is v1-only, the v2 grammar rejects it); `#id`/
+#     `:state`/`::after`/`*`/`[attr=value]` untouched;
 #   * declarations — engine-key spellings become the canonical CSS
 #     names (`padding.top:` → `padding-top:`, `stroke_width:` →
 #     `border-width:`, `rounding:` → `border-radius:`, …), and
@@ -29,20 +31,20 @@ module EcssMigrate
   SELECTOR_RE = /\A(\s*)([^{\/\n]+?)(\s*\{)(.*)\z/
   DECL_RE     = /\A(\s*)([A-Za-z][\w-]*[.\w-]*?)(\s*:\s*)([^;]*)(;.*)\z/
 
-  # `card.label` → `card .label` (the v1 scope dot → descendant); a
-  # LEADING `.class` dot stays (the class marker). The segments after
-  # the first are the scoped widget's classes in v1 practice
-  # («box-class.widget») — they carry the class dot; the first stays
-  # as written (a tag or class, ambiguous in v1). `#id`, `:state`,
-  # `::after` carry no dots.
+  # `card.label` → `.card .label` (the v1 scope dot → descendant); EVERY
+  # segment carries its class dot in v2 — the first included (the bare
+  # type-selector spelling is v1-only, the v2 file grammar rejects it).
+  # `#id`, `:state`, `::after`, `*` and `[attr=value]` parts carry no
+  # class dot.
   private def self.rewrite_selector(sel : String) : String
     body = sel.strip
     lead = body.starts_with?('.') ? "." : ""
     body = body[1..] if lead == "."
     tokens = body.gsub('.', ' ').split(' ').reject(&.empty?)
+    return body if tokens.empty? # e.g. a stray comment line
     first = tokens.shift
-    rest = tokens.map { |t| t.starts_with?('#') ? t : ".#{t}" }
-    rewritten = ([ "#{lead}#{first}" ] + rest).join(' ')
+    rest = tokens.map { |t| dot_prefix(t) }
+    rewritten = ([dot_prefix(first, lead)] + rest).join(' ')
     # Sanity: the result must parse (a broken v1 selector keeps its
     # original spelling with a warning).
     if Egui::CssSelector.compile(rewritten).nil?
@@ -51,6 +53,15 @@ rewrite — kept as-is"
       return sel.strip
     end
     rewritten
+  end
+
+  # One selector token: `#id`, `*` and `[attr=value]` parts stay as
+  # written, a class name gains its dot (`lead` is a leading dot already
+  # present in the source — never doubled).
+  private def self.dot_prefix(token : String, lead : String = "") : String
+    return token if token.starts_with?('#') || token.starts_with?('*') ||
+                    token.starts_with?('[')
+    token.starts_with?('.') ? token : "#{lead}.#{token}"
   end
 
   # One declaration line: the key remaps through the ecss v2 table
@@ -76,9 +87,17 @@ rewrite — kept as-is"
     out = [] of String
     saw_version = false
     in_body = false      # between a selector's '{' and its '}'
+    in_comment = false   # inside a multi-line /* */ comment
     kf_depth = 0         # inside an @keyframes block: lines pass as-is
     text.each_line do |raw|
       stripped = raw.strip
+      # Multi-line block comment: a continuation line may contain '{'
+      # and must never be mistaken for a selector.
+      if in_comment
+        in_comment = false if stripped.includes?("*/")
+        out << raw
+        next
+      end
       # @keyframes blocks: labels ("from"/"50%") are not selectors —
       # pass everything through until the braces balance back out.
       if kf_depth > 0
@@ -87,8 +106,12 @@ rewrite — kept as-is"
         next
       end
       if stripped.starts_with?("@keyframes")
-        kf_depth = raw.count('{') - raw.count('}') + 1
-        kf_depth = 1 if kf_depth <= 0 # body on following lines
+        # Header's own '{' already counts via the difference; a header
+        # WITHOUT a brace (body on following lines) still needs depth 1
+        # — hence the floor, NOT a +1 (a +1 double-counted the header
+        # brace and swallowed everything after the block).
+        kf_depth = raw.count('{') - raw.count('}')
+        kf_depth = 1 if kf_depth <= 0
         out << raw
         next
       end
@@ -99,6 +122,10 @@ rewrite — kept as-is"
       end
       if stripped.starts_with?("@media") || stripped.starts_with?("//") ||
          stripped.starts_with?("/*") || stripped.empty?
+        # An unclosed /* opens a multi-line comment.
+        if stripped.starts_with?("/*") && !stripped[2..].includes?("*/")
+          in_comment = true
+        end
         out << raw
         next
       end
@@ -120,6 +147,8 @@ rewrite — kept as-is"
       out << raw
     end
     text_out = out.join('\n')
+    # each_line/join drops a trailing newline the source had — keep it.
+    text_out += '\n' if text.ends_with?('\n') && !text_out.ends_with?('\n')
     unless saw_version
       text_out = "@ecss v2;\n#{text_out}"
     end

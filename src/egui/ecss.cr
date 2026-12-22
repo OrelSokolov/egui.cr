@@ -27,10 +27,12 @@
 # `StyleSheet`, so later code changes to the theme are not shadowed.
 #
 # Format (see `Doc#to_s`, v2 — ECSS_v2.md): standard CSS3 selector
-# spelling — `.class`, `tag`, `.a.b`, `#id`, descendant/child
-# combinators, `,`-groups, `:state` pseudo-classes, `::after`
-# pseudo-elements (compiled by `Egui::CssSelector` into the cascade's
-# internal class paths):
+# spelling — `.class`, `.a.b`, `#id`, descendant/child combinators,
+# `,`-groups, `:state` pseudo-classes, `::after` pseudo-elements
+# (compiled by `Egui::CssSelector` into the cascade's internal class
+# paths). The v2 grammar is STRICTLY dotted — a selector segment
+# without its leading dot is the v1 spelling and v2 files reject it
+# with a warning:
 #
 #   .button {
 #     background: #3d3d3dff;
@@ -46,10 +48,10 @@
 #     background: #ff8800ff;
 #   }
 #
-# v1 spellings (bare `button`, the scoped `card.label` dotted form,
-# `padding.top`) parse unchanged — they compile to the same internal
-# paths/keys (the v1 `button { … }` above reads as a type selector);
-# `Doc#to_s` serializes only the canonical CSS form (PROPERTY_ALIASES).
+# v1 files (declaring `@ecss v1;`) keep the old spellings — bare
+# `button`, the scoped `card.label` dotted form, `padding.top` — they
+# compile to the same internal paths/keys; `Doc#to_s` serializes only
+# the canonical CSS form (PROPERTY_ALIASES).
 # Border keys are four-sided like padding: the scalar `border-width`
 # sets every side (with `border-color` the shared color), and the
 # per-side `border-top/right/bottom/left-width` override one side —
@@ -77,8 +79,10 @@ module Egui
     # `Doc#to_s`); a file claiming a NEWER version parses with a loud
     # warning — unknown syntax of future versions is skipped leniently,
     # not a crash (files are live-edited in text editors). v2 (see
-    # ECSS_v2.md) writes standard CSS selector spelling; v1 files parse
-    # as today — the v1 spellings compile to the same internal paths.
+    # ECSS_v2.md) writes standard CSS selector spelling and is STRICTLY
+    # dotted (a bare type selector is a v1 spelling, v2+ files reject
+    # it with a warning); v1 files parse as today — the v1 spellings
+    # compile to the same internal paths.
     ECSS_VERSION = 2
 
     # v2 canonical property spellings (ECSS_v2.md §2.2): the CSS name
@@ -122,6 +126,14 @@ module Egui
       "text-align"          => "text_align",
       "text-transform"      => "text_transform",
       "text-overflow"       => "text_overflow",
+      # the responsive sizing family (`Widget#styled_size` sizable
+      # keys): engine keys are snake_case, CSS spells them with a dash
+      "min-width"           => "min_width",
+      "max-width"           => "max_width",
+      "min-height"          => "min_height",
+      "max-height"          => "max_height",
+      # `aspect-ratio: W/H` — the sizable family's ratio key (ui.cr)
+      "aspect-ratio"        => "aspect_ratio",
       # `cursor`, `background`, `width`, `height` — identical in both
       # spellings, no alias needed
     }
@@ -549,15 +561,17 @@ condition — block ignored"
       end
 
       # One rule body under one (possibly `,`-grouped) selector. The
-      # selector compiles through `Egui::CssSelector` — v2 spelling
-      # (`.class`, `tag`, `.a.b`, `card .label`, `#id`, groups) AND the
-      # v1 spellings (bare `button`, dotted `card.label`) compile to the
-      # same internal class paths; `#id` targets become element
-      # overrides. Element (#id) overrides take no media condition in
+      # selector compiles through `Egui::CssSelector` — the v2 file
+      # grammar is STRICTLY dotted (`.class`, `.a.b`, `.card .label`,
+      # `#id`, groups; a bare identifier is the v1 type-selector
+      # spelling — v2+ files reject it with a warning), v1-declaring
+      # files keep the v1 spellings (bare `button`, dotted `card.label`)
+      # — both compile to the same internal class paths. `#id` targets
+      # become element overrides; they take no media condition in
       # v1/v2 — they apply unconditionally even inside an @media block.
       private def self.parse_rule(doc : Doc, selector : String,
                                   body : String, media : String? = nil) : Nil
-        compiled = CssSelector.compile(selector)
+        compiled = CssSelector.compile(selector, strict_classes: doc.version >= 2)
         if compiled.nil?
           warn "unparseable selector #{selector.inspect} — rule ignored"
           return

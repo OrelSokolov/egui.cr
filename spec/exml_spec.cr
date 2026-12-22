@@ -152,6 +152,36 @@ describe Egui::Exml do
     scope.list?("genres").should eq(%w(c))
   end
 
+  it "data-* attrs interpolate per frame and drive attribute selectors" do
+    doc = Egui::Exml.parse(%(
+      <page id="p"><box class="track" data-state="{mode}" width="120" height="40"/></page>
+    ))
+    rt = Egui::Exml::Runtime.new
+    rt.strings["mode"] = "playing"
+    renderer = Egui::Exml::Renderer.new
+
+    ctx = Egui::Context.new
+    gray = Egui::Color32.rgb(90, 90, 90)
+    green = Egui::Color32.rgb(30, 200, 30)
+    red = Egui::Color32.rgb(200, 30, 30)
+    ctx.stylesheet.rule(".track", Egui::StyleVars{"background" => gray})
+    ctx.stylesheet.rule(".track[data-state=playing]", Egui::StyleVars{"background" => green})
+    ctx.stylesheet.rule(".track[data-state=paused]", Egui::StyleVars{"background" => red})
+
+    exml_frame(ctx, doc.pages.first.children, rt, renderer)
+    rects = ctx.painter.commands.select(Egui::RectCmd)
+    rects.count { |r| r.fill == green }.should eq(1)
+    rects.count { |r| r.fill == red }.should eq(0)
+
+    # the store flips the attr value — the next frame restyles without
+    # any code touching the widget
+    rt.strings["mode"] = "paused"
+    exml_frame(ctx, doc.pages.first.children, rt, renderer)
+    rects = ctx.painter.commands.select(Egui::RectCmd)
+    rects.count { |r| r.fill == red }.should eq(1)
+    rects.count { |r| r.fill == green }.should eq(0)
+  end
+
   it "tracked containers dirty the store version on in-place mutation" do
     rt = Egui::Exml::Runtime.new
     rt.total_writes.should eq(0)
@@ -1827,7 +1857,7 @@ describe "exml img blur (filter: blur(Rpx))" do
     ctx = Egui::Context.new
     path = File.join(Dir.tempdir,
       "exml_blur_spec_#{Random.rand(1_000_000_000)}.ecss")
-    File.write(path, "fc-poster { filter: blur(15px); }")
+    File.write(path, ".fc-poster { filter: blur(15px); }")
     Egui::Ecss::Session.new(ctx, path)
     rt = Egui::Exml::Runtime.new
     node = Egui::Exml::Node.new(Egui::Exml::Kind::Custom, "img",
@@ -1840,7 +1870,7 @@ describe "exml img blur (filter: blur(Rpx))" do
     ctx = Egui::Context.new
     path = File.join(Dir.tempdir,
       "exml_blur_spec_#{Random.rand(1_000_000_000)}.ecss")
-    File.write(path, "fc-poster { filter: blur(15px); }")
+    File.write(path, ".fc-poster { filter: blur(15px); }")
     Egui::Ecss::Session.new(ctx, path)
     rt = Egui::Exml::Runtime.new
     node = Egui::Exml::Node.new(Egui::Exml::Kind::Custom, "img",
@@ -1864,7 +1894,7 @@ private def style_markup : String
     </style>
     <page id="p">
       <column>
-        <style>label { stroke: #00ff00ff; }</style>
+        <style>.label { stroke: #00ff00ff; }</style>
         <box class="card"><label text="hi"/></box>
         <button text="Save" id="save"/>
       </column>
@@ -1876,7 +1906,7 @@ describe "exml <style> (inline document CSS)" do
   it "collects <style> blocks from any depth into Document#style_text" do
     doc = Egui::Exml.parse(style_markup)
     doc.style_text.should contain("background: #ff8800ff")
-    doc.style_text.should contain("label { stroke: #00ff00ff; }")
+    doc.style_text.should contain(".label { stroke: #00ff00ff; }")
     # the nodes leave the tree — nothing renders them
     column = doc.pages.first.children.first
     column.kind.should eq(Egui::Exml::Kind::Column)
@@ -1899,7 +1929,7 @@ describe "exml <style> (inline document CSS)" do
   it "raw text: no entity unescaping, > and // are plain CSS" do
     doc = Egui::Exml.parse(%(
       <page id="p">
-        <style>label { font_family: "&amp;"; stroke: #00ff00ff; }</style>
+        <style>.label { font_family: "&amp;"; stroke: #00ff00ff; }</style>
         <label text="x"/>
       </page>
     ))
@@ -1991,7 +2021,7 @@ describe "exml <style> (inline document CSS)" do
 
   it "a theme swap re-applies the document styles on the fresh sheet" do
     doc = Egui::Exml.parse(
-      %(<page id="p"><style>label { stroke: #00ff00ff; }</style><label text="x"/></page>))
+      %(<page id="p"><style>.label { stroke: #00ff00ff; }</style><label text="x"/></page>))
     renderer = Egui::Exml::Renderer.new
     ctx = Egui::Context.new
     rt = Egui::Exml::Runtime.new
@@ -2011,7 +2041,7 @@ describe "exml <style> (inline document CSS)" do
 
   it "codegen carries style_text into the generated module" do
     doc = Egui::Exml.parse(
-      %(<page id="p"><style>label { stroke: #00ff00ff; }</style><label text="x"/></page>))
+      %(<page id="p"><style>.label { stroke: #00ff00ff; }</style><label text="x"/></page>))
     src = Egui::Exml.emit_crystal(doc, source: "app.exml")
     src.should contain("style_text: ")
     src.should contain(%q{label { stroke: #00ff00ff; }})

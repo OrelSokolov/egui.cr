@@ -137,10 +137,10 @@ describe "media conditions" do
 
   it ".ecss @media blocks parse, apply through the cascade, round-trip" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      button { padding.top: 4.0; }
+      .button { padding.top: 4.0; }
       @media (max-width: 600px) {
-        button { padding.top: 10.0; }
-        button:active { background: #ff0000ff; }
+        .button { padding.top: 10.0; }
+        .button:active { background: #ff0000ff; }
       }
       ECSS
     doc.media.size.should eq(1)

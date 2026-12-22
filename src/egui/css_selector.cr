@@ -1,21 +1,20 @@
 # CSS3-shaped selector parsing for ecss v2 (ECSS_v2.md): the parser
-# accepts the standard selector syntax — `tag`, `.class`, `.a.b`, `#id`,
+# accepts the standard selector syntax — `.class`, `.a.b`, `#id`,
 # descendant (space) and child (`>`) combinators, `:state`
-# pseudo-classes, `::after` pseudo-elements, `,`-groups — and compiles
-# it into the cascade's internal path form, so the runtime matcher
-# (`StyleSheet` resolve + `Widget#class_paths`) stays unchanged.
+# pseudo-classes, `::after` pseudo-elements, `[attr=value]` attribute
+# selectors, `,`-groups — and compiles it into the cascade's internal
+# path form, so the runtime matcher (`StyleSheet` resolve +
+# `Widget#class_paths`) stays unchanged.
 #
 # Compilation map (ECSS_v2.md §2.1):
 #
-#   tag          → path segment "tag"      (type selector)
 #   .class       → path segment "class"    (the element class list)
 #   .a.b         → "a.b"  — classes of ONE compound, SORTED (canonical
 #                  order; `Widget#class_paths` sorts the element's
 #                  class list the same way, both sides meet on a string)
-#   tag.cls      → "tag.cls"
-#   card .label  → "card.label" — descendant = the internal scope
+#   .card .label → "card.label" — descendant = the internal scope
 #                  separator (a dotted path)
-#   card > .label→ same path as descendant — the internal form cannot
+#   .card > .label→ same path as descendant — the internal form cannot
 #                  tell child from descendant at any depth (phase-1
 #                  limitation, structural matching is the phase-4 plan)
 #   #id          → an element-override target (no class path; `#id` in
@@ -23,12 +22,23 @@
 #   :hover       → the state overlay (leaf compound only; multiple
 #                  pseudo-classes warn and keep the last)
 #   ::after      → state "after" (the synthetic-box convention)
+#   [a=v]        → path segment suffix "[a=v]" (attribute selectors of
+#                  ONE compound, sorted by name; `.track[data-state=
+#                  playing]` → "track[data-state=playing]"). Values are
+#                  identifier-shaped — the suffix must stay dot-free so
+#                  the dotted path model keeps splitting. The markup
+#                  side feeds `data-*` attributes only (the HTML
+#                  convention for styling hooks).
 #   *            → the universal path "*"
 #
-# A v1 spelling compiles to the SAME internal path as before the
-# migration: bare `foo` → "foo", `card.label` → "card.label",
-# `sidebar.tab:selected` → {"sidebar.tab", "selected"} — old files,
-# themes and inspector edits keep matching without conversion.
+# The v2 FILE grammar (`Doc.parse` passes strict_classes) rejects bare
+# type selectors — every segment carries its dot. A v1 spelling (bare
+# `foo`, `card.label`) is still accepted by the non-strict entry (the
+# v1 compatibility path, `StyleSheet#rule` for themes and internal
+# callers) and compiles to the SAME internal path: bare `foo` → "foo",
+# `card.label` → "card.label", `sidebar.tab:selected` → {"sidebar.tab",
+# "selected"} — old files, themes and inspector edits keep matching
+# without conversion.
 #
 # The parser is lenient like the ecss parser: a broken selector warns
 # on STDERR and is skipped (nil / partial result), never a crash.
@@ -43,12 +53,19 @@ module Egui
     # Parses a full `,`-grouped selector into compiled rule targets.
     # nil when nothing parses (the caller warns and drops the rule);
     # broken group members warn and drop individually, the rest apply.
-    def self.compile(text : String) : Array(Compiled)?
+    #
+    # `strict_classes` (the ecss v2 file grammar): a compound may not
+    # lead with a bare type selector — every class carries its dot
+    # (`.button`, `.card .label`). Bare spellings stay a v1-file
+    # compatibility (they compile to the same paths); the internal
+    # callers (themes, `StyleSheet#rule`, the session journal) never
+    # pass user text, so they keep the lenient default.
+    def self.compile(text : String, strict_classes : Bool = false) : Array(Compiled)?
       groups = text.split(',').map(&.strip).reject(&.empty?)
       return nil if groups.empty?
       out = [] of Compiled
       groups.each do |group|
-        if (compiled = compile_complex?(group)) && !out.includes?(compiled)
+        if (compiled = compile_complex?(group, strict_classes)) && !out.includes?(compiled)
           out << compiled
         end
       end
@@ -61,13 +78,40 @@ module Egui
     # same internal path.
     def self.path_to_css(path : String) : String
       return path if path == "*"
-      path.split('.').map { |seg| seg == "*" ? "*" : ".#{seg}" }.join(' ')
+      path.split('.').map do |seg|
+        # an attribute-only segment ("[data-state=playing]") is already
+        # CSS; a class segment carries its [attr=value] suffixes along
+        seg.starts_with?('[') ? seg : (seg == "*" ? "*" : ".#{seg}")
+      end.join(' ')
+    end
+
+    # The attribute-suffixed forms of a plain-path chain: the class
+    # string vocabulary (element_class / a box's style_class) carries
+    # `[attr=value]` tokens next to the class tokens; this expands them
+    # into the cascade paths both sides match on — the bare suffixes
+    # (an attr-only selector) first, then every plain path × suffix.
+    # `attr_tokens` are sorted canonically (by name, like the classes
+    # of a compound). Used by `Widget#class_paths` and
+    # `Ui#style_chain_paths` — the ONE expansion, so rule and element
+    # spellings cannot drift apart.
+    def self.attr_forms(plain_paths : Array(String),
+                        attr_tokens : Array(String)) : Array(String)
+      forms = [] of String
+      sorted = attr_tokens.sort
+      suffixes = sorted.dup
+      suffixes << sorted.join if sorted.size > 1
+      suffixes.each { |s| forms << s }
+      plain_paths.each do |p|
+        next if p == "*"
+        suffixes.each { |s| forms << "#{p}#{s}" }
+      end
+      forms
     end
 
     # --- one complex selector (no ',') ----------------------------------
 
-    # A compound's parsed shape — `tag.cls1.cls2#id:hover::after`, each
-    # piece optional. The FIRST bare identifier is the tag (CSS: type
+    # A compound's parsed shape — `tag.cls1.cls2#id:hover::after[a=v]`,
+    # each piece optional. The FIRST bare identifier is the tag (CSS: type
     # selectors lead the compound).
     class Compound
       property tag : String?
@@ -75,14 +119,19 @@ module Egui
       property pseudo_element : String?
       getter classes : Array(String) = [] of String
       getter states : Array(String) = [] of String
+      # [attr=value] pairs, name-sorted at compile time (the canonical
+      # order — see #segment). Values are identifier-shaped (the path
+      # model is dot-delimited).
+      getter attrs : Array(Tuple(String, String)) = [] of Tuple(String, String)
 
       def blank? : Bool
         @tag.nil? && @classes.empty? && @id.nil? &&
-          @states.empty? && @pseudo_element.nil?
+          @states.empty? && @pseudo_element.nil? && @attrs.empty?
       end
     end
 
-    private def self.compile_complex?(s : String) : Compiled?
+    private def self.compile_complex?(s : String,
+                                      strict_classes : Bool = false) : Compiled?
       compounds = [] of Compound
       i = 0
       size = s.size
@@ -112,6 +161,14 @@ module Egui
         return nil
       end
 
+      # v2 strict grammar: no bare type selectors — spell the class with
+      # its dot. `*` (the universal) is not a type name, it stays.
+      if strict_classes && (bad = compounds.find { |c| c.tag && c.tag != "*" })
+        warn "#{s.inspect}: bare #{bad.tag.inspect} — v2 spells classes \
+with a dot (`.#{bad.tag}`) — rule ignored"
+        return nil
+      end
+
       # Element (#id) target: overrides are keyed by the widget's
       # explicit id alone — the id rides the LAST compound carrying one.
       if (idc = compounds.reverse_each.find(&.id))
@@ -119,39 +176,49 @@ module Egui
           warn "#{s.inspect}: #id inside a complex selector — only the \
 id rule is honored, ancestor parts ignored"
         end
-        if idc.tag || !idc.classes.empty?
-          warn "#{s.inspect}: tag/classes on a #id selector are ignored"
+        if idc.tag || !idc.classes.empty? || !idc.attrs.empty?
+          warn "#{s.inspect}: tag/classes/attrs on a #id selector are ignored"
         end
         return {path: nil, state: leaf_state(idc, s), id: idc.id}
       end
 
-      # States on ANCESTOR compounds cannot be expressed internally (a
-      # state belongs to the leaf's rule; containment-hover covers
-      # `.tile:hover .name` through the tile's own rule) — warn, drop.
+      # States and attributes on ANCESTOR compounds cannot be expressed
+      # internally (a state belongs to the leaf's rule; containment-
+      # hover covers `.tile:hover .name` through the tile's own rule;
+      # an ancestor attr has no scoped spelling on the element side) —
+      # warn, ignore for matching, the rule still applies as classless.
       compounds[0...-1].each do |comp|
         if !comp.states.empty? || comp.pseudo_element
           warn "#{s.inspect}: state on an ancestor compound — write it \
 as the ancestor's own rule (`.tile:hover`), not on the descendant"
         end
+        unless comp.attrs.empty?
+          warn "#{s.inspect}: [attr] on an ancestor compound — ignored \
+(match attributes on the element's own compound)"
+        end
       end
 
       segs = compounds.map { |c| segment(c) }
       if segs.any?(&.nil?)
-        warn "#{s.inspect}: a compound without tag/class (states alone) \
-— rule ignored"
+        warn "#{s.inspect}: a compound without tag/class/attr (states \
+alone) — rule ignored"
         return nil
       end
       {path: segs.map(&.not_nil!).join('.'), state: leaf_state(compounds.last, s), id: nil}
     end
 
     # A compound → one path segment: the tag (or "*") plus the classes
-    # SORTED (the canonical multi-class order — see module docs).
-    # nil when the compound has neither (states alone).
+    # SORTED (the canonical multi-class order — see module docs), plus
+    # the [attr=value] suffixes sorted by name. nil when the compound
+    # has neither (states alone).
     private def self.segment(comp : Compound) : String?
       parts = [] of String
       parts << comp.tag.not_nil! if comp.tag
       comp.classes.sort.each { |cl| parts << cl }
-      parts.empty? ? nil : parts.join('.')
+      return nil if parts.empty? && comp.attrs.empty?
+      seg = parts.join('.')
+      comp.attrs.sort.each { |(name, value)| seg = seg + "[#{name}=#{value}]" }
+      seg
     end
 
     # The leaf compound's state key: pseudo-classes plus the
@@ -194,6 +261,11 @@ as the ancestor's own rule (`.tile:hover`), not on the descendant"
           pair = read_token(s, i + 1, "empty #id name", s)
           return {nil, i} unless pair
           comp.id = pair[0]
+          i = pair[1]
+        when '['
+          pair = read_attr(s, i, s)
+          return {nil, i} unless pair
+          comp.attrs << pair[0]
           i = pair[1]
         when ':'
           two = s[i + 1]? == ':'
@@ -247,6 +319,53 @@ ignored (functional pseudo-classes like :not(…) are not supported yet)"
         return nil
       end
       {s[pos...i], i}
+    end
+
+    # Reads an `[attr=value]` selector part at `pos` (the opening '[').
+    # The value is bare or quoted ("v"/'v'), but identifier-shaped
+    # either way: the compiled segment suffix must stay dot-free (the
+    # internal path is dot-delimited) and space-free (the element side
+    # rides the space-separated class vocabulary). Bare `[attr]`
+    # (existence) and operator forms (`~=`, `^=`…) are not supported —
+    # warn and drop the whole selector, like every unparseable part.
+    private def self.read_attr(s : String, pos : Int32,
+                               whole : String) : {Tuple(String, String), Int32}?
+      pair = read_token(s, pos + 1, "empty [attr] name", whole)
+      return nil unless pair
+      name, i = pair
+      unless s[i]? == '='
+        warn "#{s[pos..]}: bare [attr] / operator selectors are not \
+supported — use [#{name}=value] — #{whole.inspect} ignored"
+        return nil
+      end
+      i += 1
+      quote = s[i]? == '"' || s[i]? == '\'' ? s[i] : nil
+      i += 1 if quote
+      vstart = i
+      while i < s.size
+        c = s[i]
+        break if quote && c == quote
+        break unless c.ascii_letter? || c.number? || c == '-' || c == '_'
+        i += 1
+      end
+      value = s[vstart...i]
+      if quote
+        unless s[i]? == quote
+          warn "unterminated quoted [attr] value — #{whole.inspect} ignored"
+          return nil
+        end
+        i += 1
+      end
+      if value.empty? || s[i]? != ']'
+        warn "#{s[pos..]}: expected [#{name}=value] — #{whole.inspect} \
+ignored"
+        return nil
+      end
+      unless name.starts_with?("data-")
+        warn "[#{name}=…] is not a data-* attribute — the markup side \
+feeds data-* only, this rule will never match — #{whole.inspect}"
+      end
+      { {name, value}, i + 1 }
     end
 
     private def self.ident_start?(c : Char) : Bool

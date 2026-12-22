@@ -5,7 +5,7 @@
    заголовки экранов — акцент, чтобы позиция в текстуре читалась при
    прокрутке. */
 
-body {
+.body {
   padding-top: 40;
   padding-bottom: 80;
   padding-left: 32;
@@ -13,7 +13,7 @@ body {
 }
 
 /* h1: 26px/700 */
-body .heading {
+.body .heading {
   font-size: 26;
   font-weight: 700;
   letter-spacing: -0.5;
@@ -21,31 +21,31 @@ body .heading {
 }
 
 /* подзаголовок: 14px muted */
-sub {
+.sub {
   margin-top: 8;
 }
-sub .label {
+.sub .label {
   font-size: 14;
   color: #8a8f9c;
 }
 
 /* один «экран» lorem: заголовок + 5 абзацев ≈ высота вьюпорта */
-screen {
+.screen {
   margin-top: 28;
 }
-screen-title {
+.screen-title {
   margin-bottom: 14;
 }
-screen-title .label {
+.screen-title .label {
   font-size: 18;
   font-weight: 700;
   color: #7ab8ff;
 }
 
-para {
+.para {
   margin-bottom: 12;
 }
-para .label {
+.para .label {
   font-size: 15;
   color: #b8bdc7;
 }

@@ -11,13 +11,13 @@ end
 describe "ecss" do
   it "parses classes, states, elements, colors, numbers and strings" do
     src = <<-ECSS
-      button {
+      .button {
         background: #3d3d3dff;
         padding.top: 4; // line comment
         /* block comment */
         text_color: #fff;
       }
-      button:hover {
+      .button:hover {
         background: #5a5a5a;
       }
       #save:active {
@@ -119,6 +119,7 @@ describe "ecss" do
 
   it "v1 spellings compile to the same paths as before the migration" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      @ecss v1;
       button { padding.top: 4; }
       sidebar.tab:selected { background: #3d3d3dff; }
       .card { stroke: #00ff00ff; }
@@ -128,6 +129,88 @@ describe "ecss" do
       .color?("background").should eq Egui::Color32.rgb(0x3d, 0x3d, 0x3d)
     doc.class_vars("card", nil).not_nil!
       .color?("stroke").should eq Egui::Color32.rgb(0, 255, 0)
+  end
+
+  it "v2 rejects bare type selectors — classes carry the dot" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      .dotted { stroke: #00ff00ff; }
+      bare { stroke: #ff0000ff; }
+      .scope .nested { padding.top: 2; }
+      scope2 .nested { padding.top: 3; }
+    ECSS
+    # The dotted form parses; the bare spelling (v1 type selector)
+    # warns and drops its rule in v2 — files must migrate or declare
+    # `@ecss v1;`.
+    doc.class_vars("dotted", nil).not_nil!
+      .color?("stroke").should eq Egui::Color32.rgb(0, 255, 0)
+    doc.class_vars("bare", nil).should be_nil
+    doc.class_vars("scope.nested", nil).not_nil!
+      .f64?("padding.top").should eq 2.0
+    doc.class_vars("scope2.nested", nil).should be_nil
+
+    # A v1-declaring file still accepts the bare spelling.
+    v1 = Egui::Ecss::Doc.parse("@ecss v1;\nbare { stroke: #ff0000ff; }")
+    v1.class_vars("bare", nil).not_nil!
+      .color?("stroke").should eq Egui::Color32.rgb(255, 0, 0)
+  end
+
+  it "parses v2 attribute selectors — [attr=value] rides the path segment" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      .track[data-state=playing] { background: #00ff00ff; }
+      .track[data-state=paused] { background: #ff0000ff; }
+      .track { padding: 4; }
+      .button.buy[data-x=on] { rounding: 8; }
+      [data-mode=dark] { stroke: #ffffffff; }
+      [b=2][a=1] { margin.top: 5; }
+      .q[data-state="quoted"] { padding.top: 7; }
+    ECSS
+    # Attr suffixes append to the compound's segment (classes sorted,
+    # attrs sorted by name) — the widget side (class_paths /
+    # style_chain_paths) expands the same spelling.
+    doc.class_vars("track[data-state=playing]", nil).not_nil!
+      .color?("background").should eq Egui::Color32.rgb(0, 255, 0)
+    doc.class_vars("track[data-state=paused]", nil).not_nil!
+      .color?("background").should eq Egui::Color32.rgb(255, 0, 0)
+    # the plain class rule still applies to an attr-carrying element
+    doc.class_vars("track", nil).not_nil!.f64?("padding").should eq 4.0
+    doc.class_vars("button.buy[data-x=on]", nil).not_nil!
+      .f64?("rounding").should eq 8.0
+    # attr-only selector = a bare "[a=v]" path
+    doc.class_vars("[data-mode=dark]", nil).not_nil!
+      .color?("stroke").should eq Egui::Color32.rgb(255, 255, 255)
+    # several attrs of ONE compound compile name-sorted
+    doc.class_vars("[a=1][b=2]", nil).not_nil!
+      .f64?("margin.top").should eq 5.0
+    # quoted value spelling compiles to the same path as the bare one
+    doc.class_vars("q[data-state=quoted]", nil).not_nil!
+      .f64?("padding.top").should eq 7.0
+  end
+
+  it "serializes attribute selectors in CSS form and round-trips" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      .track[data-state=playing] { background: #00ff00ff; }
+      [data-mode=dark] { stroke: #ffffffff; }
+    ECSS
+    doc.to_s.should contain(".track[data-state=playing]")
+    doc.to_s.should contain("[data-mode=dark]")
+    round = Egui::Ecss::Doc.parse(doc.to_s)
+    round.class_vars("track[data-state=playing]", nil).not_nil!
+      .color?("background").should eq Egui::Color32.rgb(0, 255, 0)
+    round.class_vars("[data-mode=dark]", nil).not_nil!
+      .color?("stroke").should eq Egui::Color32.rgb(255, 255, 255)
+  end
+
+  it "attribute selectors parse leniently — bare/operator forms drop, not raise" do
+    doc = Egui::Ecss::Doc.parse(<<-ECSS)
+      [disabled] { background: #0000ffff; }
+      .x[data-a~=b] { background: #0000ffff; }
+      .y[data-a] { background: #0000ffff; }
+    ECSS
+    # bare [attr] existence and operator forms (~= ^= …) are not the
+    # v2 grammar — the whole rule warns and drops
+    doc.class_vars("disabled", nil).should be_nil
+    doc.class_vars("x[data-a~=b]", nil).should be_nil
+    doc.class_vars("y[data-a]", nil).should be_nil
   end
 
   it "parses v2 canonical properties (padding-top, border-*) into engine keys" do
@@ -229,16 +312,16 @@ describe "ecss" do
 
   it "parses filter: blur(Rpx) into the img blur key" do
     src = <<-ECSS
-      fc-poster {
+      .fc-poster {
         filter: blur(15px);
       }
-      small {
+      .small {
         filter: blur(4);
       }
-      caps {
+      .caps {
         filter: blur(1.5pt);
       }
-      broken {
+      .broken {
         filter: saturate(0.5);
       }
     ECSS
@@ -253,11 +336,11 @@ describe "ecss" do
 
   it "round-trips through serialize → parse" do
     src = <<-ECSS
-      button {
+      .button {
         background: #3d3d3dff;
         padding.top: 4;
       }
-      button:hover {
+      .button:hover {
         background: #5a5a5aff;
       }
       #save:active {
@@ -277,8 +360,8 @@ describe "ecss" do
 
   it "parses leniently — broken pieces warn, not raise" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      button { background: nope; stroke: #00ff00ff; }
-      bogus {
+      .button { background: nope; stroke: #00ff00ff; }
+      .bogus {
       #bad-raw { text_color: #0x }
     ECSS
     base = doc.class_vars("button", nil).not_nil!
@@ -290,12 +373,12 @@ describe "ecss" do
 
   it "parses CSS named-color keywords (case-insensitive, transparent)" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      progressbar {
+      .progressbar {
         selection_fill: green;
         stroke: TOMATO;
       }
-      button { background: transparent; }
-      progressbar2 { rounding: capsule; }
+      .button { background: transparent; }
+      .progressbar2 { rounding: capsule; }
     ECSS
     base = doc.class_vars("progressbar", nil).not_nil!
     base.color?("selection_fill").should eq Egui::Color32.rgb(0, 128, 0)
@@ -334,13 +417,13 @@ describe "ecss" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
       // file-level line comment
       /* file-level block comment */
-      button {
+      .button {
         // body line comment
         padding.top: 4; /* trailing block */
         /* standalone block */
         text_color: #fff;
       }
-      /* between rules */ label { stroke: #00ff00ff; }
+      /* between rules */ .label { stroke: #00ff00ff; }
     ECSS
     base = doc.class_vars("button", nil).not_nil!
     base.f64?("padding.top").should eq 4.0
@@ -353,7 +436,7 @@ describe "ecss" do
     path = ecss_tmp_path
     Dir.mkdir_p(File.dirname(path))
     File.write(path, <<-ECSS)
-      button { background: #102030ff; }
+      .button { background: #102030ff; }
       #save:hover { text_color: #ff0000ff; }
     ECSS
     ctx = Egui::Context.new
@@ -387,7 +470,7 @@ describe "ecss" do
     text.should_not contain("deadbeef")
 
     # External edit: the old hover rule must DISAPPEAR (journal un-applies).
-    File.write(path, "button { stroke: #00ff00ff; }\n")
+    File.write(path, ".button { stroke: #00ff00ff; }\n")
     s.poll
     ctx.stylesheet.resolve("button")
       .color?("stroke").should eq Egui::Color32.rgb(0, 255, 0)

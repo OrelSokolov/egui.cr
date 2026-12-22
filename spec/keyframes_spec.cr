@@ -175,7 +175,7 @@ describe "keyframes" do
         50% { background: #320000ff; }
         to { background: #640000ff; }
       }
-      button {
+      .button {
         animation: "slide 400ms";
         animation.easing: linear;
       }

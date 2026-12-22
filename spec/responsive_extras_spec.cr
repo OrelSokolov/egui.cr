@@ -153,7 +153,7 @@ describe "safe area" do
     })
     # The ecss parser accepts the bare form with implicit 1.0.
     doc = Egui::Ecss::Doc.parse(
-      "button { margin.top: env(safe-area-inset-top); }")
+      ".button { margin.top: env(safe-area-inset-top); }")
     doc.class_vars("button", nil).not_nil!["margin.top"]
       .should eq Egui::StyleLength.new(1.0, :safe_top)
 

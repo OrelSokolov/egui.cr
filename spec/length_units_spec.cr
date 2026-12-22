@@ -19,7 +19,7 @@ end
 describe "style length units" do
   it "parses unit suffixes, keeps plain numbers as points" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      button {
+      .button {
         width: 50%;
         min_width: 10vw;
         height: 4vmin;
@@ -41,12 +41,12 @@ describe "style length units" do
 
   it "round-trips unit values through serialize → parse" do
     once = Egui::Ecss::Doc.parse(
-      "button { width: 50%; min_width: 10vw; padding: 1.5rem; }"
+      ".button { width: 50%; min_width: 10vw; padding: 1.5rem; }"
     ).to_s
     twice = Egui::Ecss::Doc.parse(once).to_s
     twice.should eq once
     twice.should contain("width: 50%;")
-    twice.should contain("min_width: 10vw;")
+    twice.should contain("min-width: 10vw;")
     twice.should contain("padding: 1.5rem;")
   end
 

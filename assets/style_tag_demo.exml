@@ -21,7 +21,7 @@
     }
     .card:hover { background: #2a3242ff; }
 
-    button { rounding: 8; }
+    .button { rounding: 8; }
     .cta {
       background: linear-gradient(#4f8cff, #2352d9);
       color: white;
@@ -49,7 +49,7 @@
     }
     .pulse {
       background: #23304a;
-      rounding: 10;
+      border-radius: 10;
       padding: 12;
       animation: "pulse 900ms";
       animation.easing: ease-in-out;

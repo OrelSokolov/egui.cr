@@ -11,7 +11,7 @@
 
 /* секция: SectionBox padding-top 60; левый отступ — container
    страницы, лента справа идёт до края окна (bleed, как Swiper) */
-films {
+.films {
   padding-top: 60;
   padding-left: 40;
 }
@@ -20,7 +20,7 @@ films {
 
 /* CardWrapper: 330×475, padding 1, r10; «рамка» — вертикальный
    градиент белого 10%→0→10% (CardWrapper d()) */
-filmcard {
+.filmcard {
   width: 330;
   height: 475;
   border-radius: 10;
@@ -31,7 +31,7 @@ filmcard {
 /* Card: 328×473 (внутри 1px-рамки), r10, overflow hidden; фон —
    плейсхолдер, пока декодируется постер; клип постера/чипов по
    скруглению даёт painted-box с rounding (Ui#box) */
-fc-inner {
+.fc-inner {
   position: relative;
   width: 328;
   height: 473;
@@ -41,7 +41,7 @@ fc-inner {
 
 /* BackgroundImage: absolute fill, object-fit cover (glue <img>
    кропает uv по cover) */
-fc-poster {
+.fc-poster {
   position: absolute;
   top: 0;
   left: 0;
@@ -50,7 +50,7 @@ fc-poster {
 }
 
 /* FeaturesBox: absolute 19/19 (x()), чипы возраста/языков */
-fc-features {
+.fc-features {
   position: absolute;
   top: 19;
   left: 19;
@@ -59,7 +59,7 @@ fc-features {
 /* Feature (чип): h40, r10, border rgba(255,255,255,.2), фон
    rgba(14,15,15,.5) + на сайте backdrop-filter: blur(4px) — блюра
    фонa у egui.cr нет, компенсируем плотностью фона */
-chip {
+.chip {
   height: 40;
   border-radius: 10;
   padding-left: 10;
@@ -68,7 +68,7 @@ chip {
   border-color: #ffffff33;
   border-width: 1;
 }
-chip .label {
+.chip .label {
   font-size: 16;
   font-weight: 600;
   color: #ffffff;
@@ -77,7 +77,7 @@ chip .label {
 /* CardLabels + CardLabel «Премьера»: absolute top 19 right 19,
    bg #85f4d1, text #000, border white 10%, border-radius 0 10 0 10,
    16/30, padding 0 10 */
-fc-label {
+.fc-label {
   position: absolute;
   top: 19;
   right: 19;
@@ -89,7 +89,7 @@ fc-label {
   border-color: #ffffff1a;
   border-width: 1;
 }
-fc-label .label {
+.fc-label .label {
   font-size: 16;
   font-weight: 600;
   color: #000000;
@@ -98,7 +98,7 @@ fc-label .label {
 /* InfoBox: absolute fill, градиент в цвет страницы
    (rgba(15,15,15,0) → #0f0f0f 83.85%), padding 0 20 20 20,
    контент прижат вниз (flex justify-end в разметке) */
-fc-info {
+.fc-info {
   position: absolute;
   top: 0;
   left: 0;
@@ -113,17 +113,17 @@ fc-info {
 /* CardTitle: 600, размер = 45 - длина самого длинного слова (для
    слов < 15 — 30px), line-height 30, margin 0 0 12; у всех фильмов
    афиши — 30px */
-fc-title {
+.fc-title {
   margin-bottom: 12;
 }
-fc-title .label {
+.fc-title .label {
   font-size: 30;
   font-weight: 600;
   color: #ffffff;
 }
 
 /* ShortFilmInfo (column) + InfoItem: 16/24, white 60% */
-fc-meta-row .label {
+.fc-meta-row .label {
   font-size: 16;
   font-weight: 500;
   color: #ffffff99;
@@ -131,7 +131,7 @@ fc-meta-row .label {
 
 /* невидимый сенсор ховера: <button class="fc-sense"> под карточкой,
    ref-rect = вся карточка (328×473); никаких литералов "?" — text="" */
-fc-sense {
+.fc-sense {
   width: 328;
   height: 473;
   background: #00000000;
@@ -146,7 +146,7 @@ fc-sense {
    backdrop-filter: blur(15px) поверх постера, здесь под плашкой
    лежит <img blur=15> (кольцо смещённых полупрозрачных копий);
    padding-bottom 45, контент прижат вниз, заголовок — по центру */
-fc-hover {
+.fc-hover {
   position: absolute;
   top: 0;
   left: 0;
@@ -158,25 +158,25 @@ fc-hover {
 }
 
 /* HoverTitle: margin auto 0 — центр по вертикали (main-axis auto) */
-fc-htitle {
+.fc-htitle {
   margin-top: auto;
   margin-bottom: auto;
 }
-fc-htitle .label {
+.fc-htitle .label {
   font-size: 30;
   font-weight: 600;
   color: #ffffff;
 }
 
 /* ButtonBox: 220, gap 10 (в разметке) */
-fc-btns {
+.fc-btns {
   width: 220;
 }
 
 /* «Купить билет» (variant buy): bg #F5891F, r60px→capsule, 600
    16/24, белый; hover у сайта инвертирует (bg #FFF, текст оранж),
    text_color по state в ecss не едет — чуть светлеем */
-fc-buy {
+.fc-buy {
   width: 220;
   height: 50;
   border-radius: 25;
@@ -188,13 +188,13 @@ fc-buy {
   color: #ffffff;
   padding: 0;
 }
-fc-buy:hover {
+.fc-buy:hover {
   background: #ff9e4f;
 }
 
 /* «Подробнее» (variant outlined): прозрачный, без рамки, белый;
    hover — заливка white 10% */
-fc-detail {
+.fc-detail {
   width: 220;
   height: 50;
   border-radius: 25;
@@ -206,19 +206,19 @@ fc-detail {
   color: #ffffff;
   padding: 0;
 }
-fc-detail:hover {
+.fc-detail:hover {
   background: #ffffff1a;
 }
 
 /* ══ лента/стрелки (FilmsSlider) ═════════════════════════════════ */
 
 /* зона под лентой: padding-bottom 80px у .swiper */
-navzone {
+.navzone {
   height: 80;
 }
 
 /* блок стрелок: 114px, space-between (.bggCiT-аналог j()) */
-navbtns {
+.navbtns {
   width: 114;
   margin-bottom: 8;
 }
@@ -230,7 +230,7 @@ navbtns {
    красит полупрозрачный фон ПОВЕРХ плашки рамки (вложенные
    заливки), честный rgba(255,255,255,.3) вышел бы ~#9a9a9a вместо
    #575757 — бленд 30% white поверх #0f0f0f */
-navarrow {
+.navarrow {
   width: 50;
   height: 50;
   border-radius: 25;
@@ -239,13 +239,13 @@ navarrow {
   border-width: 1;
   padding: 0;
 }
-navarrow:hover {
+.navarrow:hover {
   background: #575757;
 }
 
 /* выключенная стрелка: вся opacity .3 (.swiper-button-disabled),
    кликов нет — вместо кнопки статичный бокс */
-arrow-off {
+.arrow-off {
   width: 50;
   height: 50;
   border-radius: 25;

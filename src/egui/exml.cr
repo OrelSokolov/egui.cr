@@ -3604,6 +3604,9 @@ module Egui
       # flex-only attrs (align/justify/gap) on a plain <box> — one warn
       # per node+attr, the render-time twin of the linter rule
       @warned_box_flex_only = Set(String).new
+      # data-* values that cannot ride a selector (not identifier-
+      # shaped) — one warn per node+attr
+      @warned_data_attrs = Set(Tuple(String, String)).new
       # extra <svg> children of a <button> (only the first is the
       # icon — Button paints one leading glyph)
       @warned_button_extra_svg = Set(String).new
@@ -4276,6 +4279,51 @@ module Egui
         end
       end
 
+      # `data-*` attrs → `[name=value]` selector tokens (ECSS v2
+      # attribute selectors, ECSS_v2.md §2.1): the styling channel for
+      # markup-driven state — a rule like `.track[data-state=playing]`
+      # repaints the element when the store slot flips, no code. The
+      # HTML convention: data-* is the styling-hook namespace; every
+      # other attr stays semantic (min=, bind=, text=…). Values may
+      # hold `{slots}` (interpolated per frame); identifier-shaped
+      # only — the internal path form is dot/space-delimited —
+      # anything else warns once and drops.
+      private def data_attr_tokens(node : Node, rt : Runtime) : Array(String)?
+        tokens = nil
+        node.attrs.each do |k, v|
+          next unless k.starts_with?("data-")
+          value = v.includes?('{') ? rt.interpolate(v) : v
+          unless attr_value?(value)
+            unless @warned_data_attrs.includes?({node.path, k})
+              @warned_data_attrs << {node.path, k}
+              STDERR.puts "exml: data-attr #{k}=#{value.inspect} at " \
+                          "#{node.path} is not a selector value " \
+                          "(letters/digits/-/_ only) — ignored"
+            end
+            next
+          end
+          (tokens ||= [] of String) << "[#{k}=#{value}]"
+        end
+        tokens.try(&.sort!)
+      end
+
+      private def attr_value?(value : String) : Bool
+        !value.empty? && value.each_char.all? do |c|
+          c.ascii_letter? || c.number? || c == '-' || c == '_'
+        end
+      end
+
+      # class= + data-* → the v2 class-vocabulary string the cascade
+      # expands (class tokens + `[attr=value]` tokens; nil when the
+      # element has neither).
+      private def class_with_attrs(node : Node, rt : Runtime) : String?
+        cls = node.box_class
+        attrs = data_attr_tokens(node, rt)
+        return cls if attrs.nil? || attrs.empty?
+        joined = attrs.join(' ')
+        (cls && !cls.empty?) ? "#{cls} #{joined}" : joined
+      end
+
       private def box_attr_len(node : Node, rt : Runtime, key : String,
                                fallback : String?) : String?
         raw = node.attrs[key]?
@@ -4837,7 +4885,7 @@ module Egui
               # overflows on flex-heavy trees)
               rounding: node.attrs["rounding"]? ? node.box_rounding : 0.0,
               margin: margin,
-              style_class: node.box_class,
+              style_class: class_with_attrs(node, rt),
               width: box_w, height: box_h,
               position: pos[:position], top: pos[:top],
               right: pos[:right], bottom: pos[:bottom],
@@ -4880,7 +4928,7 @@ module Egui
             ui.box(node.box_row ? :row : :column,
               wrap: node.box_wrap, fill: box_attr_fill(node, rt),
               stroke: node.box_stroke, rounding: node.box_rounding,
-              margin: margin, style_class: node.box_class,
+              margin: margin, style_class: class_with_attrs(node, rt),
               position: pos[:position], top: pos[:top],
               right: pos[:right], bottom: pos[:bottom],
               left: pos[:left], z: pos[:z],
@@ -4915,7 +4963,7 @@ module Egui
           lbl = Egui::Label.new(
             Egui::RichText.new(text_of(node, rt)).heading(ui.style.font_size))
           lbl.part("heading")
-          lbl.element_class = node.box_class
+          lbl.element_class = class_with_attrs(node, rt)
           ref_set(node, ui.add(lbl))
         in .label?
           ctx.request_repaint if node.live
@@ -4924,14 +4972,19 @@ module Egui
           # frame, unlike the parse-time Node flags) raise the run
           # decoration flags (Label#strikethrough/underline). The CSS
           # spelling is the ecss `text_decoration` var.
+          # data-* attrs also force the Label-instance path (a styled
+          # attr-driven label needs the element_class channel, like a
+          # classed one).
+          cls = class_with_attrs(node, rt)
           if (deco = node.attrs["strike"]? || node.attrs["strikethrough"]? ||
-                          node.attrs["underline"]?) || node.box_class
+                          node.attrs["underline"]?) || cls
             lbl = Egui::Label.new(text_of(node, rt),
               wrap: node.label_wrap, align: node.label_align)
             lbl.strikethrough if truthy_attr?(node, rt, "strike") ||
                                    truthy_attr?(node, rt, "strikethrough")
             lbl.underline if truthy_attr?(node, rt, "underline")
-            lbl.element_class = node.box_class # HTML class= на метке
+            # HTML class= (+ data-* tokens) на метке
+            lbl.element_class = cls
             ref_set(node, ui.add(lbl))
           else
             ref_set(node, ui.label(text_of(node, rt),
@@ -4950,7 +5003,8 @@ module Egui
           icon_kids = node.children.any? { |c| c.name == "svg" }
           button = Egui::Button.new(
             text_of(node, rt, icon_kids ? "" : "?"), id: node.path)
-          button.element_class = node.box_class # HTML class= на кнопке
+          # HTML class= (+ data-* tokens) на кнопке
+          button.element_class = class_with_attrs(node, rt)
           wire_button_icon(node, button)
           if ref_set(node, ui.add(button)).clicked?
             # `type="submit"` inside a `<form>`: the click only fires

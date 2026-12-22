@@ -1,9 +1,9 @@
 @ecss v2;
 /* ios_settings.ecss — iOS-лук «Настроек» (порт apply_ios_theme из
-   examples/ios_settings.cr). Ключи — движковые (подчёркивания, как в
-   StyleVars: парсер ecss дефисы не нормализует). */
+   examples/ios_settings.cr). Ключи без CSS-аналога (on_color,
+   track_width, …) — движковые, как в StyleVars. */
 
-switch {
+.switch {
   on_color: #34C759;
   off_color: #E9E9EA;
   thumb_color: #FFFFFF;
@@ -11,25 +11,25 @@ switch {
   tumbler_size: 31;
 }
 
-card {
+.card {
   background: #FFFFFF;
   border-radius: 10;
   padding: 0;
 }
 
-search_bar {
+.search_bar {
   background: #E9E9EB;
   padding-left: 14;
   padding-right: 32;
 }
 
-slider {
+.slider {
   fill: #007AFF;
   selection_fill: #007AFF;
   width: 220;
 }
 
-segmented {
+.segmented {
   background: #EAEAEA;
   border-width: 0;
   border-radius: 9;

@@ -170,7 +170,7 @@ end
 describe "ecss transform cascade" do
   it "parses transform / origin / transition shorthand into vars" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      tilt {
+      .tilt {
         transform: rotate(-3deg) translateY(4px);
         transform-origin: top left;
         transition: transform 250ms;

@@ -59,7 +59,7 @@ end
 describe "ecss border-radius shorthand" do
   it "parses `rounding: 0 8 16 2` into a CornerRadii value" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      button {
+      .button {
         rounding: 0 8 16 2;
       }
     ECSS
@@ -74,7 +74,7 @@ describe "ecss border-radius shorthand" do
 
   it "takes the CSS `border-radius` key spelling as the same key" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      button {
+      .button {
         border-radius: 0 8 16 2;
       }
     ECSS
@@ -96,7 +96,7 @@ describe "ecss border-radius shorthand" do
 
   it "keeps a scalar rounding a Float64 (the uniform path untouched)" do
     doc = Egui::Ecss::Doc.parse(<<-ECSS)
-      button {
+      .button {
         rounding: 8;
       }
     ECSS

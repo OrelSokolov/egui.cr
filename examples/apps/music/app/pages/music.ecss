@@ -6,18 +6,18 @@
    поверх сессии по текущему луку (MusicExmlApp#apply_look — аналог
    <Theme>-файлов Raven: одна разметка, разные темы). */
 
-center {
+.center {
   stroke-width: 1;
   border-radius: 12;
 }
 
-nowplaying {
+.nowplaying {
   stroke-width: 1;
   border-radius: 12;
   padding: 16;
 }
 
-nav-box {
+.nav-box {
   stroke-width: 1;
   border-radius: 12;
   padding-top: 10;
@@ -26,54 +26,54 @@ nav-box {
   padding-left: 8;
 }
 
-lib-box {
+.lib-box {
   stroke-width: 1;
   border-radius: 12;
   padding: 10;
 }
 
-center-page {
+.center-page {
   padding-top: 20;
   padding-right: 24;
   padding-bottom: 32;
   padding-left: 24;
 }
 
-col-page { }
+.col-page { }
 
-album-card {
+.album-card {
   border-radius: 10;
   padding: 10;
 }
 
-quick {
+.quick {
   border-radius: 6;
   transition: background 150ms;
 }
 
-np-artist-card {
+.np-artist-card {
   border-radius: 10;
   padding: 16;
 }
 
-np-queue-card {
+.np-queue-card {
   border-radius: 10;
   padding: 14;
 }
 
-about-card {
+.about-card {
   border-radius: 10;
   padding: 18;
 }
 
-lib-row {
+.lib-row {
   padding: 4;
   transition: background 120ms;
 }
 
-lib-cards { }
+.lib-cards { }
 
-track-row {
+.track-row {
   transition: background 120ms;
 }
 
@@ -84,22 +84,22 @@ track-row {
    мягче скругления карточек. Цвета остаются за луками (apply_look). */
 
 @media (max-width: 760px) {
-  center-page {
+  .center-page {
     padding-top: 12;
     padding-right: 12;
     padding-bottom: 24;
     padding-left: 12;
   }
 
-  album-card {
+  .album-card {
     border-radius: 8;
   }
 
-  quick {
+  .quick {
     border-radius: 8;
   }
 
-  nowplaying {
+  .nowplaying {
     padding: 12;
   }
 }

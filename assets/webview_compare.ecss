@@ -11,46 +11,46 @@
 
 /* заголовок и подзаголовок: margin'ы как в DEMO_HTML
    (h1 { margin: 0 0 8px }, p.sub { margin: 0 0 20px }) */
-h1 .label {
+.h1 .label {
   font-size: 28;
   font-weight: 700;
   margin-bottom: 8;
 }
-sub .label {
+.sub .label {
   font-size: 16;
   color: #666666;
   margin-bottom: 20;
 }
 
 /* абзацы: обычный 16, внутри карточки — 13 серым */
-p .label {
+.p .label {
   font-size: 16;
 }
-card .label {
+.card .label {
   font-size: 13;
   color: #555555;
 }
 
 /* цветные заголовки карточек: несут размер/вес сами — префиксы скоупа
    в путь не мержатся (см. html_tags.cr) */
-c-blue .label {
+.c-blue .label {
   font-size: 15;
   font-weight: 700;
   color: #3584e4;
 }
-c-green .label {
+.c-green .label {
   font-size: 15;
   font-weight: 700;
   color: #33d17a;
 }
-c-orange .label {
+.c-orange .label {
   font-size: 15;
   font-weight: 700;
   color: #ff7800;
 }
 
 /* карточка: белая, скруглённая, с тенью — твин .card в DEMO_HTML */
-card {
+.card {
   background: #ffffff;
   border-radius: 10;
   padding: 14;
@@ -63,7 +63,7 @@ card {
    margin.top — 16, а не 20: движок не схлопывает parent/child
    маржины (WebKit: ul 20 + первый li 4 → 20), первый li добавит
    свои 4 внутри — 16 + 4 = 20, как в браузере. */
-ul {
+.ul {
   margin-top: 16;
   padding-left: 22;
 }
@@ -72,7 +72,7 @@ ul {
    стороны (скаляр margin: 4 ставил бы и левую — лишний отступ
    списка). Между пунктами зазор max(4, 4) = 4 (sibling collapsing),
    как в WebKit */
-li {
+.li {
   margin-top: 4;
   margin-bottom: 4;
 }
