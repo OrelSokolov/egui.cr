@@ -48,6 +48,21 @@ module Egui
     # `StyleSheet` (nil = not registered yet). Widgets adopt the class
     # system gradually; see `Button` and `containers/sidebar.cr` for
     # the reference wiring (base + state overlays).
+    #
+    # Class-level declaration spelling (macro, Rails `layout` style):
+    # `style "card-tight"` / `style :card_tight` — expands to this
+    # method, so the two spellings are interchangeable. Literal only;
+    # a class picked at runtime (state-dependent variants) still
+    # overrides the method.
+    macro style(name)
+      {% unless name.is_a?(StringLiteral) || name.is_a?(SymbolLiteral) || name.is_a?(NilLiteral) %}
+        {% raise "style expects a String or Symbol literal (style \"card-tight\" / style :card_tight), got: #{name}" %}
+      {% end %}
+      def style_class : String?
+        {{ name.is_a?(NilLiteral) ? nil : name.id.stringify }}
+      end
+    end
+
     def style_class : String?
       nil
     end
