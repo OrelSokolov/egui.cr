@@ -17,10 +17,13 @@
 #                  wake_lock, alarm); iOS needs none of these
 #                  for v1
 #   openssl:       true when the app uses OpenSSL (require "openssl"):
-#                  the Android build then keeps the LibSSL/LibCrypto
-#                  bindings and links the static libs from android_libs
-#                  instead of passing -Dwithout_openssl; the iOS build
-#                  keeps the bindings too and links ios_libs
+#                  the HOST build then provisions the static openssl
+#                  into the framework (etc/host-libs — AppLibs) and
+#                  links it, instead of relying on the system's brew/
+#                  apt one; the Android/iOS builds link their
+#                  provisioned stack unconditionally (unused archives
+#                  pull no members), so the flag only matters on
+#                  desktop
 #   video:         true when the app is FFmpeg-backed (require "minaudio"
 #                  + the egui_video pool, like examples/video): the
 #                  Android build links the FFmpeg static libs
@@ -37,6 +40,14 @@
 #                  (entries starting with "-" pass verbatim as linker
 #                  flags); the host twin of android_libs/ios_libs (a
 #                  project's own C ships on every platform)
+#   c_extensions:  the project's own C sources (paths relative to the
+#                  project root, e.g. c_extensions/foo.c): every
+#                  builder compiles them for its own target — host cc
+#                  for desktop, NDK-clang for Android, cc -target for
+#                  iOS — and links the objects in. The replacement for
+#                  hand-rolled per-platform shim recipes in a project
+#                  Rakefile; prebuilt .a archives still go through
+#                  host_libs/android_libs/ios_libs
 #   ios_crystal:   the iOS-capable Crystal to cross-compile with
 #                  (defaults to the framework's tmp/crystal-ios build;
 #                  see Egui::Cmd::IosBuilder#find_crystal)
@@ -73,6 +84,7 @@ module Egui
       getter android_libs : Array(String)
       getter ios_libs : Array(String)
       getter host_libs : Array(String)
+      getter c_extensions : Array(String)
 
       def initialize(@name : String, @display_name : String, @version : String,
                      @id : String, @entry : String, @framework : String?,
@@ -86,7 +98,8 @@ module Egui
                      @video : Bool = false,
                      @android_libs : Array(String) = [] of String,
                      @ios_libs : Array(String) = [] of String,
-                     @host_libs : Array(String) = [] of String)
+                     @host_libs : Array(String) = [] of String,
+                     @c_extensions : Array(String) = [] of String)
       end
 
       # Defaults for a fresh project (octo create fills the same fields
@@ -124,6 +137,8 @@ module Egui
           .try(&.as_a?.try(&.map(&.to_s))) || [] of String
         host_libs = raw["host_libs"]?
           .try(&.as_a?.try(&.map(&.to_s))) || [] of String
+        c_extensions = raw["c_extensions"]?
+          .try(&.as_a?.try(&.map(&.to_s))) || [] of String
         new(
           name: name,
           display_name: raw["display_name"]?.try(&.to_s) || name,
@@ -142,6 +157,7 @@ module Egui
           android_libs: android_libs,
           ios_libs: ios_libs,
           host_libs: host_libs,
+          c_extensions: c_extensions,
         )
       end
 

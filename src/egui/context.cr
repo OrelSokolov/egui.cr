@@ -1291,7 +1291,7 @@ module Egui
 
     # Android gesture navigation: true while the OS's back/forward
     # gesture owns the screen edges (WindowInsets system-gestures side
-    # insets — the probe lives in backend/sokol_shim.c, pushed by
+    # insets — the probe lives in src/c_extensions/sokol_shim.c, pushed by
     # EguiCrActivity.probeRefresh). The Router's touch edge-pan stays
     # off then: the system intercepts edge pans anyway, and its BACK
     # already pops the stack through the driver's Escape arbitration.

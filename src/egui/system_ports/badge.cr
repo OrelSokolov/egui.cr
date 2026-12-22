@@ -6,7 +6,7 @@
 # not apps — those platforms report unsupported and are a no-op.
 #
 # The macOS/iOS native side lives in the sokol shim (egui_cr_badge_set
-# / egui_cr_ios_badge_set); installed as a runner by backend/sokol.cr.
+# / egui_cr_ios_badge_set); installed as a runner by src/egui/driver/sokol.cr.
 
 module Egui
   module SystemPorts

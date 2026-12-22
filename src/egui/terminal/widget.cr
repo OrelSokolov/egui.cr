@@ -137,7 +137,7 @@ module Egui
 
         # Drain newly arrived bytes into the emulator. The frame
         # loop's scheduler pass (Egui::Driver::Base.frame_scheduler_pass,
-        # installed by backend/pty) already woke the reader fibers
+        # installed by src/egui/driver/pty) already woke the reader fibers
         # before begin_frame, so data that arrived since the last
         # frame reaches the emulator this same frame.
         @backend.pump

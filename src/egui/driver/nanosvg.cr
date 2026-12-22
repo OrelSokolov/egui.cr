@@ -2,7 +2,7 @@
 # NOT part of the release rasterization path. The Svg texture bake
 # (widgets/svg.cr) runs through the pure-Crystal port (nanosvg_cr.cr);
 # this module serves two comparison/dev roles:
-#   * backend/sokol.cr installs it as Svg.external_rasterizer in DEV
+#   * src/egui/driver/sokol.cr installs it as Svg.external_rasterizer in DEV
 #     builds (no --release) — C is cc -O2 always, the port's hot
 #     loops are 10-100x slower unoptimized;
 #   * examples/svg_rasterizer.cr requires it directly for A/B timing
@@ -10,7 +10,7 @@
 #     libegui_cr_sokol.a — apps that never require this file don't
 #     pull the object in, since nothing references its symbols).
 #
-# The -legui_cr_sokol link flag is declared once, in backend/sokol.cr
+# The -legui_cr_sokol link flag is declared once, in src/egui/driver/sokol.cr
 # (every consumer of this file requires the sokol backend too);
 # repeating @[Link] here would put the flag on the linker command line
 # twice and ld warns about the duplicate.
@@ -36,7 +36,7 @@ module Egui
 
       # Rasterize `source` into a w×h straight-alpha RGBA8 bitmap, or
       # nil when NanoSVG cannot parse it (shim returns NULL — see
-      # backend/nanosvg_shim.c for the no-shapes rule). `tint`
+      # src/c_extensions/nanosvg_shim.c for the no-shapes rule). `tint`
       # resolves `currentColor` occurrences before parsing; the input
       # is copied because nsvgParse edits its buffer in place.
       def self.rasterize(source : String, tint : Color32,

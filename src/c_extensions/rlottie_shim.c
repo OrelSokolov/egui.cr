@@ -1,11 +1,11 @@
 // egui-cr rlottie exposure for the Lottie player's stream texture
-// (src/egui/backend/rlottie.cr): parse Bodymovin JSON once, report
+// (src/egui/driver/rlottie.cr): parse Bodymovin JSON once, report
 // viewport/duration/fps/frame count, and render any frame into a
 // straight-alpha RGBA8 buffer.
 //
 // Built and archived into its own libegui_cr_rlottie only under
 // LOTTIE=1 (see Rakefile) — apps that never require
-// "egui/backend/rlottie" link no C++ runtime.
+// "egui/driver/rlottie" link no C++ runtime.
 //
 // Notes:
 //   * rlottie's C API (inc/rlottie_capi.h) is a plain-C wrapper over

@@ -1,6 +1,6 @@
 # Android BackgroundTasks surface: the job-progress FGS. Rides the
 # framework's tray service (EguiCrTrayService — the MobileTray twin,
-# backend/sokol_shim.c tray bridge) through the sysport JNI surface:
+# src/c_extensions/sokol_shim.c tray bridge) through the sysport JNI surface:
 # the service keeps the process alive against the background
 # freeze/kill (the port's reason to exist) and posts the progress
 # bundle as its standing notification. Everything visible travels as

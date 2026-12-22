@@ -77,7 +77,7 @@ Bootstrap-трюк: `__crystal_main(argc, argv)` объявляется чере
    - `libpcre2-8.a` — pcre2 10.42 (JIT, unicode);
    - `libevent.a` — пиннед коммит `8f47d8de281b877450474734594fdc0a60ee35d1`
      (последний релиз не собирается под Android; OpenSSL/mbedTLS off).
-2. **Shim**: `backend/sokol_shim.c` →
+2. **Shim**: `src/c_extensions/sokol_shim.c` →
    `clang --target=aarch64-linux-android34 -c` c
    `-DSOKOL_GLES3` (вместо `SOKOL_GLCORE` — обернуть в `#ifdef __ANDROID__`),
    **без** `SOKOL_NO_ENTRY` на Android, + `sokol_main`;
@@ -99,14 +99,14 @@ Bootstrap-трюк: `__crystal_main(argc, argv)` объявляется чере
 
 ## Изменения в коде egui-cr
 
-1. **`backend/sokol_shim.c`**
+1. **`src/c_extensions/sokol_shim.c`**
    - `#if defined(__ANDROID__)` → `#define SOKOL_GLES3`, иначе GLCORE;
      `SOKOL_NO_ENTRY` — только не-Android;
    - `sokol_main()` (только Android): зовёт `egui_cr_android_boot()`,
      возвращает desc, собранный через `egui_cr_android_set_desc(...)`
      (те же поля, что сейчас собирает `egui_cr_sapp_run`);
    - win32-специфика (перевод сообщений и пр.) — под `#ifndef __ANDROID__`.
-2. **`src/egui/backend/sokol.cr`**
+2. **`src/egui/driver/sokol.cr`**
    - `Sokol.run` на Android (`{{ flag?(:android) }}`): регистрирует колбеки
      и desc-поля в shim и **возвращается сразу** (event loop крутит sokol
      на своём потоке; блокировка, как на десктопе, запрещена —
@@ -213,7 +213,7 @@ Bootstrap-трюк: `__crystal_main(argc, argv)` объявляется чере
 - [ ] **Фаза 5 — инпут**: тач → pointer, pinch → zoom, drag-scroll,
       экранная клавиатура + text events, ppp по плотности экрана.
       Тачи замаплены в шиме (`sh_handle_touch`, см. комментарий в
-      backend/sokol_shim.c ~391); ppp — через AConfiguration
+      src/c_extensions/sokol_shim.c ~391); ppp — через AConfiguration
       (`egui_cr_dpi_scale`).
       ✅ 2026-10-12 (позже): **экранная клавиатура (IME) — готова**,
       нативное поведение через Java InputConnection-мост (подход SDL):
@@ -226,7 +226,7 @@ Bootstrap-трюк: `__crystal_main(argc, argv)` объявляется чере
         иначе VM не резолвит Java_-символы (NativeActivity dlopen'ит
         .so мимо VM); (б) в имени пакета НЕ должно быть подчёркиваний
         (JNI-менглинг кодирует их как _1).
-      - `backend/sokol_shim.c` (android-секция): JNI-колбеки кладут
+      - `src/c_extensions/sokol_shim.c` (android-секция): JNI-колбеки кладут
         записи в mutex-кольцо (UI-поток!), `egui_cr_android_ime_pop`
         дренажится в Sokol#on_frame → Egui::Event; show/hide —
         `egui_cr_android_ime_set_state` через JNI (GetObjectClass от
@@ -441,7 +441,7 @@ arm64 — для них собран второй конвейер, провер
   `__sync_val_compare_and_swap_1/4` и `__sync_lock_test_and_set_1/4`
   (LLVM-стратегия «older architecture»); в shared-библиотеке их некому
   резолвить (bionic их не экспортирует, в NDK r25 builtins их нет) —
-  `backend/android_sync_shim.c` реализует их поверх `__atomic`
+  `src/c_extensions/android_sync_shim.c` реализует их поверх `__atomic`
   (armv7 инлайнит в ldrex/strex).
 - **APK**: `ARCH_OVERRIDE=armeabi-v7a tmp/android/build_apk.sh …` —
   triple `armv7a-linux-androideabi`, либы из `etc/armeabi-v7a`, плюс

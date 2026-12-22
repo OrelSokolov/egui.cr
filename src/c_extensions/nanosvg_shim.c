@@ -1,5 +1,5 @@
 // egui-cr NanoSVG exposure for the Svg widget's texture bake
-// (src/egui/backend/nanosvg.cr): parse SVG source into shapes
+// (src/egui/src/egui/driver/nanosvg.cr): parse SVG source into shapes
 // (viewBox applied, units converted at the given DPI) and rasterize
 // to a straight-alpha RGBA8 buffer with anti-aliasing. The Crystal
 // side installs this as the PRIMARY rasterizer and keeps the built-in

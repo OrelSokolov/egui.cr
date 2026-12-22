@@ -1,7 +1,7 @@
 # Native camera implementations for the sokol backend: AVFoundation on
 # macOS and iOS (in the Simulator the virtual camera of e.g.
 # dautovri/SimulatorCamera arrives through the same AVFoundation calls),
-# camera2 NDK on Android (backend/sokol_shim.c, camera capture
+# camera2 NDK on Android (src/c_extensions/sokol_shim.c, camera capture
 # section), V4L2 on Linux, Media Foundation on Windows (LoadLibrary'd
 # at runtime — see the shim's _WIN32 branch) — the stacks share one
 # C API, so one implementation class covers them; platforms without a

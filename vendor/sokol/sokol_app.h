@@ -5125,7 +5125,7 @@ _SOKOL_PRIVATE bool _sapp_vk_has_present_mode(VkPresentModeKHR mode) {
     return false;
 }
 
-/* egui-cr patch hook (defined in backend/sokol_shim.c; the GLX section
+/* egui-cr patch hook (defined in src/c_extensions/sokol_shim.c; the GLX section
    below re-declares it for the fbconfig chooser): 1 = per-pixel
    transparent window wanted. Under Vulkan it drives the depth-32 ARGB
    X11 visual choice in _sapp_linux_run and the PRE_MULTIPLIED
@@ -5639,7 +5639,7 @@ _SOKOL_PRIVATE void _sapp_macos_mtl_init(void) {
     // egui-cr patch: false, not true — the shim's capture paths
     // (--screenshot PNG pipeline, EGUI_SHOT PPM dumps) read the
     // drawable's texture CPU-side after present (see sh_mtl_grab_rgba
-    // in backend/sokol_shim.c); framebufferOnly would forbid that.
+    // in src/c_extensions/sokol_shim.c); framebufferOnly would forbid that.
     // Compositor cost is negligible for UI-sized framebuffers.
     _sapp.mtl.layer.framebufferOnly = false;
     CGColorSpaceRef colorspace = CGColorSpaceCreateWithName(_sapp_mtl_color_space());
@@ -6979,7 +6979,7 @@ _SOKOL_PRIVATE void _sapp_ios_mtl_stop_display_link(void) {
    reads _sapp.fullscreen; _sapp_ios_toggle_fullscreen flips the flag and
    nudges UIKit on the main thread (the shim's A worker calls the toggle
    off-main). The GLES3 path keeps its GLKViewController: this project
-   builds iOS with SOKOL_METAL (backend/sokol_shim.c), so only the Metal
+   builds iOS with SOKOL_METAL (src/c_extensions/sokol_shim.c), so only the Metal
    path needs the subclass today.
 */
 @interface _sapp_egui_fs_view_ctrl : UIViewController
@@ -7282,7 +7282,7 @@ _SOKOL_PRIVATE void _sapp_ios_show_keyboard(bool shown) {
 #if defined(SH_IOS)
         /* egui-cr patch: apply the focused text widget's profile
            (keyboard type / return key / secure entry — see
-           sh_ios_kb_apply in backend/sokol_shim.c) BEFORE the field
+           sh_ios_kb_apply in src/c_extensions/sokol_shim.c) BEFORE the field
            becomes first responder, so even the very first keyboard
            shows the right layout. */
         {
@@ -11217,7 +11217,7 @@ _SOKOL_PRIVATE void _sapp_android_app_event(sapp_event_type type) {
    backends) and hands the actual bar work to the shim, which hops to the
    activity's UI thread (EguiCrActivity.setFullscreen via the JNI worker —
    the toggle can arrive on the Crystal fiber stack, which must not call
-   JNI directly; see backend/sokol_shim.c).
+   JNI directly; see src/c_extensions/sokol_shim.c).
 */
 extern void egui_cr_android_apply_fullscreen(int fullscreen);
 
@@ -13428,7 +13428,7 @@ _SOKOL_PRIVATE int _sapp_glx_attrib(GLXFBConfig fbconfig, int attrib) {
     return value;
 }
 
-/* egui-cr patch hook (defined in backend/sokol_shim.c): 1 = restrict
+/* egui-cr patch hook (defined in src/c_extensions/sokol_shim.c): 1 = restrict
    fbconfig choice to depth-32 ARGB visuals (transparent windows). */
 int egui_cr_glx_want_argb(void);
 
@@ -13470,7 +13470,7 @@ _SOKOL_PRIVATE GLXFBConfig _sapp_glx_choosefbconfig(void) {
                 continue;
             }
         }
-        /* egui-cr patch (backend/sokol_shim.c hook): for transparent
+        /* egui-cr patch (src/c_extensions/sokol_shim.c hook): for transparent
            windows only accept fbconfigs backed by a depth-32 ARGB
            visual, so the compositing manager can blend the window per
            pixel (a depth-24 visual discards the framebuffer alpha).
@@ -14058,14 +14058,14 @@ _SOKOL_PRIVATE bool _sapp_x11_window_visible(void) {
     return wa.map_state == IsViewable;
 }
 
-/* egui-cr patch hook (defined in backend/sokol_shim.c): applied just
+/* egui-cr patch hook (defined in src/c_extensions/sokol_shim.c): applied just
    before the window is mapped, so a borderless window is never
    decorated in the first place (stripping decorations from an
    already-mapped window makes mutter grow the client by the old
    title bar height). */
 void egui_cr_x11_pre_map_hook(Display* dpy, Window win);
 
-/* egui-cr patch hook (defined in backend/sokol_shim.c): a tap on every
+/* egui-cr patch hook (defined in src/c_extensions/sokol_shim.c): a tap on every
    raw XEvent before sokol's own dispatch — sokol drops the WM's
    WM_PROTOCOLS/_NET_WM_SYNC_REQUEST ClientMessage, which the resize
    synchronization in the shim needs to see. */

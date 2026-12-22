@@ -1,7 +1,7 @@
 # Android alarm ring runner: the SystemPorts::Alarm backend backed by
 # AlarmManager + the EguiCrAlarmService FGS (system_ports/alarm.cr is
 # the port). Thin by design — the schedule surface is one JNI call per
-# arm/cancel (system_ports/android.cr → backend/sokol_shim.c →
+# arm/cancel (system_ports/android.cr → src/c_extensions/sokol_shim.c →
 # EguiCrActivity statics); delivery arrives through the sys ring
 # (pump's alarm fire case) and Alarm.fire hands the id to the port's
 # job, which may run on the frame thread or a freshly woken Doze

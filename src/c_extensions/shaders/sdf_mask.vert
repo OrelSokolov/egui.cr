@@ -1,6 +1,6 @@
 #version 450
 // egui-cr rounded-clip mask — vertex stage (Vulkan/SPIR-V twin of the
-// GLSL SH_SDF_MASK_VS string in backend/sokol_shim.c).
+// GLSL SH_SDF_MASK_VS string in src/c_extensions/sokol_shim.c).
 //
 // One fullscreen-quad corner drives a rounded-rect SDF: the shape rides
 // uniforms (no instance buffer — a CSS frame can bracket dozens of clip

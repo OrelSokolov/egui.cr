@@ -20,7 +20,7 @@ module Egui
 
       {% if flag?(:android) %}
         # JNI bridge (mirrors the Notification port's path through
-        # backend/sokol_shim.c → EguiCrActivity.vibrate).
+        # src/c_extensions/sokol_shim.c → EguiCrActivity.vibrate).
         lib LibAndroidHaptics
           fun vibrate = egui_cr_android_vibrate(style : Int32,
                                                 ms : Int32) : Void

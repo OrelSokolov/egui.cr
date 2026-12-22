@@ -1,6 +1,6 @@
-# backend/voice_recorder.cr — installs the VoiceRecorder implementation
+# src/egui/driver/voice_recorder.cr — installs the VoiceRecorder implementation
 # on top of the minaudio shard (capture) and the permission gate in
-# backend/sokol_shim.c (`egui_cr_mic_*`). Opt-in: `require
+# src/c_extensions/sokol_shim.c (`egui_cr_mic_*`). Opt-in: `require
 # "egui/driver/voice_recorder"` — apps without it keep the headless
 # "not implemented" port and link no audio-capture code. iOS keeps the
 # core default answer (AVAudioSession wiring is a separate step, see
@@ -68,7 +68,7 @@ module Egui
           {% if flag?(:android) %}
             # Capture mirror of the playback pin: AAudio first (stable for
             # capture since 8.0), OpenSL ES the fallback — the reverse of
-            # backend/audio.cr, where vendor AAudio delivers silence.
+            # src/egui/driver/audio.cr, where vendor AAudio delivers silence.
             candidates = [
               [LibMinAudio::BACKEND_AAUDIO] of Int32,
               [LibMinAudio::BACKEND_OPENSL] of Int32,

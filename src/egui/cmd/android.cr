@@ -20,6 +20,7 @@
 require "file_utils"
 require "./builder"
 require "./appicon"
+require "./provision"
 
 module Egui
   module Cmd
@@ -74,6 +75,21 @@ module Egui
         #    into every app .so
         statics = provision_statics
 
+        # 0b) the project's own C (octo.yml c_extensions), compiled
+        #     with the NDK toolchain — the host twin runs in
+        #     HostBuilder, the iOS one in IosBuilder. -I at the
+        #     provisioned openssl: shims calling into the stack
+        #     (quick-sync's cert generation) compile against the SAME
+        #     headers the .so links.
+        ci = File.join(android_libs_dir, "openssl", "include")
+        c_ext = compile_c_extensions("android") do |args|
+          # EGUI_EVP_SHIM_LINKED: the framework's evp_shim object is
+          # linked into every .so — app C must NOT define the same
+          # deprecated aliases (duplicate symbol).
+          Cmd.run_args(cc, ["--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
+                  "-DEGUI_EVP_SHIM_LINKED", "-I#{ci}"] + args)
+        end
+
         # 1) cross-compile the app object (host crystal, framework src
         #    on CRYSTAL_PATH; no -Dwithout_openssl — the stdlib OpenSSL
         #    bindings compile everywhere and link the framework's
@@ -122,8 +138,8 @@ module Egui
         #    Android — no separate native_app_glue object)
         sokol_o = File.join(bdir, "sokol_shim_android.o")
         nanosvg_o = File.join(bdir, "nanosvg_shim_android.o")
-        sokol_c = File.join(framework_dir, "backend", "sokol_shim.c")
-        nanosvg_c = File.join(framework_dir, "backend", "nanosvg_shim.c")
+        sokol_c = File.join(framework_dir, "src", "c_extensions", "sokol_shim.c")
+        nanosvg_c = File.join(framework_dir, "src", "c_extensions", "nanosvg_shim.c")
         if stale?(sokol_o, sokol_c)
           Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
                   "-I#{File.join(framework_dir, "vendor", "sokol")}",
@@ -139,7 +155,7 @@ module Egui
 
         # 2b) the video stack (octo.yml video: true — the FFmpeg-backed
         #     player shape, examples/video): the egui_video pool helper
-        #     (backend/video_pool.c; its VAAPI/D3D11 hw paths compile out
+        #     (src/c_extensions/video_pool.c; its VAAPI/D3D11 hw paths compile out
         #     on Android — sw decode only) and the FFmpeg static libs.
         #     The system-FFmpeg desktop link has no Android counterpart:
         #     without these the .so dlopens with ~40 undefined av*
@@ -153,7 +169,7 @@ module Egui
             raise "video stack: no Android FFmpeg in #{ffmpeg} — run scripts/build_android_ffmpeg.sh first"
           end
           vp_o = File.join(bdir, "video_pool_android.o")
-          vp_c = File.join(framework_dir, "backend", "video_pool.c")
+          vp_c = File.join(framework_dir, "src", "c_extensions", "video_pool.c")
           if stale?(vp_o, vp_c)
             Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
                     "-I#{File.join(ffmpeg, "include")}",
@@ -182,7 +198,7 @@ module Egui
         Cmd.run_args(cc, ["--target=#{TRIPLE}#{API}", "-shared",
                 "-u", "ANativeActivity_onCreate",
                 "-o", so, app_o, sokol_o, nanosvg_o] + statics +
-                extra_libs + video_inputs + [
+                c_ext + extra_libs + video_inputs + [
                 "-L#{File.join(framework_dir, "etc", "arm64-v8a")}",
                 "-lgc", "-lpcre2-8", "-levent",
                 "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lz",
@@ -563,8 +579,9 @@ module Egui
       # bindings compile everywhere now, see #build), libsqlite3
       # (sqlite3 shard / active_record_cr), libyaml (the stdlib YAML
       # emitter active_record_cr pulls in), miniaudio (the sounds
-      # stack) and the evp_shim deprecated-alias restore. All are
-      # cross-built once into the framework's
+      # stack) and the evp_shim deprecated-alias restore. Everything
+      # but miniaudio is provisioned by the shared AppLibs recipes
+      # (src/egui/cmd/provision.cr) into the framework's
       # etc/arm64-v8a/android-libs (the ffmpeg precedent — build-time
       # cache, not per-project Rakefiles) and linked into EVERY .so:
       # unused archives pull no members, so an app that never touches
@@ -573,78 +590,18 @@ module Egui
         File.join(framework_dir, "etc", "arm64-v8a", "android-libs")
       end
 
-      # Returns the link inputs (shim object + static archives + the
+      # Returns the link inputs (the AppLibs static stack + the
       # miniaudio object), provisioning what is missing. Idempotent:
-      # an existing artifact skips its whole recipe.
+      # an existing artifact skips its whole recipe. The sqlite/
+      # openssl/yaml/evp_shim recipes live in the shared AppLibs
+      # module (src/egui/cmd/provision.cr) — iOS and the host build
+      # provision the same stack through it; this target's artifacts
+      # stay in etc/arm64-v8a/android-libs, where the pre-refactor
+      # caches already are.
       private def provision_statics : Array(String)
-        libs = android_libs_dir
-        dl = File.join(framework_dir, "tmp", "android", "dl")
-        Dir.mkdir_p(libs)
-        Dir.mkdir_p(dl)
-        cc_dir = File.dirname(cc)
-        ar = File.join(cc_dir, "llvm-ar")
-
-        # SQLite (amalgamation): one translation + ar
-        sqlite_a = File.join(libs, "libsqlite3.a")
-        unless File.file?(sqlite_a)
-          amalg = Dir[File.join(dl, "sqlite-amalgamation-*", "sqlite3.c")].sort.last?
-          unless amalg
-            Cmd.run("sh", "-c",
-              "cd #{dl} && curl -sL -o sqlite.zip " \
-              "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip && unzip -q sqlite.zip")
-            amalg = Dir[File.join(dl, "sqlite-amalgamation-*", "sqlite3.c")].sort.last?
-          end
-          raise "sqlite amalgamation download failed" unless amalg
-          sqlite_o = File.join(dl, "sqlite3_android.o")
-          Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
-                  "-c", amalg, "-o", sqlite_o)
-          Cmd.run(ar, "rcs", sqlite_a, sqlite_o)
-        end
-
-        # OpenSSL: Configure android-arm64 + build_libs + install_sw
-        ossl_prefix = File.join(libs, "openssl")
-        unless File.file?(File.join(ossl_prefix, "lib", "libcrypto.a"))
-          tree = Dir[File.join(dl, "openssl-*")].select { |d| File.directory?(d) }.sort.last?
-          unless tree
-            Cmd.run("sh", "-c",
-              "cd #{dl} && curl -sL -o openssl.tar.gz " \
-              "https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz " \
-              "&& tar xzf openssl.tar.gz")
-            tree = Dir[File.join(dl, "openssl-*")].select { |d| File.directory?(d) }.sort.last?
-          end
-          raise "openssl download failed" unless tree
-          env = {"ANDROID_NDK_ROOT" => ndk_dir,
-                 "PATH" => "#{cc_dir}:#{ENV["PATH"]}"}
-          Cmd.run_args("perl", ["Configure", "android-arm64", "no-shared",
-                          "no-tests", "no-apps",
-                          "-D__ANDROID_API__=#{API}",
-                          "--prefix=#{File.expand_path(ossl_prefix)}"],
-                       cwd: tree, env: env)
-          Cmd.run_args("make", ["-j8", "build_libs"], cwd: tree, env: env)
-          Cmd.run_args("make", ["install_sw"], cwd: tree, env: env)
-        end
-
-        # libyaml (the stdlib YAML emitter): autotools against the NDK,
-        # only src/*.o (the tests cannot cross-link), archived manually
-        yaml_a = File.join(libs, "libyaml.a")
-        unless File.file?(yaml_a)
-          tree = File.join(dl, "yaml-0.2.5")
-          unless File.directory?(tree)
-            Cmd.run("sh", "-c",
-              "cd #{dl} && curl -sL -o libyaml.tar.gz " \
-              "https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz " \
-              "&& tar xzf libyaml.tar.gz")
-          end
-          raise "libyaml download failed" unless File.directory?(tree)
-          Cmd.run("./configure", "--host=aarch64-linux-android",
-            "CC=#{cc}", "--disable-shared", "--enable-static",
-            "CFLAGS=--target=#{TRIPLE}#{API} -O2 -fPIC", cwd: tree)
-          objs = %w[api.o dumper.o emitter.o loader.o parser.o reader.o
-                    scanner.o writer.o]
-          Cmd.run("sh", "-c",
-            "cd #{File.join(tree, "src")} && make #{objs.join(' ')} " \
-            "&& #{ar} rcs #{File.expand_path(yaml_a)} #{objs.join(' ')}")
-        end
+        ar = File.join(File.dirname(cc), "llvm-ar")
+        statics = AppLibs.provision(framework_dir,
+          AppLibs.android_spec(framework_dir, cc, ar, ndk_dir, API, TRIPLE))
 
         # miniaudio (the sounds stack): the framework shard's own
         # android rake target
@@ -656,23 +613,7 @@ module Egui
                   env: {"ANDROID_NDK" => ndk_dir, "API" => API.to_s})
         end
 
-        # evp_shim: the deprecated-alias restore (backend/evp_shim.c) —
-        # EVP_MD_size / SSL_get_peer_certificate back on top of the new
-        # names, weak-imported so macro_run subcompiles link without
-        # -lcrypto
-        shim_o = File.join(libs, "evp_shim_android.o")
-        shim_c = File.join(framework_dir, "backend", "evp_shim.c")
-        if stale?(shim_o, shim_c)
-          Cmd.run(cc, "--target=#{TRIPLE}#{API}", "-O2", "-fPIC",
-                  "-I#{File.join(ossl_prefix, "include")}",
-                  "-c", shim_c, "-o", shim_o)
-        end
-
-        ossl_lib = File.join(ossl_prefix, "lib")
-        [shim_o,
-         File.join(ossl_lib, "libssl.a"),
-         File.join(ossl_lib, "libcrypto.a"),
-         sqlite_a, yaml_a, ma_o]
+        statics + [ma_o]
       end
     end
 

@@ -1,4 +1,4 @@
-# backend/audio.cr — installs the SystemPorts::Audio and Microphone
+# src/egui/driver/audio.cr — installs the SystemPorts::Audio and Microphone
 # runners on top of the minaudio shard (OrelSokolov/minaudio.cr,
 # vendored miniaudio). Opt-in: `require "egui/driver/audio"` — apps
 # without it keep the headless no-op ports and link no audio code.

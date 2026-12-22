@@ -1,5 +1,5 @@
 # macOS system-tray adapter: NSStatusBar / NSStatusItem through the
-# minimal ObjC runtime layer (backend/objc.cr).
+# minimal ObjC runtime layer (src/egui/driver/objc.cr).
 #
 # Ported from positron.cr's adapters/macos/tray.cr (StatusBarTray),
 # which follows the reference implementation in OrelSokolov/systray

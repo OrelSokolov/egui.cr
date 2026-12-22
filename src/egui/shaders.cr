@@ -6,7 +6,7 @@
 # app-authored fragment sources into pipelines and paints them as UI
 # quads (Painter#shader → ShaderCmd → egui_cr_shader_quad): the body
 # rides on top of a fixed prelude (`v_uv`, `u_res`, `u_time`,
-# `u_p0..u_p8`, `frag_color` — see backend/sokol_shim.c, the custom
+# `u_p0..u_p8`, `frag_color` — see src/c_extensions/sokol_shim.c, the custom
 # runtime-shader section). Heads-up:
 #
 # - GLSL body: the GL backends compile it at runtime (sokol GL/GLES3);

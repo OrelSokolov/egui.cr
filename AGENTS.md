@@ -145,6 +145,24 @@ markdown → «Markdown», пакет `dev.egui.example_<name>`, иконка-б
 из заголовка; работает из любой директории). Изменения CLI — проверять сборкой
 `bin/octo` и тестовым проектом (`octo create` в tmp/), не скриптами.
 
+## C-расширения: src/c_extensions/ (фреймворк) и c_extensions/ (проекты)
+
+Весь C/ObjC-код, линкуемый под Crystal — в `src/c_extensions/`
+(сокол/натали-шимы `sokol_shim.c`…, PTY, rlottie-склейка, video_pool,
+SPIR-V-шейдеры `shaders/`). Конвейер Rakefile: `src/c_extensions/*.c →
+lib/*.o` (архивы `libegui_cr_sokol.a`, `libegui_cr_pty.a`, …), объекты
+линкуются в приложение; пути к шимам из билдеров (`cmd/android.cr`,
+`cmd/ios.cr`, `builder.cr` — санити-чек) идут через этот же каталог.
+Имя «c_extensions» согласовано с флагом `C_EXTENSIONS` (см.
+`src/egui/driver/freetype.cr`). Слой WINDOW/рендера на Crystal —
+это `src/egui/driver/`, слово «backend» ему больше не принадлежит.
+
+В octo-проектах своя C-шитая кода живёт в `c_extensions/` проекта
+(см. quick-sync: `c_extensions/quick_ftp_cert.c → lib/quick_ftp_cert.o`,
+сборка в Rakefile проекта, кросс-объекты для мобилы —
+`build/<platform>-libs/`). Линк — через `octo.yml`: `host_libs`
+(десктоп), `android_libs`, `ios_libs`.
+
 ## appicon-градиенты (иконки-буквы)
 
 Когда у приложения нет своего `assets: appicon:`, иконка генерируется

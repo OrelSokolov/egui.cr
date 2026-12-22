@@ -6,8 +6,8 @@
 # the pure-Crystal NanoSVG port) — polygon fills, gradients in any
 # orientation, nested transforms, dash arrays, shape/group opacity.
 # DEV builds (no --release) route the bake through the C twin
-# instead — see backend/sokol.cr; output is byte-identical either
-# way. (backend/nanosvg.cr is also required directly by
+# instead — see src/egui/driver/sokol.cr; output is byte-identical either
+# way. (src/egui/driver/nanosvg.cr is also required directly by
 # examples/svg_rasterizer for A/B timing.)
 #
 # Shared limitation (NanoSVG's): <text> is ignored — logo artwork
@@ -104,7 +104,7 @@ module Egui
     @@raster_order = [] of Tuple({UInt64, Color32}, UInt64)
 
     # Optional primary rasterizer: (source, tint, w, h) →
-    # straight-alpha RGBA8 bytes, or nil to use NanoSvgCr. backend/
+    # straight-alpha RGBA8 bytes, or nil to use NanoSvgCr. src/c_extensions/
     # sokol.cr installs the C NanoSVG shim here in DEV builds only
     # (no --release): the C code is cc -O2 regardless of Crystal's
     # flags, while the port's hot loops are 10-100x slower unoptimized

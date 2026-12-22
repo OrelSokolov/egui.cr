@@ -2,7 +2,7 @@
 # behind SystemPorts::MobileTray (the tray's mobile twin — see the port
 # header). Thin by design: the whole visible state travels as one
 # bundle (title + text + "id:title" action lines) through the sysport
-# JNI surface (backend/sokol_shim.c → EguiCrTrayService); the service
+# JNI surface (src/c_extensions/sokol_shim.c → EguiCrTrayService); the service
 # rebuilds its notification from it, so no incremental diffing lives
 # on the Java side either.
 #

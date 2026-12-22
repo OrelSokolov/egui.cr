@@ -2,7 +2,7 @@
 # surface behind the ports when the app runs as an Android NativeActivity.
 #
 # Crystal (sokol's loop thread) calls the egui_cr_android_* functions in
-# backend/sokol_shim.c, which invoke static helpers on
+# src/c_extensions/sokol_shim.c, which invoke static helpers on
 # com.eguicr.ime.EguiCrActivity. Results the OS delivers asynchronously on
 # the Java UI thread (SAF picker via onActivityResult, MessageBox confirm
 # buttons, clipboard changes, orientation changes) land in a mutex ring

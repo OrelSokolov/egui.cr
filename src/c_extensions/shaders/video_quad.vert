@@ -5,7 +5,7 @@
 // pixels, uv into the Y plane (the UV plane shares the same normalized uv —
 // planes differ in memory size, not in normalized coordinates).
 //
-// Uniform layout mirrors the sg_shader_desc in backend/sokol_shim.c
+// Uniform layout mirrors the sg_shader_desc in src/c_extensions/sokol_shim.c
 // (sh_video_pipeline_init): ONE mat4 in the vertex stage, the colorimetry
 // block lives in the fragment stage. Vulkan GLSL 450 for SPIR-V; the GL
 // twins (410 / 300 es) are embedded as C strings in the shim.

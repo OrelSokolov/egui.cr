@@ -13,7 +13,7 @@
 # Close-to-tray: while a tray icon is live (#active?), the window's
 # close button HIDES the window instead of quitting (see
 # #hide_on_close= — the sokol driver syncs the gate into
-# backend/sokol_shim.c, which intercepts sokol's QUIT_REQUESTED with
+# src/c_extensions/sokol_shim.c, which intercepts sokol's QUIT_REQUESTED with
 # sapp_cancel_quit). The real exit stays SystemPorts::Quit.quit!.
 #
 # Clicks arrive between frames — from the native menu tracker on the
@@ -69,7 +69,7 @@ module Egui
       # syncs the effective flag into the shim every frame
       # (#sync_hide_on_close); the interception itself is synchronous
       # C-side (sapp_cancel_quit inside QUIT_REQUESTED — see
-      # backend/sokol_shim.c). Opt out with `hide_on_close = false`;
+      # src/c_extensions/sokol_shim.c). Opt out with `hide_on_close = false`;
       # the real exit is always SystemPorts::Quit.quit! (a hard quit
       # that bypasses the interception). Default on: a tray-icon app
       # that dies on close would lose the whole point of the tray.

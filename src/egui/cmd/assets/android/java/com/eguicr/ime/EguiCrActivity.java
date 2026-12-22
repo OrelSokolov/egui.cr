@@ -6,7 +6,7 @@
 // InputConnection forwards IME text ops to the native shim (SDL's approach):
 //
 //   commitText / setComposingText / deleteSurroundingText / performEditorAction
-//     → Java_..._native* (backend/sokol_shim.c, mutex-queued — the callbacks
+//     → Java_..._native* (src/c_extensions/sokol_shim.c, mutex-queued — the callbacks
 //       arrive on the Java UI thread and must not touch Crystal) → drained
 //       by Sokol#on_frame on sokol's loop thread → Egui::Event.
 //
@@ -427,7 +427,7 @@ public class EguiCrActivity extends NativeActivity {
     }
 
     // ---- System ports (ANDROID_SUPPORT_PLAN.md, phase 7) ------------------
-    // Static helpers called from backend/sokol_shim.c over JNI; results
+    // Static helpers called from src/c_extensions/sokol_shim.c over JNI; results
     // that only the OS can deliver asynchronously come back through the
     // native* methods at the bottom (UI thread → mutex ring → sokol loop
     // thread drain).
@@ -1259,7 +1259,7 @@ public class EguiCrActivity extends NativeActivity {
         });
     }
 
-    // Microphone capture (SystemPorts::Microphone via backend/audio.cr):
+    // Microphone capture (SystemPorts::Microphone via src/egui/driver/audio.cr):
     // the same poll-request pattern as the camera gate. The native mic
     // runner calls egui_cr_mic_perm / egui_cr_mic_perm_request, which
     // bind to these two.
@@ -1868,7 +1868,7 @@ public class EguiCrActivity extends NativeActivity {
         }
     }
 
-    // Implemented in backend/sokol_shim.c; queue records for the sokol
+    // Implemented in src/c_extensions/sokol_shim.c; queue records for the sokol
     // loop thread (never call Crystal from here — this is the UI thread).
     native static void nativeCommitText(String text);
     native static void nativeDeleteText(int count);
@@ -1885,7 +1885,7 @@ public class EguiCrActivity extends NativeActivity {
     native static void nativeTrayClick(int id);
 
     // MobileTray static bridge (egui_cr_android_tray_start/update/stop
-    // in backend/sokol_shim.c) — forwarded to EguiCrTrayService.
+    // in src/c_extensions/sokol_shim.c) — forwarded to EguiCrTrayService.
     public static boolean mobileTrayStart(String title, String text,
                                           String actions) {
         return EguiCrTrayService.start(title, text, actions);
@@ -1905,7 +1905,7 @@ public class EguiCrActivity extends NativeActivity {
     }
 
     // Alarm ring bridge (egui_cr_android_alarm_arm/cancel/status/
-    // request/complete in backend/sokol_shim.c) — forwarded to
+    // request/complete in src/c_extensions/sokol_shim.c) — forwarded to
     // EguiCrAlarmService, same static-helper pattern as the tray. The
     // fire direction is its own native: the delivery arrives on the
     // service's UI thread and queues into the sokol loop (never a

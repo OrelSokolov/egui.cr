@@ -6,7 +6,7 @@
 # shells out through the Crystal stdlib (dialogs, message box, shell,
 # notifications, user dirs, app config) or delegates to an installable implementation
 # that the backend wires to native calls (quit, window, screen,
-# clipboard — see backend/sokol.cr).
+# clipboard — see src/egui/driver/sokol.cr).
 
 require "./quit"
 require "./dialog"

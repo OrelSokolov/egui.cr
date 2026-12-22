@@ -59,7 +59,7 @@ class Egui::Capybara::Raster
     # kernel (spacing R/2, sigma 2 grid units → the effective screen σ
     # is R — CSS filter semantics; box-shadow's σ = R/2 does not apply
     # here), offsets in TEXTURE pixels. The GPU path is the Dual
-    # Kawase chain (σ = blur, see backend/sokol_shim.c) — the raster's
+    # Kawase chain (σ = blur, see src/c_extensions/sokol_shim.c) — the raster's
     # ppp is 1, so texture == screen pixels there and the results stay
     # visually comparable.
     blur = cmd.blur

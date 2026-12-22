@@ -155,7 +155,7 @@ typedef void (*cr_event_cb)(int type, float mx, float my, float sx, float sy,
 static void sh_wake_a(unsigned char tag);
 
 #if defined(__ANDROID__)
-// Implemented in Crystal (src/egui/backend/android_boot.cr); called from
+// Implemented in Crystal (src/egui/src/egui/driver/android_boot.cr); called from
 // sh_init_cb — on the LEGACY loop it boots the runtime on the loop thread
 // itself; under the detached boot (sh_android_detached_boot below) it runs
 // on the dedicated raw boot pthread instead.
@@ -3466,12 +3466,12 @@ static void sh_cleanup_cb(void){
 // re-emitted as a custom event type (outside sapp_event_type's 0..26
 // range) with mx/my = centroid in framebuffer pixels and sx = the
 // multiplicative zoom factor (dimensionless, so no ppp conversion —
-// the ratio cancels the unit). backend/sokol.cr turns it into
+// the ratio cancels the unit). src/egui/driver/sokol.cr turns it into
 // Egui::Event.zoom → InputState#zoom_delta, the touch twin of a
 // ctrl+wheel zoom.
 #define SH_EVENT_PINCH 100
 // Touch-synthesized pointer events carry SH_EVENT_TOUCH_BASE added to
-// the event type (same out-of-range trick): backend/sokol.cr strips it
+// the event type (same out-of-range trick): src/egui/driver/sokol.cr strips it
 // and marks the Event as finger-sourced, so gesture routing (tap slop,
 // drag-vs-select in text fields) can follow Android semantics while
 // the desktop mouse path stays bit-identical.
@@ -3479,7 +3479,7 @@ static void sh_cleanup_cb(void){
 // The MOUSE_UP the shims synthesize when a SECOND finger lands and the
 // pinch takes the gesture over (the pointer is "released" by the
 // multitouch takeover, not by the user lifting the finger) carries this
-// mods bit. backend/sokol.cr turns it into Event#cancelled; the
+// mods bit. src/egui/driver/sokol.cr turns it into Event#cancelled; the
 // interaction layer then ends the drag WITHOUT the release commit (no
 // swipe flick, no click) — otherwise the finger velocity at the
 // takeover moment committed a page flip while the user was only
@@ -5567,7 +5567,7 @@ static int g_mask_state;
 #endif
 #if defined(SOKOL_METAL)
 // Metal: runtime-compiled MSL twins of the same rounded-clip mask —
-// the interface mirrors the Vulkan SPIR-V twin (backend/shaders/
+// the interface mirrors the Vulkan SPIR-V twin (src/c_extensions/shaders/
 // sdf_mask.*): VS block 0 = mvp, block 1 = {rect, radii, mparam}; the
 // FS evaluates the SDF rounded-rect coverage and the pipelines write
 // stencil only (color mask off). Entry "_main" — sokol's Metal default
@@ -6486,7 +6486,7 @@ static void sh_sdf_ensure(void) {
 #elif defined(SOKOL_VULKAN)
     // No runtime GLSL on Vulkan — the instanced BATCH shader stays
     // unavailable (EGUI_SDF keeps its tessellated fallback), but the
-    // rounded-clip mask has SPIR-V twins (`rake shaders`, backend/
+    // rounded-clip mask has SPIR-V twins (`rake shaders`, src/c_extensions/
     // shaders/sdf_mask_spv.h): the stencil bracket works here too, so
     // overflow:hidden corners round on this backend like on GL.
     static const float quad[12] = {
@@ -6701,11 +6701,11 @@ static void sh_sdf_ensure(void) {
 // (Y: R16/R8, UV: GR32/GR88) → this pipeline draws the quad and does
 // YUV→RGB with uniform-driven colorimetry (matrix + range resolved on
 // the CPU from stream metadata — bt709/bt601 × full/limited × 8/10-bit;
-// see backend/shaders/video_quad.frag for the math). The dmabuf import
+// see src/c_extensions/shaders/video_quad.frag for the math). The dmabuf import
 // (sg image creation over external memory) lands next; this section
 // owns the shader + pipeline so it is testable independent of import.
 //
-// Vulkan: SPIR-V blobs from `rake shaders` (backend/shaders/
+// Vulkan: SPIR-V blobs from `rake shaders` (src/c_extensions/shaders/
 // video_quad_spv.h — no runtime GLSL under Vulkan). GL backends: the
 // same shader as runtime-compiled source (uniform NAMES needed there,
 // SPIR-V reflects by binding).
@@ -7510,7 +7510,7 @@ static int sh_dxi_wait_probe(void) {
     return 0;
 }
 
-// Device accessors for backend/video_pool.c (the ffmpeg D3D11VA side).
+// Device accessors for src/c_extensions/video_pool.c (the ffmpeg D3D11VA side).
 // Each one first raises the lazy-probe request (the R thread services it
 // on its next frame), then waits (bounded ~2 s): an open() racing the
 // render thread's probe must see the real answer, not a not-yet-created
@@ -14804,7 +14804,7 @@ static void sh_bench_quad(float x, float y, float w, float h,
 }
 
 // --- baked bench font (legend labels) ---------------------------------------
-// A real TTF baked offline into backend/bench_font.h (regenerate with
+// A real TTF baked offline into src/c_extensions/bench_font.h (regenerate with
 // `python3 scripts/make_bench_font.py`): ASCII glyphs with coverage
 // antialiasing + metrics. The alpha plane is expanded once into an
 // RGBA8 atlas (RGB=255, A=coverage — sgl's FS multiplies texture*

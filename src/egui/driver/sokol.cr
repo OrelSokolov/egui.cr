@@ -1,6 +1,6 @@
 # Sokol backend: sokol_app window + sokol_gfx (via sokol_gl) rendering + a
-# Crystal text stack (backend/crystalfonts.cr primary — the freetype-cr
-# pure-Crystal port; backend/freetype.cr C-FFI dev accelerator behind
+# Crystal text stack (src/egui/driver/crystalfonts.cr primary — the freetype-cr
+# pure-Crystal port; src/egui/driver/freetype.cr C-FFI dev accelerator behind
 # C_EXTENSIONS; shared glyph atlas). The
 # eframe-equivalent run loop:
 #
@@ -41,7 +41,7 @@ require "../capybara/png" # --screenshot PNG encode
 {% end %}
 
 # Android: exported bootstrap the C shim's sokol_main calls (see
-# backend/sokol_shim.c and ANDROID_SUPPORT_PLAN.md).
+# src/c_extensions/sokol_shim.c and ANDROID_SUPPORT_PLAN.md).
 {% if flag?(:android) %}
   require "./android_boot"
   # MobileTray surface: the ongoing-notification-over-FGS bridge (the
@@ -72,9 +72,9 @@ require "../capybara/png" # --screenshot PNG encode
 # (USE_C_EXTENSIONS=1 in .env); release builds stay pure Crystal
 # (byte-identical output, so dev and release render the same).
 {% if Egui::Driver::C_EXTENSIONS %}
-  # Fonts: system libfreetype through the C FFI (backend/freetype.cr).
+  # Fonts: system libfreetype through the C FFI (src/egui/driver/freetype.cr).
   require "./freetype"
-  # SVG: the C NanoSVG shim (backend/nanosvg.cr).
+  # SVG: the C NanoSVG shim (src/egui/driver/nanosvg.cr).
   require "./nanosvg"
   rasterizer = ->Egui::Driver::NanoSvg.rasterize(String, Egui::Color32, Int32, Int32)
   Egui::Svg.external_rasterizer = rasterizer
@@ -160,7 +160,7 @@ lib LibEguiCr
                                                 b : Float32, a : Float32)
   fun present_clear = egui_cr_present_clear
 
-  # freeze watchdog, two tiers (backend/sokol_shim.c, EGUI_WATCHDOG /
+  # freeze watchdog, two tiers (src/c_extensions/sokol_shim.c, EGUI_WATCHDOG /
   # EGUI_WATCHDOG_ABORT): tier 1 is the Crystal fiber on its own thread
   # (default 5 s, see #spawn_frame_watchdog in the driver) — it captures
   # an Egui::FrameStuckError into the standard crash report, no kill.
@@ -183,7 +183,7 @@ lib LibEguiCr
   fun set_frame_divisor = egui_cr_set_frame_divisor(n : Int32)
   fun refresh_rate = egui_cr_refresh_rate : Int32
 
-  # EGUI_PRESENT_LOG instrumentation (backend/sokol_shim.c): stamp the
+  # EGUI_PRESENT_LOG instrumentation (src/c_extensions/sokol_shim.c): stamp the
   # packet being produced with an app-chosen marker (the scroll offset
   # under measurement); the render thread logs (tick, stamp) per
   # present — the visible staircase from the screen side.
@@ -191,7 +191,7 @@ lib LibEguiCr
 
   # The sokol-side bar graph's runtime toggle (EGUI_BENCH_GRAPH's
   # runtime half, see sh_bench_on / sh_rt_frame_cb in
-  # backend/sokol_shim.c): records the request; the render thread
+  # src/c_extensions/sokol_shim.c): records the request; the render thread
   # applies it at its next tick boundary. FrameBench.graph= wraps it —
   # the graph is its own flag, EGUI_BENCH/the Crystal HUD don't touch
   # it.
@@ -217,7 +217,7 @@ lib LibEguiCr
   # the app's own pass (the DIRECT path — macOS legacy loop; on the
   # detached path the tick sampler already covers it), and fetch the
   # per-frame GPU times (seconds, oldest→newest) for the report file
-  # (see sh_b_sample / egui_cr_bench_gpu in backend/sokol_shim.c).
+  # (see sh_b_sample / egui_cr_bench_gpu in src/c_extensions/sokol_shim.c).
   fun bench_sample = egui_cr_bench_sample(on : Int32)
   fun bench_gpu = egui_cr_bench_gpu(out : Float64*, max : Int32) : Int32
 
@@ -252,7 +252,7 @@ lib LibEguiCr
       fun doorbell_set_peer = egui_cr_doorbell_set_peer(fd : Int64)
     {% end %}
 
-    # One input event as the render thread flattened it (backend/
+    # One input event as the render thread flattened it (src/c_extensions/
     # sokol_shim.c sh_event_rec_t). `payload` carries the dropped-files
     # path list for FILES_DROPPED (free with #drop_payload_free).
     struct EventRecord
@@ -279,7 +279,7 @@ lib LibEguiCr
   # the symbol (see #dpi_scale below).
   fun android_dpi_scale = egui_cr_dpi_scale : Float32
   {% if flag?(:android) %}
-    # IME bridge (backend/sokol_shim.c): records queued by the Java
+    # IME bridge (src/c_extensions/sokol_shim.c): records queued by the Java
     # InputConnection on the UI thread, drained here on sokol's loop
     # thread; focus → show/hide goes back through set_state.
     struct ImeRec
@@ -313,7 +313,7 @@ lib LibEguiCr
     # vsync tick skips eglSwapBuffers instead of presenting the stale
     # back buffer (the MiTV full-rate flicker).
     fun android_skip_swap_set = egui_cr_android_skip_swap_set(v : Int32) : Void
-    # FULL_DETACHED phase 2 — the detached Android boot (backend/
+    # FULL_DETACHED phase 2 — the detached Android boot (src/c_extensions/
     # sokol_shim.c sh_android_detached_boot): the mode flag the C side
     # decided BEFORE the boot pthread started (EGUI_RENDER_THREAD=0 keeps
     # the legacy single-thread loop), and A's doorbell end (the pair was
@@ -330,7 +330,7 @@ lib LibEguiCr
   {% end %}
   fun request_quit = egui_cr_request_quit
   fun show_keyboard = egui_cr_show_keyboard(shown : Int32)
-  # Safe-area insets in points (backend/sokol_shim.c detector: UIKit
+  # Safe-area insets in points (src/c_extensions/sokol_shim.c detector: UIKit
   # on iOS, WindowInsets via JNI on Android). Only referenced under
   # the mobile flags — desktop binaries link the prebuilt
   # libegui_cr_sokol.a, which may predate the symbol.
@@ -386,10 +386,10 @@ lib LibEguiCr
   fun window_focus = egui_cr_window_focus
   fun window_hide = egui_cr_window_hide
   fun window_show = egui_cr_window_show
-  # Close-to-tray policy flag (backend/sokol_shim.c g_hide_on_close):
+  # Close-to-tray policy flag (src/c_extensions/sokol_shim.c g_hide_on_close):
   # 1 = QUIT_REQUESTED hides the window instead of quitting.
   fun set_hide_on_close = egui_cr_set_hide_on_close(flag : Int32)
-  # Refuse-quit policy flag (backend/sokol_shim.c g_block_quit): 1 =
+  # Refuse-quit policy flag (src/c_extensions/sokol_shim.c g_block_quit): 1 =
   # QUIT_REQUESTED is cancelled — background tasks keep the process
   # alive when there is no tray to hide into.
   fun set_block_quit = egui_cr_set_block_quit(flag : Int32)
@@ -599,7 +599,7 @@ lib LibEguiCr
   fun sgl_disable_texture = egui_cr_sgl_disable_texture
 
   # in-memory image decode (the C side of the Egui::ImageCodec seam —
-  # see backend/sokol_shim.c; mem_free releases the decode buffer)
+  # see src/c_extensions/sokol_shim.c; mem_free releases the decode buffer)
   fun decode_rgba_mem = egui_cr_decode_rgba_mem(bytes : UInt8*, len : Int32,
                                                 w : Int32*, h : Int32*) : UInt8*
   fun image_info_mem = egui_cr_image_info_mem(bytes : UInt8*, len : Int32,
@@ -1127,7 +1127,7 @@ module Egui
       #     again — every sokol app gets it, no wiring.
       #   * sokol side (render thread, C) — a stacked frame-time bar
       #     graph painted over the replayed packet in C
-      #     (sh_bench_overlay in backend/sokol_shim.c): texture uploads
+      #     (sh_bench_overlay in src/c_extensions/sokol_shim.c): texture uploads
       #     / replay / vsync+swap per tick, plus the GPU execution time
       #     of the sokol_gfx frame itself (GL_TIME_ELAPSED, the purple
       #     segment — "is the GPU the bottleneck"). Its OWN flag:
@@ -1160,7 +1160,7 @@ module Egui
         # its own private Noto stack (Sokol#bench_hud_stack), BEFORE
         # the EGUI_NOFONTS selection — the HUD keeps its numbers on
         # screen in every renderer mode, like the C-side overlay's
-        # baked font (backend/bench_font.h).
+        # baked font (src/c_extensions/bench_font.h).
         FONT_FAMILY = "egui.bench"
         # The face both sides build from — the same file the C-side
         # bake script renders (scripts/make_bench_font.py).
@@ -2792,7 +2792,7 @@ module Egui
         end
 
         # Close-to-tray pair (X11 unmap / Win32 SW_HIDE / macOS NSApp
-        # hide — see backend/sokol_shim.c). The core port records the
+        # hide — see src/c_extensions/sokol_shim.c). The core port records the
         # hidden state; the sokol driver's quit interception lands in
         # the same C entry point.
         def hide : Nil
@@ -2992,12 +2992,12 @@ module Egui
       UNFOCUSED      = 18
       QUIT_REQUESTED = 21
       FILES_DROPPED  = 23
-      # The shim's synthesized pinch-zoom event (backend/sokol_shim.c,
+      # The shim's synthesized pinch-zoom event (src/c_extensions/sokol_shim.c,
       # SH_EVENT_PINCH) — not a sapp_event_type value. mx/my = centroid
       # in framebuffer pixels, sx = multiplicative zoom factor.
       PINCH = 100
       # The mods bit the touch shims set on the synthesized MOUSE_UP of a
-      # multitouch takeover (backend/sokol_shim.c, SH_MOD_TOUCH_CANCEL):
+      # multitouch takeover (src/c_extensions/sokol_shim.c, SH_MOD_TOUCH_CANCEL):
       # a second finger landed and the pinch swallowed the pointer — the
       # "release" is not the user lifting the finger, so no swipe commit
       # may ride the finger's velocity (Event#cancelled → InputState
@@ -3384,7 +3384,7 @@ module Egui
         Egui::ImageCodec.use(StbImageCodec.new)
         {% if flag?(:darwin) || flag?(:android) || flag?(:linux) || flag?(:win32) %}
           # Native camera capture (AVFoundation on macOS and iOS,
-          # camera2 NDK / V4L2 / Media Foundation — backend/camera.cr);
+          # camera2 NDK / V4L2 / Media Foundation — src/egui/driver/camera.cr);
           # the desktops without a shim keep the core default "not
           # implemented" implementation.
           Egui::Camera.use(Driver::NativeCam.new)
@@ -5108,7 +5108,7 @@ module Egui
       end
 
       # Platform safe-area insets in points for this frame — the
-      # backend/sokol_shim.c detector (UIKit safeAreaInsets on iOS,
+      # src/c_extensions/sokol_shim.c detector (UIKit safeAreaInsets on iOS,
       # WindowInsets via JNI on Android). nil on desktops: the no-op
       # there, RawInput.safe_area stays unset and Context keeps a
       # manual value (or the zero default).
@@ -5125,7 +5125,7 @@ module Egui
       end
 
       # On-screen keyboard height in points for this frame (0 = hidden) —
-      # the backend probe (backend/sokol_shim.c: IME insets via JNI on
+      # the backend probe (src/c_extensions/sokol_shim.c: IME insets via JNI on
       # Android, UIKeyboard notifications on iOS). nil on desktops: the
       # no-op there leaves RawInput.keyboard_height unset and a manual
       # Context#keyboard_height= stays authoritative.
@@ -5137,7 +5137,7 @@ module Egui
         {% end %}
       end
 
-      # OS accessibility prefs for this frame (backend/sokol_shim.c
+      # OS accessibility prefs for this frame (src/c_extensions/sokol_shim.c
       # detector). nil on desktops: the no-op there leaves
       # RawInput.font_scale/reduced_motion unset and a manual
       # Context#font_scale= / #reduced_motion= stays authoritative.
@@ -5560,7 +5560,7 @@ module Egui
       # (Crystal has no thread interruption, and an unwind across C
       # frames is UB), so the window appears on the first frame that
       # DOES run after the hang — and if none ever runs, the C tier
-      # (egui_cr_wd_* in backend/sokol_shim.c, 10 s) aborts as the last
+      # (egui_cr_wd_* in src/c_extensions/sokol_shim.c, 10 s) aborts as the last
       # resort, its OS crash dump carrying the stuck thread's stack.
       # The watchdog fiber runs on a dedicated Isolated execution
       # context (its own OS thread): it must not share a scheduler
@@ -5890,7 +5890,7 @@ module Egui
         # nothing in flight.
         Egui::Mvc.pump_pass
         # Same slot for native reader fibers (PTY sessions) — nil (a
-        # no-op) unless backend/pty was required, and a no-op under the
+        # no-op) unless src/egui/driver/pty was required, and a no-op under the
         # detached loop where the scheduler runs naturally.
         Egui::Driver::Base.frame_scheduler_pass.try &.call
         {% if (flag?(:android) || flag?(:ios)) && !flag?(:qs_no_park) %}
@@ -7975,7 +7975,7 @@ module Egui
       # Full-circle tessellation segment count, using the same radius
       # cutoffs as upstream epaint (`Tessellator::add_circle`: 8/16/
       # 32/64/128). Small circles stay cheap, big ones stay round; the
-      # MSAA framebuffer (backend/sokol_shim.c, `msaa:`/EGUI_MSAA — 4x
+      # MSAA framebuffer (src/c_extensions/sokol_shim.c, `msaa:`/EGUI_MSAA — 4x
       # by default) smooths the edges.
       def self.circle_segments(radius : Float64) : Int32
         if radius <= 2.0

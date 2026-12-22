@@ -11,7 +11,7 @@
 # fed by the frame goes stale — the JOB must push. The port serializes
 # the store into a bundle and drives the installed implementation
 # directly (thread-safe; on Android the JNI worker thread — see
-# backend/sokol_shim.c sh_jni_run — carries the call, frames or no
+# src/c_extensions/sokol_shim.c sh_jni_run — carries the call, frames or no
 # frames).
 #
 # The lifecycle of the OS surface is refcounted by the ACTIVE tasks

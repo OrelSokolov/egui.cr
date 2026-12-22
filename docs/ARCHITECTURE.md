@@ -18,7 +18,7 @@ app (examples/)            requires src/egui + a driver file
        ├─ MVC backend      Router/Controller/Transport (mvc/)
        └─ Terminal seam    abstract Terminal::Backend
   └─ driver/               sokol.cr (2k lines), text.cr, crystalfonts.cr, …
-       └─ backend/*.c      shims linked into libegui_cr_sokol.a
+       └─ src/c_extensions/*.c      shims linked into libegui_cr_sokol.a
 ```
 
 ## What is already clean (keep these, extend by example)
@@ -57,7 +57,7 @@ contract; **C** is hygiene.
 All 17 examples call `Egui::Backend::Sokol.run(app, …)` (hello.cr:92,
 notepad.cr:570, paint.cr:1876, …). The namespace says "backend-agnostic
 module", the code says "sokol". Every app hard-requires
-`backend/sokol.cr` and links GL/X11 unconditionally. Swapping backends
+`src/egui/driver/sokol.cr` and links GL/X11 unconditionally. Swapping backends
 means editing every app; "egui-cr app" and "sokol app" are the same
 thing today.
 
@@ -110,7 +110,7 @@ exactly a font factory installed by the backend. Generalize it:
 
 ### A3. The shared text stack cannot be instantiated headless — and it's worked around, not fixed
 
-`backend/text.cr` (AtlasFonts, GlyphAtlas — the base of EVERY real font
+`src/egui/driver/text.cr` (AtlasFonts, GlyphAtlas — the base of EVERY real font
 stack) calls the native shim directly:
 
 - `GlyphAtlas#flush` → `LibEguiCr.atlas_create/atlas_update`
@@ -143,7 +143,7 @@ where text is concerned.
 implementation — sits in the CORE tree (`src/egui/terminal/`, required
 alongside pure files by convention); `pty_shim.o` happens to be
 archived into the same `libegui_cr_sokol.a` as the whole windowing
-backend (the `-l` flag is declared once, in `backend/sokol.cr` — every
+backend (the `-l` flag is declared once, in `src/egui/driver/sokol.cr` — every
 current consumer requires it too, and duplicating the annotation made
 ld warn about the repeated flag). A terminal embedder that never opens
 a window still links sokol, GL, X11, Xcursor — or must pass
@@ -153,7 +153,7 @@ depends on every other by packaging accident.
 
 **Fix:** split the static library per shim (`libegui_cr_pty.a`,
 `libegui_cr_sokol.a`), move `pty.cr` under
-`backend/` next to the other native implementations (it already
+`src/c_extensions/` next to the other native implementations (it already
 implements an existing core seam; nothing in `src/egui.cr` requires
 it — only `examples/terminal.cr:21` does). The Rakefile already
 compiles the shims separately; only archiving is shared.
@@ -265,7 +265,7 @@ window_frame.cr:3, 115; terminal/widget.cr:57; inspector.cr:826 — all
 name `Sokol.run` / `Sokol.register_font` / `Sokol.select_fonts` as the
 way to do things. After A1/A2 land these all lie. One doc sweep in the
 same PRs that introduce the facade; a doc-comment that names a backend
-class in `src/egui/**` (outside `backend/`) is a review flag from then
+class in `src/egui/**` (outside `src/c_extensions/`) is a review flag from then
 on.
 
 ### C2. Backend process-global singletons vs `multiwindow-plan.md`
@@ -307,7 +307,7 @@ Status at the sweep of steps 1/4/6: ✅ done, the rest pending.
 | 1 | ✅ `Egui.run` facade + example sweep | A1 | tiny | apps stop naming sokol |
 | 2 | Font registry → Context, `font_loader` factory generalized | A2 | medium | A2 + kills dual state; C1 partially |
 | 3 | `GlyphAtlas#flush` via `TextureRegistry`; stb lib split out | A3 | medium | font specs back into `crystal spec` |
-| 4 | ✅ Shim archive split + `pty.cr` → `backend/` | A4 | small (build) | embedders link what they use |
+| 4 | ✅ Shim archive split + `pty.cr` → `src/c_extensions/` | A4 | small (build) | embedders link what they use |
 | 5 | `Egui::Host` + `RunOptions`; run() policy moves core-side | B1-B3 | medium-large | B2 checklist becomes code; C2 headroom |
 | 6 | ✅ Retire `evented_pass` into the host tick | B4 | small | simpler Terminal seam |
 | 7 | Doc sweep of backend names in core | C1 | small, rides along with 1-2 | — |
@@ -324,7 +324,7 @@ sokol archive deliberately — `sokol.cr` itself requires it for the
 dev-only C rasterizer.
 
 Step 6 landed as `Egui::Runtime.frame_scheduler_pass` (runtime.cr):
-`backend/pty` installs the hook at require time, the frame loop calls
+`src/egui/driver/pty` installs the hook at require time, the frame loop calls
 it once per frame before `begin_frame`, and the `Terminal::Backend`
 seam method + its widget call are deleted. When step 5's `Host`
 lands, the call (and `AsyncDialogs.pump_pass`) move into

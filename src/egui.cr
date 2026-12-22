@@ -5,7 +5,7 @@
 #   RawInput → Context#begin_frame → app update (Ui, widgets) →
 #   Context#end_frame → paint commands → backend (sokol_gfx)
 #
-# The core (this file tree, minus backend/) is platform-pure and
+# The core (this file tree, minus src/c_extensions/) is platform-pure and
 # headless-testable; only src/egui/driver touches native code.
 
 require "set"

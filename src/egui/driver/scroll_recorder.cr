@@ -172,7 +172,7 @@ module Egui
     # EGUI_PRESENT_LOG packet stamp (sokol detached loop): the marker
     # rides the frame's packet to the render thread, which logs
     # (tick time, stamp) per present — the VISIBLE staircase from the
-    # screen side (see egui_cr_pkt_stamp_set in backend/sokol_shim.c).
+    # screen side (see egui_cr_pkt_stamp_set in src/c_extensions/sokol_shim.c).
     def self.stamp(y : Float64) : Nil
       LibEguiCr.pkt_stamp_set(y)
     end

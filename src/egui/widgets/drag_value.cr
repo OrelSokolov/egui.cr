@@ -104,7 +104,7 @@ module Egui
       unless editing
         # Not editing yet: any digit starts an edit session. Shortcut
         # combos are excluded — macOS reports Cmd+letter/digit as plain
-        # text input alongside the modifier (see backend/sokol CHAR).
+        # text input alongside the modifier (see src/egui/driver/sokol CHAR).
         if !input.text.empty? && !input.shortcut_modifiers_down? &&
            (input.text[0].ascii_number? || input.text == "-" || input.text == ".")
           buffer = input.text

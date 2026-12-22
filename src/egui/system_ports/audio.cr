@@ -21,7 +21,7 @@
 module Egui
   module SystemPorts
     module Audio
-      # Native playback runner installed by backend/audio.cr.
+      # Native playback runner installed by src/egui/driver/audio.cr.
       @@runner : Runner?
 
       # The last failure's stage+reason ("engine init failed: ..."),

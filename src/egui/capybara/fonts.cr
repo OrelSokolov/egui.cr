@@ -4,7 +4,7 @@
 # installs it into a Context, then hooks `Raster`'s text renderer so
 # TextCmds composite through the same glyph atlas the sokol backend walks
 # (one `Fonts#walk` per command; coverage straight out of the CPU-side
-# atlas — see backend/text.cr). Without this file, screenshots still
+# atlas — see src/egui/driver/text.cr). Without this file, screenshots still
 # render shapes but text shows as extent boxes.
 #
 #   require "egui/capybara"
@@ -156,7 +156,7 @@ class Egui::Capybara::Raster
       h = g.h
       w = g.w
       # An affine stamp (paint-only CSS transform — the GPU path folds
-      # it into the sgl modelview, see backend/sokol.cr #paint):
+      # it into the sgl modelview, see src/egui/driver/sokol.cr #paint):
       # composite the glyph INVERSE-mapped — each target pixel of the
       # transformed bbox bilinear-samples the glyph coverage. Before
       # this the headless raster painted rotated text at its

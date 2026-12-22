@@ -642,7 +642,7 @@ same core (see `docs/TERMINAL.md` for the full picture): a pure-Crystal
 VT500 engine (parser, grid with scrollback, SGR, selection, key
 encoding), the `TermView` widget (`ui.terminal(session)`), and a
 native PTY — POSIX ptys on Linux/macOS, ConPTY on Windows — compiled
-from `backend/pty_shim.c` into the existing native library by
+from `src/c_extensions/pty_shim.c` into the existing native library by
 `rake build:native`. `./bin/apps/terminal` is a tabbed terminal: per-tab
 shells, OSC-driven tab titles, closable tabs, mouse selection and
 scrollback. The engine is headless-spec'd (`spec/terminal_spec.cr`,

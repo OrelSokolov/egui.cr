@@ -6,7 +6,7 @@
 #   AndroidBuilder  → builds/<name>.apk     (src/egui/cmd/android.cr)
 #   IosBuilder      → builds/<name>.app     (src/egui/cmd/ios.cr)
 #
-# The framework checkout (backend/, vendor/, etc/, templates/) is
+# The framework checkout (src/c_extensions/, vendor/, etc/, templates/) is
 # resolved once here: octo.yml `framework:` when set, otherwise the
 # checkout that owns this compiled octo binary. The apps themselves
 # resolve `require "egui/..."` through the CRYSTAL_PATH the builders
@@ -17,6 +17,7 @@
 require "file_utils"
 require "./config"
 require "./gogc"
+require "./provision"
 
 module Egui
   module Cmd
@@ -33,7 +34,7 @@ module Egui
                      @project_dir : String = Dir.current)
         fw = @config.framework || FRAMEWORK_ROOT
         @framework_dir = File.expand_path(fw, @project_dir)
-        unless File.file?(File.join(@framework_dir, "backend", "sokol_shim.c"))
+        unless File.file?(File.join(@framework_dir, "src", "c_extensions", "sokol_shim.c"))
           raise "framework not found at #{@framework_dir} (octo.yml framework:) — expected the egui.cr checkout"
         end
       end
@@ -91,6 +92,25 @@ module Egui
         Dir.glob(File.join(app, "**", "*.cr"))
           .map { |f| f[(project_dir.size + 1)..] }
           .sort_by { |rel| {rel.count('/'), rel} }
+      end
+
+      # Compile the project's C sources (octo.yml c_extensions) into
+      # build/<platform>/c_ext/*.o. The compile lambda supplies the
+      # toolchain and its flags (host cc for desktop, NDK-clang for
+      # Android, cc -target -isysroot for iOS — plus any -I the
+      # target's openssl headers live under); objects are cached on
+      # mtime (stale?). Returns the object paths in list order.
+      def compile_c_extensions(platform : String,
+                               &compile : Array(String) -> Nil) : Array(String)
+        bdir = File.join(build_root, platform, "c_ext")
+        config.c_extensions.map do |rel|
+          src = File.expand_path(rel, project_dir)
+          raise "c_extensions entry not found: #{src}" unless File.file?(src)
+          o = File.join(bdir, File.basename(rel).sub(/\.c$/, "") + ".o")
+          Dir.mkdir_p(bdir)
+          compile.call(["-c", src, "-o", o]) if stale?(o, src)
+          o
+        end
       end
 
       # Rebuild `obj` when `src` (or any of `deps` — headers/includes)
@@ -183,6 +203,49 @@ module Egui
           Cmd.run("rake", "build:native", cwd: framework_dir)
         end
 
+        # openssl: true — the host static stack, provisioned into the
+        # framework's etc/host-libs/<os-arch> by the AppLibs recipes
+        # (the android/ios builders link their stacks into EVERY
+        # artifact — unused archives pull no members; the desktop
+        # default stays zero-dependency, so this is opt-in). Static
+        # linking removes the brew/apt runtime dependency, and the
+        # absolute .a paths reach the compile-time macro_run sublinks
+        # too (they see --link-flags but not pkg-config auto-adds).
+        host_statics = [] of String
+        ossl_inc : String? = nil
+        ossl_libdir : String? = nil
+        pc_path : String? = nil
+        if config.openssl
+          {% if flag?(:windows) %}
+            raise "openssl: true on the Windows host is not supported yet — build the libs with vcpkg and pass them through host_libs (-L/-l entries pass verbatim)"
+          {% else %}
+            spec = AppLibs.host_spec(framework_dir)
+            host_statics = AppLibs.provision(framework_dir, spec,
+                                             only: %w[openssl evp_shim])
+            ossl_inc = File.join(spec.libs_dir, "openssl", "include")
+            ossl_libdir = File.join(spec.libs_dir, "openssl", "lib")
+            pc = File.join(spec.libs_dir, "openssl", "lib", "pkgconfig")
+            pc_path = pc if File.directory?(pc)
+          {% end %}
+        end
+
+        # the project's own C (octo.yml c_extensions): compiled with
+        # the host cc right here — the android/ios builders
+        # cross-compile the same list with their own toolchains. The
+        # openssl -I matters for shims calling into the provisioned
+        # stack (the quick-sync cert-generation pattern).
+        inc = ossl_inc
+        evp_linked = !host_statics.empty?
+        c_ext = compile_c_extensions("host") do |args|
+          flags = ["-O2", "-fPIC"] of String
+          # EGUI_EVP_SHIM_LINKED: the evp_shim object ships with the
+          # provisioned statics — app C must NOT define the same
+          # deprecated aliases (duplicate symbol).
+          flags << "-DEGUI_EVP_SHIM_LINKED" if evp_linked
+          flags << "-I#{inc}" if inc
+          Cmd.run_args("cc", flags + args)
+        end
+
         args = ["build"]
         args << "--release" if release
         args << "-Dexecution_context" if macos?
@@ -192,10 +255,15 @@ module Egui
         # required before the app) — the entry itself stays unchanged.
         args << (gogc ? Gogc.wrapper(project_dir, config.entry) : config.entry)
         args.concat(app_sources) # app/ code after the entry (see app_sources)
-        args << "--link-flags" << host_link_flags
+        args << "--link-flags" << host_link_flags(host_statics + c_ext, ossl_libdir)
 
         env = gogc ? Gogc.build_env(framework_dir, project_dir)
                    : {"CRYSTAL_PATH" => crystal_path}
+        # PKG_CONFIG_PATH at the provisioned openssl (the android
+        # contract): the stdlib's compile-time version probe then
+        # binds the SAME openssl the binary links, and its auto-link
+        # flags resolve inside the static-only prefix.
+        env = env.merge({"PKG_CONFIG_PATH" => pc_path}) if pc_path
         Cmd.run_args(gogc ? Gogc.crystal : Cmd.crystal, args, cwd: project_dir,
                      env: env)
         # Assets ride with the artifact (Egui::Assets.path resolves
@@ -212,10 +280,20 @@ module Egui
         {{ flag?(:darwin) }}
       end
 
-      private def host_link_flags : String
+      private def host_link_flags(extra : Array(String) = [] of String,
+                                  ossl_libdir : String? = nil) : String
         flags = [File.join(framework_dir, "lib", "libegui_cr_sokol.a"),
                  "-L#{File.join(framework_dir, "lib")}"]
-        # The project's own C (octo.yml host_libs): host twin of
+        # The provisioned openssl FIRST in the -L order: the stdlib's
+        # pkg-config fallback emits plain -lssl/-lcrypto, and the
+        # static-only prefix must win the search before /opt/homebrew/
+        # lib (below) hands out brew's current dylib.
+        flags << "-L#{ossl_libdir}" if ossl_libdir
+        # The provisioned static stack (openssl: true) + the compiled
+        # c_extensions objects — absolute paths, dependents before
+        # dependencies (evp_shim before libssl/libcrypto).
+        flags.concat(extra)
+        # The project's PREBUILT C (octo.yml host_libs): host twin of
         # android_libs/ios_libs. Entries starting with "-" pass
         # verbatim (linker flags — e.g. -l/-L for the project's
         # libraries); everything else is a path relative to the
@@ -224,7 +302,8 @@ module Egui
         # checked. -l/-L belong here too when a host_libs object
         # needs its shared libs: the flags reach the compile-time
         # macro_run sublinks, which get --link-flags but NOT the
-        # pkg-config auto-adds the final binary gets.
+        # pkg-config auto-adds the final binary gets. For C SOURCES
+        # use c_extensions instead — the builder compiles those.
         config.host_libs.each do |l|
           if l.starts_with?("-")
             flags << l

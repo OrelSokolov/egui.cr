@@ -25,7 +25,7 @@ egui-cr equivalents:
 | epaint (subset: paint list) | `src/egui/painter.cr` (RectCmd/TextCmd/NoopCmd) |
 | epaint Fonts/Galley | `src/egui/fonts.cr` + backend `CrystalFonts` (primary; `FreetypeFonts` dev accelerator) |
 | egui core | `src/egui/{id,sense,input,memory,response,layout,style,ui,context,app}.cr`, `src/egui/widgets/*` |
-| egui-winit + renderer | `backend/sokol_shim.c` + `src/egui/driver/sokol.cr` (sokol_app events, sokol_gfx/sokol_gl rendering, fontstash text) |
+| egui-winit + renderer | `src/c_extensions/sokol_shim.c` + `src/egui/driver/sokol.cr` (sokol_app events, sokol_gfx/sokol_gl rendering, fontstash text) |
 | eframe | `Egui::App` + `Egui::Backend::Sokol.run` |
 
 ## 2. The frame loop (upstream `Context::begin_pass`/`end_pass`)
@@ -170,7 +170,7 @@ Upstream: winit event loop + glow/wgpu renderer + repaint scheduling
 via `ViewportOutput::repaint_delay`. egui-cr slice 1: sokol_app
 window/GL context (X11, `SOKOL_NO_ENTRY` + `sapp_run` driven from
 Crystal `main`), sokol_gfx pass per frame, sokol_gl quads for rects,
-the Crystal text stack (`backend/text.cr`) for text — see section 10 —
+the Crystal text stack (`src/egui/driver/text.cr`) for text — see section 10 —
 continuous repaint (vsync). On-demand repaint (`request_repaint`) is
 the next backend step.
 
@@ -204,7 +204,7 @@ eframe/winit integration, adapted to sokol:
   `Button#cursor(icon)` overrides per widget. Hyperlink → pointer,
   TextEdit → text, DragValue → ew-resize, window resize grip →
   nwse-resize.
-- Backend (`backend/sokol_shim.c`, `src/egui/driver/sokol.cr`): the
+- Backend (`src/c_extensions/sokol_shim.c`, `src/egui/driver/sokol.cr`): the
   eframe→winit role. Crystal applies `ctx.cursor_icon` when it
   changes; the shim's `egui_cr_set_cursor(css_name)` is the
   cross-platform adapter — X11: `XcursorLibraryLoadCursor` by CSS
@@ -340,7 +340,7 @@ the runtime path. Three backends share it:
   blending), quads snapped to whole screen pixels, fractional advances
   + kerning (fontstash rounded advances to whole pixels, which made
   letter spacing uneven).
-- Backend selection (`backend/sokol.cr` `fonts_from_system`):
+- Backend selection (`src/egui/driver/sokol.cr` `fonts_from_system`):
   `CrystalFonts` → built-in `MonospaceFonts` (stub) — the port is the
   only real stack and wins whenever it can parse a system font; dev
   builds with `C_EXTENSIONS` try the C-FFI `FreetypeFonts` first (same

@@ -1,6 +1,6 @@
 # Pure-Crystal NanoSVG rasterizer — the ../nanosvg.cr shard, a
 # faithful port of the C library (byte-identical output on the test
-# artwork). Contract twin of backend/nanosvg.cr (the C shim):
+# artwork). Contract twin of src/egui/driver/nanosvg.cr (the C shim):
 # `rasterize(source, tint, w, h)` → straight-alpha RGBA8 bytes, or
 # nil when the source has no usable intrinsic size.
 #

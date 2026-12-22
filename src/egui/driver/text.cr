@@ -6,10 +6,10 @@
 #     a {glyph id, size} glyph cache and one
 #     walk (fractional advances + kerning) used by both measure and draw.
 #     Draw-side, glyph quads snap to whole screen pixels.
-#   * CrystalFonts (backend/crystalfonts.cr) — the primary backend: the
+#   * CrystalFonts (src/egui/driver/crystalfonts.cr) — the primary backend: the
 #     freetype-cr GitHub shard (SFNT + ttinterp hinter + ftgrays
 #     rasterizer, pure Crystal). What release builds always run on.
-#   * FreetypeFonts (backend/freetype.cr) — a C-FFI binding of the system
+#   * FreetypeFonts (src/egui/driver/freetype.cr) — a C-FFI binding of the system
 #     libfreetype: real hinted bitmaps, used as a DEV-build accelerator
 #     behind C_EXTENSIONS (debug codegen is 10-100x slower; the C library
 #     is fast regardless of Crystal's flags).

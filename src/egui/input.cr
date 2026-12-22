@@ -189,7 +189,7 @@ module Egui
     # True when this RELEASE is a multitouch takeover, not the user
     # lifting the finger (the touch shims mark the synthesized MOUSE_UP
     # of a second finger landing — the pinch takes the gesture over;
-    # see backend/sokol_shim.c SH_MOD_TOUCH_CANCEL). The interaction
+    # see src/c_extensions/sokol_shim.c SH_MOD_TOUCH_CANCEL). The interaction
     # layer ends the drag without the release commit: no swipe flick
     # rides the finger's velocity, no click fires.
     getter? cancelled : Bool

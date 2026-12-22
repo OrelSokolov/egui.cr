@@ -1,4 +1,4 @@
-# rlottie C shim binding (backend/rlottie_shim.c + the CMake-built
+# rlottie C shim binding (src/c_extensions/rlottie_shim.c + the CMake-built
 # librlottie.a) — the Renderer seam implementation for Lottie::Player.
 #
 # OPT-IN: apps require this file explicitly ("egui/driver/rlottie"),

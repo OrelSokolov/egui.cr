@@ -1,10 +1,10 @@
 # C-FFI FreeType backend — a DEV-build accelerator (behind
-# C_EXTENSIONS / USE_C_EXTENSIONS=1 in .env, see backend/text.cr).
+# C_EXTENSIONS / USE_C_EXTENSIONS=1 in .env, see src/egui/driver/text.cr).
 # FT_Load_Glyph
 # with FT_LOAD_DEFAULT | FT_LOAD_RENDER gives hinted 8-bit coverage bitmaps вЂ”
 # the TrueType/CFF hinters snap stem edges to the pixel grid properly, which
 # is fast regardless of Crystal's flags). Release builds run the
-# pure-Crystal twin (CrystalFonts, backend/crystalfonts.cr — the
+# pure-Crystal twin (CrystalFonts, src/egui/driver/crystalfonts.cr — the
 # freetype-cr GitHub shard); output is identical, this is only
 # faster under debug codegen.
 #

@@ -1,6 +1,6 @@
 # PTY bindings + Session — the native Terminal::Backend.
 #
-# The shim (backend/pty_shim.c, archived into its own libegui_cr_pty
+# The shim (src/c_extensions/pty_shim.c, archived into its own libegui_cr_pty
 # native library — windowless embedders link no sokol/GL) provides one
 # API over POSIX ptys (Linux/macOS) and ConPTY (Windows). Two data
 # paths, both fiber-scheduler-friendly:
@@ -29,7 +29,7 @@
 # mobile build scripts never compile/link the pty shim. Fail the build
 # loudly here instead of dying at link time with missing symbols.
 {% if flag?(:android) || flag?(:ios) %}
-  {% raise "egui-cr: backend/pty (Terminal::Session) is not available on mobile — no fork/exec or ptmx in the app sandbox. The terminal widget itself compiles; feed it a custom Terminal::Backend if you need one." %}
+  {% raise "egui-cr: src/egui/driver/pty (Terminal::Session) is not available on mobile — no fork/exec or ptmx in the app sandbox. The terminal widget itself compiles; feed it a custom Terminal::Backend if you need one." %}
 {% end %}
 
 @[Link("egui_cr_pty")]

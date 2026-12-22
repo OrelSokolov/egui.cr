@@ -20,7 +20,7 @@
 module Egui
   module SystemPorts
     module Microphone
-      # Native capture runner installed by backend/audio.cr.
+      # Native capture runner installed by src/egui/driver/audio.cr.
       @@runner : Runner?
 
       @@last_error : String?

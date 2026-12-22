@@ -6,7 +6,7 @@ replaced by a tiny C shim), ready for tab integration
 (`examples/terminal.cr` is a working tabbed terminal).
 
 ```
-backend/pty_shim.c            POSIX ptys (Linux/macOS) + ConPTY (Windows)
+src/c_extensions/pty_shim.c            POSIX ptys (Linux/macOS) + ConPTY (Windows)
 src/egui/terminal/
   theme.cr                    SGR color space (16/256/RGB) + palette
   cell.cr                     grid cell, attribute flags, char width
@@ -26,7 +26,7 @@ examples/terminal.cr          tabbed terminal app
 
 The core (`theme`…`keymap` + `widget`) is platform-pure and required
 from `src/egui.cr`; `pty.cr` calls into the native library (whose
-`-l` flag `backend/sokol.cr` declares), so apps require it explicitly:
+`-l` flag `src/egui/driver/sokol.cr` declares), so apps require it explicitly:
 `require "egui/driver/pty"`.
 
 ## PTY, per platform

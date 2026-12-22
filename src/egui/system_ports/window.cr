@@ -3,7 +3,7 @@
 # (the close-to-tray pair — see SystemPorts::Tray.hide_on_close).
 #
 # Title and fullscreen delegate to sokol_app directly; resize/move/
-# minimize/maximize/icon/hide/show go through backend/sokol_shim.c
+# minimize/maximize/icon/hide/show go through src/c_extensions/sokol_shim.c
 # (X11 core protocol + _NET_WM_STATE, Win32, AppKit on macOS). The
 # default implementation is a headless no-op; the backend installs the
 # real one.

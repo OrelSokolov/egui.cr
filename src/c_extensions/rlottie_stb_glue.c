@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-// stb_image (implemented in backend/sokol_shim.c)
+// stb_image (implemented in src/c_extensions/sokol_shim.c)
 unsigned char *stbi_load(char const *filename, int *x, int *y,
                          int *comp, int req_comp);
 unsigned char *stbi_load_from_memory(unsigned char const *buffer, int len,

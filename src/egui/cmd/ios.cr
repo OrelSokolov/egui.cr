@@ -18,10 +18,15 @@
 # conventions); override with the OCTO_IOS_CRYSTAL env or the
 # ios_crystal: octo.yml field. The static runtime deps come from
 # scripts/build_ios_deps.sh → etc/aarch64-apple-ios{,-device}
-# (gitignored — rebuild on a fresh checkout).
+# (gitignored — rebuild on a fresh checkout). The app static stack
+# (openssl/sqlite/yaml/evp_shim — the android twin) is provisioned
+# automatically into etc/aarch64-apple-ios{,-device}/app-libs by the
+# AppLibs recipes (src/egui/cmd/provision.cr): no per-project rake
+# recipes needed.
 
 require "./builder"
 require "./appicon"
+require "./provision"
 
 module Egui
   module Cmd
@@ -68,15 +73,40 @@ module Egui
         Dir.mkdir_p(app_dir)
         Dir.mkdir_p(output_root)
 
+        # 0) the default static stack — openssl/sqlite/yaml/evp_shim,
+        #    provisioned by the shared AppLibs recipes into
+        #    etc/aarch64-apple-ios{-device}/app-libs (the android
+        #    twin: etc/arm64-v8a/android-libs), linked into every
+        #    executable. Idempotent: first provision ~2 min.
+        app_libs = File.join(framework_dir, "etc",
+                             device ? "aarch64-apple-ios-device" : "aarch64-apple-ios",
+                             "app-libs")
+        statics = AppLibs.provision(framework_dir,
+          AppLibs.ios_spec(framework_dir, sdk, device))
+
+        # 0b) the project's own C (octo.yml c_extensions), compiled
+        #     with the iOS toolchain — the host twin runs in
+        #     HostBuilder, the android one in AndroidBuilder. -I at
+        #     the provisioned openssl (same headers the executable
+        #     links).
+        ci = File.join(app_libs, "openssl", "include")
+        c_ext = compile_c_extensions(device ? "ios-device" : "ios") do |args|
+          # EGUI_EVP_SHIM_LINKED: the framework's evp_shim object is
+          # linked into every executable — app C must NOT define the
+          # same deprecated aliases (duplicate symbol).
+          Cmd.run_args("cc", ["-O2", "-target", target, "-isysroot", sdk,
+                  "-DGLES_SILENCE_DEPRECATION", "-DEGUI_EVP_SHIM_LINKED",
+                  "-I#{ci}"] + args)
+        end
+
         # 1) cross-compile (iOS crystal; stdlib = its own src, so
         #    CRYSTAL_PATH is rebuilt rather than prepended).
-        #    -Dwithout_openssl by default (no libssl in the bundle);
-        #    openssl: true keeps the LibSSL/LibCrypto bindings — the
-        #    app then links its own static libs through ios_libs (the
-        #    same contract as android_libs).
+        #    NO -Dwithout_openssl (the android contract): the stdlib
+        #    OpenSSL bindings compile everywhere and the bundle links
+        #    the framework's provisioned statics — an app that never
+        #    touches them pulls no archive members.
         app_o = File.join(bdir, "app.o")
         args = ["build", "--cross-compile", "--target=#{target}"]
-        args << "-Dwithout_openssl" unless config.openssl
         # ALLOC_TRACER=1: GC allocation tracer (dev profiling, the
         # allocations_tracer.cr shard; on a simulator the log lands on
         # the app's stderr — capture with `simctl launch --console-std`).
@@ -93,15 +123,29 @@ module Egui
         args << "--release" if release
         args << "-o" << app_o << config.entry
         args.concat(app_sources) # app/ code after the entry (see Builder#app_sources)
-        Cmd.run_args(crystal, args, cwd: project_dir,
-                     env: {"CRYSTAL_PATH" => ios_crystal_path})
+        # PKG_CONFIG_PATH at the provisioned openssl (the android
+        # contract, android.cr): the stdlib's compile-time version
+        # probe then detects the SAME openssl the bundle links (3.3.2)
+        # and binds matching symbol names.
+        crystal_env = {"CRYSTAL_PATH" => ios_crystal_path}
+        pc = File.join(app_libs, "openssl", "lib", "pkgconfig")
+        crystal_env = crystal_env.merge({"PKG_CONFIG_PATH" => pc}) if File.directory?(pc)
+        # LIBRARY_PATH: the compile-time macro_run sublinks (codegen
+        # active_record_cr) link on the HOST with -lyaml, and brew's
+        # libyaml is outside ld's default search in non-interactive
+        # shells (the old rake ios wrapper's workaround, now octo's).
+        if {{ flag?(:darwin) }}
+          crystal_env = crystal_env.merge({"LIBRARY_PATH" =>
+            ["/opt/homebrew/lib", ENV["LIBRARY_PATH"]?].compact.join(':')})
+        end
+        Cmd.run_args(crystal, args, cwd: project_dir, env: crystal_env)
 
         # 2) native shims (sokol as Objective-C — the UIKit backend)
         shim_a = File.join(bdir, "libegui_cr_sokol_ios.a")
         sokol_o = File.join(bdir, "sokol_shim_ios.o")
         nanosvg_o = File.join(bdir, "nanosvg_shim_ios.o")
-        sokol_c = File.join(framework_dir, "backend", "sokol_shim.c")
-        nanosvg_c = File.join(framework_dir, "backend", "nanosvg_shim.c")
+        sokol_c = File.join(framework_dir, "src", "c_extensions", "sokol_shim.c")
+        nanosvg_c = File.join(framework_dir, "src", "c_extensions", "nanosvg_shim.c")
         cc_args = ["-O2", "-target", target, "-isysroot", sdk, "-DGLES_SILENCE_DEPRECATION"]
         if stale?(sokol_o, sokol_c)
           Cmd.run_args("cc", cc_args + ["-x", "objective-c",
@@ -120,10 +164,11 @@ module Egui
         end
 
         # 3) link — the phase-4 shape: main.c bootstrap + app.o +
-        #    shims + static runtimes + the UIKit/Metal frameworks.
+        #    shims + static runtimes + the provisioned static stack
+        #    + the UIKit/Metal frameworks.
         #    ios_libs (octo.yml): app-owned cross-built .o/.a inputs
-        #    (e.g. static sqlite/openssl) — paths relative to the project,
-        #    mirroring android_libs.
+        #    (paths relative to the project) — for libraries OUTSIDE
+        #    the default stack; the stack itself is provisioned.
         exec_path = File.join(app_dir, config.name)
         deps = File.join(framework_dir, "etc",
                          device ? "aarch64-apple-ios-device" : "aarch64-apple-ios")
@@ -139,7 +184,7 @@ module Egui
                 "-DGLES_SILENCE_DEPRECATION",
                 File.join(assets_dir, "ios", "main.c"), app_o, shim_a,
                 File.join(deps, "libgc.a"), File.join(deps, "libpcre2-8.a")] +
-                extra_libs + [
+                statics + c_ext + extra_libs + [
                 "-liconv", "-lz",
                 "-framework", "UIKit", "-framework", "Foundation",
                 "-framework", "Metal",

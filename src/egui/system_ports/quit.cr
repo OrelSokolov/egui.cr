@@ -3,7 +3,7 @@
 # `ControlFlow::Exit`; sokol: `sapp_quit`).
 #
 # The core stays headless: `Quit.quit!` delegates to an installable
-# implementation; the backend (backend/sokol.cr) wires it to the native
+# implementation; the backend (src/egui/driver/sokol.cr) wires it to the native
 # call, specs run against the no-op default.
 
 module Egui

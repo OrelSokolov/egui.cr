@@ -1887,7 +1887,7 @@ module Egui
 
     # Draw text with `pos` as the LEFT-CENTER of the text bounding box
     # (upstream anchors at the galley's left edge + baseline; backends
-    # convert using their font metrics — see backend/sokol/fontstash).
+    # convert using their font metrics — see src/egui/driver/sokol.cr#fontstash).
     # `family:` draws through that named stack (`Context#fonts_for`);
     # nil uses the primary one. `bold:`/`italic:` draw through the
     # primary stack's REAL variant faces (a missing variant degrades to

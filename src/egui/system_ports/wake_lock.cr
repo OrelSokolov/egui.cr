@@ -12,7 +12,7 @@
 module Egui
   module SystemPorts
     module WakeLock
-      # Desktop native runner installed by backend/sokol.cr (the shim's
+      # Desktop native runner installed by src/egui/driver/sokol.cr (the shim's
       # egui_cr_wakelock_* — macOS IOPMAssertion / Windows execution
       # state). Nil on Linux and headless builds.
       @@runner : {acquire: Proc(String, Bool), release: Proc(Nil)}?

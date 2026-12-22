@@ -32,7 +32,7 @@
 # Desktop/headless builds keep the no-op default (`supported?` false):
 # the Android implementation (driver/mobile_tray_android.cr, wired by
 # the sokol driver) bridges to EguiCrTrayService through the sysport
-# JNI surface in backend/sokol_shim.c. The app MUST also ship the
+# JNI surface in src/c_extensions/sokol_shim.c. The app MUST also ship the
 # surface's prerequisites — octo.yml `foreground_service` (the
 # FOREGROUND_SERVICE + FGS_SPECIAL_USE permissions) and the manifest's
 # service declaration, both provided by the framework's Android

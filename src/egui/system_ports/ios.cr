@@ -1,5 +1,5 @@
 # iOS system-ports bridge: the UIKit surface behind the ports when the
-# app runs under the sokol iOS backend (SH_IOS in backend/sokol_shim.c).
+# app runs under the sokol iOS backend (SH_IOS in src/c_extensions/sokol_shim.c).
 #
 # Crystal's frame thread calls the egui_cr_ios_* functions, which drive
 # UIKit straight — the app is single-threaded and sokol's frame callback

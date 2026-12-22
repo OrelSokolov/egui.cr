@@ -1,5 +1,5 @@
 # Terminal backend seam: everything the TermView needs from a
-# PTY-backed terminal session. `Session` (backend/pty.cr) is the
+# PTY-backed terminal session. `Session` (src/egui/driver/pty.cr) is the
 # native implementation; specs and tests drive it with a fake.
 
 module Egui

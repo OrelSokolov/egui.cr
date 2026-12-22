@@ -3,10 +3,10 @@
 # dumps) behind the Egui::Lottie::Renderer seam. This is the DEFAULT
 # pixel source for `ui.lottie`: pure Crystal, no LOTTIE feature
 # flag, no C++ runtime — it builds everywhere Crystal does, mobile
-# included. The rlottie C shim (backend/rlottie.cr) stays in the
+# included. The rlottie C shim (src/egui/driver/rlottie.cr) stays in the
 # tree as the dev A/B reference (the external_rasterizer pattern).
 #
-# Parsed animations are memoized per source (backend/rlottie.cr
+# Parsed animations are memoized per source (src/egui/driver/rlottie.cr
 # pattern): `ui.lottie` builds a fresh Player-feeding widget every
 # frame, and the parse is the expensive step. Entries live for the
 # process lifetime — bounded by the set of distinct sources an app

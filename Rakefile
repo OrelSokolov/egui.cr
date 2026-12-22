@@ -175,12 +175,12 @@ file NATIVE_BACKEND_STAMP do
 end
 
 # Headers each shim pulls in (see its #include block) — an edited vendor
-# header must trigger a recompile, not just an edited backend/*.c.
+# header must trigger a recompile, not just an edited src/c_extensions/*.c.
 SHIM_HEADERS = {
   "sokol_shim" => %w[
-    backend/bench_font.h
-    backend/shaders/video_quad_spv.h
-    backend/shaders/sdf_mask_spv.h
+    src/c_extensions/bench_font.h
+    src/c_extensions/shaders/video_quad_spv.h
+    src/c_extensions/shaders/sdf_mask_spv.h
     vendor/sokol/sokol_app.h
     vendor/sokol/sokol_gfx.h
     vendor/sokol/sokol_glue.h
@@ -210,7 +210,7 @@ end
 SHIM_HEADERS.each do |shim, headers|
   obj = "lib/#{shim}#{OBJ_EXT}"
   # the backend stamp gates the sokol shim: a BACKEND flip recompiles it
-  prereqs = ["backend/#{shim}.c"] + headers
+  prereqs = ["src/c_extensions/#{shim}.c"] + headers
   prereqs << NATIVE_BACKEND_STAMP if shim == "sokol_shim"
   file obj => prereqs do    FileUtils.mkdir_p("lib")
     if WINDOWS
@@ -223,7 +223,7 @@ SHIM_HEADERS.each do |shim, headers|
       msvc(
         # /MD: match Crystal's windows-msvc binaries (dynamic CRT) — avoids
         # the LNK4098 LIBCMT clash and two-CRT havoc at runtime.
-        "cl /nologo /O2 /MD /std:c11 /c backend\\#{shim}.c #{includes} " \
+        "cl /nologo /O2 /MD /std:c11 /c src\\c_extensions\\#{shim}.c #{includes} " \
         "/Fo#{obj.tr('/', '\\')}"
       )
     else
@@ -231,13 +231,13 @@ SHIM_HEADERS.each do |shim, headers|
       # shim must be compiled as ObjC even though it is a .c file.
       args = case shim
         when "sokol_shim"
-          "#{DARWIN ? "-x objective-c" : ""} -Ivendor/sokol -Ivendor/fontstash -Ivendor -Ibackend/shaders " \
+          "#{DARWIN ? "-x objective-c" : ""} -Ivendor/sokol -Ivendor/fontstash -Ivendor -Isrc/c_extensions/shaders " \
           "#{" -DSOKOL_VULKAN" if VULKAN}#{" -DSOKOL_METAL" if METAL}"
         when "nanosvg_shim"      then "-Ivendor/nanosvg"
         when "rlottie_shim"      then "-Ivendor/rlottie/inc"
         else ""
       end
-      sh "cc -O2 #{args} -c backend/#{shim}.c -o #{obj}"
+      sh "cc -O2 #{args} -c src/c_extensions/#{shim}.c -o #{obj}"
     end
   end
 end
@@ -253,7 +253,7 @@ end
 # libavcodec 61 / libavutil 59 — FFmpeg 7.1.x; never point these probes
 # at a newer major). The desktop link may still resolve to a newer
 # system FFmpeg (Homebrew: 9.x) — the fields whose offsets drift between
-# majors are read through the C accessors in backend/video_pool.c
+# majors are read through the C accessors in src/c_extensions/video_pool.c
 # (LibVideoPool.frame_*/cctx_*), the rest of the structs stay 7.1-pinned
 # and unused fields must stay unused. Also holds the avformat/avcodec/...
 # import libs the video example's @[Link]s resolve against, and the
@@ -272,7 +272,7 @@ def ffmpeg_include_flag
   dir ? "-I#{dir}" : nil
 end
 
-# Video-pool helper archive (backend/video_pool.c): avutil-linked C kept
+# Video-pool helper archive (src/c_extensions/video_pool.c): avutil-linked C kept
 # out of the core shim — only the video example links it (see the link
 # flags in #build_examples). The libva export/sync bodies are Linux-only
 # (#ifdef'd in the source); on macOS/Windows the generic hwcontext pool
@@ -282,14 +282,14 @@ VIDEO_POOL_OBJ = "lib/video_pool#{OBJ_EXT}"
 # POSIX ld -l form below), and Crystal's .lib locate check matches:
 # drop the prefix like the other Windows archives (egui_cr_sokol.lib).
 VIDEO_POOL_LIB = WINDOWS ? "lib/egui_video.lib" : "lib/libegui_video.a"
-file VIDEO_POOL_OBJ => ["backend/video_pool.c"] do
+file VIDEO_POOL_OBJ => ["src/c_extensions/video_pool.c"] do
   FileUtils.mkdir_p("lib")
   inc = ffmpeg_include_flag || ""
   if WINDOWS
-    msvc("cl /nologo /O2 /MD /std:c11 /c backend\\video_pool.c #{inc} " \
+    msvc("cl /nologo /O2 /MD /std:c11 /c src\\c_extensions\\video_pool.c #{inc} " \
          "/Fo#{VIDEO_POOL_OBJ.tr('/', '\\')}")
   else
-    sh "cc -O2 #{inc} -c backend/video_pool.c -o #{VIDEO_POOL_OBJ}"
+    sh "cc -O2 #{inc} -c src/c_extensions/video_pool.c -o #{VIDEO_POOL_OBJ}"
   end
 end
 file VIDEO_POOL_LIB => [VIDEO_POOL_OBJ] do
@@ -313,7 +313,7 @@ end
 # that never require "egui/driver/rlottie" link no C++ runtime — the
 # egui_cr_pty split applied to Lottie.
 RLOTTIE_LIB = WINDOWS ? "lib/egui_cr_rlottie.lib" : "lib/libegui_cr_rlottie.a"
-# WKWebView shim (backend/webview_shim.m): its own archive so apps
+# WKWebView shim (src/c_extensions/webview_shim.m): its own archive so apps
 # that never require "egui/driver/webview" link no WebKit — the
 # egui_cr_pty split applied to the browser view. macOS-only: the
 # archive is not built on Linux/Windows (no example references it
@@ -321,12 +321,12 @@ RLOTTIE_LIB = WINDOWS ? "lib/egui_cr_rlottie.lib" : "lib/libegui_cr_rlottie.a"
 WEBVIEW_OBJ = "lib/webview_shim.o"
 WEBVIEW_LIB = "lib/libegui_cr_webview.a"
 if DARWIN
-  file WEBVIEW_OBJ => ["backend/webview_shim.m"] do
+  file WEBVIEW_OBJ => ["src/c_extensions/webview_shim.m"] do
     FileUtils.mkdir_p("lib")
     # -fobjc-arc: blocks + associated objects; the webview's lifetime
     # is its superview (see the shim header).
     sh "cc -O2 -fobjc-arc -x objective-c " \
-       "-c backend/webview_shim.m -o #{WEBVIEW_OBJ}"
+       "-c src/c_extensions/webview_shim.m -o #{WEBVIEW_OBJ}"
   end
   file WEBVIEW_LIB => [WEBVIEW_OBJ] do
     FileUtils.mkdir_p("lib")
@@ -359,7 +359,7 @@ end
 # generator's layout (single-config Makefiles/Ninja put it directly in
 # the build dir, multi-config ones under Release/).
 RLOTTIE_A = WINDOWS ? "lib/rlottie/rlottie.lib" : "lib/rlottie/librlottie.a"
-file RLOTTIE_A => ["backend/rlottie_stb_glue.c"] do
+file RLOTTIE_A => ["src/c_extensions/rlottie_stb_glue.c"] do
   unless File.directory?("vendor/rlottie")
     raise "vendor/rlottie missing — run `rake download:rlottie` first"
   end
@@ -375,8 +375,8 @@ file RLOTTIE_A => ["backend/rlottie_stb_glue.c"] do
          "cmake --build lib\\rlottie\\build --target rlottie")
     # Strip rlottie's embedded jpeg/png-only stb_image (sokol_shim.obj
     # carries the full build — duplicate symbols otherwise) and splice
-    # in the forwarding glue (backend/rlottie_stb_glue.c).
-    msvc("cl /nologo /O2 /MD /std:c11 /c backend\\rlottie_stb_glue.c " \
+    # in the forwarding glue (src/c_extensions/rlottie_stb_glue.c).
+    msvc("cl /nologo /O2 /MD /std:c11 /c src\\c_extensions\\rlottie_stb_glue.c " \
          "/Fo#{File.join('lib', 'rlottie_stb_glue.obj').tr('/', '\\')} && " \
          "lib /nologo /REMOVE:stb_image.cpp.o lib\\rlottie\\build\\rlottie.lib")
     FileUtils.cp(built, RLOTTIE_A)
@@ -399,7 +399,7 @@ file RLOTTIE_A => ["backend/rlottie_stb_glue.c"] do
     # are a hard error for Mach-O ld. The glue object re-provides
     # rlottie's lottie_image_* entry points by forwarding to the sokol
     # shim's stb (so GIF/PIC-bearing lotties decode too).
-    sh "cc -O2 -c backend/rlottie_stb_glue.c -o lib/rlottie_stb_glue.o"
+    sh "cc -O2 -c src/c_extensions/rlottie_stb_glue.c -o lib/rlottie_stb_glue.o"
     sh "ar d #{built} stb_image.cpp.o"
     sh "ar r #{built} lib/rlottie_stb_glue.o"
     FileUtils.cp(built, RLOTTIE_A)
@@ -439,30 +439,30 @@ task "build:cli" do
 end
 
 
-# Video-quad shaders → SPIR-V → C header (backend/shaders/video_quad_spv.h).
+# Video-quad shaders → SPIR-V → C header (src/c_extensions/shaders/video_quad_spv.h).
 # Vulkan has no runtime GLSL: the blobs are compiled here and included by
-# backend/sokol_shim.c under SOKOL_VULKAN. glslang-tools provides the
+# src/c_extensions/sokol_shim.c under SOKOL_VULKAN. glslang-tools provides the
 # compiler; the GL backends keep runtime-compiled source twins in the shim.
 #
-# Generates a SPIR-V blob header from backend/shaders/<base>.{vert,frag}:
+# Generates a SPIR-V blob header from src/c_extensions/shaders/<base>.{vert,frag}:
 # `rake shaders` drives every pair below through it.
 def spv_header(base, sym_vs, sym_fs, guard, comment)
-  hdr = "backend/shaders/#{base}_spv.h"
-  file hdr => ["backend/shaders/#{base}.vert",
-               "backend/shaders/#{base}.frag"] do
+  hdr = "src/c_extensions/shaders/#{base}_spv.h"
+  file hdr => ["src/c_extensions/shaders/#{base}.vert",
+               "src/c_extensions/shaders/#{base}.frag"] do
     %w[vert frag].each do |stage|
       sh "glslangValidator -V --target-env vulkan1.1 " \
-         "-o backend/shaders/#{base}_#{stage}.spv " \
-         "backend/shaders/#{base}.#{stage}"
+         "-o src/c_extensions/shaders/#{base}_#{stage}.spv " \
+         "src/c_extensions/shaders/#{base}.#{stage}"
     end
     blobs = %w[vert frag].map do |stage|
-      words = File.read("backend/shaders/#{base}_#{stage}.spv", mode: "rb")
+      words = File.read("src/c_extensions/shaders/#{base}_#{stage}.spv", mode: "rb")
         .unpack("V*")
       [words, stage == "vert" ? sym_vs : sym_fs]
     end
     header =
       "// GENERATED by `rake shaders` (glslangValidator) from\n" \
-      "// backend/shaders/#{base}.{vert,frag} — do not edit by hand.\n" \
+      "// src/c_extensions/shaders/#{base}.{vert,frag} — do not edit by hand.\n" \
       "// #{comment}\n" \
       "#ifndef #{guard}\n" \
       "#define #{guard}\n" \
@@ -778,7 +778,7 @@ def build_examples(names, opt_flags, label)
           gflags = "#{GOGC_FLAGS} "
         end
         puts "▶ #{File.basename(crystal)} build #{name} → #{out}#{label.empty? ? "" : " (#{label})"}"
-        # video-pool helper archive (backend/video_pool.c, avutil-linked
+        # video-pool helper archive (src/c_extensions/video_pool.c, avutil-linked
         # C kept out of the core shim) — only the video example pulls it.
         # libva: egui_video_sync_surface (the per-frame vaSyncSurface
         # barrier) lives there; versioned soname — libva-dev is not
@@ -1094,7 +1094,7 @@ namespace "run" do
       task name do
         # Shims and the Java IME bridge live as staging copies under
         # tmp/android/ — the build_apk.sh pipeline consumes them as-is,
-        # so a backend/sokol_shim.c or cmd/assets java edit must land
+        # so a src/c_extensions/sokol_shim.c or cmd/assets java edit must land
         # there BEFORE the APK is packed (an edit today surfaced as
         # "cannot locate symbol egui_cr_…" at dlopen and a Java side
         # one release behind). The octo pipeline (src/egui/cmd/
@@ -1104,9 +1104,9 @@ namespace "run" do
                        DARWIN ? "darwin-x86_64" : "linux-x86_64", "bin", "clang")
         shims = {
           "tmp/android/obj/sokol_shim_android.o" =>
-            ["backend/sokol_shim.c", %w[vendor/sokol vendor/fontstash vendor]],
+            ["src/c_extensions/sokol_shim.c", %w[vendor/sokol vendor/fontstash vendor]],
           "tmp/android/obj/nanosvg_shim.o" =>
-            ["backend/nanosvg_shim.c", %w[vendor/nanosvg]],
+            ["src/c_extensions/nanosvg_shim.c", %w[vendor/nanosvg]],
         }
         shims.each do |obj, (src, incs)|
           next if File.exist?(obj) && File.mtime(obj) > File.mtime(src)

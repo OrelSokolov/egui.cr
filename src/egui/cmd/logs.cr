@@ -24,7 +24,7 @@ module Egui
   module Cmd
     module Logs
       # The tag the framework's native side logs under
-      # (backend/sokol_shim.c __android_log_print) — the filter for
+      # (src/c_extensions/sokol_shim.c __android_log_print) — the filter for
       # the app-not-running fallback.
       TAG = "egui_cr"
 

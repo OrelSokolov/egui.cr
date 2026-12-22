@@ -5,7 +5,7 @@
 # and everything else links neither the archive nor WebKit — the
 # @[Link]s below are what keep them out (the egui_cr_pty split).
 #
-# The shim (backend/webview_shim.m, archived into its own
+# The shim (src/c_extensions/webview_shim.m, archived into its own
 # libegui_cr_webview.a) hosts the WKWebView as a child view of the
 # egui window: the OS composites it above everything egui draws, and
 # AppKit routes input over its rect to the page (the widget's

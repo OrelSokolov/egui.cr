@@ -6,8 +6,8 @@
 # Playback of a recording goes through SystemPorts::Audio via Wav.encode.
 #
 # Native capture lives behind an installable implementation
-# (backend/voice_recorder.cr, miniaudio capture on top of the permission
-# shim in backend/sokol_shim.c); the default below is the honest
+# (src/egui/driver/voice_recorder.cr, miniaudio capture on top of the permission
+# shim in src/c_extensions/sokol_shim.c); the default below is the honest
 # "not here" answer, which is also what iOS ships with for now.
 
 module Egui
