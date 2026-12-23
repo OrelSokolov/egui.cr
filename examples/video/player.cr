@@ -533,8 +533,10 @@ class VideoPlayer
       cctx.value.thread_type = ttype.to_i? || 0
     end
     # hw decode BEFORE open2: hw_device_ctx must be attached when the
-    # decoder initializes (get_format then offers the hw pix fmt)
-    hw = setup_hw(cctx, codec)
+    # decoder initializes (get_format then offers the hw pix fmt).
+    # par.format = the container's pix_fmt hint — the VT 4:2:2 gate
+    # (see setup_hw) turns non-4:2:0 streams away from VideoToolbox
+    hw = setup_hw(cctx, codec, par.format)
     darwin = {{ flag?(:darwin) }}
     if hw && (darwin ? !@@nv12_dead : !@@zc_dead) &&
        LibEguiCr.video_supported != 0 && ENV["EGUI_VIDEO_ZC"]? != "0"
@@ -1561,6 +1563,11 @@ class VideoPlayer
   # and P010LE (10-bit) — everything else falls back to sws.
   @@nv12_fmt : Int32 = -1
   @@p010_fmt : Int32 = -1
+  # VideoToolbox-decodable decoder output formats (the 4:2:0 family,
+  # full + jpeg range; see the sw_hint gate in setup_hw)
+  @@yuv420_fmt : Int32 = -1
+  @@yuvj420_fmt : Int32 = -1
+  @@yuv420p10_fmt : Int32 = -1
   # OUR fixed pool, re-attached BY this callback: ffmpeg 7.1's
   # ff_get_format starts every iteration with ff_hwaccel_uninit, which
   # unconditionally unrefs avctx->hw_frames_ctx — a pool attached before
@@ -1586,6 +1593,12 @@ class VideoPlayer
 
   # Attach the hw device + get_format to a fresh codec context.
   # True = attached (hw transfer engages), false = software.
+  # sw_hint is the container's codecpar pix_fmt (or -1 when it gave
+  # none): macOS: VideoToolbox decodes h264/hevc 4:2:0 ONLY — a High
+  # 4:2:2 file (yuv422p10le out of Panasonic/Canon cameras) otherwise
+  # engages the hwaccel and fails on EVERY picture ("hardware
+  # accelerator failed to decode picture" until send_packet errors and
+  # the open dies); a non-4:2:0 hint keeps the whole open software.
   # macOS: VideoToolbox (no device path — the session is implicit; the
   # hw pix fmt comes from the decoder's hw config — ffmpeg's pix-fmt
   # name table has no "videotoolbox" entry on this build).
@@ -1616,7 +1629,8 @@ class VideoPlayer
     end
   {% end %}
 
-  private def setup_hw(cctx : LibFF::AVCodecContext*, codec : Void*) : Bool
+  private def setup_hw(cctx : LibFF::AVCodecContext*, codec : Void*,
+                       sw_hint : Int32) : Bool
     return false if ENV["EGUI_VIDEO_HW"]? == "0"
     if {{ flag?(:darwin) }}
       hwfmt = -1
@@ -1629,14 +1643,26 @@ class VideoPlayer
         i += 1
       end
       return false if hwfmt < 0
-      dev = Pointer(UInt8).null
-      code = LibFF.av_hwdevice_ctx_create(pointerof(dev),
-        LibFF::AV_HWDEVICE_TYPE_VIDEOTOOLBOX, Pointer(UInt8).null, nil, 0)
-      return false if code < 0 || dev.null?
       @@hw_pix_fmt = hwfmt
       # sw formats av_hwframe_transfer_data lands for VT frames
       @@nv12_fmt = LibFF.av_get_pix_fmt("nv12".to_unsafe)
       @@p010_fmt = LibFF.av_get_pix_fmt("p010le".to_unsafe)
+      @@yuv420_fmt = LibFF.av_get_pix_fmt("yuv420p".to_unsafe)
+      @@yuvj420_fmt = LibFF.av_get_pix_fmt("yuvj420p".to_unsafe)
+      @@yuv420p10_fmt = LibFF.av_get_pix_fmt("yuv420p10le".to_unsafe)
+      # VT gate: only the 4:2:0 family is hw-decodable. Unknown hint
+      # (-1: mkv & co) still tries hw — the get_format list is the
+      # decoder's to offer, hw failure there is the old behavior.
+      if sw_hint >= 0 && sw_hint != @@yuv420_fmt && sw_hint != @@yuvj420_fmt &&
+         sw_hint != @@nv12_fmt && sw_hint != @@yuv420p10_fmt && sw_hint != @@p010_fmt
+        STDERR.puts("video: sw decode (VT can't decode pix fmt #{sw_hint})") \
+          if ENV["EGUI_VIDEO_DEBUG"]?
+        return false
+      end
+      dev = Pointer(UInt8).null
+      code = LibFF.av_hwdevice_ctx_create(pointerof(dev),
+        LibFF::AV_HWDEVICE_TYPE_VIDEOTOOLBOX, Pointer(UInt8).null, nil, 0)
+      return false if code < 0 || dev.null?
       @hw_device = dev
       @hw_transfer = true
       cctx.value.hw_device_ctx = dev
