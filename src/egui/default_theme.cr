@@ -143,8 +143,11 @@ module Egui
       sheet = theme.sheet
       v = theme.style.visuals
 
-      # sidebar — navigation sections + tabs
-      sheet.rule("sidebar", StyleVars{"tab_spacing" => 0.0})
+      # sidebar — navigation sections + tabs. The bare "sidebar"/"tabs"
+      # roots carry NO default rule: `tab_spacing` restates the
+      # readers' own fallback (0.0) and a shipped rule would trip the
+      # style-applicability warning for an app's own widget reusing
+      # the class name (quick-sync's QuickSync::Tabs reads "gap").
       sheet.rule("sidebar .section", StyleVars{
         "font_size"  => 13.0,
         "margin.top" => 14.0,
@@ -165,7 +168,6 @@ module Egui
       })
 
       # tabs — horizontal top tab strip
-      sheet.rule("tabs", StyleVars{"tab_spacing" => 0.0})
       sheet.rule("tabs .tab", StyleVars{
         "padding.top"    => 6.0,
         "padding.right"  => 12.0,

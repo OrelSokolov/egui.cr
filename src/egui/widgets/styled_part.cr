@@ -66,12 +66,19 @@ module Egui
     # of `Widget#style_vars` for paint-in-place sites.
     def vars(ctx : Context, id : Id, state : String? = nil) : StyleVars
       class_vars = vars_bag(ctx, id, ctx.current_style_scope, state)
-      merge_element_override(ctx, id, state, class_vars)
+      merged = merge_element_override(ctx, id, state, class_vars)
+      # memo_kind: nil — parts of one class may carry different
+      # declarations, the per-bag memo is unsafe for them (the
+      # global warn-once keeps the console quiet anyway).
+      warn_unread_style_keys(merged, style_classes(ctx), memo_kind: nil)
+      merged
     end
 
     def vars(ui : Ui, id : Id, state : String? = nil) : StyleVars
       class_vars = vars_bag(ui.ctx, id, ui.style_scope, state)
-      merge_element_override(ui.ctx, id, state, class_vars)
+      merged = merge_element_override(ui.ctx, id, state, class_vars)
+      warn_unread_style_keys(merged, style_classes(ui.ctx), memo_kind: nil)
+      merged
     end
 
     # The raw `:state` overlay ALONE (the class's state layer plus the

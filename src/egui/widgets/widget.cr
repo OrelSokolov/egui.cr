@@ -27,6 +27,47 @@ module Egui
   module Widget
     abstract def ui(ui : Ui) : Response
 
+    # Style keys the ENGINE machinery reads from any widget's bag
+    # regardless of #style_properties: the Ui#box chrome
+    # (background/stroke/rounding), the box model (padding/margin),
+    # responsive sizing, the text plumbing and the animation family.
+    # Everything else a bag may legally carry must be DECLARED in the
+    # widget's #style_properties (that list is also the inspector's
+    # editor set — an undeclared key would be uneditable AND unread).
+    # A bag key outside both sets is dead weight — a typo or another
+    # widget kind's property — warned once per key by
+    # #warn_unread_style_keys.
+    ENGINE_STYLE_KEYS = {
+      # box chrome (Ui#box / placed_box / background paint)
+      "background", "background2", "background-gradient",
+      "rounding", "cursor", "visible", "opacity", "z", "z-index",
+      "transform", "transform-origin", "blur",
+      # border family (per-side spellings via the prefix set below)
+      "stroke", "stroke_width",
+      # responsive sizing (Widget#styled_size)
+      "width", "height", "min_width", "min_height", "max_width",
+      "max_height", "aspect_ratio",
+      # animation / transition family
+      "transition", "easing", "animation", "appear", "anchor",
+      # layout keys (Ui#box flow)
+      "overflow", "position", "flex-direction", "flex-wrap",
+      "justify-content", "align-items", "align-content", "gap", "columns",
+      # box model
+      "padding", "margin",
+      # text plumbing (StyleProps.textlike vocabulary — many widgets
+      # read these without declaring them)
+      "font_size", "font_family", "font_weight", "font_style",
+      "text_color", "letter_spacing", "word_spacing", "text_transform",
+      "text_decoration", "text_overflow", "text_align",
+    }
+
+    # Family spellings with a per-side/per-key suffix ("padding.top",
+    # "transition.width", "before.shadow.color"): the token before the
+    # first dot names the family.
+    ENGINE_STYLE_KEY_PREFIXES = {"padding", "margin", "stroke",
+      "stroke_width", "shadow", "transition", "animation",
+      "before", "after"}
+
     @style_override : WidgetStyle?
     @id_name : String?
     @part_name : String?
@@ -72,6 +113,10 @@ module Egui
     # the inspector. `StyleProps.textlike` / `.buttonlike` provide the
     # common sets. An empty list (the default) means the widget reads
     # no style keys and the inspector shows it as non-stylable.
+    # The list doubles as the applicability vocabulary: an ecss key
+    # outside it AND outside ENGINE_STYLE_KEYS is unread by this
+    # widget and warned to the console (see #warn_unread_style_keys)
+    # — every key the #ui reads should be declared here.
     def style_properties : Array(StyleProp)
       [] of StyleProp
     end
@@ -344,7 +389,11 @@ module Egui
     # read their raw keys (`padding`, `rounding`, `shadow.*`, …)
     # through here — the chain (base class + style scope) is derived,
     # never hardcoded at the call site.
-    protected def style_vars(ui : Ui, id : Id, state : String? = nil) : StyleVars
+    # PUBLIC: app code outside the widget (a custom `widget` handler
+    # attaching an icon) resolves through the SAME chain the paint
+    # will use — e.g. an icon tint that follows the cascade's
+    # text_color instead of a hardcoded color.
+    def style_vars(ui : Ui, id : Id, state : String? = nil) : StyleVars
       vars_for(ui, id, class_paths(ui.style_scope), state)
     end
 
@@ -394,7 +443,40 @@ module Egui
               end
             end
       bag = merge_element_override(ui.ctx, id, state, bag)
-      apply_keyframes(bag, ui, id)
+      bag = apply_keyframes(bag, ui, id)
+      warn_unread_style_keys(bag, paths)
+      bag
+    end
+
+    # Console warning for style keys nobody will read: the resolved
+    # bag of this widget's class chain carries a key that neither the
+    # engine machinery (ENGINE_STYLE_KEYS) nor this widget's
+    # #style_properties declare — a typo ("meta_colr") or another
+    # widget kind's property ("chip_size" on a Button). The
+    # declaration applies to nothing and is silently ignored today;
+    # now it says so, once per key (StyleVars#style_check_pending?
+    # makes the check free after the first frame — resolved bags are
+    # shared caches; `memo_kind: nil` opts out for StyledPart, whose
+    # declarations vary per site).
+    protected def warn_unread_style_keys(bag : StyleVars,
+                                         paths : Array(String),
+                                         memo_kind : String? = self.class.name) : Nil
+      return if bag.empty?
+      if (kind = memo_kind)
+        return unless bag.style_check_pending?(kind)
+      end
+      declared = style_properties.map(&.key)
+      bag.each_key do |key|
+        next if declared.includes?(key)
+        next if ENGINE_STYLE_KEYS.includes?(key)
+        if (dot = key.index('.'))
+          next if ENGINE_STYLE_KEY_PREFIXES.includes?(key[0...dot])
+        end
+        rule = paths.last? || "?"
+        Egui.warn_style_once("#{rule}:#{key}",
+          "rule '#{rule}' sets '#{key}' but widget '#{inspector_kind}' " \
+          "has no such style property — the declaration is ignored")
+      end
     end
 
     # The ONE per-element overlay merge (id rules over the class bag,

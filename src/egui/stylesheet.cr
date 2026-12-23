@@ -414,6 +414,23 @@ module Egui
     end
   end
 
+  # Console style diagnostics (warn-once): a bag key nobody will ever
+  # read (Widget#warn_unread_style_keys) and a typed getter hitting a
+  # value of the wrong kind (the #color?/#f64?/... warnings below)
+  # both degrade SILENTLY by design — ecss files are live-edited, a
+  # typo must not take the render down. But silent is also invisible:
+  # the declaration just stops applying. So each diagnostic prints
+  # once per `once_key` and then keeps quiet until the process
+  # restarts (a hot-reloaded stylesheet builds fresh bags, so the
+  # applicability warning re-fires and confirms the fix).
+  @@style_warn_once = Set(String).new
+
+  def self.warn_style_once(once_key : String, message : String) : Nil
+    return if @@style_warn_once.includes?(once_key)
+    @@style_warn_once << once_key
+    STDERR.puts "style: #{message}"
+  end
+
   # A mergeable bag of style variables: `Hash(String, StyleValue)` with
   # typed getters (untyped keys simply stay invisible to a getter, so
   # typos degrade to "unset", never to a crash). Bags produced by
@@ -426,6 +443,13 @@ module Egui
     # in-place mutators bust it so a style change can't serve a stale
     # box.
     @box_memo : Hash(String, StyleBox?)? = nil
+    # Widget kinds that already ran the applicability check
+    # (Widget#warn_unread_style_keys) against THIS bag — resolved bags
+    # are shared across frames, the flag makes the check free after
+    # the first frame. Merged copies (element override / keyframes
+    # overlay) lose the flag and re-run the check; the global
+    # warn-once (Egui.warn_style_once) keeps them silent.
+    @checked_kinds : Set(String)? = nil
 
     def []=(key : String, value : StyleValue) : StyleValue
       @box_memo = nil
@@ -447,8 +471,26 @@ module Egui
       super
     end
 
+    # First call for this widget kind against THIS bag? (marks the
+    # kind as checked — see @checked_kinds.) The applicability warning
+    # runs once per (widget kind, bag); a hot-reloaded stylesheet
+    # builds fresh bags, so an edited file re-warns until fixed.
+    def style_check_pending?(kind : String) : Bool
+      set = (@checked_kinds ||= Set(String).new)
+      return false if set.includes?(kind)
+      set << kind
+      true
+    end
+
     def color?(key : String) : Color32?
-      self[key]?.as?(Color32)
+      case v = self[key]?
+      when Color32 then v
+      when nil     then nil
+      else
+        Egui.warn_style_once("type:color:#{key}",
+          "'#{key}' holds a #{v.class}, expected a color — the default is used")
+        nil
+      end
     end
 
     def color(key : String, fallback : Color32) : Color32
@@ -458,15 +500,31 @@ module Egui
     # A gradient value (`background-gradient`): nil when the key is
     # unset or holds something else (typos degrade to "unset").
     def gradient?(key : String) : Gradient?
-      self[key]?.as?(Gradient)
+      case v = self[key]?
+      when Gradient then v
+      when nil      then nil
+      else
+        Egui.warn_style_once("type:gradient:#{key}",
+          "'#{key}' holds a #{v.class}, expected a gradient " \
+          "(linear-gradient(...)) — ignored")
+        nil
+      end
     end
 
     # Integers coerce (CSS vibes: `{"height" => 24}` reads as 24.0).
+    # Strings/StyleLength/CornerRadii stay SILENT: several keys are
+    # dual-typed by design — `transition: 80ms`/`spring(...)` spell as
+    # strings, `rounding: 0 8 16 2` carries CornerRadii, lengths ride
+    # keys other readers resolve — not a widget's type mistake.
     def f64?(key : String) : Float64?
       case v = self[key]?
       when Float64 then v
       when Int32   then v.to_f64
-      else              nil
+      when nil, String, StyleLength, CornerRadii then nil
+      else
+        Egui.warn_style_once("type:f64:#{key}",
+          "'#{key}' holds a #{v.class}, expected a number — the default is used")
+        nil
       end
     end
 
@@ -490,7 +548,15 @@ module Egui
       when Float64     then v
       when Int32       then v.to_f64
       when CornerRadii then v.fit(rect).max
-      when String      then v == "capsule" ? {rect.width, rect.height}.min / 2.0 : fallback
+      when String
+        if v == "capsule"
+          {rect.width, rect.height}.min / 2.0
+        else
+          Egui.warn_style_once("type:rounding:#{key}:#{v}",
+            "'#{key}: #{v}' — unknown rounding keyword (a number or " \
+            "\"capsule\"), the default is used")
+          fallback
+        end
       else                  fallback
       end
     end
@@ -543,7 +609,11 @@ module Egui
       when Float64    then v
       when Int32      then v.to_f64
       when StyleLength then v.resolve(ui, axis)
-      else nil
+      when nil        then nil
+      else
+        Egui.warn_style_once("type:length:#{key}",
+          "'#{key}' holds a #{v.class}, expected a length — the default is used")
+        nil
       end
     end
 
@@ -567,9 +637,19 @@ module Egui
       end
     end
 
-    # String values (font families, class names…).
+    # String values (font families, class names…). Numbers stay SILENT
+    # (`transition: 250` is read both as ms and as a spring-spec
+    # string by different readers) — colors/bools are always a typo.
     def str?(key : String) : String?
-      self[key]?.as?(String)
+      case v = self[key]?
+      when String    then v
+      when nil       then nil
+      when Float64, Int32 then nil
+      else
+        Egui.warn_style_once("type:str:#{key}",
+          "'#{key}' holds a #{v.class}, expected a string/keyword — the default is used")
+        nil
+      end
     end
 
     # The four-sided box under `prefix` ("padding", "margin", …):
@@ -676,7 +756,14 @@ module Egui
     end
 
     def bool?(key : String) : Bool?
-      self[key]?.as?(Bool)
+      case v = self[key]?
+      when Bool then v
+      when nil  then nil
+      else
+        Egui.warn_style_once("type:bool:#{key}",
+          "'#{key}' holds a #{v.class}, expected true/false — the default is used")
+        nil
+      end
     end
 
     def bool(key : String, fallback : Bool) : Bool

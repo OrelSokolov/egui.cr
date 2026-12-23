@@ -49,7 +49,11 @@ class Egui::Widgets::SelectBoxButton
      Egui::StyleProp.new("rounding", :number, fallback: 12.0, min: 0.0),
      Egui::StyleProp.new("size", :number, fallback: 38.0, min: 0.0),
      Egui::StyleProp.new("icon_color", :color),
-     Egui::StyleProp.new("icon_size", :number, fallback: 20.0, min: 0.0)]
+     Egui::StyleProp.new("icon_size", :number, fallback: 20.0, min: 0.0),
+     # ключи строк меню (класс selectbox-menu.item, читаются этим же
+     # виджетом в #ui при отрисовке попапа)
+     Egui::StyleProp.new("check_color", :color),
+     Egui::StyleProp.new("selected_background", :color)]
   end
 
   def inspector_label : String?
