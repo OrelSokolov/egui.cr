@@ -56,6 +56,13 @@ module Egui
     # swipe's direction) — a short fast swipe switches too.
     COMMIT_FRACTION = 0.25
     FLING_VELOCITY  = 400.0
+    # The flick only counts when the finger TRAVELLED past this slop in
+    # the commit's direction (≈ Memory::TOUCH_MAX_DIST): velocity alone
+    # must not page. A tap never leaves the slop, yet lifts with a
+    # micro-slip — or with the previous gesture's still-decaying
+    # velocity EMA (see InputState's press reset) — at ≥
+    # FLING_VELOCITY; without the travel gate that tap paged the film.
+    FLING_TRAVEL    = 16.0
 
     # The scrub bar's thumb: minimum width (a touch target) and the
     # track inset from the pager's sides.
@@ -162,9 +169,15 @@ module Egui
             # sub-threshold drag still snaps back.
             travel = prev + @page.to_f64 * step # px, < 0 — палец ушёл «вперёд»
             vel = @vertical ? ctx.input.pointer_velocity.y : ctx.input.pointer_velocity.x
-            idx = if travel <= -COMMIT_FRACTION * step || vel <= -FLING_VELOCITY
+            # The flick needs travel past FLING_TRAVEL in the SAME
+            # direction as the velocity: a tap (travel within the slop)
+            # commits nothing however fast the lift-off slip read —
+            # it snaps back.
+            idx = if travel <= -COMMIT_FRACTION * step ||
+                      (travel <= -FLING_TRAVEL && vel <= -FLING_VELOCITY)
                     @page + 1
-                  elsif travel >= COMMIT_FRACTION * step || vel >= FLING_VELOCITY
+                  elsif travel >= COMMIT_FRACTION * step ||
+                        (travel >= FLING_TRAVEL && vel >= FLING_VELOCITY)
                     @page - 1
                   else
                     @page
