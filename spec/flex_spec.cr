@@ -27,6 +27,17 @@ class FlexItem
   end
 end
 
+# A flex item whose content cannot reflow — the Button idiom: records
+# its desired size as the CSS §4.5 automatic minimum (Ui#
+# record_flex_item_min), so the distribution must floor the shrink at
+# it instead of squeezing the item below its content.
+class MinFloorItem < FlexItem
+  def ui(ui : Egui::Ui) : Egui::Response
+    ui.record_flex_item_min(@size)
+    super
+  end
+end
+
 def flex_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event,
                &app : Egui::Context ->)
   ctx.begin_frame(Egui::RawInput.new(FLEX_SCREEN, events, 0.016))
@@ -241,6 +252,172 @@ describe "Ui#flex" do
         f.add(FlexItem.new(Egui::Vec2.new(20.0, 20.0), s), basis: "25%")
       }
       expect_close(slot_widths(slots), [400.0, 200.0], 0.5)
+    end
+
+    it "an explicit min_main floors the shrink (CSS §9.9 step 4)" do
+      # 700 + 200 = 900 vs the 800 container: without a floor the cut
+      # is proportional (77.8 / 22.2); the first item's min 650 keeps
+      # it at 650 and the line OVERFLOWS instead of sinking below.
+      slots = flex_slots { |f, s|
+        f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s),
+          basis: 700.0, min_main: 650.0)
+        f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s), basis: 200.0)
+      }
+      slots[0].width.should be_close 650.0, 0.5
+      slots[1].width.should be_close 178.0, 1.0
+    end
+
+    it "min_main floors a basis-0 grower's share too" do
+      # Three equal growers in 800 → 266.7 each; a min of 300 floors
+      # every one — the line overflows, the share never sinks below.
+      slots = flex_slots { |f, s|
+        3.times do
+          f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s),
+            grow: 1, basis: 0.0, min_main: 300.0)
+        end
+      }
+      expect_close(slot_widths(slots), [300.0, 300.0, 300.0], 0.5)
+    end
+  end
+
+  describe "overflow (negative free space)" do
+    it "space-between degrades to flex-start — items never overlap" do
+      # 3 × 400 (explicit basis, shrink 0) = 1200 vs the 800 container:
+      # negative free space must NOT become negative space-between gaps
+      # (each item pulled onto its predecessor — the FDC header overlap).
+      slots = flex_slots(justify: :space_between) { |f, s|
+        3.times do
+          f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s),
+            basis: 400.0, shrink: 0.0)
+        end
+      }
+      expect_close(slot_lefts(slots), [0.0, 400.0, 800.0], 0.5)
+      slots[1].left.should be >= slots[0].right - 0.5
+      slots[2].left.should be >= slots[1].right - 0.5
+    end
+
+    it "end keeps unsafe alignment — the overflow goes past the start" do
+      slots = flex_slots(justify: :end) { |f, s|
+        2.times do
+          f.add(FlexItem.new(Egui::Vec2.new(40.0, 20.0), s),
+            basis: 500.0, shrink: 0.0)
+        end
+      }
+      # 1000 vs 800: end-aligned, the first item overflows the left
+      # edge (CSS unsafe alignment), the second hugs the right edge.
+      slots[1].right.should be_close 800.0, 0.5
+      slots[0].left.should be_close -200.0, 0.5
+    end
+  end
+
+  # CSS §4.5 — the automatic minimum size of a flex item
+  # (`min-width: auto`): a widget that records a content floor
+  # (Ui#record_flex_item_min; Button does) never gets a slot smaller
+  # than its content — the line overflows (CSS `overflow: visible`)
+  # instead of the widget ellipsizing its label.
+  describe "automatic minimum size (§4.5)" do
+    it "nowrap items keep their recorded floor and the row overflows" do
+      slots = flex_slots { |f, s|
+        2.times { f.add(MinFloorItem.new(Egui::Vec2.new(500.0, 20.0), s)) }
+      }
+      # pre-fix behavior was 400/400 (squeezed below content)
+      expect_close(slot_widths(slots), [500.0, 500.0], 0.5)
+      expect_close(slot_lefts(slots), [0.0, 500.0], 0.5)
+    end
+
+    it "a floor smaller than the shrunk share does not bind" do
+      slots = flex_slots { |f, s|
+        2.times { f.add(MinFloorItem.new(Egui::Vec2.new(20.0, 20.0), s), basis: 500.0) }
+      }
+      expect_close(slot_widths(slots), [400.0, 400.0], 0.5)
+    end
+
+    it "a floored item stops the shrink; reflowing items keep taking it" do
+      slots = flex_slots { |f, s|
+        f.add(FlexItem.new(Egui::Vec2.new(600.0, 20.0), s))
+        f.add(MinFloorItem.new(Egui::Vec2.new(300.0, 20.0), s))
+      }
+      # overflow 100: weight-proportional cuts would give 533.3 /
+      # 266.7, the floor pins the second at its 300 content width
+      expect_close(slot_widths(slots), [533.3, 300.0], 1.0)
+      expect_close(slot_lefts(slots), [0.0, 533.3], 1.0)
+    end
+
+    it "a floor above the MEASURED natural restores the content size" do
+      # Buttons wider than the whole row: the measure cell clamps the
+      # natural to the available width, the floor (recorded
+      # pre-allocation, unclamped) is the true content size — the
+      # distribution restores it.
+      slots = flex_slots { |f, s|
+        2.times { f.add(MinFloorItem.new(Egui::Vec2.new(1000.0, 20.0), s)) }
+      }
+      expect_close(slot_widths(slots), [1000.0, 1000.0], 0.5)
+      expect_close(slot_lefts(slots), [0.0, 1000.0], 0.5)
+    end
+
+    it "the floor survives the memo across frames (incremental layout)" do
+      ctx = Egui::Context.new
+      slots = [] of Egui::Rect
+      2.times do
+        flex_frame(ctx) do |c|
+          c.window("w") do |ui|
+            ui.flex(position: :fixed, top: 0, right: 0, bottom: 0, left: 0,
+              margin: Egui::Vec2.zero) do |f|
+              2.times { f.add(MinFloorItem.new(Egui::Vec2.new(500.0, 20.0), slots)) }
+            end
+          end
+        end
+      end
+      # both real passes record 2 slots; frame 2 reuses the memoized
+      # naturals + minimums — the layout must stay identical
+      slots.size.should eq 4
+      expect_close(slot_widths(slots), [500.0, 500.0, 500.0, 500.0], 0.5)
+      expect_close(slot_lefts(slots), [0.0, 500.0, 0.0, 500.0], 0.5)
+    end
+
+    it "a real Button keeps its label width in an overflowing row" do
+      # The integration case behind the fix: a narrow window's
+      # toolbar row squeezed «Рендерить сейчас» into «Рендер…».
+      screen = Egui::Rect.from_min_size(Egui::Pos2.zero,
+        Egui::Vec2.new(200.0, 600.0))
+      # NOTE: the button's natural width is itself viewport-responsive
+      # (the theme's mobile media rule thickens the padding under
+      # ~700px) — the reference must come from the SAME screen, a
+      # single button that fits the row.
+      single = [] of Egui::Rect
+      ctx0 = Egui::Context.new
+      ctx0.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, 0.016))
+      ctx0.window("w") do |ui|
+        ui.flex(position: :fixed, top: 0, right: 0, bottom: 0, left: 0,
+          margin: Egui::Vec2.zero) do |f|
+          f.child do |cell|
+            r = cell.add(Egui::Button.new("Рендерить сейчас"))
+            single << r.rect unless cell.measuring?
+          end
+        end
+      end
+      ctx0.end_frame
+      natural = single[0].width
+      natural.should be > 100.0 # the label actually overflows 200/2
+
+      rects = [] of Egui::Rect
+      ctx = Egui::Context.new
+      ctx.begin_frame(Egui::RawInput.new(screen, [] of Egui::Event, 0.016))
+      ctx.window("w") do |ui|
+        ui.flex(position: :fixed, top: 0, right: 0, bottom: 0, left: 0,
+          margin: Egui::Vec2.zero) do |f|
+          2.times do
+            f.child do |cell|
+              r = cell.add(Egui::Button.new("Рендерить сейчас"))
+              rects << r.rect unless cell.measuring?
+            end
+          end
+        end
+      end
+      ctx.end_frame
+      # pre-fix: ~100/100 slots, the label ellipsized to «Рендер…»
+      expect_close(slot_widths(rects), [natural, natural], 0.5)
+      expect_close(slot_lefts(rects), [0.0, natural], 0.5)
     end
   end
 

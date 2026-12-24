@@ -273,6 +273,13 @@ module Egui
       # `transition.width` animates the declared size between targets.
       size = styled_size(size, class_vars, ui, id)
 
+      # CSS flexbox §4.5 automatic minimum: the label never reflows,
+      # so this pre-allocation size is the item's shrink floor — the
+      # flex distribution reads it off the measure cell and never
+      # hands the button a slot too small for its content (the row
+      # overflows instead, like a browser). See Ui#record_flex_item_min.
+      ui.record_flex_item_min(size)
+
       rect = ui.allocate_at_least(size)
       response = Egui::Bench.span("Button#interact") { ui.interact(rect, id, sense) }
       if response.hovered? && (cursor = @cursor)

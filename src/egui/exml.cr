@@ -4255,18 +4255,39 @@ module Egui
       # state-gate splice above.
       private def flex_child_item(f, node : Node, item : Node,
                                   ctx : Context, rt : Runtime) : Nil
+        min_main = flex_item_min_main(item, node.box_row, ctx, rt)
         if item.kind.flex_item?
           f.child(grow: item.flex_grow, shrink: item.flex_shrink,
             basis: item.flex_basis || :auto, order: item.flex_order,
-            align_self: Flex.parse_cross_align(item.flex_align_self)) do |cell|
+            align_self: Flex.parse_cross_align(item.flex_align_self),
+            min_main: min_main) do |cell|
             item.children.each { |cc| render(cc, cell, ctx, rt) }
           end
         else
           msa, mea = main_margin_autos(item, node.box_row, ctx)
           f.child(margin_main_start_auto: msa,
-            margin_main_end_auto: mea) do |cell|
+            margin_main_end_auto: mea,
+            min_main: min_main) do |cell|
             render(item, cell, ctx, rt)
           end
+        end
+      end
+
+      # CSS §9.9 step 4: the item's EXPLICIT `min-width` (row flex) /
+      # `min-height` (column flex) — the floor the resolved flexible
+      # length never sinks below, read off the item's own ecss class
+      # chain. A plain number only (points): relative lengths (%/vw)
+      # have no containing block to resolve against at declaration
+      # time, so they stay unset here (the widget still floors its own
+      # natural size with them via Widget#styled_size).
+      private def flex_item_min_main(item : Node, row : Bool,
+                                     ctx : Context, rt : Runtime) : Float64?
+        cls = item.attrs["class"]?
+        return nil unless cls && !cls.includes?('{')
+        vars = ctx.stylesheet.resolve_chain(["*", cls])
+        key = row ? "min_width" : "min_height"
+        if (v = vars.f64?(key)) && v > 0.0
+          v
         end
       end
 

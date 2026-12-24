@@ -30,7 +30,12 @@
 #   * `align-items: baseline` is approximated as bottom-alignment
 #     (every label-like widget already shares the row center line, so
 #     the common case renders correctly);
-#   * shrinking floors at 0, not min-content (no min-content pass);
+#   * §4.5 automatic minimum size is per-WIDGET (Ui#record_flex_item_min),
+#     not a general min-content pass: a Button floors the shrink at its
+#     label's natural size (it never reflows), reflowing content (labels,
+#     boxes) has no floor and shrinks toward 0 as before; an EXPLICIT
+#     `min-width`/`min-height` on the item (exml passes it as #min_main)
+#     is always honored (CSS §9.9 step 4);
 #   * percentages resolve only against a definite axis (in flow the
 #     width is definite, the height is not — `box(height: …)` or an
 #     absolute top+bottom stretch makes it definite).
@@ -54,12 +59,22 @@ module Egui
       # container's bottom (see #place).
       property margin_main_start_auto : Bool = false
       property margin_main_end_auto : Bool = false
+      # CSS `min-width` (row) / `min-height` (column): the item's
+      # explicit main-axis MIN — the floor the resolved flexible length
+      # never sinks below (§9.9 step 4: basis → grow/shrink → clamp).
+      # A nil floor is 0 (the documented no-min-content deviation).
+      property min_main : Float64? = nil
       getter block : (Ui ->)?
       getter widget : Widget?
       # An `Ui#add_sized` item: the widget's cell is an exact-size
       # cell (not its natural size). Nil = the plain #add route.
       property sized : Vec2? = nil
       property natural : Vec2 = Vec2.zero
+      # CSS §4.5 automatic minimum size (min-width/height: auto): the
+      # content floor the item's widget recorded during the measure
+      # pass (Ui#record_flex_item_min) — nil = reflowing content, no
+      # floor. See Flex#resolve_main's shrink branch.
+      property content_min : Vec2? = nil
       property base : Float64 = 0.0
       property slot : Rect = Rect.zero
       # The slot's EXACT extent — what #place built the slot Rect from
@@ -78,7 +93,8 @@ module Egui
                      @block : (Ui ->)? = nil, @widget : Widget? = nil,
                      @margin_main_start_auto : Bool = false,
                      @margin_main_end_auto : Bool = false,
-                     @sized : Vec2? = nil)
+                     @sized : Vec2? = nil,
+                     @min_main : Float64? = nil)
       end
     end
 
@@ -134,10 +150,11 @@ module Egui
               order : Int32 = 0, align_self : Symbol? = nil,
               margin_main_start_auto : Bool = false,
               margin_main_end_auto : Bool = false,
+              min_main : Float64? = nil,
               &block : Ui ->) : Nil
       @children << Child.new(grow, shrink,
         basis.is_a?(Symbol) ? nil : basis, order, align_self, block, nil,
-        margin_main_start_auto, margin_main_end_auto)
+        margin_main_start_auto, margin_main_end_auto, nil, min_main)
     end
 
     # A ready `Widget` (the `Widget#ui` protocol) as a flex item.
@@ -148,10 +165,11 @@ module Egui
             align_self : Symbol? = nil,
             margin_main_start_auto : Bool = false,
             margin_main_end_auto : Bool = false,
-            sized : Vec2? = nil) : Nil
+            sized : Vec2? = nil,
+            min_main : Float64? = nil) : Nil
       @children << Child.new(grow, shrink,
         basis.is_a?(Symbol) ? nil : basis, order, align_self, nil, widget,
-        margin_main_start_auto, margin_main_end_auto, sized)
+        margin_main_start_auto, margin_main_end_auto, sized, min_main)
     end
 
     # --- the two passes ---------------------------------------------------
@@ -204,7 +222,7 @@ module Egui
         return nil unless k
         rh = {k, child.grow, child.shrink, child.basis, child.order,
               child.align_self, child.margin_main_start_auto,
-              child.margin_main_end_auto, child.sized}.hash
+              child.margin_main_end_auto, child.sized, child.min_main}.hash
         h = (h ^ rh) &* 0x100000001b3
       end
       (h ^ {ui.max_rect.width, ui.max_rect.height, ui.style.object_id,
@@ -253,6 +271,12 @@ module Egui
          memo.naturals.size == ordered.size
         Egui::Bench.count("flex.memo.hit")
         ordered.each_with_index { |child, i| child.natural = memo.naturals[i] }
+        # The §4.5 automatic minimums ride the memo alongside the
+        # naturals — Child objects are re-declared every frame, the
+        # record only exists inside the measure runs the memo skipped.
+        if memo.mins.size == ordered.size
+          ordered.each_with_index { |child, i| child.content_min = memo.mins[i] }
+        end
         cell_ids = memo.ids
         # Incremental layout: same placement inputs → reuse the last
         # pass's slots (relative to max_rect.min), skip distribute +
@@ -276,6 +300,7 @@ module Egui
       else
         Egui::Bench.count("flex.memo.miss")
         naturals = [] of Vec2
+        mins = [] of Vec2?
         ids = [] of Id
         Egui::Bench.span("flex.measure") do
         ordered.each_with_index do |child, i|
@@ -308,12 +333,19 @@ module Egui
             ctx.measure { run_child(child, cell) }
           end
           child.natural = cell.min_rect.size
+          # CSS §4.5: the widget's recorded content floor (nil for
+          # reflowing content). The cell was freshly reset (pooled or
+          # new), so the record is THIS run's — a stale value cannot
+          # leak in from a previous item.
+          child.content_min = cell.flex_item_min
           naturals << child.natural
+          mins << child.content_min
         end
         end
         cell_ids = ids
         memo = ctx.set_flex_measure(@flex_id, avail,
           Context::FlexMeasure.new(avail, naturals, ids))
+        memo.mins = mins
       end
 
       # --- distribution ---------------------------------------------------
@@ -515,7 +547,7 @@ module Egui
       ordered.each do |c|
         rh = {c.grow, c.shrink, c.basis, c.order, c.align_self,
               c.margin_main_start_auto, c.margin_main_end_auto,
-              c.natural.x, c.natural.y}.hash
+              c.natural.x, c.natural.y, c.content_min, c.min_main}.hash
         h = (h ^ rh) &* 0x100000001b3
       end
       (h ^ {main_size, cross_size, @direction, @wrap, @justify,
@@ -524,6 +556,27 @@ module Egui
 
     private def natural_main(child : Child, row : Bool) : Float64
       row ? child.natural.x : child.natural.y
+    end
+
+    # The item's §4.5 automatic minimum on the main axis — the recorded
+    # content floor (nil = reflowing, no floor). The floor can exceed
+    # the item's measured natural (a button wider than the whole row
+    # measures clamped — `allocate_space` clamps to the cell): the
+    # distribution then restores the content size, the line overflows.
+    private def auto_min(child : Child, row : Bool) : Float64?
+      return nil unless (m = child.content_min)
+      v = row ? m.x : m.y
+      v > EPS ? v : nil
+    end
+
+    # The item's combined shrink floor: the §4.5 content minimum and
+    # the EXPLICIT `min-width`/`min-height` (CSS §9.9 step 4) — the
+    # bigger of the two. Nil = no floor.
+    private def main_floor(child : Child, row : Bool) : Float64?
+      a = auto_min(child, row)
+      b = child.min_main
+      return a || b unless a && b
+      {a, b}.max
     end
 
     # Re-measure items whose resolved main slot is narrower than the
@@ -577,8 +630,12 @@ module Egui
           ctx.measure { run_child(child, cell) }
         end
         child.natural = cell.min_rect.size
+        # The re-run refreshes the §4.5 record too (content may have
+        # changed since the memo's measure pass).
+        child.content_min = cell.flex_item_min || child.content_min
         if (m = memo) && m.naturals.size > i
           m.naturals[i] = child.natural
+          m.mins[i] = child.content_min if m.mins.size > i
           while m.re_slots.size <= i
             m.re_slots << 0.0
           end
@@ -678,12 +735,11 @@ module Egui
         end
       elsif free < -EPS
         # CSS `min-height: auto`: a flex item never shrinks below its
-        # content size. The framework simplification floors the shrink
-        # at 0 (no min-content pass) — fine in a bounded region, but
-        # inside a scroll one (`scrolls` — the Ui is v_overflow, CSS
-        # overflow-y) the container must SCROLL past the fold instead
-        # of squeezing the children to nothing: keep the natural sizes,
-        # the content allocates below and the scroller picks it up.
+        # content size. Inside a scroll region (`scrolls` — the Ui is
+        # v_overflow, CSS overflow-y) the container must SCROLL past
+        # the fold instead of squeezing the children to nothing: keep
+        # the natural sizes, the content allocates below and the
+        # scroller picks it up.
         return line.sizes = sizes if scrolls
         total = items.each_index.sum do |i|
           items[i].shrink > 0.0 ? items[i].shrink * sizes[i] : 0.0
@@ -692,9 +748,33 @@ module Egui
           items.each_index do |i|
             next unless items[i].shrink > 0.0
             cut = -free * items[i].shrink * sizes[i] / total
-            sizes[i] = {sizes[i] - cut, 0.0}.max
+            # CSS §4.5 automatic minimum: the item's recorded content
+            # floor (Ui#record_flex_item_min — a Button's label never
+            # reflows). Shrunk below it the row OVERFLOWS instead
+            # (CSS `overflow: visible`) — the widget never gets a slot
+            # too small for its content, so no ellipsis where a
+            # browser would show none either. Reflowing items (nil)
+            # shrink toward 0 as before. An EXPLICIT min-width/
+            # min-height (#min_main) floors alongside it (the bigger
+            # of the two wins — CSS §9.9 step 4).
+            floor = main_floor(items[i], row)
+            sizes[i] = if (f = floor) && sizes[i] - cut < f
+              f
+            else
+              {sizes[i] - cut, 0.0}.max
+            end
           end
         end
+      end
+
+      # CSS §9.9 step 4: the resolved flexible length clamps to the
+      # item's explicit min main size whatever produced it — basis,
+      # grow or shrink. Without it a `flex-basis: 0` grower with a
+      # `min-width` collapses to its share of the leftover below the
+      # declared floor.
+      items.each_index do |i|
+        next unless (mn = items[i].min_main) && mn > 0.0
+        sizes[i] = {sizes[i], mn}.max
       end
 
       line.sizes = sizes
@@ -734,6 +814,21 @@ module Egui
         sizes = line.sizes
         used = sizes.sum + @gap.x * {sizes.size - 1, 0}.max
         free = main_size > EPS ? main_size - used : 0.0
+        # CSS overflow alignment (§8.2): the space-* distributions only
+        # share POSITIVE free space — under a negative one (the line
+        # overflows — min floors, unbreakable content) they degrade to
+        # flex-start: items pack from the main start and overflow the
+        # far edge. Negative offsets would pull each item LEFT onto its
+        # predecessor — literal overlap (the FDC header: a min-floored
+        # button riding onto the navbar). :end / :center keep unsafe
+        # alignment — their negative offsets OVERFLOW past the start
+        # edge (end) / both edges (center), which is what CSS does too.
+        just_free = case @justify
+                    when :space_between, :space_around, :space_evenly
+                      {free, 0.0}.max
+                    else
+                      free
+                    end
         # CSS §8.1 main-axis auto margins: positive free space
         # distributes equally onto them BEFORE justify-content — which
         # auto margins then neutralize. A start-auto margin shifts its
@@ -746,7 +841,7 @@ module Egui
         auto_share = autos > 0 && free > EPS ? free / autos : 0.0
         offsets = auto_share > 0.0 ?
           justify_offsets(sizes.size, 0.0) :
-          justify_offsets(sizes.size, free)
+          justify_offsets(sizes.size, just_free)
 
         cross_pos = cross_at[li]
         # wrap-reverse mirrors the line stack on the cross axis.

@@ -214,6 +214,32 @@ module Egui
     # the real-pass cells stretch into their slots as before.
     property flex_item_measure : Bool = false
 
+    # CSS flexbox §4.5 — the AUTOMATIC MINIMUM SIZE of a flex item
+    # (`min-width/height: auto`): the content-based floor the flex
+    # distribution must not shrink the item below. A widget whose
+    # content cannot reflow (a Button's label never wraps — the
+    # ellipsis is the HOST's overflow policy, not a license for the
+    # row to squeeze the item) records its pre-allocation desired
+    # size here during ANY pass; the flex measure pass picks it up as
+    # the item's shrink floor. Widgets that reflow (wrapping labels,
+    # re-flowing boxes) record nothing — nil = no floor, shrink as
+    # before. Max-merge on repeat records: a cell holding several
+    # nowrap widgets (a grouped column) floors at the widest of them.
+    # Only flex item cells are ever read; the record on any other Ui
+    # is write-only noise, cleared by #reset.
+    property flex_item_min : Vec2? = nil
+
+    # See #flex_item_min: a widget's content floor declaration, merged
+    # per-axis as the MAX (the column-grouping approximation — a row
+    # of nowrap widgets inside one cell would need the sum).
+    def record_flex_item_min(size : Vec2) : Nil
+      if (m = @flex_item_min)
+        @flex_item_min = Vec2.new({m.x, size.x}.max, {m.y, size.y}.max)
+      else
+        @flex_item_min = size
+      end
+    end
+
     # This Ui lays out INSIDE a shrink-to-fit box (the inline_row hug
     # of `Ui#box` — an inline-block/atomic inline): a flow child's
     # `margin-left` shift then feeds the hug extent (CSS 10.3.5 — the
@@ -419,6 +445,7 @@ module Egui
       @flex_cell = false
       @definite_size = nil
       @flex_item_percent_base = nil
+      @flex_item_min = nil
       # cross_up ставится ТОЛЬКО восходящей row-веткой #box — пул без
       # сброса протаскивал его в обычные регионы (раскладка детей
       # переворачивалась, transform_spec ловил).

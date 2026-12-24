@@ -1120,6 +1120,12 @@ module Egui
       # flex).
       property ids : Array(Id)
       property last_gen : Int32 = 0
+      # Per ordered child (nil = none): the CSS §4.5 automatic minimum
+      # the item's widget recorded during the measure pass
+      # (Ui#record_flex_item_min — a Button's label floor). Rides the
+      # memo alongside #naturals: Child objects are re-declared every
+      # frame, and a memo hit skips the runs that re-record them.
+      property mins : Array(Vec2?) = [] of Vec2?
       # Per ordered child (0.0 = none): the main slot width an item
       # was RE-measured at (see Flex#re_measure_narrow_slots) — a
       # nowrap item whose natural stays wider than its slot would
