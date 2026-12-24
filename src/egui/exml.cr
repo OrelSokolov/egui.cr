@@ -4793,6 +4793,129 @@ module Egui
         end
       end
 
+      # row/column С классом или box-хромом — настоящий бокс? HTML
+      # паритет: в браузере class никогда не игнорируется, а элемент
+      # с классом — стилизованный div. Голые row/column остаются
+      # прозрачными pass-through (группировка вёрстки, нулевой оверхед).
+      private def row_column_is_box?(node : Node) : Bool
+        return true if node.attrs["class"]?
+        {"fill", "border", "rounding", "padding"}.any? { |a| node.attrs[a]? }
+      end
+
+      # Рендер CSS-бокса: путь <box> и «стилизованных» row/column
+      # (см. row_column_is_box?). elem_direction — семантика ЭЛЕМЕНТА
+      # (row/column), когда явного direction-атрибута нет: <row
+      # class="..."> горизонтален, <column class="..."> вертикален.
+      private def render_box_element(node : Node, ui : Ui, ctx : Context,
+                                     rt : Runtime,
+                                     elem_direction : Symbol? = nil) : Nil
+        margin = node.box_padding.try { |p| Vec2.new(p, p) }
+        dir_attr = node.attrs["direction"]?
+        if node.box_flex
+          # Flexbox container (Ui#flex): `direction`/`wrap`/`justify`/
+          # `align`/`gap` are the CSS spellings, `width`/`height` the
+          # definite extents a column flex needs. `<flex-item>`
+          # children carry per-child grow/shrink/basis/order/align;
+          # every other child is a plain flex item.
+          wrap_sym = case (w = node.attrs["wrap"]?)
+                     when "wrap", "true"            then :wrap
+                     when "wrap-reverse"             then :wrap_reverse
+                     else                                 :nowrap
+                     end
+          # `fill`/`width`/`height`/position offsets are store-
+          # interpolatable: a `{placeholder}` value re-resolves every
+          # frame (dynamic gradients from the data — e.g. per-row
+          # covers), a static one keeps the parse-time cache.
+          box_fill = box_attr_fill(node, rt)
+          box_w = box_attr_len(node, rt, "width", node.box_width)
+          box_h = box_attr_len(node, rt, "height", node.box_height)
+          pos = box_positioning_attrs(node, rt)
+          ui.flex(
+            direction: Flex.parse_direction(
+              dir_attr || elem_direction.try(&.to_s)),
+            wrap: wrap_sym,
+            justify: Flex.parse_justify(node.box_justify),
+            align: Flex.parse_cross_align(node.box_align),
+            gap: node.box_gap.try { |g| Vec2.new(g, g) },
+            columns: node.box_grid,
+            fill: box_fill, stroke: node.box_stroke,
+            # rounding only when EXPLICIT: an unpainted flex wrapper
+            # with a rounding must not rounded-clip its subtree (an
+            # SDF mask per flex container per frame — the ring
+            # overflows on flex-heavy trees)
+            rounding: node.attrs["rounding"]? ? node.box_rounding : 0.0,
+            margin: margin,
+            style_class: class_with_attrs(node, rt),
+            width: box_w, height: box_h,
+            position: pos[:position], top: pos[:top],
+            right: pos[:right], bottom: pos[:bottom],
+            left: pos[:left], z: pos[:z]) do |f|
+            node.children.each do |c|
+              if c.kind.flex_item?
+                flex_child_item(f, node, c, ctx, rt)
+              elsif c.state_gate && visible?(c, rt)
+                # A state gate is layout-TRANSPARENT inside a flex
+                # container: its children are the flex items, not
+                # the wrapper (a browser never inserts a node
+                # between a flex container and its items — the
+                # converter's page-level `<state-*>` wrapper must
+                # not break `margin.top: auto` pinning a sticky
+                # footer to the column's bottom). The gate still
+                # gates: an inactive branch (the plain `else` below)
+                # renders nothing inside its cell, like before.
+                c.children.each { |g| flex_child_item(f, node, g, ctx, rt) }
+              else
+                flex_child_item(f, node, c, ctx, rt)
+              end
+            end
+          end
+        else
+          # Flex-only vocabulary on a plain box: Ui#box has no
+          # align/justify/gap — they are silently dropped here. The
+          # linter flags the same markup statically; this warn-once
+          # covers apps that never lint their markup.
+          unless node.box_flex
+            %w(justify align gap).each do |a|
+              key = "#{node.path}:#{a}"
+              if node.attrs[a]? && !@warned_box_flex_only.includes?(key)
+                @warned_box_flex_only << key
+                STDERR.puts "exml: <box> #{a}=\"#{node.attrs[a]}\" ignored" \
+                            " (flex-only — add flex=\"true\") at #{node.path}"
+              end
+            end
+          end
+          pos = box_positioning_attrs(node, rt)
+          # <row> без direction — горизонтален, <column> — вертикален
+          # (elem_direction); явный direction-атрибут сильнее.
+          row = dir_attr == "row" ||
+                (dir_attr.nil? && elem_direction == :row)
+          ui.box(row ? :row : :column,
+            wrap: node.box_wrap, fill: box_attr_fill(node, rt),
+            stroke: node.box_stroke, rounding: node.box_rounding,
+            margin: margin, style_class: class_with_attrs(node, rt),
+            position: pos[:position], top: pos[:top],
+            right: pos[:right], bottom: pos[:bottom],
+            left: pos[:left], z: pos[:z],
+            width: box_attr_len(node, rt, "width", node.box_width),
+            height: box_attr_len(node, rt, "height", node.box_height)) do |b|
+            # CSS structural pseudo-classes: mark the boundary
+            # children before they render (Ui#box folds the
+            # :first-child/:last-child state layer in).
+            total = node.children.size
+            unless flow_children_band2(node.path, node.children, b, ctx, rt,
+                true, b)
+              node.children.each_with_index do |c, i|
+                b.pending_first_child = (i == 0)
+                b.pending_last_child = (i == total - 1)
+                render(c, b, ctx, rt)
+                b.pending_first_child = false
+                b.pending_last_child = false
+              end
+            end
+          end
+        end
+      end
+
       def render_body(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
         return unless visible?(node, rt)
         return unless style_visible?(node, ctx, rt)
@@ -4842,9 +4965,21 @@ module Egui
         in .repeat?
           render_repeat(node, ui, ctx, rt)
         in .row?
-          ui.horizontal { |h| node.children.each { |c| render(c, h, ctx, rt) } }
+          # HTML-паритет: row/column С классом (или box-хромом) —
+          # настоящий CSS-бокс, как div: фон/паддинги/скругление из
+          # class-цепочки ecss работают. Без хрома — исторический
+          # прозрачный pass-through (группировка вёрстки).
+          if row_column_is_box?(node)
+            render_box_element(node, ui, ctx, rt, :row)
+          else
+            ui.horizontal { |h| node.children.each { |c| render(c, h, ctx, rt) } }
+          end
         in .column?
-          node.children.each { |c| render(c, ui, ctx, rt) }
+          if row_column_is_box?(node)
+            render_box_element(node, ui, ctx, rt, :column)
+          else
+            node.children.each { |c| render(c, ui, ctx, rt) }
+          end
         in .state?
           # a passed state branch is a transparent pass-through: the
           # children flow into the parent Ui exactly like a column's.
@@ -4863,105 +4998,7 @@ module Egui
             ctx.pop_form
           end
         in .box?
-          margin = node.box_padding.try { |p| Vec2.new(p, p) }
-          if node.box_flex
-            # Flexbox container (Ui#flex): `direction`/`wrap`/`justify`/
-            # `align`/`gap` are the CSS spellings, `width`/`height` the
-            # definite extents a column flex needs. `<flex-item>`
-            # children carry per-child grow/shrink/basis/order/align;
-            # every other child is a plain flex item.
-            wrap_sym = case (w = node.attrs["wrap"]?)
-                       when "wrap", "true"            then :wrap
-                       when "wrap-reverse"             then :wrap_reverse
-                       else                                 :nowrap
-                       end
-            # `fill`/`width`/`height`/position offsets are store-
-            # interpolatable: a `{placeholder}` value re-resolves every
-            # frame (dynamic gradients from the data — e.g. per-row
-            # covers), a static one keeps the parse-time cache.
-            box_fill = box_attr_fill(node, rt)
-            box_w = box_attr_len(node, rt, "width", node.box_width)
-            box_h = box_attr_len(node, rt, "height", node.box_height)
-            pos = box_positioning_attrs(node, rt)
-            ui.flex(
-              direction: Flex.parse_direction(node.attrs["direction"]?),
-              wrap: wrap_sym,
-              justify: Flex.parse_justify(node.box_justify),
-              align: Flex.parse_cross_align(node.box_align),
-              gap: node.box_gap.try { |g| Vec2.new(g, g) },
-              columns: node.box_grid,
-              fill: box_fill, stroke: node.box_stroke,
-              # rounding only when EXPLICIT: an unpainted flex wrapper
-              # with a rounding must not rounded-clip its subtree (an
-              # SDF mask per flex container per frame — the ring
-              # overflows on flex-heavy trees)
-              rounding: node.attrs["rounding"]? ? node.box_rounding : 0.0,
-              margin: margin,
-              style_class: class_with_attrs(node, rt),
-              width: box_w, height: box_h,
-              position: pos[:position], top: pos[:top],
-              right: pos[:right], bottom: pos[:bottom],
-              left: pos[:left], z: pos[:z]) do |f|
-              node.children.each do |c|
-                if c.kind.flex_item?
-                  flex_child_item(f, node, c, ctx, rt)
-                elsif c.state_gate && visible?(c, rt)
-                  # A state gate is layout-TRANSPARENT inside a flex
-                  # container: its children are the flex items, not
-                  # the wrapper (a browser never inserts a node
-                  # between a flex container and its items — the
-                  # converter's page-level `<state-*>` wrapper must
-                  # not break `margin.top: auto` pinning a sticky
-                  # footer to the column's bottom). The gate still
-                  # gates: an inactive branch (the plain `else` below)
-                  # renders nothing inside its cell, like before.
-                  c.children.each { |g| flex_child_item(f, node, g, ctx, rt) }
-                else
-                  flex_child_item(f, node, c, ctx, rt)
-                end
-              end
-            end
-          else
-            # Flex-only vocabulary on a plain box: Ui#box has no
-            # align/justify/gap — they are silently dropped here. The
-            # linter flags the same markup statically; this warn-once
-            # covers apps that never lint their markup.
-            unless node.box_flex
-              %w(justify align gap).each do |a|
-                key = "#{node.path}:#{a}"
-                if node.attrs[a]? && !@warned_box_flex_only.includes?(key)
-                  @warned_box_flex_only << key
-                  STDERR.puts "exml: <box> #{a}=\"#{node.attrs[a]}\" ignored" \
-                              " (flex-only — add flex=\"true\") at #{node.path}"
-                end
-              end
-            end
-            pos = box_positioning_attrs(node, rt)
-            ui.box(node.box_row ? :row : :column,
-              wrap: node.box_wrap, fill: box_attr_fill(node, rt),
-              stroke: node.box_stroke, rounding: node.box_rounding,
-              margin: margin, style_class: class_with_attrs(node, rt),
-              position: pos[:position], top: pos[:top],
-              right: pos[:right], bottom: pos[:bottom],
-              left: pos[:left], z: pos[:z],
-              width: box_attr_len(node, rt, "width", node.box_width),
-              height: box_attr_len(node, rt, "height", node.box_height)) do |b|
-              # CSS structural pseudo-classes: mark the boundary
-              # children before they render (Ui#box folds the
-              # :first-child/:last-child state layer in).
-              total = node.children.size
-              unless flow_children_band2(node.path, node.children, b, ctx, rt,
-                  true, b)
-                node.children.each_with_index do |c, i|
-                  b.pending_first_child = (i == 0)
-                  b.pending_last_child = (i == total - 1)
-                  render(c, b, ctx, rt)
-                  b.pending_first_child = false
-                  b.pending_last_child = false
-                end
-              end
-            end
-          end
+          render_box_element(node, ui, ctx, rt)
         in .flex_item?
           # Outside a flex box the wrapper is transparent — children
           # render into the plain flow (the linter flags the usage).
