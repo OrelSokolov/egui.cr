@@ -264,11 +264,19 @@ module Egui
       getter buttons : Array(String)
       getter on_button : Proc(String, Nil)?
       getter? modal : Bool
+      # Draw the standard page header (round back button + title
+      # band)? `header: false` — the page owns its header chrome.
+      getter? header : Bool
+      # CSS `overflow-y: auto` on the page body (see Page#show)? Pages
+      # that pin content to the viewport (a full-window canvas) opt out
+      # with `scroll: false`.
+      getter? scroll : Bool
 
       def initialize(@block : Proc(Ui, Nil), @title : String?,
                      @modal : Bool, @width : Float64,
                      @buttons : Array(String) = [] of String,
-                     @on_button : Proc(String, Nil)? = nil)
+                     @on_button : Proc(String, Nil)? = nil,
+                     @header : Bool = true, @scroll : Bool = true)
       end
     end
 
@@ -506,11 +514,16 @@ module Egui
     # --- per-frame declaration + render (Context#routes) ---------------
 
     # A full-window opaque page (renders via Context#page; the back
-    # button pops the stack when a page sits below).
-    def page(address : String, title : String? = nil,
-             &block : Ui ->) : Nil
+    # button pops the stack when a page sits below). `header: false`
+    # suppresses the standard page header — the round back button +
+    # title band — for a page that draws its own header chrome; the
+    # OS window title (#sync_window_title) and the keyboard/mouse/
+    # trackpad back affordances keep working.
+    def page(address : String, title : String? = nil, header : Bool = true,
+             scroll : Bool = true, &block : Ui ->) : Nil
       register(Route.parse(address), title, modal: false, width: 0.0,
-        buttons: [] of String, on_button: nil, block: block)
+        buttons: [] of String, on_button: nil, header: header,
+        scroll: scroll, block: block)
     end
 
     # A modal page: an addressable overlay route — the semi-transparent
@@ -525,17 +538,19 @@ module Egui
               on_button : Proc(String, Nil)? = nil,
               &block : Ui ->) : Nil
       register(Route.parse(address), title, modal: true,
-        width: width, buttons: buttons, on_button: on_button, block: block)
+        width: width, buttons: buttons, on_button: on_button,
+        header: true, scroll: true, block: block)
     end
 
     private def register(route : Route?, title : String?, modal : Bool,
                          width : Float64, buttons : Array(String),
-                         on_button : Proc(String, Nil)?,
-                         block : Proc(Ui, Nil)) : Nil
+                         on_button : Proc(String, Nil)?, header : Bool,
+                         scroll : Bool, block : Proc(Ui, Nil)) : Nil
       return unless route
       @known_modals << route.page_id if modal
       @decls[route.page_id] =
-        PageDecl.new(block, title, modal, width, buttons, on_button)
+        PageDecl.new(block, title, modal, width, buttons, on_button, header,
+          scroll)
     end
 
     protected def begin_frame : Nil
@@ -641,12 +656,16 @@ module Egui
     end
 
     private def render_page(route : Route, decl : PageDecl) : Nil
-      on_back = NavHistory.can_back? ? -> { self.back; nil } : nil
+      # header: false — the page draws its own header chrome: no
+      # standard back button, no title band (the OS window title
+      # still composes from decl.title in #sync_window_title).
+      on_back = decl.header? && NavHistory.can_back? ? -> { self.back; nil } : nil
+      title = decl.header? ? decl.title : nil
       @active_fragment = @pending == route ? route.fragment : nil
       # mouse_back: false — the router fires the X1 side button itself
       # (#process_nav_input), so a routed page must not double-fire.
-      @ctx.page(route.page, title: decl.title, on_back: on_back,
-        mouse_back: false) do |ui|
+      @ctx.page(route.page, title: title, on_back: on_back,
+        mouse_back: false, scroll: decl.scroll?) do |ui|
         decl.block.call(ui)
       end
       @active_fragment = nil

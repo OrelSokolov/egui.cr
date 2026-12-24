@@ -437,6 +437,14 @@ module Egui
       getter panel_id : String            # central/statusbar egui panel id
       # page/modal
       getter title_attr : String?
+      # page: `header="false"` — suppress the router's standard page
+      # header (round back button + title band); the page's own markup
+      # owns the header chrome. Default true.
+      getter? page_header : Bool
+      # page: `scroll="false"` — opt OUT of the page body's CSS
+      # overflow-y auto-scroll (see Page#show); for pages that pin
+      # content to the viewport (a full-window canvas). Default true.
+      getter? page_scroll : Bool
       # page: the LAYOUT name (raw, may hold {slots}) — the wrapper the
       # page's children render inside (see Exml layouts / Document#layouts)
       getter layout_attr : String?
@@ -566,6 +574,8 @@ module Egui
         @ref_name = id.try { |s| s.empty? ? nil : s }
         @panel_id = id || (@kind.central? ? "central_panel" : "bottom_panel")
         @title_attr = @attrs["title"]?
+        @page_header = @attrs["header"]? != "false"
+        @page_scroll = @attrs["scroll"]? != "false"
         @layout_attr = @attrs["layout"]?
         @disabled_attr = @attrs["disabled"]?
         @list_delimiter = @attrs["delimiter"]?.try { |d| d.empty? ? nil : d }
@@ -3817,7 +3827,9 @@ module Egui
                   @page_blocks[p] = b
                   b
                 end)
-                r.page(id, title: interp(page.title_attr, rt), &pblock)
+                r.page(id, title: interp(page.title_attr, rt),
+                  header: page.page_header?, scroll: page.page_scroll?,
+                  &pblock)
               end
             end
           end

@@ -42,7 +42,7 @@ module Egui
 
     def self.show(ctx : Context, id : String, title : String? = nil,
                   on_back : (-> Nil)? = nil, fill : Color32? = nil,
-                  mouse_back : Bool = true,
+                  mouse_back : Bool = true, scroll : Bool = true,
                   &block : Ui ->) : Rect
       rect = ctx.available_rect.dup
       return rect if rect.width <= 0.0 || rect.height <= 0.0
@@ -109,6 +109,14 @@ module Egui
       # (m2-gc): Ui#new здесь стоил ~600 Б мусора на кадр у routed-приложений;
       # тот же контракт, что у #panel_ui — выдаём из ui_pool, рисуем,
       # возвращаем в ensure (после блока объект мёртв).
+      #
+      # CSS `overflow-y: auto` by default — the SAME contract as
+      # #panel_ui: content that fits renders exactly as before (the
+      # overlay bar appears only on overflow), taller content scrolls
+      # (wheel + bar) instead of dying at the clipped fold. A page that
+      # pins content to the viewport (a full-window canvas with
+      # absolute-positioned overlays) passes scroll: false and owns
+      # scrolling itself.
       pad = style.spacing.window_padding
       content = Rect.from_min_size(
         Pos2.new(rect.left, rect.top + header_h),
@@ -119,7 +127,20 @@ module Egui
       ui.reset(ctx, pid, content.shrink(pad.x), Layout.top_down)
       ui.clip = content
       begin
-        yield ui
+        if scroll
+          # Пул скроллов (m2-gc), идиома #panel_ui: дефолтный ScrollArea
+          # страницы выдаётся из пула, reset, рендер, возврат.
+          sa_pool = ctx.pool_for(ScrollArea) { ScrollArea.new }
+          scroller = sa_pool.get
+          scroller.reset
+          begin
+            scroller.show(ui) { |inner| yield inner }
+          ensure
+            sa_pool.release(scroller)
+          end
+        else
+          yield ui
+        end
       ensure
         ctx.ui_pool.release(ui)
       end
@@ -139,9 +160,10 @@ module Egui
     # page containing ctx-level panels behaves like a frame of its own.
     def page(id : String, title : String? = nil,
              on_back : (-> Nil)? = nil, fill : Color32? = nil,
-             mouse_back : Bool = true, &block : Ui ->) : Rect
+             mouse_back : Bool = true, scroll : Bool = true,
+             &block : Ui ->) : Rect
       rect = Page.show(ctx: self, id: id, title: title, on_back: on_back,
-        fill: fill, mouse_back: mouse_back) { |ui| block.call(ui) }
+        fill: fill, mouse_back: mouse_back, scroll: scroll) { |ui| block.call(ui) }
       flush_central_panel
       @available_rect = Rect.new(
         Pos2.new(@available_rect.min.x, rect.bottom), @available_rect.max)
