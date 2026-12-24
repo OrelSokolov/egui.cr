@@ -6,34 +6,36 @@ require "../src/egui"
 
 describe "media conditions" do
   it "MediaCond parses min/max (and combinations, screen prefix)" do
-    c = Egui::MediaCond.parse("(min-width: 600px)").should_not be_nil
-    c.min_width.should eq(600.0)
-    c.max_width.should be_nil
+    c = Egui::MediaCond.parse("(min-width: 600px)").not_nil!
+    c.queries.first.min_width.not_nil!.value.should eq(600.0)
+    c.queries.first.max_width.should be_nil
     c.matches?(599.0).should be_false
     c.matches?(600.0).should be_true # inclusive, like CSS
 
-    c2 = Egui::MediaCond.parse("screen and (max-width: 899px)").should_not be_nil
-    c2.min_width.should be_nil
-    c2.max_width.should eq(899.0)
+    c2 = Egui::MediaCond.parse("screen and (max-width: 899px)").not_nil!
+    c2.queries.first.min_width.should be_nil
+    c2.queries.first.max_width.not_nil!.value.should eq(899.0)
     c2.matches?(899.0).should be_true
     c2.matches?(900.0).should be_false
 
     c3 = Egui::MediaCond.parse(
-      "(min-width: 600px) and (max-width: 899px)").should_not be_nil
+      "(min-width: 600px) and (max-width: 899px)").not_nil!
     c3.matches?(700.0).should be_true
     c3.matches?(500.0).should be_false
     c3.matches?(1000.0).should be_false
 
     # to_s round-trips through parse
-    again = Egui::MediaCond.parse(c3.to_s).should_not be_nil
-    again.min_width.should eq(600.0)
-    again.max_width.should eq(899.0)
+    again = Egui::MediaCond.parse(c3.to_s).not_nil!
+    again.queries.first.min_width.not_nil!.value.should eq(600.0)
+    again.queries.first.max_width.not_nil!.value.should eq(899.0)
 
-    # unsupported conditions are nil (caller warns and drops);
-    # orientation/pointer/hover became supported (Этап 3 of
-    # plans/responsive-mobile.md — see media_conditions_spec)
-    Egui::MediaCond.parse("print").should be_nil
-    Egui::MediaCond.parse("(aspect-ratio: 16/9)").should be_nil
+    # media types are real members: bare `print` parses but never
+    # matches (no print pipeline); an unknown type/feature is nil
+    # (caller warns and drops)
+    Egui::MediaCond.parse("print").not_nil!
+      .matches?(800.0, 600.0).should be_false
+    Egui::MediaCond.parse("tv").should be_nil
+    Egui::MediaCond.parse("(resolution: 96dpi)").should be_nil
   end
 
   it "a matching media rule overrides the class defaults" do
@@ -145,7 +147,7 @@ describe "media conditions" do
       ECSS
     doc.media.size.should eq(1)
     cond, classes = doc.media.first
-    cond.max_width.should eq(600.0)
+    cond.queries.first.max_width.not_nil!.value.should eq(600.0)
     classes.has_key?("button").should be_true
 
     # round-trip: the serialized form parses back to the same shape

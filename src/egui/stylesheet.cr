@@ -816,128 +816,431 @@ module Egui
     end
   end
 
-  # A CSS media condition: width/height bounds, orientation and the
-  # pointer type — `(min-width: 600px) and (orientation: portrait)`,
-  # `(pointer: coarse)`, `(hover: none)`, … Media types (`screen`,
-  # `all`) are accepted and ignored. Bounds are inclusive, like CSS.
-  # `(pointer: none)` (no pointing device at all) matches nothing —
-  # every backend egui.cr runs on has at least one pointer.
+  # A CSS media query: a comma-separated OR list of AND-conjunctions —
+  # `(min-width: 600px) and (orientation: portrait)`, `(pointer:
+  # coarse)`, `screen, print and (width > 600px)`. Media types are
+  # real members: `screen`/`all` match always (egui.cr renders on a
+  # screen), `print` never (there is no print pipeline) — a bare
+  # `@media screen { }` block is valid and always on, like in CSS.
+  # The MQ4 range syntax parses too: `(width >= 600px)`,
+  # `(600px < width <= 900px)`, `(width = 600px)`. `aspect-ratio` and
+  # the `any-pointer`/`any-hover` aliases ride the engine's single
+  # coarse flag (one pointing device — any-* ≡ the plain feature).
+  # A malformed comma-branch degrades to `not all` (never matches —
+  # CSS error recovery keeps the rest of the list alive); a text
+  # where NOTHING parses returns nil — the caller warns and drops
+  # the rule. Strict length units: a bare number or `Npx` (logical
+  # points); `em`/`dpi`-style suffixes do not parse. `(pointer:
+  # none)` (no pointing device at all) matches nothing — every
+  # backend egui.cr runs on has at least one pointer.
   struct MediaCond
-    getter min_width : Float64?
-    getter max_width : Float64?
-    getter min_height : Float64?
-    getter max_height : Float64?
-    getter orientation : Symbol?  # :portrait | :landscape
-    getter pointer : Symbol?      # :coarse | :fine | :none
-    getter hover : Symbol?        # :hover | :none
+    # One comparison side of a length/ratio test; `exclusive` keeps
+    # the strictness of `(width > 600px)` apart from `(min-width: 600px)`.
+    struct Bound
+      getter value : Float64
+      getter? exclusive : Bool
 
-    def initialize(@min_width : Float64? = nil, @max_width : Float64? = nil,
-                   @min_height : Float64? = nil,
-                   @max_height : Float64? = nil,
-                   @orientation : Symbol? = nil, @pointer : Symbol? = nil,
-                   @hover : Symbol? = nil)
+      def initialize(@value : Float64, @exclusive : Bool = false)
+      end
+
+      # A lower bound: `>` vs `>=`.
+      def includes?(x : Float64) : Bool
+        @exclusive ? x > @value : x >= @value
+      end
+
+      # An upper bound: `<` vs `<=`.
+      def admits?(x : Float64) : Bool
+        @exclusive ? x < @value : x <= @value
+      end
     end
 
-    # Parse "(min-width: 600px)", "(orientation: portrait)",
-    # "(pointer: coarse) and (max-height: 500px)", … — nil when
-    # nothing supported is there; the caller decides whether to warn
-    # and drop the rule. Strict units: a bare number or `Npx`
-    # (logical points); `600em`-style garbage no longer silently
-    # parses as 600.
+    # One comma-branch: an optional `not`/`only` modifier, an optional
+    # media type, then the feature conjunction. `only` is dropped at
+    # parse time (the historical hide-from-MQ1 hack); `not` negates
+    # the WHOLE branch (type and features), per CSS.
+    struct Query
+      property type : Symbol? = nil # :screen | :print | :all
+      property negate = false
+      property min_width : Bound? = nil
+      property max_width : Bound? = nil
+      property min_height : Bound? = nil
+      property max_height : Bound? = nil
+      property min_ratio : Bound? = nil
+      property max_ratio : Bound? = nil
+      property orientation : Symbol? = nil # :portrait | :landscape
+      property pointer : Symbol? = nil     # :coarse | :fine | :none
+      property hover : Symbol? = nil       # :hover | :none
+      # One pointing device per backend — the any-* aliases ride the
+      # same single flag as their plain forms.
+      property any_pointer : Symbol? = nil
+      property any_hover : Symbol? = nil
+    end
+
+    getter queries : Array(Query)
+
+    def initialize(@queries = [] of Query)
+    end
+
+    # Parse the text after `@media` — nil when nothing supported is
+    # there; the caller decides whether to warn and drop the rule.
+    # Strict units: a bare number or `Npx` (logical points); `600em`
+    # -style garbage no longer silently parses as 600.
     def self.parse(text : String) : MediaCond?
-      min_width = max_width = min_height = max_height = nil
-      orientation = pointer = hover = nil
-      seen = false
-      text.strip.split(/\s+and\s+/i).each do |part|
-        p = part.strip.downcase
-        next if p.empty? || p == "screen" || p == "all" || p == "only screen"
-        p = p[1...-1] if p.starts_with?('(') && p.ends_with?(')')
-        key, _, val = p.partition(':')
-        v = val.strip
-        case key.strip
-        when "min-width", "max-width", "min-height", "max-height"
-          num = v.ends_with?("px") ? v[0...-2].to_f64? : v.to_f64?
-          return nil if num.nil?
-          case key.strip
-          when "min-width"  then min_width = num
-          when "max-width"  then max_width = num
-          when "min-height" then min_height = num
-          else                   max_height = num
-          end
-          seen = true
-        when "orientation"
-          return nil unless {"portrait", "landscape"}.includes?(v)
-          orientation = v == "portrait" ? :portrait : :landscape
-          seen = true
-        when "pointer"
-          return nil unless {"coarse", "fine", "none"}.includes?(v)
-          pointer = v == "coarse" ? :coarse : (v == "fine" ? :fine : :none)
-          seen = true
-        when "hover"
-          return nil unless {"hover", "none"}.includes?(v)
-          hover = v == "hover" ? :hover : :none
-          seen = true
+      queries = [] of Query
+      supported = false
+      text.split(',').each do |branch|
+        if (q = parse_query?(branch.strip))
+          queries << q
+          supported = true
         else
-          return nil # print/aspect-ratio/… — not supported
+          queries << not_all # the branch goes inert, the list survives
         end
       end
-      seen ? new(min_width, max_width, min_height, max_height,
-        orientation, pointer, hover) : nil
+      supported ? new(queries) : nil
+    end
+
+    # "not all" — CSS's own spelling for a never-matching branch.
+    private def self.not_all : Query
+      q = Query.new
+      q.type = :all
+      q.negate = true
+      q
+    end
+
+    private def self.parse_query?(text : String) : Query?
+      return nil if text.empty?
+      low = text.downcase
+      negate = false
+      if low.starts_with?("not ")
+        negate = true
+        low = low[4..].strip
+      elsif low.starts_with?("only ")
+        low = low[5..].strip
+      end
+      toks = low.split(/\s+and\s+/).map(&.strip).reject(&.empty?)
+      return nil if toks.empty?
+      q = Query.new
+      q.negate = negate
+      # A leading bare word (outside parens) is the media type; every
+      # other token must be a parenthesized feature.
+      unless toks.first.starts_with?('(')
+        case toks.first
+        when "screen" then q.type = :screen
+        when "print"  then q.type = :print
+        when "all"    then q.type = :all
+        else               return nil # tv/projection/… — unknown type
+        end
+        toks.shift
+      end
+      toks.each do |tok|
+        return nil unless tok.starts_with?('(') && tok.ends_with?(')')
+        q = parse_feature?(tok[1...-1].strip, q)
+        return nil unless q
+      end
+      q
+    end
+
+    # "(min-width: 600px)" — or the MQ4 range forms "(width >= 600px)",
+    # "(600px < width <= 900px)". Query is a struct: every helper
+    # returns the UPDATED copy, the caller reassigns.
+    private def self.parse_feature?(body : String, q : Query) : Query?
+      if body.includes?(':')
+        key, _, val = body.partition(':')
+        traditional?(key.strip, val.strip, q)
+      else
+        range?(body, q)
+      end
+    end
+
+    private def self.traditional?(key : String, val : String,
+                                  q : Query) : Query?
+      case key
+      when "min-width", "max-width", "width", "min-height", "max-height",
+           "height"
+        b = len_bound?(val)
+        return nil unless b
+        case key
+        when "min-width"  then q.min_width = b
+        when "max-width"  then q.max_width = b
+        when "width"      then q.min_width = b; q.max_width = b
+        when "min-height" then q.min_height = b
+        when "max-height" then q.max_height = b
+        else                   q.min_height = b; q.max_height = b
+        end
+        q
+      when "min-aspect-ratio", "max-aspect-ratio", "aspect-ratio"
+        b = ratio_bound?(val)
+        return nil unless b
+        case key
+        when "min-aspect-ratio" then q.min_ratio = b
+        when "max-aspect-ratio" then q.max_ratio = b
+        else                         q.min_ratio = b; q.max_ratio = b
+        end
+        q
+      when "orientation"
+        return nil unless {"portrait", "landscape"}.includes?(val)
+        q.orientation = val == "portrait" ? :portrait : :landscape
+        q
+      when "pointer", "any-pointer"
+        return nil unless {"coarse", "fine", "none"}.includes?(val)
+        v = val == "coarse" ? :coarse : (val == "fine" ? :fine : :none)
+        if key == "pointer"
+          q.pointer = v
+        else
+          q.any_pointer = v
+        end
+        q
+      when "hover", "any-hover"
+        return nil unless {"hover", "none"}.includes?(val)
+        v = val == "hover" ? :hover : :none
+        if key == "hover"
+          q.hover = v
+        else
+          q.any_hover = v
+        end
+        q
+      else nil # resolution/prefers-*/… — not supported
+      end
+    end
+
+    private def self.len_bound?(val : String) : Bound?
+      n = val.ends_with?("px") ? val[0...-2].to_f64? : val.to_f64?
+      n ? Bound.new(n) : nil
+    end
+
+    private def self.ratio_bound?(val : String) : Bound?
+      r = nil
+      if val.includes?('/')
+        a, _, b = val.partition('/')
+        x = a.strip.to_f64?
+        y = b.strip.to_f64?
+        if x && y && y > 0
+          r = x / y
+        end
+      else
+        r = val.to_f64?
+      end
+      r ? Bound.new(r) : nil
+    end
+
+    # MQ4 ranges: "width >= 600px", "600px <= width",
+    # "600px < width <= 900px", "width = 600px".
+    private def self.range?(body : String, q : Query) : Query?
+      parts = body.split(/\s*([<>]=?|=)\s*/)
+      return nil unless parts.size == 3 || parts.size == 5
+      if parts.size == 5
+        v1, op1, name, op2, v2 = parts
+        return nil unless ranged?(name)
+        # The feature sits in the middle: v1 <|<= name <|<= v2.
+        return nil unless {"<", "<="}.includes?(op1) &&
+                          {"<", "<="}.includes?(op2)
+        return nil unless (lo = operand?(name, v1)) &&
+                          (hi = operand?(name, v2))
+        q = set_min(q, name, Bound.new(lo, op1 == "<"))
+        q = set_max(q, name, Bound.new(hi, op2 == "<"))
+        q
+      else
+        a, op, b = parts
+        if ranged?(a) && !ranged?(b)
+          forward?(a, op, b, q)
+        elsif ranged?(b) && !ranged?(a)
+          reversed?(b, op, a, q)
+        else
+          nil
+        end
+      end
+    end
+
+    private def self.ranged?(name : String) : Bool
+      {"width", "height", "aspect-ratio"}.includes?(name)
+    end
+
+    # The operand parser of the feature: a length for width/height,
+    # a `16/9`-style ratio for aspect-ratio.
+    private def self.operand?(name : String, v : String) : Float64?
+      if name == "aspect-ratio"
+        return v.to_f64? unless v.includes?('/')
+        a, _, b = v.partition('/')
+        x = a.strip.to_f64?
+        y = b.strip.to_f64?
+        return nil unless x && y && y > 0
+        x / y
+      else
+        v.ends_with?("px") ? v[0...-2].to_f64? : v.to_f64?
+      end
+    end
+
+    # "name op value" — the operator reads from the feature's side.
+    private def self.forward?(name : String, op : String, v : String,
+                              q : Query) : Query?
+      return nil unless (x = operand?(name, v))
+      case op
+      when ">", ">=" then q = set_min(q, name, Bound.new(x, op == ">"))
+      when "<", "<=" then q = set_max(q, name, Bound.new(x, op == "<"))
+      else                q = set_exact(q, name, x)
+      end
+      q
+    end
+
+    # "value op name" — flipped: "600px <= width" reads "width >= 600px".
+    private def self.reversed?(name : String, op : String, v : String,
+                               q : Query) : Query?
+      return nil unless (x = operand?(name, v))
+      case op
+      when ">", ">=" then q = set_max(q, name, Bound.new(x, op == ">"))
+      when "<", "<=" then q = set_min(q, name, Bound.new(x, op == "<"))
+      else                q = set_exact(q, name, x)
+      end
+      q
+    end
+
+    private def self.set_exact(q : Query, name : String,
+                               x : Float64) : Query
+      b = Bound.new(x)
+      set_max(set_min(q, name, b), name, b)
+    end
+
+    private def self.set_min(q : Query, name : String, b : Bound) : Query
+      case name
+      when "width"   then q.min_width = b
+      when "height"  then q.min_height = b
+      else                q.min_ratio = b
+      end
+      q
+    end
+
+    private def self.set_max(q : Query, name : String, b : Bound) : Query
+      case name
+      when "width"   then q.max_width = b
+      when "height"  then q.max_height = b
+      else                q.max_ratio = b
+      end
+      q
     end
 
     def matches?(width : Float64?, height : Float64? = nil,
                  pointer_coarse : Bool = false) : Bool
+      @queries.any? { |q| query_matches?(q, width, height, pointer_coarse) }
+    end
+
+    private def query_matches?(q : Query, width : Float64?,
+                               height : Float64?, coarse : Bool) : Bool
+      # screen/all (and the implicit type) always match — egui.cr
+      # renders on a screen; print never does (no print pipeline).
+      ok = q.type != :print
+      if (b = q.min_width)
+        ok &= width ? b.includes?(width) : false
+      end
+      if (b = q.max_width)
+        ok &= width ? b.admits?(width) : false
+      end
+      if (b = q.min_height)
+        ok &= height ? b.includes?(height) : false
+      end
+      if (b = q.max_height)
+        ok &= height ? b.admits?(height) : false
+      end
+      if q.min_ratio || q.max_ratio
+        r = nil
+        if width && height && height > 0
+          r = width / height
+        end
+        ok &= r ? ratio_ok?(q, r) : false
+      end
+      if (o = q.orientation)
+        if width && height
+          ok &= (o == :landscape) == (width >= height)
+        else
+          ok &= false
+        end
+      end
+      if (p = q.pointer)
+        ok &= (coarse ? :coarse : :fine) == p
+      end
+      if (p = q.any_pointer)
+        ok &= (coarse ? :coarse : :fine) == p
+      end
+      if (h = q.hover)
+        ok &= (coarse ? :none : :hover) == h
+      end
+      if (h = q.any_hover)
+        ok &= (coarse ? :none : :hover) == h
+      end
+      q.negate ? !ok : ok
+    end
+
+    private def ratio_ok?(q : Query, r : Float64) : Bool
       ok = true
-      if (mn = @min_width)
-        return false if width.nil?
-        ok &= width >= mn
+      if (b = q.min_ratio)
+        ok &= b.includes?(r)
       end
-      if (mx = @max_width)
-        return false if width.nil?
-        ok &= width <= mx
-      end
-      if (mn = @min_height)
-        return false if height.nil?
-        ok &= height >= mn
-      end
-      if (mx = @max_height)
-        return false if height.nil?
-        ok &= height <= mx
-      end
-      if (o = @orientation)
-        return false if width.nil? || height.nil?
-        ok &= (o == :landscape) == (width >= height)
-      end
-      if (p = @pointer)
-        # One coarse flag for every backend (touch screens); a mouse
-        # (or trackpad) is `fine`. `none` never matches — see the
-        # struct comment.
-        ok &= (pointer_coarse ? :coarse : :fine) == p
-      end
-      if (h = @hover)
-        ok &= (pointer_coarse ? :none : :hover) == h
+      if (b = q.max_ratio)
+        ok &= b.admits?(r)
       end
       ok
     end
 
     def to_s(io : IO) : Nil
+      if @queries.empty?
+        io << "not all"
+        return
+      end
+      first = true
+      @queries.each do |q|
+        io << ", " unless first
+        first = false
+        write_query(io, q)
+      end
+    end
+
+    private def write_query(io : IO, q : Query) : Nil
+      feats = query_features(q)
+      io << "not " if q.negate
+      io << q.type if q.type
+      if feats.empty?
+        io << "all" unless q.type
+        return
+      end
+      io << " and " if q.type
+      io << feats.join(" and ")
+    end
+
+    private def query_features(q : Query) : Array(String)
       parts = [] of String
-      if (mn = @min_width)
-        parts << "(min-width: #{fmt(mn)}px)"
+      dim_features(parts, q.min_width, q.max_width, "width", "px")
+      dim_features(parts, q.min_height, q.max_height, "height", "px")
+      dim_features(parts, q.min_ratio, q.max_ratio, "aspect-ratio", "")
+      parts << "(orientation: #{q.orientation})" if q.orientation
+      parts << "(pointer: #{q.pointer})" if q.pointer
+      parts << "(any-pointer: #{q.any_pointer})" if q.any_pointer
+      parts << "(hover: #{q.hover})" if q.hover
+      parts << "(any-hover: #{q.any_hover})" if q.any_hover
+      parts
+    end
+
+    private def dim_features(parts : Array(String), mn : Bound?,
+                             mx : Bound?, name : String,
+                             unit : String) : Nil
+      if mn && mx
+        if mn.value == mx.value && !mn.exclusive? && !mx.exclusive?
+          parts << "(#{name}: #{fmt(mn.value)}#{unit})"
+        else
+          parts << "(#{fmt(mn.value)}#{unit} #{mn.exclusive? ? "<" : "<="} " \
+                   "#{name} #{mx.exclusive? ? "<" : "<="} #{fmt(mx.value)}#{unit})"
+        end
+      elsif mn
+        if mn.exclusive?
+          parts << "(#{name} > #{fmt(mn.value)}#{unit})"
+        else
+          parts << "(min-#{name}: #{fmt(mn.value)}#{unit})"
+        end
+      elsif mx
+        if mx.exclusive?
+          parts << "(#{name} < #{fmt(mx.value)}#{unit})"
+        else
+          parts << "(max-#{name}: #{fmt(mx.value)}#{unit})"
+        end
       end
-      if (mx = @max_width)
-        parts << "(max-width: #{fmt(mx)}px)"
-      end
-      if (mn = @min_height)
-        parts << "(min-height: #{fmt(mn)}px)"
-      end
-      if (mx = @max_height)
-        parts << "(max-height: #{fmt(mx)}px)"
-      end
-      parts << "(orientation: #{@orientation})" if @orientation
-      parts << "(pointer: #{@pointer})" if @pointer
-      parts << "(hover: #{@hover})" if @hover
-      io << parts.join(" and ")
     end
 
     # Whole numbers print without the trailing ".0" — the same spelling

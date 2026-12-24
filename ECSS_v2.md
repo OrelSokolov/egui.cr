@@ -32,7 +32,15 @@
 
 - псевдоклассы `:hover/:active/…`, псевдоэлемент `::after`;
 - атрибутные селекторы `[attr=value]` (только равенство, `data-*`-мост);
-- `@media (…)` и `@keyframes`;
+- `@media`-запросы и `@keyframes`; запросы — полная CSS-грамматика:
+  типы `screen`/`print`/`all` (голый `@media screen { }` валиден и
+  всегда включён — как в браузере; `print` парсится, но не
+  матчится — печатного пайплайна нет), `not`/`only`, запятые-OR,
+  range-синтаксис MQ4 (`(width >= 600px)`, `(600px < width <= 900px)`,
+  `(width = 600px)`), `aspect-ratio`, `pointer`/`hover` и
+  `any-pointer`/`any-hover` (алиасы на одном coarse-флаге движка);
+  не поддержаны: `resolution`, `prefers-*`, `em` в условиях
+  (только `px`/голое число), вложенные `@media`;
 - hex-цвета `#rgb/#rrggbb/#rrggbbaa`, named colors (полный список Color L4);
 - `border-radius` алиас `rounding`, `linear-/radial-gradient(…)`;
 - `transition: background spring(…)` и `transition: transform 250ms` shorthand;
