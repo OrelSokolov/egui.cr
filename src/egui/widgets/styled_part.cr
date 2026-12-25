@@ -101,7 +101,8 @@ module Egui
       end
     end
 
-    private def effective_class(scope : String?) : String?
+    # protected for the same reason as #vars_bag (see below).
+    protected def effective_class(scope : String?) : String?
       cls = @style_class
       return nil unless cls
       if scope && !scope.empty? && !cls.includes?('.')
@@ -111,8 +112,13 @@ module Egui
       end
     end
 
-    private def vars_bag(ctx : Context, id : Id, scope : String?,
-                         state : String?) : StyleVars
+    # protected: paint-in-place parts that live INSIDE the debug panels
+    # (Inspector::TabPart) re-target the resolution at the APP's sheet
+    # (Context#app_stylesheet) — the panels render under their own
+    # theme (Context#with_theme), but their customization contract is
+    # the app-facing `ctx.stylesheet.rule("inspector.tab", …)`.
+    protected def vars_bag(ctx : Context, id : Id, scope : String?,
+                           state : String?) : StyleVars
       if (path = effective_class(scope))
         ctx.stylesheet.resolve(path, state)
       else

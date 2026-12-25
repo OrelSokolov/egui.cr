@@ -596,6 +596,11 @@ module Egui
       # Retained paint output of widgets (see paint_cache.cr).
       @paint_cache = PaintCache.new
       @theme = Theme.dark
+      # The debug panels' scoped theme override (#with_theme —
+      # BaseInspector): nil = the app's own theme is active. The field
+      # is swapped for the inspector's render and restored before any
+      # app widget draws, so #theme= keeps meaning "the app's theme".
+      @theme_override = nil
       @cursor_icon = CursorIcon::Default
       @cursor_image = nil
       @fonts = NoopFonts.selected? ? NoopFonts.instance : MonospaceFonts.new
@@ -915,13 +920,55 @@ module Egui
     end
 
     # The active theme's style — what every un-overridden widget reads.
+    # Honors the debug panels' scoped override (#with_theme).
     def style : Style
-      @theme.style
+      (@theme_override || @theme).style
     end
 
     # The active theme's CSS-like class styles (see `StyleSheet`).
+    # Honors the debug panels' scoped override (#with_theme): the
+    # inspector's own chrome resolves against ITS sheet.
     def stylesheet : StyleSheet
+      (@theme_override || @theme).sheet
+    end
+
+    # The APP's theme — the one #theme= set, ignoring the debug panels'
+    # scoped override. The inspector's edit funnel (class-rule editing,
+    # element chains, the .ecss write-through) must read and write
+    # HERE: a value shown or stored for an APP widget belongs to the
+    # app's sheet even while the panel itself renders DevTools-dark.
+    def app_theme : Theme
+      @theme
+    end
+
+    # The app's base Style (see #app_theme) — the theme-slot fallbacks
+    # the inspector's editor rows display for unset keys.
+    def app_style : Style
+      @theme.style
+    end
+
+    # The app's StyleSheet (see #app_theme) — where class-rule edits
+    # and the .ecss session apply, whatever panel is rendering.
+    def app_stylesheet : StyleSheet
       @theme.sheet
+    end
+
+    # A scoped theme override for the debug panels (BaseInspector): the
+    # block renders with `theme` FULLY active — style AND class rules —
+    # so the panel's chrome keeps the DevTools look whatever palette
+    # the app runs. Not #theme= bookkeeping on purpose: no paint-cache
+    # drop, no .ecss reapply, no repaint — the swap is frame-scoped and
+    # the panel keeps ONE Theme instance, so its cached paint keys stay
+    # stable across frames. Data that must not follow the swap reads
+    # #app_theme / #app_style / #app_stylesheet instead.
+    def with_theme(theme : Theme, &) : Nil
+      prev = @theme_override
+      @theme_override = theme
+      begin
+        yield
+      ensure
+        @theme_override = prev
+      end
     end
 
     # Widgets whose paint-cache keys changed this frame (ran for

@@ -34,6 +34,17 @@ module Egui
     # Order::Middle keeps modals able to block it.
     PANEL_Z = 98
 
+    # The panel's OWN skin — DevTools dark, whatever theme the app
+    # runs. An app may patch ctx.style halfway (light fills over a dark
+    # preset's controls) or run a light preset outright — the debug
+    # tool must neither inherit that soup nor flip with the app: it
+    # always looks the same, like Chrome DevTools. ONE shared instance
+    # on purpose: paint-cache keys fold the resolved style objects'
+    # identity, so a per-frame rebuild would thrash the cache. The
+    # panel's class-rule EDITING still reads the app's sheet —
+    # Context#app_stylesheet (see Inspector's tabs).
+    INSPECTOR_THEME : Theme = DefaultTheme.dark
+
     # Free-window fit state (see #fit_free_window): the last applied
     # (open, dock) key and the window size to restore on close.
     @win_key : {Bool, Symbol}? = nil
@@ -78,26 +89,31 @@ module Egui
 
     # The panel itself: the DevTools background (a DISTINCT fill —
     # `panel_fill` blended 5.5% toward the text color) on the inspector
-    # layer, docked to the screen edge.
+    # layer, docked to the screen edge. The WHOLE panel renders under
+    # #INSPECTOR_THEME (Context#with_theme) — style and class rules —
+    # so every control in it (buttons, selects, text edits, the tree
+    # nodes) carries the DevTools look whatever the app's theme is.
     def render_panel : Nil
-      v = @ctx.style.visuals
-      fill = v.fade_color(v.panel_fill, 0.055)
-      if @dock == :right
-        # A top-down panel gets its own auto-scroll from
-        # Context#panel_ui, so the body needs no nested scroll_area —
-        # the overflow is the panel's business.
-        @ctx.side_panel(:right, panel_key, width: panel_width,
-          layer: layer, fill: fill) do |ui|
-          render_header(ui)
-          render_body(ui)
-        end
-      else
-        # The bottom strip keeps the header rows pinned — the body
-        # wraps in its own scroll_area.
-        @ctx.bottom_panel(panel_key, height: panel_height,
-          layer: layer, fill: fill) do |ui|
-          render_header(ui)
-          ui.scroll_area { |body| render_body(body) }
+      @ctx.with_theme(INSPECTOR_THEME) do
+        v = @ctx.style.visuals
+        fill = v.fade_color(v.panel_fill, 0.055)
+        if @dock == :right
+          # A top-down panel gets its own auto-scroll from
+          # Context#panel_ui, so the body needs no nested scroll_area —
+          # the overflow is the panel's business.
+          @ctx.side_panel(:right, panel_key, width: panel_width,
+            layer: layer, fill: fill) do |ui|
+            render_header(ui)
+            render_body(ui)
+          end
+        else
+          # The bottom strip keeps the header rows pinned — the body
+          # wraps in its own scroll_area.
+          @ctx.bottom_panel(panel_key, height: panel_height,
+            layer: layer, fill: fill) do |ui|
+            render_header(ui)
+            ui.scroll_area { |body| render_body(body) }
+          end
         end
       end
     end

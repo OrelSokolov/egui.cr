@@ -80,6 +80,21 @@ module Egui
           StyleProp.new("underline_color", :color),
         ], label)
       end
+
+      # The cells resolve their class rules against the APP's sheet:
+      # the customization contract is the app-facing
+      # `ctx.stylesheet.rule("inspector.tab", …)`, which must keep
+      # working even though the panel's chrome renders under
+      # #INSPECTOR_THEME (Context#with_theme swaps the ACTIVE sheet to
+      # the DevTools one while the panel draws).
+      protected def vars_bag(ctx : Context, id : Id, scope : String?,
+                             state : String?) : StyleVars
+        if (path = effective_class(scope))
+          ctx.app_stylesheet.resolve(path, state)
+        else
+          StyleVars.new
+        end
+      end
     end
 
     # The color popup's edit target: which key of which scope (element
@@ -286,10 +301,15 @@ module Egui
       # равно платил 8 Б на кадр. Условия — те же самые первые строки
       # методов; render_color_popup чистит @color_target на промахе —
       # это сохранено (guard `|| @color_target`).
-      render_pick_menu if @ctx.popup_open?(PICK_MENU)
-      render_dock_menu if @ctx.popup_open?(DOCK_MENU)
-      render_color_popup if @ctx.popup_open?(COLOR_POP) || @color_target
-      render_export_modal if @export_open
+      # The popups ride the panel's own DevTools theme (#with_theme) —
+      # the tools must read at night whatever the app's palette is.
+      # Data edits inside already route through #app_stylesheet.
+      @ctx.with_theme(INSPECTOR_THEME) do
+        render_pick_menu if @ctx.popup_open?(PICK_MENU)
+        render_dock_menu if @ctx.popup_open?(DOCK_MENU)
+        render_color_popup if @ctx.popup_open?(COLOR_POP) || @color_target
+        render_export_modal if @export_open
+      end
       highlight_selected
     end
 
@@ -460,11 +480,11 @@ module Egui
     # overlay, as `StyleSheet#rule` calls ready to paste into the app.
     # Selectors come out in the v2 CSS spelling (`.card .label`).
     def export_class_snippet : String
-      path = @class_sel || @ctx.stylesheet.classes.first?
+      path = @class_sel || @ctx.app_stylesheet.classes.first?
       return "# No classes." unless path
       String.build do |s|
         s << "# Class style: #{path}\n"
-        if (cls = @ctx.stylesheet[path]?) && !cls.vars.empty?
+        if (cls = @ctx.app_stylesheet[path]?) && !cls.vars.empty?
           append_rule(s, css_selector(path, nil), cls.vars)
         else
           s << "# (no base rule set — everything inherits from the theme)\n"
@@ -785,16 +805,19 @@ module Egui
 
       state = @class_state
       sel = state ? "#{path}:#{state}" : path
-      vars = @ctx.stylesheet.resolve(path, state)
+      # The tab edits the APP's sheet even though the panel itself
+      # renders DevTools-dark (#with_theme) — every read/write below
+      # goes to #app_stylesheet, never the swapped-in panel theme.
+      vars = @ctx.app_stylesheet.resolve(path, state)
       set_here = ->(k : String) do
         if (st = state)
-          !!@ctx.stylesheet.state_vars(path, st).try(&.has_key?(k))
+          !!@ctx.app_stylesheet.state_vars(path, st).try(&.has_key?(k))
         else
-          !!@ctx.stylesheet[path]?.try(&.vars.has_key?(k))
+          !!@ctx.app_stylesheet[path]?.try(&.vars.has_key?(k))
         end
       end
       set = ->(k : String, v : StyleValue) do
-        @ctx.stylesheet.rule(sel, StyleVars{k => v})
+        @ctx.app_stylesheet.rule(sel, StyleVars{k => v})
         # ECSS write-through: the edit lands in the session's document
         # (saved to disk ONLY by the header's «Сохранить» button — see
         # egui/ecss.cr); no session, no recording.
@@ -802,7 +825,7 @@ module Egui
         @ctx.request_repaint
       end
       unset = ->(k : String) do
-        @ctx.stylesheet.unset(sel, k)
+        @ctx.app_stylesheet.unset(sel, k)
         @ctx.ecss.try &.unset_class(sel, k)
         @ctx.request_repaint
       end
@@ -1305,7 +1328,7 @@ module Egui
               t.element_state)
           elsif (path = t.class_path)
             sel = t.class_state ? "#{path}:#{t.class_state}" : path
-            @ctx.stylesheet.rule(sel, StyleVars{t.prop.key => c})
+            @ctx.app_stylesheet.rule(sel, StyleVars{t.prop.key => c})
             @ctx.ecss.try &.record_class(sel, t.prop.key, c)
             @ctx.request_repaint
           end
@@ -1316,7 +1339,7 @@ module Egui
             @ctx.ecss.try &.unset_element(id, t.prop.key, t.element_state)
           elsif (path = t.class_path)
             sel = t.class_state ? "#{path}:#{t.class_state}" : path
-            @ctx.stylesheet.unset(sel, t.prop.key)
+            @ctx.app_stylesheet.unset(sel, t.prop.key)
             @ctx.ecss.try &.unset_class(sel, t.prop.key)
             @ctx.request_repaint
           end
@@ -1391,7 +1414,7 @@ module Egui
         (if prop.key == "padding"
            # Buttons/checkboxes fall back to the theme's symmetric
            # button padding when the class leaves it unset.
-           bp = @ctx.style.spacing.button_padding
+           bp = @ctx.app_style.spacing.button_padding
            StyleBox.new(bp.y, bp.x, bp.y, bp.x)
          else
            StyleBox.new
@@ -1401,9 +1424,11 @@ module Egui
     # The theme slot behind a color key (the reverse of the
     # `StyleVars#apply_over` key→slot mapping). `background` is
     # state-scoped: its theme fallback is the Visuals slot OF that
-    # state — the user-agent pseudo-class rules, CSS-style.
+    # state — the user-agent pseudo-class rules, CSS-style. The APP's
+    # slots (#app_style), not the panel's DevTools ones: the editor
+    # shows what the APP's widget would fall back to.
     private def theme_color(key : String, state : String? = nil) : Color32?
-      v = @ctx.style.visuals
+      v = @ctx.app_style.visuals
       case key
       when "background"
         case state
@@ -1423,8 +1448,8 @@ module Egui
 
     private def theme_number(key : String) : Float64?
       case key
-      when "font_size"   then @ctx.style.font_size
-      when "font_weight" then @ctx.style.font_weight
+      when "font_size"   then @ctx.app_style.font_size
+      when "font_weight" then @ctx.app_style.font_weight
       else                    nil
       end
     end
@@ -1432,7 +1457,7 @@ module Egui
     # The theme slot behind a string key (see #theme_color).
     private def theme_string(key : String) : String?
       case key
-      when "font_family" then @ctx.style.font_family
+      when "font_family" then @ctx.app_style.font_family
       else                    nil
       end
     end
@@ -1455,9 +1480,9 @@ module Egui
           t.element_state)
       elsif (path = t.class_path)
         display_color_value(t.prop,
-          @ctx.stylesheet.resolve(path, t.class_state), t.class_state)
+          @ctx.app_stylesheet.resolve(path, t.class_state), t.class_state)
       else
-        @ctx.style.visuals.text_color
+        @ctx.app_style.visuals.text_color
       end
     end
 
@@ -1467,7 +1492,7 @@ module Egui
     private def element_vars(id : Id, m : WidgetMeta,
                              state : String? = nil) : StyleVars
       vars = m.style_classes.empty? ? StyleVars.new :
-        @ctx.stylesheet.resolve_chain(m.style_classes, state)
+        @ctx.app_stylesheet.resolve_chain(m.style_classes, state)
       if (ov = @ctx.id_style_state_vars(id, state))
         merged = StyleVars.new
         merged.merge!(vars)
@@ -1490,7 +1515,7 @@ module Egui
       seen = ((@meta.try(&.values) || [] of WidgetMeta) +
               (@prev_meta.try(&.values) || [] of WidgetMeta))
         .flat_map(&.style_classes).uniq
-      (seen + @ctx.stylesheet.classes).uniq.sort
+      (seen + @ctx.app_stylesheet.classes).uniq.sort
     end
 
     # Union of the property declarations of every widget of this class

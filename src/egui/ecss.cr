@@ -1133,6 +1133,10 @@ explicit id to persist element overrides"
       end
 
       # --- recording (the inspector write-through funnel) ------------------
+      # Every sheet touch below goes to Context#app_stylesheet — the
+      # APP's sheet, never the inspector panel's scoped DevTools theme
+      # (the panel renders under Context#with_theme while these run;
+      # session rules belong to the app either way).
 
       # One class-rule edit (selector "button" / "button:hover"):
       # applied to the stylesheet, recorded into the document, file
@@ -1143,7 +1147,7 @@ explicit id to persist element overrides"
         path, state = Doc.split_selector(selector)
         @doc.set_class(path, state, key, value, media)
         journal_class(path, state, key, media)
-        @ctx.stylesheet.rule(selector, StyleVars{key => value}, media)
+        @ctx.app_stylesheet.rule(selector, StyleVars{key => value}, media)
         @dirty = true
       end
 
@@ -1155,7 +1159,7 @@ explicit id to persist element overrides"
         if (i = journal_class_index(path, state, key, media))
           restore_class(@applied_class.delete_at(i))
         else
-          @ctx.stylesheet.unset(selector, key, media)
+          @ctx.app_stylesheet.unset(selector, key, media)
         end
         @dirty = true if @doc.unset_class(path, state, key, media)
       end
@@ -1301,9 +1305,9 @@ explicit id to persist element overrides"
         end
         doc.keyframes.each do |name, track|
           unless @applied_keyframes.any? { |n, _| n == name }
-            @applied_keyframes << {name, @ctx.stylesheet.keyframe_track?(name)}
+            @applied_keyframes << {name, @ctx.app_stylesheet.keyframe_track?(name)}
           end
-          @ctx.stylesheet.keyframes(name, track)
+          @ctx.app_stylesheet.keyframes(name, track)
         end
       end
 
@@ -1313,7 +1317,7 @@ explicit id to persist element overrides"
         selector = state ? "#{path}:#{state}" : path
         vars.each do |key, value|
           journal_class(path, state, key, media)
-          @ctx.stylesheet.rule(selector, StyleVars{key => value}, media)
+          @ctx.app_stylesheet.rule(selector, StyleVars{key => value}, media)
         end
       end
 
@@ -1335,7 +1339,7 @@ explicit id to persist element overrides"
       private def journal_class(path : String, state : String?,
                                 key : String, media : String? = nil) : Nil
         return if journal_class_index(path, state, key, media)
-        prev = media ? nil : @ctx.stylesheet.resolve(path, state)[key]?
+        prev = media ? nil : @ctx.app_stylesheet.resolve(path, state)[key]?
         @applied_class << {path, state, key, media, prev}
       end
 
@@ -1354,9 +1358,9 @@ explicit id to persist element overrides"
         path, state, key, media, prev = entry
         selector = state ? "#{path}:#{state}" : path
         if prev
-          @ctx.stylesheet.rule(selector, StyleVars{key => prev})
+          @ctx.app_stylesheet.rule(selector, StyleVars{key => prev})
         else
-          @ctx.stylesheet.unset(selector, key, media)
+          @ctx.app_stylesheet.unset(selector, key, media)
         end
       end
 
@@ -1367,9 +1371,9 @@ explicit id to persist element overrides"
         end
         @applied_keyframes.each do |name, prev|
           if prev
-            @ctx.stylesheet.keyframes(name, prev)
+            @ctx.app_stylesheet.keyframes(name, prev)
           else
-            @ctx.stylesheet.remove_keyframes(name)
+            @ctx.app_stylesheet.remove_keyframes(name)
           end
         end
         @applied_class.clear

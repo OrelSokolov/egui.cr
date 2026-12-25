@@ -221,18 +221,25 @@ describe Egui::StateInspector do
       body = ctx.painter.commands.select(Egui::TextCmd)
       joined = body.map(&.text).join(" ")
       joined.should contain("page: main/root")
-      joined.should contain("state-present: devices")
+      # The rows ellipsize to the selection band (CSS overflow: hidden
+      # + text-overflow: ellipsis): a label longer than the band's
+      # remainder paints CUT with "…" instead of smearing past the
+      # selection rectangle — the assertions match the fitted prefix.
+      joined.should contain("state-present: ")
       joined.should contain("state-empty: devices")
       joined.should contain("state-error: stats")
-      joined.should contain("label: deep leaf")
+      joined.should contain("label: deep")
       text_color = ctx.style.visuals.text_color
       grayed = ctx.style.visuals.fade_color(text_color, 0.45)
       # the stateless deep label's row text is grayed; the state
       # branch leaf's row text is full contrast
-      deep = body.find { |cmd| cmd.text == "label: deep leaf" }
+      deep = body.find { |cmd| cmd.text.starts_with?("label: deep") }
       deep.not_nil!.color.should eq(grayed)
-      branch = body.find { |cmd| cmd.text == "state-present: devices" }
+      branch = body.find { |cmd| cmd.text.starts_with?("state-present:") }
       branch.not_nil!.color.should eq(text_color)
+      # the too-long rows are cut WITH the ellipsis, not painted whole
+      deep.not_nil!.text.should end_with("…")
+      branch.not_nil!.text.should end_with("…")
       renderer.render_routes(ctx, doc, rt)
       ctx.end_frame
     ensure
