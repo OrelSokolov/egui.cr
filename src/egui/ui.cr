@@ -1084,6 +1084,10 @@ module Egui
                 Egui::Bench.span(widget.class.name) { widget.ui(self) }
               end
         record_input(widget, resp) if resp.clicked?
+        # The widget's `inspecting` flag (Widget#inspecting?): collect
+        # the id — the overlay itself paints at end_frame, ABOVE all
+        # app content, from the rect Memory#widget_rects holds by then.
+        @ctx.mark_frame_inspecting(resp.id) if widget.inspecting?
         resp
       ensure
         @ctx.current_widget = parent

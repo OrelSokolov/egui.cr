@@ -5,6 +5,7 @@
 # published), README with the command cheat-sheet.
 
 require "./config"
+require "./appicon"
 
 module Egui
   module Cmd
@@ -36,6 +37,19 @@ module Egui
         config = Config.defaults(name)
         config.display_name = name.gsub('_', ' ').capitalize
         copy_tree(template, dest)
+
+        # The template's assets/icon.png is the framework's placeholder
+        # "E" — without this every scaffold would ship the same icon,
+        # and shard.yml's appicon entry would pre-empt the «letter +
+        # gradient» fallback in the builders. Regenerate it as this
+        # project's own letter icon (the display name's first letter);
+        # the template's E survives only when the host has no SVG
+        # rasterizer (warned by gradient_png).
+        assets_dir = File.join(dest, "assets")
+        if png = AppIcon.gradient_png(config.display_name, assets_dir)
+          File.rename(png, File.join(assets_dir, "icon.png"))
+          File.delete(File.join(assets_dir, "appicon.svg"))
+        end
 
         # __NAME__/__TITLE__/__ID__ substitution in the template's text
         # files (main.cr, app.cr, README.md, main.exml)

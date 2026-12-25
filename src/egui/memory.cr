@@ -1385,6 +1385,31 @@ module Egui
       hits.map(&.[0])
     end
 
+    # Every widget whose VISIBLE rect (own rect ∩ clip) intersects the
+    # region — `widgets_at`'s area twin for the review inspector's
+    # selection: the same clip / layer / modal gates, the same
+    # largest-first order. Returns id + the widget's own rect (the
+    # review context lists the full geometry, not the clipped sliver).
+    # `modal_gate: false` — for the caller that raised the modal
+    # itself (the review inspector's selection scrim): on its mouse-up
+    # frame @modal_open is still set and would filter every app widget.
+    def widgets_in(region : Rect, modal_gate : Bool = true) : Array({Id, Rect})
+      hits = [] of {Id, Rect, Float64}
+      @prv_order.each do |i|
+        rect = @prv_rects[i]
+        next unless rect.intersects?(region)
+        visible = (clip = @prv_clips[i]) ? rect.intersect(clip) : rect
+        next unless visible.intersects?(region)
+        layer = @prv_layers[i]
+        next if modal_gate && @modal_open && !layer.order.foreground?
+        area = visible.width * visible.height
+        next unless area > 0.0
+        hits << {@slot_ids[i], rect, area}
+      end
+      hits.sort_by! { |_, _, area| -area }
+      hits.map { |id, rect, _| {id, rect} }
+    end
+
     # --- long-press (see the field comment above) ----------------------
 
     # True on the frame the long-press timeout fired (one-frame flag —

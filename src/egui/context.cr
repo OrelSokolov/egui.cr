@@ -534,6 +534,7 @@ module Egui
     # #sync_inspector_chrome.
     @inspector : Inspector?
     @pages_inspector : PagesInspector?
+    @review_inspector : ReviewInspector?
     # The states panel (state_inspector.cr) + its per-frame <state-*>
     # registry filled by the exml renderer (Exml::StateDebug).
     @state_inspector : StateInspector?
@@ -548,6 +549,18 @@ module Egui
     # `enable_ecss` macro — nil (zero cost) in release builds.
     @ecss : Ecss::Session?
     property ecss : Ecss::Session?
+
+    # The `inspecting` debug state (Widget#inspecting?): PERSISTENT
+    # marks (what the states panel's row pick writes — survives
+    # frames until replaced/cleared) plus the per-frame set Ui#add
+    # collects from widget flags. #end_frame paints a translucent blue
+    # overlay over each marked widget's rect. Two mark shapes: by
+    # WIDGET ID (an id'd widget — Memory#widget_rects holds its rect)
+    # and by ELEMENT string (a markup element's path or id= — the exml
+    # renderer records its REGION, containers included).
+    @inspecting = Set(UInt64).new
+    @inspecting_elements = Set(String).new
+    @frame_inspecting = Set(UInt64).new
 
     def initialize
       @memory = Memory.new
@@ -647,6 +660,9 @@ module Egui
       # section below and StyleLength#resolve).
       @reduced_motion = false
       @font_scale = 1.0
+      # Sticky "a real finger (or a manual flip) was seen once" — the
+      # touch half of the effective coarse flag (see #pointer_coarse=).
+      @touch_seen = false
       # Android gesture navigation owns the screen edges (the
       # system-gestures probe; nil on desktops/iOS) — see the accessor
       # docs below #reduced_motion?.
@@ -800,8 +816,16 @@ module Egui
       end
       # Touch-first input (Этап 6): the first finger event flips the
       # pointer to coarse — sticky, it never flips back (see
-      # StyleSheet#pointer_coarse=).
-      self.pointer_coarse = true if @input.touch_pointer?
+      # StyleSheet#pointer_coarse=). Device emulation adds the same
+      # semantics WITHOUT a real finger: a phone/tablet mode (the
+      # inspector's device row / EGUI_DEVICE / run(device:)) rides
+      # through Display#touch_first? — a switch back to a fine-pointer
+      # mode restores hover, unless a real touch happened once. The
+      # sheet is written directly: the public #pointer_coarse= LATCHES
+      # the touch flag (manual override semantics), looping it through
+      # here would make the emulation itself sticky.
+      @touch_seen = true if @input.touch_pointer?
+      @theme.sheet.pointer_coarse = @touch_seen || Display.touch_first?
       # Hit-target floor follows the coarse flag and the font scale:
       # 44pt (Apple HIG; Material's 48dp is the same idea) scaled by
       # the Этап-5 multiplier, 0 on a fine pointer.
@@ -874,6 +898,10 @@ module Egui
       @painter.clear
       @claimed_ids.clear
       @popup_opened_this_frame = false
+      # Per-frame `inspecting` flags (Widget#inspecting?) start fresh;
+      # the PERSISTENT marks (@inspecting) survive — see
+      # #paint_inspecting_overlays.
+      @frame_inspecting.clear
       # The flex measure memo persists ACROSS frames (a stationary
       # frame must not re-measure): entries age by @flex_memo_gen and
       # stale ones (≥ FLEX_MEMO_STALE frames unused) are pruned in
@@ -1005,10 +1033,10 @@ module Egui
     def end_frame : Array(PaintCmd)
       # The dead-page lint's frame tick (egui/redirects.cr): installs
       # the baked redirects table on the first call and reports dead
-      # pages once, after the first routed frame. A macro call — it
-      # reads Egui::REDIRECTS_TABLE HERE because every driver analyzes
-      # `app.update` before `end_frame` in the same body, so the whole
-      # app's redirect_to sites have registered by this expansion.
+      # pages once, after the first routed frame. A macro call — the
+      # table's compile-time collection has a closure-blindness limit
+      # (see the redirects.cr file comment); href edges and
+      # declare_code_edge are runtime-collected and order-independent.
       redirects_frame_check(self)
       # The central panel is DEFERRED: it renders here, after update
       # has declared every other panel, so it always gets the true
@@ -1024,6 +1052,8 @@ module Egui
       # the press and the inspector yields to it (its «Inspect …» row
       # is that menu's last item, not a second popup).
       @inspector.try &.after_update if @inspector_enabled
+      @review_inspector.try &.after_update if @inspector_enabled
+      paint_inspecting_overlays
       @in_frame = false
       # A frame closed — the layout cache's generations age by one (its
       # stale eviction runs on this clock; see Fonts#tick_layout_cache).
@@ -1840,6 +1870,16 @@ module Egui
       @pages_inspector
     end
 
+    # The review inspector panel (see `review_inspector.cr`) — same lazy
+    # rule as #inspector; #pump_inspectors drives its panel.
+    def review_inspector : ReviewInspector
+      @review_inspector ||= ReviewInspector.new(self)
+    end
+
+    def review_inspector? : ReviewInspector?
+      @review_inspector
+    end
+
     # The states inspector panel (see `state_inspector.cr`) — same lazy
     # rule; F11 / the context-menu «Inspect States» row opens it.
     def state_inspector : StateInspector
@@ -1861,6 +1901,107 @@ module Egui
       @state_debug
     end
 
+    # ── the `inspecting` debug state (Widget#inspecting?) ────────────
+    #
+    # A translucent blue overlay over the marked widget's drawing —
+    # "подсветить где этот виджет вообще находится". Two mark sources
+    # converge at #end_frame: the PERSISTENT per-id marks below (the
+    # states panel's row pick — the widget lights up every frame until
+    # another pick replaces it) and the per-frame flags Ui#add
+    # collected from widgets built with `.inspecting = true`.
+
+    # Mark `id` as inspecting, REPLACING any previous mark (the states
+    # panel's one-pick-at-a-time semantics). Repaints: the overlay
+    # paints at this frame's end over the widget's last-known rect.
+    def set_inspecting(id : Id) : Nil
+      @inspecting.clear
+      @inspecting_elements.clear
+      @inspecting << id.value
+      request_repaint
+    end
+
+    # The element-string twin (the states panel's row pick): `element`
+    # is a markup element's path or id= — resolved at paint time
+    # against the element's recorded REGION (Exml::StateDebug#
+    # element_rects — containers included) with the widget-id fallback
+    # (Memory#widget_rects — for id'd widgets).
+    def set_inspecting_element(element : String) : Nil
+      @inspecting.clear
+      @inspecting_elements.clear
+      @inspecting_elements << element
+      request_repaint
+    end
+
+    # Drop every persistent inspecting mark (nil-safe).
+    def clear_inspecting : Nil
+      return if @inspecting.empty? && @inspecting_elements.empty?
+      @inspecting.clear
+      @inspecting_elements.clear
+      request_repaint
+    end
+
+    # Does `id` carry the persistent inspecting mark?
+    def inspecting?(id : Id) : Bool
+      @inspecting.includes?(id.value)
+    end
+
+    # Does `element` (a markup path / id= string) carry the persistent
+    # element mark? See #set_inspecting_element.
+    def inspecting_element?(element : String) : Bool
+      @inspecting_elements.includes?(element)
+    end
+
+    # Ui#add's funnel for per-frame widget flags — internal (set the
+    # flag on the widget itself, Widget#inspecting?).
+    def mark_frame_inspecting(id : Id) : Nil
+      @frame_inspecting << id.value
+    end
+
+    # The overlay pass itself: after ALL app content (the deferred
+    # central panel included — same rule as the inspector overlays), a
+    # translucent blue rect over every marked widget. Rides z=60 —
+    # above app windows (z=50), below the debug panels (z=98): the
+    # tool that turned the mark on is never covered by it. A mark with
+    # no THIS-frame rect (the widget left — a state gate closed over
+    # it) paints nothing — no stale ghost box — but the mark survives
+    # for when the element reappears.
+    INSPECTING_Z      = 60
+    INSPECTING_FILL   = Color32.rgba(86, 156, 255, 72)
+    INSPECTING_STROKE = Color32.rgba(86, 156, 255, 208)
+
+    private def paint_inspecting_overlays : Nil
+      return if @inspecting.empty? && @frame_inspecting.empty? &&
+                @inspecting_elements.empty?
+      p = @painter
+      prev_layer = p.layer
+      prev_clip = p.clip
+      p.layer = INSPECTING_Z
+      p.clip = @input.screen_rect
+      @inspecting.each do |v|
+        next unless rect = @memory.widget_rects[Id.new(v)]?
+        paint_inspecting_rect(p, rect)
+      end
+      @inspecting_elements.each do |s|
+        # The element's region first (containers), the widget-id
+        # fallback second (elements that ARE id'd widgets).
+        rect = @state_debug.try(&.element_rects[s]?) ||
+               @memory.widget_rects[Id.from(s)]?
+        paint_inspecting_rect(p, rect) if rect
+      end
+      @frame_inspecting.each do |v|
+        next if @inspecting.includes?(v)
+        next unless rect = @memory.widget_rects[Id.new(v)]?
+        paint_inspecting_rect(p, rect)
+      end
+      p.layer = prev_layer
+      p.clip = prev_clip
+    end
+
+    private def paint_inspecting_rect(p : Painter, rect : Rect) : Nil
+      p.rect(rect, 3.0, INSPECTING_FILL,
+        stroke_color: INSPECTING_STROKE, stroke_width: 1.0)
+    end
+
     # The drivers' pre-update inspector pump (was
     # `ctx.inspector.before_update`): every enabled inspector panel
     # bites #available_rect first — before the window chrome and the
@@ -1871,6 +2012,7 @@ module Egui
       @inspector.try &.before_update
       @pages_inspector.try &.before_update
       @state_inspector.try &.before_update
+      @review_inspector.try &.before_update
       # Capture the app's screen AFTER the panels bit: the remainder
       # is what the app (and its modal overlays) owns this frame.
       @app_screen_rect = @available_rect
@@ -1900,12 +2042,17 @@ module Egui
       @inspector.try { |i| yield i }
       @pages_inspector.try { |i| yield i }
       @state_inspector.try { |i| yield i }
+      @review_inspector.try { |i| yield i }
     end
 
     # Touch-first input (phone/tablet) — flips the stylesheet's
     # `(pointer: coarse)` / `(hover: none)` media rules. Sticky:
     # a desktop pointer after a touch does not un-coarse the device.
+    # The manual write latches the touch flag (the recomputation in
+    # #begin_frame must not undo it); the effective value also
+    # includes the emulated device class (Display#touch_first?).
     def pointer_coarse=(coarse : Bool) : Nil
+      @touch_seen = coarse
       @theme.sheet.pointer_coarse = coarse
     end
 
@@ -2461,7 +2608,24 @@ module Egui
         Rect.from_min_size(content_min, Vec2.new(width - 2 * pad.x, 1e6)))
       ui.layer = layer
       @painter.clip = Rect.from_min_size(pos, Vec2.new(width, 1e6))
-      yield ui
+      # A card taller than the screen pushes its footer (the buttons)
+      # below the edge — nothing to click, a trap dialog. The card is
+      # measured on the frame it first overflows; from the next frame
+      # the body renders in a scroll_area with the leftover height and
+      # the footer stays on screen (a plain dialog never enters this
+      # path — identical layout; the one-frame settle matches the
+      # centering's own, see prev_size above). In scroll mode the card
+      # sits exactly AT the cap, so the test is "at or over", not
+      # "over" — a strict `>` would flip back to plain next frame and
+      # oscillate (overflow → scroll → overflow…).
+      card_max_h = {screen.height - 2.0 * pad.y, min_h}.max
+      title_h = title ? h1_line + 12.0 : 0.0
+      body_max_h = {card_max_h - 2.0 * pad.y - title_h - footer_h, 80.0}.max
+      if (@memory.layer_sizes[modal_id]?.try(&.y) || 0.0) >= card_max_h - 0.5
+        ui.scroll_area(max_height: body_max_h, &block)
+      else
+        yield ui
+      end
 
       # --- zone 2: the raised footer band with the buttons ------------
       clicked = nil

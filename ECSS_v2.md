@@ -150,6 +150,31 @@ warning, игнорируются (правило применяется как 
 | `text_align`          | `text-align`                   | + `text-transform/-overflow`     |
 | `transition.bg: 150`  | `transition: background 150ms` | shorthand уже есть (ecss.cr:838) |
 | `transition.x: spring(…)` | `transition: x spring(…)`   | shorthand уже есть (ecss.cr:506) |
+| `shadow.color/blur/…` | `box-shadow: inset? x y blur? spread? color` | shorthand-сахар, ecss.cr (each_decl) |
+| `stroke_width` + `stroke` | `border: 1 solid #E8EAF0` | shorthand-сахар (и постраничные `border-top: …`), разворот при парсинге |
+
+`box-shadow` — сахар поверх плоских `shadow.*`-ключей: разворачивается в
+`shadow.color/.x/.y/.blur/.spread/.inset` при парсинге, сериализация
+остаётся по-ключевой (`shadow.*` — движковые ключи без 1:1 CSS-аналога).
+Цвет обязателен и живёт в ecss-грамматике (hex/keyword, БЕЗ `rgb()/rgba()`
+— функций-цветов в ecss нет); `none` сбрасывает семейство прозрачным
+цветом; несколько теней через запятую — warning, берётся первая (движок
+рендерит одну тень). Как любой CSS-shorthand, перезаписывает всё
+семейство целиком.
+
+`border` — сахар поверх движковых `stroke_width`/`stroke` (универсальный
+и постраничный, порядок токенов свободный, как в CSS): длина →
+`stroke_width` (`border-top: 2 …` → `stroke_width.top`), цвет → `stroke`.
+Движок в ecss-пути рисует только solid: `solid` — no-op, `dashed`/`dotted`
+и прочие style-ключевые слова деградируют до solid с warning'ом, в
+каскаде нет ключа стиля штриха; `none`/`hidden` — ширина 0 (ecss-форма
+`border-style: none`, гейт сильнее указанной длины, как в CSS
+`border: 1px none`). `thin`/`medium`/`thick` → 1/3/5 px. В отличие от
+`box-shadow` семейство НЕ сбрасывается: незаписанные слоты остаются
+каскадными (у движковых ключей нет currentColor — семантика не 1:1).
+Невалидный токен (мусор, повтор слота, отрицательная ширина) роняет
+всё объявление, как в CSS; сериализация остаётся по-ключевой
+(`border-width`/`border-color`).
 
 Старые написания остаются ПРИНЯТЫМИ парсером (lenient-контракт «полунабранная
 строка не роняет приложение», ecss.cr:54), но `Doc#to_s` пишет только канонические.
@@ -267,8 +292,9 @@ warning, игнорируются (правило применяется как 
 3. Ключи без ПРЯМОГО аналога — `icon_color`, `icon_size`,
    `selection_fill`, `tab_spacing`, `shadow.*`, `subtitle_font_size`
    — расширения движка поверх CSS, остаются как есть. Составные CSS
-   shorthand'ы (`box-shadow`, полный `border:`) — при необходимости
-   отдельной строкой (семантика движковых ключей не 1:1).
+   shorthand'ы: `box-shadow` и `border:` (универсальный и постраничный)
+   реализованы парсингом (сахар → плоские ключи `shadow.*` /
+   `stroke_width`+`stroke`, см. §2.2).
 
 ### Фаза 3 — миграция данных — РЕАЛИЗОВАНА
 

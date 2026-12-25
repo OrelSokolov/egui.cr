@@ -178,6 +178,11 @@ describe "media conditions" do
   end
 
   it "pointer_coarse flips (pointer: coarse) rules live" do
+    # Display is a process-wide singleton and display_spec (alphabetical
+    # order) leaves a phone mode behind — this test needs the FINE
+    # start state (the emulated class flips the flag now too).
+    Egui::Display.device = nil
+    Egui::Display.device_type = Egui::DeviceType::Desktop
     ctx = Egui::Context.new
     ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 500.0},
       media: "(pointer: coarse)")
@@ -197,6 +202,36 @@ describe "media conditions" do
       end
     end
     width.not_nil!.should eq 500.0
+  end
+
+  it "a phone/tablet device mode emulates the coarse pointer, a
+     switch back to desktop restores the fine one" do
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 500.0},
+      media: "(pointer: coarse)")
+
+    # No real touch anywhere — the emulated device class alone flips
+    # the flag (Chrome DevTools device-mode semantics).
+    Egui::Display.device = Egui::Device.find("iphone-15")
+    width = nil
+    media_frame(ctx) do |c|
+      c.central_panel do |ui|
+        width = ui.add(Egui::Button.new("OK")).rect.width
+      end
+    end
+    width.not_nil!.should eq 500.0
+
+    # Back on a fine-pointer mode the rule goes inert again — the
+    # emulation is live, not a sticky one-way switch.
+    Egui::Display.device = nil
+    Egui::Display.device_type = Egui::DeviceType::Desktop
+    media_frame(ctx) do |c|
+      c.central_panel do |ui|
+        width = ui.add(Egui::Button.new("OK")).rect.width
+      end
+    end
+    width.not_nil!.should be < 500.0
+    ctx.pointer_coarse?.should be_false
   end
 
   it "ecss parses @media blocks with the new conditions" do

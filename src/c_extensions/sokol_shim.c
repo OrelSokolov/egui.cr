@@ -16155,6 +16155,10 @@ static double sh_now(void) {
 static char* g_shot_path;
 static sh_atom_i sh_shot_state; // 0 idle, 1 requested, 2 ready, 3 taken
 static double sh_shot_t0 = -1.0;
+// 1 = the review inspector's capture request: skip the SH_SHOT_AT
+// warm-up delay (the app is already up, the frame is clean by contract)
+// and re-arm after every free (the one-shot CLI flag path keeps 0).
+static sh_atom_i sh_shot_now;
 static unsigned char* g_shot_px; // RGBA, top-down (rows flipped)
 static int sh_shot_w, sh_shot_h;
 
@@ -16165,6 +16169,18 @@ void egui_cr_screenshot_request(const char* path) {
     if (!dup) return;
     g_shot_path = dup;
     sh_shot_t0 = sh_now();
+    sh_ai_store(&sh_shot_now, 0);
+    sh_ai_store(&sh_shot_state, 1);
+}
+
+// Review inspector: a repeatable, delay-free capture request riding
+// the same readback machine (state 1 → the next committed frame is
+// stashed → poll takes it). free() re-arms the state to 0 so the
+// next capture can request again — unlike the CLI one-shot.
+void egui_cr_screenshot_capture(void) {
+    if (sh_ai_load(&sh_shot_state) != 0) return; // busy: a capture is in flight
+    sh_shot_t0 = sh_now();
+    sh_ai_store(&sh_shot_now, 1);
     sh_ai_store(&sh_shot_state, 1);
 }
 
@@ -16179,6 +16195,10 @@ unsigned char* egui_cr_screenshot_poll(int* w, int* h) {
 void egui_cr_screenshot_free(void) {
     free(g_shot_px);
     g_shot_px = NULL;
+    // Re-arm for the review inspector's next capture (the CLI
+    // one-shot quits right after, so the reset is invisible there).
+    sh_ai_store(&sh_shot_now, 0);
+    sh_ai_store(&sh_shot_state, 0);
 }
 
 static void sh_screenshot_try(int w, int h) {
@@ -16196,7 +16216,7 @@ static void sh_screenshot_try(int w, int h) {
     if (getenv("EGUI_SHOT_DEBUG"))
         fprintf(stderr, "[shot] try w=%d h=%d dt=%.2f at=%.2f\n",
                 w, h, sh_now() - sh_shot_t0, at);
-    if (sh_now() - sh_shot_t0 < at) return;
+    if (!sh_ai_load(&sh_shot_now) && sh_now() - sh_shot_t0 < at) return;
 #if defined(SOKOL_METAL) && defined(__APPLE__) && !defined(SH_IOS)
     // First call only retains the drawable (sh_mtl_grab_rgba's two-phase
     // contract) — the pixels land on the next frame's poll.
@@ -16225,6 +16245,7 @@ static void sh_screenshot_try(int w, int h) {
 }
 #else // Vulkan: no GL entry points — the request stays pending forever
 void egui_cr_screenshot_request(const char* path) { (void)path; }
+void egui_cr_screenshot_capture(void) {}
 unsigned char* egui_cr_screenshot_poll(int* w, int* h) { (void)w; (void)h; return NULL; }
 void egui_cr_screenshot_free(void) {}
 static void sh_screenshot_try(int w, int h) { (void)w; (void)h; }

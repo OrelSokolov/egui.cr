@@ -1591,8 +1591,19 @@ rule ignored"
         return cached
       end
       Egui::Bench.count("style.resolve.miss")
+      # 1. class layer through #resolve_scoped — the SAME discipline
+      #    as #resolve_chain: a PREFIX class of a dotted path passes
+      #    down only the INHERITED keys (CSS inheritance). This used
+      #    to merge the FULL base vars of every prefix (`#resolve`),
+      #    so a hovered scoped box (`.tile:hover`) leaked its layout
+      #    keys (min-height!) into every descendant of the subtree —
+      #    a `.tile:hover` rule resized the whole tile's children.
       bag = StyleVars.new
-      paths.each { |path| bag.merge!(resolve(path, "hover")) }
+      paths.each { |path| bag.merge!(resolve_scoped(path)) }
+      # 2. the widget's own chain's hover state layer on top
+      paths.each { |path| bag.merge!(resolve_state_layer(path, "hover")) }
+      # 3. the hovered scoped ancestor's hover overlays (CSS
+      #    `.tile:hover .tile-name`, any depth)
       if (s = key[1])
         ancestors(s).each do |prefix|
           if (cls = @classes[prefix]?) && (overlay = cls.states["hover"]?)

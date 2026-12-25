@@ -7,6 +7,9 @@
 # values live as in-memory application state — nothing is written to
 # disk — and stay changeable at runtime: the runtime inspector's dock
 # menu (the ⚙ button) edits them globally (Inspector#render_dock_menu).
+# A phone/tablet mode additionally emulates a touch-first pointer
+# (Display#touch_first?) — the coarse-pointer engine semantics flip
+# like on the real device.
 # A forced mode drives the window through SystemPorts::Window and the
 # frame's pixels_per_point through the backend (see Sokol.dpi_scale);
 # the footprint is fitted to the host screen — filled when the mode's
@@ -150,6 +153,18 @@ module Egui
     def self.orientation : Orientation
       @@orientation || (@@device ? @@device.not_nil!.type
         : @@device_type).natural_orientation
+    end
+
+    # Touch-first emulation: the effective device class is a phone or
+    # a tablet. Chrome-DevTools device-mode semantics — picking such a
+    # mode flips the engine's coarse-pointer behavior (`(pointer:
+    # coarse)` / `(hover: none)` media rules, the 44pt hit-target
+    # floor, hover-less tooltips) exactly as a real touch would, and
+    # switching back to desktop/tv restores the fine pointer. TV
+    # (d-pad) and car (varies) stay fine — no host touch to emulate.
+    def self.touch_first? : Bool
+      t = @@device ? @@device.not_nil!.type : @@device_type
+      t.phone? || t.tablet?
     end
 
     # The raw override — nil means AUTO (follow the mode). The

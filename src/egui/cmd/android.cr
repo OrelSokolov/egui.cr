@@ -66,8 +66,28 @@ module Egui
         end
         bdir = File.join(build_root, "android")
         stage = File.join(bdir, "apk")
-        Dir.mkdir_p(File.join(stage, "lib", "arm64-v8a"))
         Dir.mkdir_p(output_root)
+
+        # 0a) project-bundled native executables (bin/android/arm64-v8a/*):
+        #     copied verbatim into lib/arm64-v8a — the installer extracts
+        #     that dir into nativeLibraryDir (manifest:
+        #     android:extractNativeLibs="true"), the only place
+        #     targetSdk-29+ exec() is allowed. Convention, not config:
+        #     FastDrawCast ships its static ffmpeg CLI (libffmpeg.so)
+        #     this way. Files must carry a lib*.so name to be extracted.
+        #     The staged lib dir is created wiped: stale files from an
+        #     earlier build (a since-removed bundling) must not ride
+        #     along — the link step re-creates libegui_cr_android.so.
+        FileUtils.rm_rf(File.join(stage, "lib", "arm64-v8a"))
+        Dir.mkdir_p(File.join(stage, "lib", "arm64-v8a"))
+        bundle_dir = File.join(project_dir, "bin", "android", "arm64-v8a")
+        if Dir.exists?(bundle_dir)
+          Dir.glob(File.join(bundle_dir, "*")).each do |f|
+            next unless File.file?(f)
+            FileUtils.cp(f, File.join(stage, "lib", "arm64-v8a", File.basename(f)))
+            Cmd.log("android: bundled #{File.basename(f)} into lib/arm64-v8a")
+          end
+        end
 
         # 0) the default static stack — openssl/sqlite/yaml/minaudio/
         #    evp_shim, cross-built ONCE into the framework's
@@ -281,8 +301,14 @@ module Egui
             files = Dir.glob(File.join(astage, "**", "*"))
               .select { |f| File.file?(f) && File.basename(f) != ASSET_INDEX }
               .map { |f| f[(astage.size + 1)..] }
-            File.write(File.join(astage, ASSET_INDEX), files.sort.join('\n') + "\n")
+            write_asset_index(astage, files)
           end
+          # `-0 <ext>`: store these uncompressed. A deflated model (215 MB
+          # onnx → 196 MB) buys ~13% in the APK but costs a CPU inflate on
+          # EVERY read — the boot-time extractor pays it on the first run,
+          # and a stored entry is what makes a direct mmap from the APK
+          # possible at all.
+          aapt_args << "-0" << "onnx"
           aapt_args << "-A" << astage
         end
         aapt_args += ["-I", platform_jar, "-F", unaligned, stage]

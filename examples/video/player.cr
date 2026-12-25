@@ -202,6 +202,22 @@ class VideoPlayer
   # #close then takes the abandon path — no joins, the thread-owned
   # contexts leak deliberately.
   @dec_stuck : Bool = false
+
+  def dec_stuck? : Bool
+    @dec_stuck
+  end
+
+  # Диагностические крошки стадий open_prepare (VideoLoader ставит
+  # свой лог-хук): при нативном зависании последняя строка журнала —
+  # шаг, на котором застряли. nil — тихо.
+  def stage_log=(hook : Proc(String, Nil)?)
+    @stage_log = hook
+  end
+  @stage_log : Proc(String, Nil)? = nil
+
+  private def stage(msg : String) : Nil
+    @stage_log.try &.call(msg)
+  end
   # open_prepare succeeded, open_attach not run yet (the VideoLoader
   # handoff: prepare runs on its worker, attach on the frame thread)
   @attach_pending : Bool = false
@@ -651,6 +667,7 @@ class VideoPlayer
       end
     end
     @codec_ctx = cctx
+    stage("video: codec open (mc=#{@mc})")
     if ENV["EGUI_VIDEO_DEBUG"]? && @zc
       still = cctx.value.hw_frames_ctx == @zc_frames ||
               LibVideoPool.ref_data(cctx.value.hw_frames_ctx) ==
@@ -701,6 +718,7 @@ class VideoPlayer
     end
 
     open_audio(path)
+    stage("video: audio #{@ring ? "ring" : (@audio_note || "none")}")
 
     @path = path
     @error = nil
@@ -724,12 +742,15 @@ class VideoPlayer
     # frame parks in @hold_frame by reference, no pixels convert;
     # #flush_hold in attach converts and blits.
     if @dec_thread
+      stage("video: first frame: waiting")
       ok = dec_wait_first
+      stage("video: first frame: #{ok ? "ok" : "TIMEOUT"}")
     elsif @zc || @nv12 || @mtl_zc
       ok = true
     else
       @batch_hold = true
       ok = decode_next_frame
+      stage("video: first frame: sw #{ok ? "ok" : "none"}")
     end
     unless ok
       {% if flag?(:android) %}
@@ -2957,7 +2978,9 @@ class VideoPlayer
   # phone — measured: the loader worker hung and every later open died
   # with it). On timeout the player is marked @dec_stuck, the session
   # fails, and #close routes to the no-join abandon path.
-  FIRST_FRAME_TIMEOUT = (ENV["EGUI_VIDEO_FF_TIMEOUT"]?.try &.to_f?) || 10.0
+  # 6 с (замер на устройстве: типичная подготовка 0.5-0.9 с; VideoLoader
+  # повторяет зависшую попытку свежей сессией — см. prepare_one)
+  FIRST_FRAME_TIMEOUT = (ENV["EGUI_VIDEO_FF_TIMEOUT"]?.try &.to_f?) || 6.0
 
   private def dec_wait_first : Bool
     deadline = now_sec + FIRST_FRAME_TIMEOUT

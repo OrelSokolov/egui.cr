@@ -36,11 +36,23 @@
     prog = "egui_cr"
     argv = Pointer(Pointer(UInt8)).malloc(1)
     argv[0] = prog.to_unsafe
-    # __crystal_main directly, NOT Crystal.main: the latter runs at_exit
-    # handlers and calls exit() — which would kill the NativeActivity
-    # process the moment the top-level code (Sokol.run registration)
-    # returns. __crystal_main runs the user code and returns normally;
-    # the shim then continues into sokol's event loop on this thread.
+    # __crystal_main directly, NOT Crystal.main: the latter calls exit()
+    # (LibC.exit) after the user code returns — hard-terminating the
+    # NativeActivity process and skipping the C-side clean exit. But the
+    # at_exit CHAIN it runs first is not optional: apps that park
+    # Egui.run in an at_exit block (the octo programfiles ordering —
+    # component registrations are programfiles AFTER the entry, so a
+    # top-level Egui.run would block before they register) never call
+    # Sokol.run at top level. Without the chain here their at_exit fires
+    # never during the app's lifetime: __crystal_main returns, the boot
+    # thread dies, no callbacks register — the window stays alive (pure
+    # C loop) and renders nothing (a black screen, process healthy).
+    # Run the handlers EXACTLY as desktop exit(0) does, minus LibC.exit:
+    # a handler that parks inside Egui.run (quit.receive) keeps this
+    # root fiber — the DEFAULT-context worker — alive for the app's
+    # lifetime; when the handler returns (app quit), the boot returns
+    # and the C side owns the process exit (egui_cr_android_exit_clean).
     LibCrystalMain.__crystal_main(1, argv)
+    Crystal::AtExitHandlers.run(0)
   end
 {% end %}

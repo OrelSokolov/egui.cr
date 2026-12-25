@@ -326,4 +326,73 @@ describe Egui::StateInspector do
     frame.call(0.112).should contain("content")
     rt.strings["devices_state"].should eq("present")
   end
+
+  it "a row pick lights the markup element up on screen (inspecting)" do
+    # A BUTTON row: the element renders as a widget carrying node.path
+    # as its id — the exact id the row's pick marks (Context#
+    # set_inspecting) and the end-frame overlay covers.
+    doc = Egui::Exml.parse(%(
+      <exml><page id="main/root">
+        <button text="Go"/>
+      </page></exml>
+    ))
+    rt = Egui::Exml::Runtime.new
+    renderer = Egui::Exml::Renderer.new
+    ctx = Egui::Context.new
+    ctx.inspector_enabled = true
+    ctx.inspector.not_nil!.open = false
+    ctx.state_inspector.open = true
+
+    tap_events = [] of Egui::Event
+    frame = ->(t : Float64) do
+      events = tap_events
+      tap_events = [] of Egui::Event
+      ctx.begin_frame(Egui::RawInput.new(screen, events, t))
+      ctx.pump_inspectors
+      renderer.render_routes(ctx, doc, rt)
+      ctx.end_frame
+    end
+
+    begin
+      frame.call(0.016) # registry fills
+      frame.call(0.032) # the panel renders the tree, row rects settle
+
+      # the row for the button element
+      root = ctx.state_debug.trees.first.not_nil!
+      btn_node = root.children.find do |n|
+        n.text.starts_with?("button:")
+      end.not_nil!
+      path = btn_node.path
+
+      # tap the row: press over its text, release next frame
+      row = ctx.painter.commands.select(Egui::TextCmd)
+        .find { |t| t.text.starts_with?("button:") }.not_nil!
+      at = Egui::Pos2.new(row.pos.x + 10.0, row.pos.y)
+      tap_events = [Egui::Event.pointer_moved(at),
+                    Egui::Event.pointer_pressed(at)] of Egui::Event
+      frame.call(0.048)
+      tap_events = [Egui::Event.pointer_released(at)] of Egui::Event
+      frame.call(0.064)
+
+      # the pick marked the element, and the translucent blue overlay
+      # covers its region (the element band for a container, the
+      # widget rect for an id'd widget)
+      ctx.inspecting_element?(path).should be_true
+      overlay = ctx.painter.commands.select(Egui::RectCmd)
+        .find { |r| r.fill == Egui::Context::INSPECTING_FILL }.not_nil!
+      region = ctx.state_debug.element_rects[path]?.not_nil!
+      overlay.rect.min.should eq(region.min)
+      overlay.rect.max.should eq(region.max)
+
+      # the mark is persistent: the next frame still lights the widget
+      frame.call(0.080)
+      ctx.painter.commands.select(Egui::RectCmd)
+        .find { |r| r.fill == Egui::Context::INSPECTING_FILL }
+        .should_not be_nil
+    ensure
+      ctx.clear_inspecting
+      ctx.state_inspector.open = false
+      ctx.pump_inspectors
+    end
+  end
 end

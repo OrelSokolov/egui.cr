@@ -626,6 +626,27 @@ widget "circular-progress", stateful: true do |node, ui, ctx, rt, r|
   ui.circular_progress(value, text: text, id: id)
 end
 
+# `<spinner size center/>` — the indeterminate spin (Egui::Spinner:
+# the arc angle comes from input time; the widget requests repaint
+# while it meets the clip, so the page keeps animating). `size` is
+# optional (default: the style's interact_size.y); `center="true"`
+# centers the size×size cell in the available width — the busy-screen
+# shape (label + spinner under it).
+widget "spinner" do |node, ui, ctx, rt, r|
+  raw = Egui::ExmlMobile.attr_s(node, rt, "size")
+  size = raw.try(&.to_f?) || ui.style.spacing.interact_size.y
+  id = Egui::ExmlMobile.attr_s(node, rt, "id") || node.path
+  if Egui::ExmlMobile.attr_b(node, rt, "center", false)
+    x = ui.cursor.x + (ui.available_width - size) / 2.0
+    cell = ui.child_ui(Egui::Rect.from_min_size(
+      Egui::Pos2.new(x, ui.cursor.y), Egui::Vec2.new(size, size)))
+    cell.add(Egui::Spinner.new(size, id: id))
+    ui.allocate_at_least(Egui::Vec2.new(ui.available_width, size))
+  else
+    ui.add(Egui::Spinner.new(raw ? size : nil, id: id))
+  end
+end
+
 # `<safe-area top bottom left right>` — the inset-padded container.
 widget "safe-area" do |node, ui, ctx, rt, r|
   id = Egui::ExmlMobile.attr_s(node, rt, "id") || node.path

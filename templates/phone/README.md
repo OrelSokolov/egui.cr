@@ -25,7 +25,10 @@ with an app bar on top, a scrolling tab body and bottom navigation.
 ## Icon
 
 `assets/icon.png` is the app icon, declared in shard.yml
-(`assets: appicon:` — the carat key). The Android build renders its
+(`assets: appicon:` — the carat key). `octo create` bakes it as the
+project's own «letter + gradient» icon (the display name's first
+letter); the template's placeholder "E" survives only when the host
+has no SVG rasterizer. The Android build renders its
 launcher mipmap + splash set from it, the iOS build the AppIcon PNGs;
 replace it to rebrand. A PNG is expected (SVG has no rasterizer in
 the CLI tooling).

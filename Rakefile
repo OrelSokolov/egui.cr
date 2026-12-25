@@ -89,7 +89,7 @@ BIN_HTML   = %w[
   flex_demo transform_showcase
 ]
 BIN_CLONES = %w[theme_gallery music_gen music_widgets_manual spaces_arena]
-BIN_DBG    = %w[resize_dbg glyph_dbg]
+BIN_DBG    = %w[resize_dbg glyph_dbg double_scroll_dbg]
 # WebKit driver examples — macOS-only (the driver raises on other
 # platforms; the archive below is not built there either).
 BIN_APPS << "webview_compare" if DARWIN

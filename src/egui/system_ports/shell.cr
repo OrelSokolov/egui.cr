@@ -89,7 +89,10 @@ module Egui
     # or it refused the path.
     module FileOpen
       def self.show(path : String) : Bool
-        path = File.expand_path(path)
+        # A SAF handle (a content:// document uri) is not a filesystem
+        # path: expand_path would fold it into a cwd-relative string and
+        # the content_uri? guard below would never match.
+        path = File.expand_path(path) unless Storage.content_uri?(path)
         {% if flag?(:win32) %}
           Shell.execute("open", path)
         {% elsif flag?(:ios) %}

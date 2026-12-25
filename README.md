@@ -101,8 +101,11 @@ The app icon comes from the project's `shard.yml`
 (`assets: appicon: <path>` — the carat key): `octo build android/ios`
 renders the launcher mipmap/splash and AppIcon sets from that PNG
 (carat, the desktop-only installer, uses the same key for its
-launchers). Without the key the builds fall back to the framework's
-icon.
+launchers). Without the key the builds fall back to the «letter +
+gradient» icon of the app's display name; `octo create` scaffolds
+that same letter icon into the new project's `assets/icon.png`, so
+the appicon entry resolves from day one (the framework's "E" only
+when the host has no SVG rasterizer).
 
 `deploy` targets the one *physical* phone assumed to be plugged in
 (Android: the first `adb` device whose serial is not an emulator, pin

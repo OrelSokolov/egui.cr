@@ -33,17 +33,26 @@ module Egui
     @vertical = false
     @icon_trailing = false
     @icon_size : Float64?
+    @class_name : String?
 
-    def initialize(@text : String, id : String? = nil)
+    # style: имя класса каскада ВМЕСТО движкового "button" (виджет сам
+    # знает свой класс — как HTML-элемент с классом, а не с тегом).
+    # Цепочка class_paths строится ОТ него: правила/медиа движкового
+    # класса (тема button: text_color, mobile padding 14) НЕ попадают
+    # в каскад через синтетические compound-пути «button.<ec>» и не
+    # затирают правила класса автора, идущие позже в цепочке.
+    def initialize(@text : String, id : String? = nil, style : String? = nil)
       @id_name = id
+      @class_name = style
     end
 
     # Конфигурация выданного из пула экземпляра — поле в поле повторяет
     # initialize ПЛЮС полный сброс fluent-хвостов (gradient/icon/cursor/
     # min_size/rounding/vertical/icon_trailing/icon_size/image_texture).
-    def reset(text : String, id : String? = nil) : Nil
+    def reset(text : String, id : String? = nil, style : String? = nil) : Nil
       @text = text
       @id_name = id
+      @class_name = style
       @gradient = nil
       @icon = nil
       @icon_svg = nil
@@ -79,7 +88,7 @@ module Egui
     end
 
     def style_class : String?
-      "button"
+      @class_name || "button"
     end
 
     # Every key #ui reads: the common button set plus the box-model

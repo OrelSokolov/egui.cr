@@ -69,7 +69,7 @@ describe Egui::Redirects do
       ctx = Egui::Context.new
       redirects_routed_app(ctx) # the end_frame tick stays quiet (empty table)
       Egui::Redirects.reset     # now drive the lint with an explicit table
-      dead = Egui::Redirects.tick(ctx) { ["main/settings"] }
+      dead = Egui::Redirects.tick(ctx, ->{ ["main/settings"] })
       dead.sort.should eq(["main/dead", "main/orphan"])
     end
   end
@@ -83,10 +83,10 @@ describe Egui::Redirects do
       end
       Egui::Redirects.reset
       # nothing targets the modal — it is dead
-      Egui::Redirects.tick(ctx) { ["main/nowhere"] }
+      Egui::Redirects.tick(ctx, ->{ ["main/nowhere"] })
         .should eq(["main/confirm"])
       Egui::Redirects.reset
-      Egui::Redirects.tick(ctx) { ["main/confirm"] }
+      Egui::Redirects.tick(ctx, ->{ ["main/confirm"] })
         .should eq([] of String)
     end
   end
@@ -100,7 +100,7 @@ describe Egui::Redirects do
       # (main/root) and would wipe a pre-reset entry.
       Egui::Redirects.note_entry(
         Egui::Route.parse("main/dead").not_nil!)
-      dead = Egui::Redirects.tick(ctx) { ["main/settings"] }
+      dead = Egui::Redirects.tick(ctx, ->{ ["main/settings"] })
       dead.sort.should eq(["main/orphan"])
     end
   end
@@ -168,7 +168,7 @@ describe Egui::Redirects do
       # The lint's view: root is an entry, the wip page is not
       # registered (disabled) — nothing is dead.
       Egui::Redirects.reset
-      Egui::Redirects.tick(ctx) { [] of String }
+      Egui::Redirects.tick(ctx, ->{ [] of String })
         .should eq([] of String)
     end
   end
@@ -210,7 +210,7 @@ describe Egui::Redirects do
       # frame's own tick already ran with this doc — drive it again
       # explicitly to assert the arithmetic).
       Egui::Redirects.reset
-      Egui::Redirects.tick(ctx) { [] of String }
+      Egui::Redirects.tick(ctx, ->{ [] of String })
         .should eq([] of String)
     end
   end

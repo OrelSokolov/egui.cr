@@ -1,167 +1,132 @@
-# VideoLoader — off-frame video session opening (the ImageLoader
-# contract, src/egui/image_loader.cr, applied to VideoPlayer; lives
-# with the player in examples/video — the engine's video stack home).
-# VideoPlayer#open's heavy half was the frame thread's: 150-600 ms
-# measured on real phones (the binder fd-bridge + two demuxer probes
-# through FUSE + decoder init + the audio device + the first frame) —
-# landed right inside the pager's settle animation and froze it.
+# VideoLoader — открытие видеосессий VideoPlayer по контракту
+# Egui::Deferred (egui.cr/src/egui/deferred.cr — выделенный общий
+# паттерн «тяжёлое вне кадра, приём следующим кадром», общий с
+# ImageLoader): тяжёлая половина VideoPlayer#open раньше жила на
+# кадровом потоке (150-600 мс на реальных телефонах: fd-мост +
+# две пробы демуксеров через FUSE + декодер + аудио-устройство +
+# первый кадр) и прилетала ровно в анимацию дослайда пейджера.
 #
-# The contract:
-#
-#   * the frame thread submits paths and adopts finished sessions
-#     (#submit / #poll) — #poll runs VideoPlayer#open_attach, the GPU
-#     half (the stream texture / video id / the first frame's upload),
-#     because the shim's texture and video ops write the CURRENT BUILD
-#     — A-thread state. Bounded work: one frame's ship;
-#   * each request runs #open_prepare on its OWN thread (spawned by
-#     #submit): the resolve hook (Android content:// →
-#     /proc/self/fd/N — a binder round trip), both demuxer probes, the
-#     decoder init (MediaCodec NDK — pure native, thread-safe by
-#     design), the audio device, the demux/decode threads and the
-#     first frame decoded CPU-side. One thread per request, NOT one
-#     persistent worker: a prepare can block inside a native call
-#     FOREVER (MediaCodec dequeue on a stream the chip refuses — a
-#     corrupt 6K HEVC, measured on a real phone: the single worker
-#     hung and every later open in the app died with it). A stuck
-#     thread leaks itself; the next request runs regardless. The
-#     first-frame wait is bounded (VideoPlayer::FIRST_FRAME_TIMEOUT)
-#     and a timed-out session marks the player stuck — its #close
-#     takes the no-join abandon path, so closing it (discard, the
-#     app's own close) never blocks anyone;
-#   * a finished session wakes the loop (Context#request_repaint — the
-#     thread-safe doorbell, the image loader's path), so the first
-#     frame appears on the NEXT frame after it lands;
-#   * seq supersession: every #submit moves the sequence; a request
-#     thread checks it after its prepare and discards its half-built
-#     session (a prepare-only player owns no GPU objects — teardown is
-#     thread-neutral), #poll discards a session superseded between
-#     delivery and adoption. A prepare blocked inside a native call is
-#     not interruptible — its result is dropped when/if it returns.
-#
-# The fd the resolve hook pins (the play path) belongs to the SESSION:
-# the app releases it through the release hook when IT closes an
-# adopted player; the loader releases it when IT discards one. The
-# two VideoPlayers alive during a video→video swap (the old one pauses
-# and holds its frame until the new session attaches) share no GPU/
-# session state — the hw pix-fmt class var is per device type, the
-# same for both.
+# Специфика видео поверх контракта:
+#   * prepare: resolve-хук (Android content:// → /proc/self/fd/N —
+#     binder), open_prepare (пробы/декодер/аудио/потоки/первый кадр
+#     CPU-стороной; крошки стадий — player.stage_log), ОДИН повтор
+#     при таймауте первого кадра (замер на устройстве: повтор того
+#     же файла работает, первая попытка иногда голодает);
+#   * Res — Session: player + path + play_path + ready. ready=false
+#     несёт ошибку (страница показывает её, ретрая нет до close);
+#   * finish: open_attach — GPU-половина (stream-текстура / video id
+#     / заливка первого кадра): реестр текстур и пакеты шима —
+#     состояние кадрового потока;
+#   * discard: close плеера (застрявший — без join'ов, см.
+#     VideoPlayer#close_abandoned) + возврат fd (release-хук);
+#   * fd-мост (play_path) принадлежит сессии: приложение отпускает
+#     его через release при закрытии ПРИНЯТОГО плеера, лоадер — при
+#     discard непринятого. Два живых VideoPlayer при видео→видео НЕ
+#     делят только CPU-состояния — hw-декодер чипа РАЗДЕЛЯЕМЫЙ:
+#     измерено на Xiaomi Pad 6 (pipa), HEVC 5952×3968 — пока старый
+#     плеер держал OMX.qcom, выделение второго сеанса падало
+#     («Allocating component failed», подмена на OMX.google, ERROR
+#     0x80001019) и первый кадр нового не приходил вовсе; приложение
+#     галереи отставляет старый плеер ДО submit — рекомендация и
+#     другим потребителям лоадера.
 
 require "./player"
 
 class VideoLoader
-  # Finished session crossing worker→frame. `ready` — prepare AND
-  # attach both succeeded. A FAILED session is delivered all the same:
-  # its player carries #error / open? — that IS the app's page state,
-  # and re-submitting the same path must stay a no-op until the app
-  # closes the player (a failed open is not retried every frame).
+  # Готовая сессия. `ready` — prepare AND attach succeeded. FAILED
+  # сессия доставляется всё равно: её player несёт #error / open? —
+  # это и есть состояние страницы, а повторный submit того же пути
+  # обязан оставаться no-op, пока приложение не закрыло плеер
+  # (неудачный open не ретраится каждым кадром).
   record Session, player : VideoPlayer, path : String, play_path : String?,
-                   seq : Int64, ready : Bool
+                   ready : Bool
 
-  # ctx — whose loop the finished session wakes; resolve — handle →
-  # playable path (nil = provider refused; runs on the WORKER, keep it
-  # off anything frame-thread-bound); release — give a discarded
-  # session's play path back; log — optional breadcrumb hook (the
-  # gallery's glog: step-wise lines for native-crash localization).
-  def initialize(@ctx : Egui::Context,
+  # ctx — чью петлю будит результат (и чей VideoPlayer достанется
+  # сессиим — @ctx плеера нужен только на attach); resolve — handle →
+  # путь воспроизведения (nil = провайдер отказал; зовётся на воркере,
+  # держите его подальше от кадрового); release — возврат fd
+  # выброшенной сессии; log — крошки (glog галереи: построчные шаги
+  # для локализации нативных зависаний).
+  def initialize(ctx : Egui::Context,
                  @resolve : Proc(String, String | Nil)? = nil,
                  @release : Proc(String, Nil)? = nil,
                  @log : Proc(String, Nil)? = nil)
+    @ctx = ctx
+    log = @log
+    @deferred = Egui::Deferred(String, Session).new(ctx,
+      name: "egui-video-open",
+      prepare: ->(path : String) { try_prepare(path) },
+      finish: ->(s : Session) {
+        Session.new(s.player, s.path, s.play_path, s.player.open_attach)
+      },
+      discard: ->(s : Session) { discard_session(s) },
+      log: log)
   end
 
-  @mx = Thread::Mutex.new
-  @seq = 0_i64
-  @inbox : Session? = nil
+  @ctx : Egui::Context
+  @deferred : Egui::Deferred(String, Session)
 
-  # Request `path` open. Non-blocking; supersedes anything in flight.
-  # Every request runs on its OWN Isolated execution context (an OS
-  # thread with its own scheduler — the image loader's worker pattern):
-  # a bare Thread.new cannot host the request's work — Crystal's IO
-  # raises `Thread#execution_context cannot be nil` off a fiber-less
-  # thread (measured: the log hook killed the thread silently), and
-  # a prepare stuck inside a native call (MediaCodec dequeue on a bad
-  # file — measured on a real device, the whole gallery's video died
-  # with the single worker) must never take the loader down — a stuck
-  # request leaks itself and its result (the seq check discards it if
-  # it ever wakes), the NEXT request runs regardless. Concurrent
-  # prepares are bounded by the swipe rate (the pager commits one page
-  # per release).
+  # Запрос на открытие: неблокирующе, супередирует полётное
   def submit(path : String) : Nil
-    my = @mx.synchronize do
-      @seq += 1
-      @seq
-    end
-    Fiber::ExecutionContext::Isolated.new("egui-video-open") do
-      prepare_one(path, my)
-    end
+    @deferred.submit(path)
   end
 
-  # Frame-side completion, once per frame: adopt the finished session
-  # (running its GPU half — #open_attach — right here) or discard one
-  # superseded before adoption. nil — nothing landed.
+  # Приём на кадре: GPU-половина (open_attach) дорабатывается здесь
   def poll : Session?
-    s = @mx.synchronize { @inbox }
-    return nil unless s
-    @mx.synchronize { @inbox = nil }
-    if @mx.synchronize { @seq } != s.seq
-      discard(s)
-      return nil
-    end
-    ready = s.player.open_attach
-    Session.new(s.player, s.path, s.play_path, s.seq, ready)
+    @deferred.poll
   end
 
-  # Drop a pending request and any undelivered session (the viewer
-  # left). A prepare already running discards itself at its next stage
-  # boundary — the sequence moved under it. No thread is joined: a
-  # STUCK one (see #submit) keeps leaking on its own, a healthy one
-  # closes itself via the seq check.
+  # Сброс запроса и непринятой сессии (уход со страницы)
   def cancel : Nil
-    s = @mx.synchronize do
-      @seq += 1
-      inbox = @inbox
-      @inbox = nil
-      inbox
-    end
-    discard(s) if s
+    @deferred.cancel
   end
 
-  # A session nobody will adopt: close the player (prepare-only — no
-  # GPU objects; a stuck decoder takes the no-join abandon path inside
-  # VideoPlayer#close, so this is frame-thread-safe) and give the
-  # pinned path fd back.
-  private def discard(s : Session) : Nil
+  private def log_line(msg : String) : Nil
+    @log.try &.call(msg)
+  end
+
+  # Непринятая сессия: закрыть плеер (застрявший — close без join'ов,
+  # потокобезопасно и для кадрового) и вернуть fd-мост
+  private def discard_session(s : Session) : Nil
     s.player.close
     if (pp = s.play_path) && (r = @release)
       r.call(pp)
     end
   end
 
-  private def prepare_one(path : String, my : Int64) : Nil
-    @log.try &.call("video: worker prepare #{File.basename(path)}")
+  # Подготовка с однократным повтором: первый кадр не пришёл за
+  # FIRST_FRAME_TIMEOUT (нативное голодание декодера/ридера — замер
+  # на устройстве: сессия висит, а ПОВТОРНОЕ открытие того же файла
+  # работает за доли секунды) — свежая сессия: новый fd-мост и новый
+  # декодер. Застрявший плеер уходит в discard (close без join'ов);
+  # устаревший результат (пользователь ушёл) Deferred выбросит по seq
+  private def try_prepare(path : String) : Session
+    player, play, ok = attempt(path)
+    if !ok && play && player.dec_stuck?
+      log_line("video: retry #{File.basename(path)} (первый кадр не пришёл)")
+      discard_session(Session.new(player, path, play, false))
+      player, play, ok = attempt(path)
+    end
+    log_line("video: worker prepared ok=#{ok} err=#{player.error.inspect}")
+    Session.new(player, path, play, ok)
+  end
+
+  # Одна попытка: свежий плеер + resolve + open_prepare. Исключение
+  # не убивает контекст запроса (молчаливая смерть = видео больше не
+  # открываются) — сессия приходит нерабочей с текстом ошибки
+  private def attempt(path : String) : Tuple(VideoPlayer, String | Nil, Bool)
     player = VideoPlayer.new(@ctx)
-    play : String | Nil = nil
-    ok = false
+    player.stage_log = ->(msg : String) { log_line(msg) }
     begin
       play = @resolve.try &.call(path)
-      ok = play ? player.open_prepare(play.not_nil!) : false
+      return {player, nil, false} unless play
+      ok = player.open_prepare(play.not_nil!)
+      {player, play, ok}
     rescue ex
-      # воркер не имеет права умирать: молчаливая смерть потока = видео
-      # больше не открываются ВООБЩЕ (симптом: «управление сломано
-      # полностью»). Сессия приходит нерабочей, страница покажет ошибку
-      @log.try &.call("video: worker EX #{ex.class}: #{ex.message.inspect}")
+      log_line("video: worker EX #{ex.class}: #{ex.message.inspect}")
       player.close rescue nil
       player.error = "open crashed: #{ex.class}"
-      ok = false
+      {player, nil, false}
     end
-    if @mx.synchronize { @seq != my }
-      # superseded while we worked — nobody will adopt this one
-      @log.try &.call("video: worker discard #{File.basename(path)}")
-      discard(Session.new(player, path, play, my, ok))
-      return
-    end
-    @log.try &.call("video: worker prepared ok=#{ok} err=#{player.error.inspect}")
-    @mx.synchronize { @inbox = Session.new(player, path, play, my, ok) }
-    # wake the loop: the session lands on the next frame
-    @ctx.request_repaint
   end
 end

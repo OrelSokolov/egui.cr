@@ -265,4 +265,25 @@ describe "exml_mobile" do
     texts.should contain("padded")
     texts.should contain("Refreshing…")
   end
+
+  it "spinner paints its arc, centered or in flow" do
+    doc = Exml.parse(%(
+      <page id="root/root">
+        <spinner size="24" center="true"/>
+        <spinner/>
+      </page>
+    ))
+    Exml.validate(doc, known_custom: Exml.widgets.keys).should be_empty
+    rt = Exml::Runtime.new
+    ctx, rend = mobile_session
+    ctx = mobile_frame(doc, rt, renderer: rend)
+    arcs = ctx.painter.commands.select(ArcCmd)
+    arcs.size.should eq(2)
+    # the centered arc sits right of the in-flow one (window padding
+    # shifts both equally — only their relative x is deterministic)
+    arcs.first.center.x.should be > arcs.last.center.x
+    arcs.first.radius.should be_close(24.0 / 2.0 - 1.5, 0.01)
+    # an animated widget keeps frames coming
+    ctx.needs_repaint?.should be_true
+  end
 end

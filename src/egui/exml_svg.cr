@@ -15,21 +15,30 @@
 require "./exml"
 
 # `#rrggbb` / `#rgba` / `#rrggbbaa` — the color-attr spellings the
-# converter writes. Private to this tag.
-private def exml_svg_color(s : String?) : Egui::Color32?
-  return nil unless s && s.starts_with?('#')
-  hex = s.not_nil![1..]
-  case hex.size
-  when 3, 4 then hex = hex.chars.map { |c| "#{c}#{c}" }.join
-  when 6, 8 then # as-is
-  else           return nil
+# converter writes. Shared by the `<svg>` tag, the button icon
+# channel and the `icon-color` button attribute.
+module Egui
+  module Exml
+    def self.svg_color(s : String?) : Egui::Color32?
+      return nil unless s && s.starts_with?('#')
+      hex = s.not_nil![1..]
+      case hex.size
+      when 3, 4 then hex = hex.chars.map { |c| "#{c}#{c}" }.join
+      when 6, 8 then # as-is
+      else           return nil
+      end
+      r = hex[0, 2].to_i?(16)
+      g = hex[2, 2].to_i?(16)
+      b = hex[4, 2].to_i?(16)
+      a = hex.size >= 8 ? hex[6, 2].to_i?(16) : 255
+      return nil unless r && g && b && a
+      Egui::Color32.rgba(r, g, b, a)
+    end
   end
-  r = hex[0, 2].to_i?(16)
-  g = hex[2, 2].to_i?(16)
-  b = hex[4, 2].to_i?(16)
-  a = hex.size >= 8 ? hex[6, 2].to_i?(16) : 255
-  return nil unless r && g && b && a
-  Egui::Color32.rgba(r, g, b, a)
+end
+
+private def exml_svg_color(s : String?) : Egui::Color32?
+  Egui::Exml.svg_color(s)
 end
 
 module Egui

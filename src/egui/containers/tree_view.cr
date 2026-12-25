@@ -453,7 +453,8 @@ module Egui
     def node(text : String, selected : Bool = false,
              default_open : Bool = false, icon : Svg? = nil,
              icon_open : Svg? = nil, menu : (Ui ->)? = nil,
-             dimmed : Bool = false, &block : self ->) : Nil
+             dimmed : Bool = false, on_click : (->)? = nil,
+             &block : self ->) : Nil
       ui = @ui.not_nil!
       f = @frame.not_nil!
       ctx = ui.ctx
@@ -474,6 +475,10 @@ module Egui
         menu: menu, dimmed: dimmed) do
         ctx.memory.data.set_bool(node_id, !open)
         ctx.request_repaint
+        # The caller's row-activation hook (the states inspector marks
+        # the row's element as inspecting) — same triggers as a leaf's
+        # click block: click and Enter/Space on the cursor row.
+        on_click.try &.call
       end
       # The toggle (click/Enter, or Left/Right inside the row handler)
       # rewrote the cell — re-read before deciding to render children.

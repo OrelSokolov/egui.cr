@@ -399,7 +399,9 @@ module Egui
     # pick menu): «Inspect Pages» reveals the pages sidebar
     # (pages_inspector.cr) — the app's registered pages as a tree;
     # «Inspect States» reveals the states panel (state_inspector.cr) —
-    # every stateful component of the current page with its slot.
+    # every stateful component of the current page with its slot;
+    # «Inspect Reviews» reveals the review panel
+    # (review_inspector.cr) — the current page's captured reviews.
     private def render_pages_entry(ui : Ui) : Nil
       ui.menu_item("Inspect Pages") do
         @ctx.pages_inspector.open = true
@@ -407,6 +409,10 @@ module Egui
       end
       ui.menu_item("Inspect States") do
         @ctx.state_inspector.open = true
+        @ctx.request_repaint
+      end
+      ui.menu_item("Inspect Reviews") do
+        @ctx.review_inspector.open = true
         @ctx.request_repaint
       end
     end
@@ -637,9 +643,11 @@ module Egui
     # egui/display.cr as always-visible selects — the DeviceType row,
     # then the concrete Device preset row ("(none)" = the type's base
     # size). A preset pick implies its type; a type pick clears the
-    # preset (`Display#device_type=`). The DPR / orientation /
-    # dock-position knobs stay in the settings dropdown
-    # (render_dock_menu).
+    # preset (`Display#device_type=`). A phone/tablet pick also flips
+    # the coarse-pointer semantics (Display#touch_first?): hover,
+    # tooltips and the 44pt hit floor behave like on the real device.
+    # The DPR / orientation / dock-position knobs stay in the settings
+    # dropdown (render_dock_menu).
     private def render_device_row(ui : Ui) : Nil
       preset = Display.device
       ui.horizontal do |row|

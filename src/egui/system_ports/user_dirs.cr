@@ -8,7 +8,7 @@
 # fixed home subfolders. Windows uses %USERPROFILE% / %APPDATA% (roaming
 # config) / %LOCALAPPDATA% (local data; cache is a "cache" subfolder —
 # the Electron convention), and resolves known folders (Documents,
-# Downloads, Pictures) through `SHGetKnownFolderPath` (shell32).
+# Downloads, Pictures, Videos) through `SHGetKnownFolderPath` (shell32).
 # Android maps through the sysport JNI bridge (Context.getFilesDir,
 # getCacheDir, getExternalFilesDir): config/data → the app's files dir,
 # cache → the cache dir, and the named user dirs → per-type external
@@ -24,6 +24,7 @@ module Egui
           "DOCUMENTS" => "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
           "DOWNLOADS" => "374DE290-123F-4565-9164-39C4925E467B",
           "PICTURES"  => "33E28130-4E1E-4676-835A-98395C3BC3BB",
+          "VIDEOS"    => "18989B1D-99B5-455B-841C-AB7C74E4DDFC",
         }
 
         @@known_cache = {} of String => String?
@@ -135,6 +136,10 @@ module Egui
 
       def self.pictures : String?
         user_dir("PICTURES")
+      end
+
+      def self.videos : String?
+        user_dir("VIDEOS")
       end
 
       {% if flag?(:android) %}
