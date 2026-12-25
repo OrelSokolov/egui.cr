@@ -15,6 +15,7 @@
 # build` from a fresh checkout does not find the framework on its own.
 
 require "file_utils"
+require "digest"
 require "./config"
 require "./gogc"
 require "./provision"
@@ -142,7 +143,34 @@ module Egui
       # extractor reads the relative path list from it (the NDK
       # AAssetManager cannot enumerate directories, so the APK-packed
       # assets are unpacked from this list, not by walking).
+      #
+      # Line format: `<sha1> <size> <rel>` — the content identity lets the
+      # runtime validate an already-unpacked copy by STAMP (the index text
+      # stored in the data dir) plus a per-file stat, instead of re-reading
+      # hundreds of megabytes on every launch (the old byte-compare).
       ASSET_INDEX = "OCTO_ASSET_INDEX"
+
+      # Write the manifest for `files` (relative paths) into `stage`.
+      def write_asset_index(stage : String, files : Array(String)) : Nil
+        lines = files.sort.map do |rel|
+          path = File.join(stage, rel)
+          "#{file_sha1(path)} #{File.size(path)} #{rel}"
+        end
+        File.write(File.join(stage, ASSET_INDEX), lines.join('\n') + "\n")
+      end
+
+      # Chunked SHA-1 of a file (models run to hundreds of MB — no
+      # whole-file String on the build host either).
+      def file_sha1(path : String) : String
+        digest = Digest::SHA1.new
+        File.open(path) do |f|
+          buf = Bytes.new(1 << 20)
+          while (n = f.read(buf)) > 0
+            digest.update(buf[0, n])
+          end
+        end
+        digest.final.hexstring
+      end
 
       # The common packaging step every builder calls before packaging
       # its artifact. <project>/assets is staged verbatim into the
@@ -176,7 +204,7 @@ module Egui
         files = Dir.glob(File.join(stage, "**", "*"))
           .select { |f| File.file?(f) && File.basename(f) != ASSET_INDEX }
           .map { |f| f[(stage.size + 1)..] }
-        File.write(File.join(stage, ASSET_INDEX), files.sort.join('\n') + "\n")
+        write_asset_index(stage, files)
         stage
       end
     end

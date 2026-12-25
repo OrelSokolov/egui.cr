@@ -25,6 +25,7 @@ __PERMISSIONS__
   <application
       android:allowBackup="false"
       android:debuggable="__DEBUGGABLE__"
+      android:extractNativeLibs="true"
       android:label="__LABEL__"
       android:icon="@mipmap/ic_launcher"
       android:theme="@style/EguiCrTheme">

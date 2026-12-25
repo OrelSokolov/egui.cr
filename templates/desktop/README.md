@@ -34,5 +34,8 @@ navigate with `href="main/<name>"` in markup or `redirect_to` in code.
 
 `assets/icon.png` is the app icon, declared in shard.yml
 (`assets: appicon:` — the carat key, so a carat install of this shard
-uses the same file for desktop launchers). Replace it to rebrand; a
+uses the same file for desktop launchers). `octo create` bakes it as
+the project's own «letter + gradient» icon (the display name's first
+letter); the template's placeholder "E" survives only when the host
+has no SVG rasterizer. Replace it to rebrand; a
 PNG is expected (SVG has no rasterizer in the CLI tooling).

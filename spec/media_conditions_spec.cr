@@ -47,10 +47,94 @@ describe "media conditions" do
     c.matches?(700.0, 500.0).should be_false
     c.matches?(500.0, 900.0).should be_false
 
-    # Unsupported features still reject the whole condition.
+    # Unsupported features still reject the whole condition (a media
+    # type in parens is not valid CSS either).
     Egui::MediaCond.parse("(print)").should be_nil
-    Egui::MediaCond.parse("(aspect-ratio: 16/9)").should be_nil
+    Egui::MediaCond.parse("(resolution: 96dpi)").should be_nil
     Egui::MediaCond.parse("(min-height: 400em)").should be_nil
+  end
+
+  it "parses media types, not/only, OR lists and MQ4 ranges" do
+    # Bare types: screen/all are always on, print never (no print
+    # pipeline) — a bare `@media screen` block applies like in CSS.
+    Egui::MediaCond.parse("screen").not_nil!
+      .matches?(800.0, 600.0).should be_true
+    Egui::MediaCond.parse("only screen").not_nil!
+      .matches?(100.0, 100.0).should be_true
+    Egui::MediaCond.parse("print").not_nil!
+      .matches?(800.0, 600.0).should be_false
+    Egui::MediaCond.parse("all").not_nil!
+      .matches?(800.0, 600.0).should be_true
+
+    # `not` negates the whole branch; commas are OR.
+    c = Egui::MediaCond.parse("not (min-width: 600px)").not_nil!
+    c.matches?(599.0).should be_true
+    c.matches?(601.0).should be_false
+    Egui::MediaCond.parse("not print").not_nil!
+      .matches?(800.0, 600.0).should be_true
+    c = Egui::MediaCond.parse(
+      "(min-width: 900px), (orientation: portrait)").not_nil!
+    c.matches?(1000.0, 500.0).should be_true
+    c.matches?(500.0, 900.0).should be_true
+    c.matches?(500.0, 400.0).should be_false
+    # A malformed branch goes inert (`not all`), the rest survives.
+    c = Egui::MediaCond.parse("tv, (min-width: 600px)").not_nil!
+    c.matches?(700.0).should be_true
+    c.matches?(500.0).should be_false
+
+    # MQ4 range syntax, with strict vs inclusive bounds.
+    c = Egui::MediaCond.parse("(width > 600px)").not_nil!
+    c.matches?(600.0).should be_false
+    c.matches?(600.5).should be_true
+    c = Egui::MediaCond.parse("(600px <= width < 900px)").not_nil!
+    c.matches?(600.0).should be_true
+    c.matches?(899.99).should be_true
+    c.matches?(900.0).should be_false
+    c = Egui::MediaCond.parse("(width = 600px)").not_nil!
+    c.matches?(600.0).should be_true
+    c.matches?(601.0).should be_false
+    c = Egui::MediaCond.parse("(600px >= width)").not_nil!
+    c.matches?(600.0).should be_true
+    c.matches?(601.0).should be_false
+
+    # aspect-ratio — the ratio of the live viewport.
+    c = Egui::MediaCond.parse("(aspect-ratio: 16/9)").not_nil!
+    c.matches?(1600.0, 900.0).should be_true
+    c.matches?(800.0, 600.0).should be_false
+    c = Egui::MediaCond.parse("(min-aspect-ratio: 1)").not_nil!
+    c.matches?(1000.0, 500.0).should be_true
+    c.matches?(500.0, 1000.0).should be_false
+
+    # any-pointer/any-hover ride the single coarse flag.
+    c = Egui::MediaCond.parse("(any-pointer: coarse)").not_nil!
+    c.matches?(800.0, 600.0, pointer_coarse: true).should be_true
+    c.matches?(800.0, 600.0, pointer_coarse: false).should be_false
+
+    # to_s round-trips every form through parse.
+    {"screen", "print", "not print", "all",
+     "only screen and (hover: none)",
+     "(min-width: 900px), (orientation: portrait)",
+     "(width > 600px)", "(600px <= width < 900px)",
+     "(width = 600px)", "(aspect-ratio: 16/9)",
+     "not (min-width: 600px)"}.each do |t|
+      once = Egui::MediaCond.parse(t).not_nil!.to_s
+      Egui::MediaCond.parse(once).not_nil!.to_s.should eq(once)
+    end
+  end
+
+  it "a bare @media screen block applies, @media print never does" do
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 500.0},
+      media: "screen")
+    ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 999.0},
+      media: "print")
+    width = nil
+    media_frame(ctx) do |c|
+      c.central_panel do |ui|
+        width = ui.add(Egui::Button.new("OK")).rect.width
+      end
+    end
+    width.not_nil!.should eq 500.0
   end
 
   it "@media orientation/height rules apply through the cascade" do
@@ -94,6 +178,11 @@ describe "media conditions" do
   end
 
   it "pointer_coarse flips (pointer: coarse) rules live" do
+    # Display is a process-wide singleton and display_spec (alphabetical
+    # order) leaves a phone mode behind — this test needs the FINE
+    # start state (the emulated class flips the flag now too).
+    Egui::Display.device = nil
+    Egui::Display.device_type = Egui::DeviceType::Desktop
     ctx = Egui::Context.new
     ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 500.0},
       media: "(pointer: coarse)")
@@ -113,6 +202,36 @@ describe "media conditions" do
       end
     end
     width.not_nil!.should eq 500.0
+  end
+
+  it "a phone/tablet device mode emulates the coarse pointer, a
+     switch back to desktop restores the fine one" do
+    ctx = Egui::Context.new
+    ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 500.0},
+      media: "(pointer: coarse)")
+
+    # No real touch anywhere — the emulated device class alone flips
+    # the flag (Chrome DevTools device-mode semantics).
+    Egui::Display.device = Egui::Device.find("iphone-15")
+    width = nil
+    media_frame(ctx) do |c|
+      c.central_panel do |ui|
+        width = ui.add(Egui::Button.new("OK")).rect.width
+      end
+    end
+    width.not_nil!.should eq 500.0
+
+    # Back on a fine-pointer mode the rule goes inert again — the
+    # emulation is live, not a sticky one-way switch.
+    Egui::Display.device = nil
+    Egui::Display.device_type = Egui::DeviceType::Desktop
+    media_frame(ctx) do |c|
+      c.central_panel do |ui|
+        width = ui.add(Egui::Button.new("OK")).rect.width
+      end
+    end
+    width.not_nil!.should be < 500.0
+    ctx.pointer_coarse?.should be_false
   end
 
   it "ecss parses @media blocks with the new conditions" do

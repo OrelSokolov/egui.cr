@@ -608,6 +608,12 @@ module Egui
       if dt > 0.0
         v_inst = delta / dt
         velocity = @pointer_velocity * 0.8 + v_inst * 0.2
+        # A press starts a NEW gesture: the EMA must not carry the
+        # previous one's fling across the press. A tap released soon
+        # after a swipe inherited the swipe's still-decaying velocity
+        # (0.8/frame keeps it above a flick threshold for ~6 frames)
+        # and released AS a flick. The new gesture starts at rest.
+        velocity = Vec2.zero if pressed
       end
 
       # The idle counter: any user activity resets to 0, idle frames

@@ -327,7 +327,23 @@ Deviations (🔶):
 
 - `align-items: baseline` is approximated as bottom-alignment (the
   label center-line already covers the common text-row case).
-- Shrinking floors at 0, not min-content (no min-content pass).
+- The §4.5 automatic minimum size (`min-width/height: auto`) is
+  per-widget, not a general min-content pass: a widget declares its
+  content floor with `Ui#record_flex_item_min` (Button does — its
+  label never reflows), and the shrink never squeezes such an item
+  below the floor — the line overflows instead, like a browser.
+  Reflowing content (wrapping labels, re-flowing boxes) records
+  nothing and keeps shrinking toward 0 as before. An EXPLICIT
+  `min-width`/`min-height` (px) on an exml flex item is always
+  honored (CSS §9.9 step 4: exml reads the item's class rule and
+  passes it to `Flex#child(min_main:)`; relative lengths stay
+  widget-side).
+- `justify-content: space-*` only shares POSITIVE free space: under a
+  negative one (min floors, unbreakable content) the distribution
+  degrades to flex-start — items pack from the main start and the row
+  overflows the far edge, never negative gaps pulling the items onto
+  each other. `:end`/`:center` keep unsafe alignment (overflow past
+  the start/both edges), as in CSS.
 - In the html layer, `Grid`/`ScrollArea`-style `show` containers
   inside a flex div are not intercepted as items (widgets, `box` and
   `horizontal` are).

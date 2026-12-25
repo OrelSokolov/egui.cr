@@ -628,6 +628,7 @@ lib LibEguiCr
   # one-shot --screenshot (see egui_cr_screenshot_request in the shim):
   # request at startup, poll from the frame loop, free after encoding
   fun screenshot_request = egui_cr_screenshot_request(path : UInt8*)
+  fun screenshot_capture = egui_cr_screenshot_capture
   fun screenshot_poll = egui_cr_screenshot_poll(w : Int32*, h : Int32*) : UInt8*
   fun screenshot_free = egui_cr_screenshot_free
   # cursor (shim): straight-alpha RGBA bitmap cursor (CSS
@@ -636,6 +637,33 @@ lib LibEguiCr
                                                   h : Int32, hx : Int32,
                                                   hy : Int32)
 end
+
+# Review inspector's region capture (egui/review/capture.cr): the
+# shim's readback machine, exposed to the core as two procs. The poll
+# COPIES the stashed frame out and frees the shim's buffer in the same
+# call — the core never touches C memory. A null poll (Vulkan / iOS
+# Metal stubs, or the frame not landed yet) is nil = "keep waiting";
+# on those platforms `available?` stays true but every request lands
+# as a 0×0 shot — the panel shows the missing screenshot, the review
+# data is still recorded.
+Egui::Review::Capture.install(
+  ->do
+    LibEguiCr.screenshot_capture
+  end,
+  ->do
+    w = 0_i32
+    h = 0_i32
+    ptr = LibEguiCr.screenshot_poll(pointerof(w), pointerof(h))
+    if ptr.null?
+      nil
+    else
+      bytes = Bytes.new(w * h * 4)
+      bytes.copy_from(ptr, bytes.size) unless bytes.empty?
+      LibEguiCr.screenshot_free
+      {w, h, bytes}
+    end
+  end
+)
 
 module Egui
   module Driver
@@ -3154,7 +3182,10 @@ module Egui
           egui_android_log("run: entered")
           # APK assets → the data dir (Egui::Assets.path reads from
           # there) — BEFORE app init: Exml::Document.load and the
-          # app's own boot (deploy_sounds) run inside it.
+          # app's own boot (deploy_sounds) run inside it. Two passes:
+          # the small files land here (milliseconds), the large ones
+          # start behind the window once the ports are installed (see
+          # Assets.unpack_pending below) under a progress overlay.
           Egui::Assets.unpack
         {% end %}
         # Single-instance gate (egui/single_instance.cr) — FIRST, before
@@ -3317,6 +3348,12 @@ module Egui
           app.ctx.inspector_enabled = true
           app.ctx.pages_inspector.open = true
         end
+        # --review-inspector: the review panel (egui/review_inspector.cr)
+        # — the same forced-open contract.
+        if cli[:review_inspector] || Egui::CLI.review_inspector?
+          app.ctx.inspector_enabled = true
+          app.ctx.review_inspector.open = true
+        end
         # --pages: print the app's registered page ids and quit — the
         # windowless listing mode (see egui/driver/headless.cr).
         # Branched before --headless and any window/port setup, like
@@ -3396,6 +3433,11 @@ module Egui
           # to the surface owner, see owns_surface?).
           Egui::SystemPorts::BackgroundTasks.use(
             Driver::AndroidBackgroundTasks.new)
+          # The heavy half of Assets.unpack (models, media) runs behind
+          # the window: start it now — GL init overlaps the first file,
+          # the first frame shows the progress overlay (#show_overlay in
+          # the loops) instead of a black screen.
+          Egui::Assets.unpack_pending
         {% end %}
         Egui::ImageCodec.use(StbImageCodec.new)
         {% if flag?(:darwin) || flag?(:android) || flag?(:linux) || flag?(:win32) %}
@@ -4366,6 +4408,11 @@ module Egui
           ab = FrameBench.alloc_mark
           run_update(app)
           FrameBench.alloc_report("u.app", ab)
+          {% if flag?(:android) %}
+            # The asset-unpack progress card over the app (no-op unless
+            # the deferred pass is running).
+            Egui::Assets.show_overlay(app.ctx)
+          {% end %}
           FrameBench.span("update", bt)
           Egui::Phase.set "bench.hud"
           bt = Time.instant
@@ -6086,6 +6133,9 @@ module Egui
         Egui::WindowFrame.show(app.ctx, @@title, @@chrome_style) if @@chrome_active
         bt = Time.instant
         run_update(app)
+        {% if flag?(:android) %}
+          Egui::Assets.show_overlay(app.ctx)
+        {% end %}
         # Safety net: an app that never drains the Events port must not
         # pin the idle gate (`pending?`) on forever — whatever it left
         # unconsumed dies at the frame boundary, like `@@events`.

@@ -112,6 +112,10 @@ module Egui
                                   nodes : Array(Exml::StateDebug::TreeNode),
                                   rt : Exml::Runtime) : Nil
       nodes.each do |tn|
+        # Row activation (click / Enter / cursor) lights the element up
+        # on screen FIRST — then whatever the row itself does (a state
+        # leaf flips the slot, a node toggles the branch).
+        pick = ->{ inspect_element(tn, rt) }
         if (word = tn.word) && (slot = slot_of(tn, rt))
           # a state branch: always switchable — full-contrast row; a
           # PINNED slot (the debug override holds it) is marked
@@ -123,6 +127,7 @@ module Egui
           current = Egui::Exml::STATE_WORDS.includes?(raw) ? raw : "present"
           tree.leaf(row_text, selected: current == word,
                     menu: row_menu(tn, rt)) do
+            pick.call
             set_state(rt, slot, word)
           end
         else
@@ -130,7 +135,7 @@ module Egui
           # markup — "nothing to switch here" reads at a glance
           dimmed = scopes_under(tn, rt).empty?
           tree.node(tn.text, default_open: true, dimmed: dimmed,
-                    menu: row_menu(tn, rt)) do |sub|
+                    menu: row_menu(tn, rt), on_click: pick) do |sub|
             render_tree_nodes(sub, tn.children, rt)
           end
         end
@@ -194,6 +199,22 @@ module Egui
       end
       visit.call(tn)
       scopes
+    end
+
+    # Light the row's markup element up on screen (Context#
+    # set_inspecting_element): its id string — the explicit id= attr
+    # interpolated, else the element's path, exactly what the exml
+    # renderers key widgets by. The overlay paints at THIS frame's
+    # end (the panel renders before the app, and the element's REGION
+    # is recorded during the app's render — same frame) and stays
+    # until another pick replaces it — flip states, navigate, the
+    # element stays lit wherever it renders.
+    private def inspect_element(tn : Exml::StateDebug::TreeNode,
+                                rt : Exml::Runtime) : Nil
+      raw = tn.id_attr || tn.path
+      id = rt.interpolate(raw)
+      return if id.empty?
+      @ctx.set_inspecting_element(id)
     end
 
     # The slot a branch's gate reads: `in="devices"` → "devices_state"

@@ -176,4 +176,28 @@ describe Egui::Canvas2D do
     px = canvas2d_bake(c, ctx)
     canvas2d_px(px, 2, 2).a.should eq 255 # shapes still bake
   end
+
+  it "bake_offscreen rasterizes without a ui/texture, incrementally" do
+    c = Egui::Canvas2D.new("t", 10, 10)
+    c.fill_style = Egui::Color32.rgb(0, 0, 255)
+    c.fill_rect(0.0, 0.0, 10.0, 10.0)
+    buf = c.bake_offscreen
+    buf.size.should eq 10 * 10 * 4
+    # a view, not a copy: the same object comes back until rebaked
+    c.fill_style = Egui::Color32.rgb(255, 0, 0)
+    c.fill_rect(0.0, 0.0, 4.0, 4.0)
+    buf2 = c.bake_offscreen
+    buf2.same?(buf).should be_true
+    buf2[(5 * 10 + 5) * 4].should eq 0_u8      # blue outside the patch
+    buf2[(1 * 10 + 1) * 4].should eq 255_u8    # red patch over the blue
+    # clear restarts from a blank buffer
+    c.clear
+    c.bake_offscreen[0].should eq 0_u8
+  end
+
+  it "bake_offscreen raises on text ops" do
+    c = Egui::Canvas2D.new("t", 60, 20)
+    c.fill_text("Hello", 2.0, 10.0)
+    expect_raises(Exception, "text ops") { c.bake_offscreen }
+  end
 end

@@ -334,6 +334,93 @@ describe "ecss" do
     doc.class_vars("broken", nil).should be_nil
   end
 
+  it "parses the box-shadow shorthand into the flat shadow.* keys" do
+    src = <<-ECSS
+      .card-hero {
+        box-shadow: 0 1 2 #1118270A;
+      }
+      .pressed {
+        box-shadow: inset 0 2px 4px 1px tomato;
+      }
+      .flat {
+        box-shadow: none;
+      }
+      .broken {
+        box-shadow: 0 1 2;
+      }
+    ECSS
+    doc = Egui::Ecss::Doc.parse(src)
+    vars = doc.class_vars("card-hero", nil).not_nil!
+    vars.color?("shadow.color").should eq \
+      Egui::Color32.rgba(0x11, 0x18, 0x27, 0x0A)
+    vars.f64?("shadow.blur").should eq 2.0
+    vars.f64?("shadow.spread").should eq 0.0
+    vars.f64?("shadow.x").should eq 0.0
+    vars.f64?("shadow.y").should eq 1.0
+    vars.shadow?.not_nil!.inset?.should be_false
+    spec = doc.class_vars("pressed", nil).not_nil!.shadow?.not_nil!
+    spec.inset?.should be_true
+    spec.blur.should eq 4.0
+    spec.spread.should eq 1.0
+    spec.offset.should eq Egui::Vec2.new(0.0, 2.0)
+    spec.color.should eq Egui::Color32.rgb(0xff, 0x63, 0x47)
+    # `none` resets the family — a transparent color kills the shadow.
+    doc.class_vars("flat", nil).not_nil!.shadow?.not_nil!.color.a.should eq 0
+    # No color token (CSS currentColor default) — the declaration drops.
+    doc.class_vars("broken", nil).should be_nil
+  end
+
+  it "parses the border shorthand into the stroke_width/stroke keys" do
+    src = <<-ECSS
+      .panel {
+        border: 1 solid #E8EAF0;
+      }
+      .accent {
+        border: 2px tomato;
+      }
+      .left-only {
+        border-left: 3 dashed red;
+      }
+      .hairline {
+        border-top: thin solid black;
+      }
+      .off {
+        border: none;
+      }
+      .gated {
+        border: 1px hidden;
+      }
+      .broken {
+        border: 1 solid red 2;
+      }
+    ECSS
+    doc = Egui::Ecss::Doc.parse(src)
+    vars = doc.class_vars("panel", nil).not_nil!
+    vars.f64?("stroke_width").should eq 1.0
+    vars.color?("stroke").should eq Egui::Color32.rgb(0xE8, 0xEA, 0xF0)
+    # width/color alone (no style keyword) — the ecss family has no
+    # style gate, it paints like border-width/border-color always did
+    vars = doc.class_vars("accent", nil).not_nil!
+    vars.f64?("stroke_width").should eq 2.0
+    vars.color?("stroke").should eq Egui::Color32.rgb(0xff, 0x63, 0x47)
+    # the per-side spelling targets the .top/.left keys
+    vars = doc.class_vars("left-only", nil).not_nil!
+    vars.f64?("stroke_width.left").should eq 3.0
+    vars.color?("stroke.left").should eq Egui::Color32.rgb(255, 0, 0)
+    # thin/medium/thick map onto their CSS px
+    doc.class_vars("hairline", nil).not_nil!.f64?("stroke_width.top").should eq 1.0
+    # `none` = border-style none → width 0, the ecss off-switch; a
+    # spelled length does not override the style gate
+    doc.class_vars("off", nil).not_nil!.f64?("stroke_width").should eq 0.0
+    doc.class_vars("gated", nil).not_nil!.f64?("stroke_width").should eq 0.0
+    # two widths — the whole declaration drops (like CSS)
+    doc.class_vars("broken", nil).should be_nil
+    # serialization stays per-key (the canonical longhands)
+    text = Egui::Ecss::Doc.parse(".panel { border: 1 solid #E8EAF0; }").to_s
+    text.should contain("border-width: 1;")
+    text.should contain("border-color: #e8eaf0ff;")
+  end
+
   it "round-trips through serialize → parse" do
     src = <<-ECSS
       .button {

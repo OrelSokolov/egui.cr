@@ -19,7 +19,7 @@
 # state and rt-side structures are not. Fire-and-forget daemon loops
 # (the image decode pool, the preview cache) keep spawning
 # Fiber::ExecutionContext::Isolated directly — perform is for the
-# run-and-await shape only.
+# run-and-await shape, #fire for the poll-your-own-state one.
 #
 # Before 1.21 / under -Dwithout_mt there is no
 # Fiber::ExecutionContext hierarchy: the block runs inline on the
@@ -52,6 +52,24 @@ module Egui
         raise result
       end
       result
+    end
+
+    # Fire-and-forget `block` on its own thread: no channel, no
+    # result delivery — the caller keeps polling shared state (the
+    # daemon-loop / loader shape apps previously hand-rolled with a
+    # local Isolated spawner, e.g. voicenotes' Stt model load). Same
+    # thread-safety contract as #perform. See Egui::Busy for the
+    # pollable-job layer built on top of this.
+    def self.fire(name : String, &block : ->) : Nil
+      # The closure is built BEFORE the {% if %} branches: code inside
+      # {% if %} does not participate in closure capture (the
+      # qs-gallery-scan pattern).
+      run = -> { block.call }
+      {% if compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:without_mt) %}
+        Fiber::ExecutionContext::Isolated.new(name, &run)
+      {% else %}
+        run.call
+      {% end %}
     end
   end
 end

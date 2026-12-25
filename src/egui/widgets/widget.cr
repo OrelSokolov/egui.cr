@@ -134,6 +134,15 @@ module Egui
       {{ @type.name.split("::").last }}
     end
 
+    # The `inspecting` debug state: a translucent blue overlay painted
+    # OVER this widget's drawing (Context#paint_inspecting_overlays at
+    # end_frame) — " подсветить где этот виджет вообще находится".
+    # Immediate-mode: the flag is per-instance per-frame, set on the
+    # widget you build (`Label.new(...).tap(&.inspecting = true)`); the
+    # CROSS-FRAME persistent twin (what the states panel's row pick
+    # writes) is Context#set_inspecting, keyed by widget id.
+    property? inspecting : Bool = false
+
     # Customize this widget's style; nil fields keep the theme value:
     #
     #   Button.new("OK").style { |s| s.fill = Color32.rgb(180, 40, 40) }

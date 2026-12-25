@@ -21,8 +21,11 @@
 #   P      = declared pages  (Router#page_ids: r.page/r.modal in
 #             Crystal, <page>/<modal> in exml documents)
 #   E_cr   = redirect_to targets  (compile-time REDIRECTS_TABLE)
-#   E_xml  = literal href= targets (exml static scan)
-#   Entry  = {"main/root"} ∪ the CLI --page deep link
+#   E_xml  = literal href= targets (exml static scan) ∪
+#             declare_code_edge declarations (runtime-collected)
+#   Entry  = {"main/root", "main/settings/debug"} ∪ CLI --page deep
+#             links (the built-in debug page is reachable ONLY by its
+#             deep link — no app transition targets it by design)
 #
 #   DEAD = P \ (E_cr ∪ E_xml ∪ Entry)   → one STDERR line per page,
 #   never a crash. An exml page marked `disabled` never joins P at all
@@ -34,14 +37,27 @@
 #   declaration), and an empty edge set with pages declared warns
 #   that the check is blind (macro expansion order broke).
 #
-# WHY THE TABLE IS READ WHERE IT IS: `macro finished` hooks run
-# BEFORE method bodies are semantically analyzed, so a hook would
-# always see an empty table (probes 3/4). Inline macro calls expand
-# when their enclosing method is analyzed; every driver's frame loop
-# calls `app.update` and then `Context#end_frame` in the same body,
-# so the `redirects_frame_check` call inside end_frame is analyzed
-# AFTER the whole app update tree — the read happens last and the
-# table is complete.
+# WHY THE COLLECTION IS ONLY PARTLY AUTOMATIC: `macro finished`
+# hooks run BEFORE method bodies are analyzed, so a hook would always
+# see an empty table (probes 3/4). Inline macro calls expand when
+# their enclosing method is analyzed — and a `{{ Egui::REDIRECTS_TABLE }}`
+# interpolation freezes the literal at that expansion moment. The
+# read macro therefore passes a plain constant reference inside a
+# proc (see redirects_frame_check below). BUT there is a hard limit:
+# apps register most `redirect_to` sites inside action closures
+# (`a["save"] = ->{ save }`), and proc-literal closure bodies sit at
+# the very END of the analyzer's deferral queue — after every driver
+# loop, every method, every top-level statement (verified on
+# FastDrawCast: the read fires before all of the app's redirect_to
+# expansions, in every read shape — block, argument proc, return
+# proc). No reference site can be analyzed after them, so the frozen
+# compile table is BLIND to closure-registered edges. The dead-page
+# lint compensates: markup edges (href= — collected at RUNTIME by
+# the exml scan) and `Redirects.declare_code_edge` (an app's explicit
+# startup declaration for pages opened from Crystal code) are both
+# runtime-collected and order-independent. Apps with code-opened
+# pages declare them once at boot; `redirect_to` still owns the
+# navigation itself and the runtime cross-check.
 
 module Egui
   # The compile-time accumulation target. Macro calls append literal
@@ -64,8 +80,11 @@ module Egui
     @@markup : Set(String) = Set(String).new
     # Entry pages: the navigation root plus CLI --page deep links.
     # Nobody navigates TO an entry page, so they are exempt from the
-    # dead-page math by definition.
-    @@entries : Set(String) = Set{"main/root"}
+    # dead-page math by definition. The engine's built-in debug page
+    # rides along: it is declared in every app (Context#routes) but
+    # reachable only by its --page deep link — no app transition
+    # targets it, and the lint must not flag its own diagnostics page.
+    @@entries : Set(String) = Set{"main/root", "main/settings/debug"}
     # Addresses already warned about (warn_once semantics).
     @@warned : Set(String) = Set(String).new
     # The lint ran (one dead-page report per process).
@@ -75,7 +94,7 @@ module Egui
       # Spec isolation: the whole module is process-global state.
       @@baked = nil
       @@markup.clear
-      @@entries = Set{"main/root"}
+      @@entries = Set{"main/root", "main/settings/debug"}
       @@warned.clear
       @@done = false
     end
@@ -95,6 +114,16 @@ module Egui
     # app at runtime); interpolated hrefs cannot be declared
     # statically — their transitions cross-check at runtime instead.
     def self.declare_markup(address : String) : Nil
+      @@markup << address
+    end
+
+    # An edge to a page OPENED FROM CRYSTAL CODE (a modal whose opener
+    # is a button handler, not an href). The compile-time table is
+    # blind to closure-registered redirect_to sites (see the file
+    # comment), so an app declares each code-opened page ONCE at boot
+    # — before the first routed frame, where the dead-page lint runs.
+    # Runtime-collected, order-independent, same union as href edges.
+    def self.declare_code_edge(address : String) : Nil
       @@markup << address
     end
 
@@ -127,9 +156,9 @@ module Egui
     # The per-frame tick from Context#end_frame: installs the baked
     # table on the first call, waits for the first routed frame
     # (page registry non-empty), then runs the dead-page lint once.
-    # The table comes in through the BLOCK so the array literal
-    # bakes into the expansion but is only built while the check has
-    # not run yet — a settled frame costs one class-var read.
+    # The table arrives as a Proc (Redirects.table_proc — a stable
+    # single read site, see its comment for the closure-blindness
+    # bound); a settled frame costs one class-var read.
     # Returns the dead page ids (empty when nothing was checked).
     #
     # A compilation that declared NO transitions anywhere (an empty
@@ -141,7 +170,7 @@ module Egui
     # the empty-frame allocation floor (zero-alloc stationary frame).
     EMPTY = [] of String
 
-    def self.tick(ctx : Context, &table : -> Array(String)) : Array(String)
+    def self.tick(ctx : Context, table : Proc(Array(String))) : Array(String)
       return EMPTY if @@done
       install(table.call) if @@baked.nil?
       router = ctx.router?
@@ -174,6 +203,15 @@ module Egui
       @@markup.to_a
     end
 
+    # The read of Egui::REDIRECTS_TABLE for the end_frame tick. A proc
+    # (not an interpolation) so the reference site is a stable, single
+    # place; its analysis time still bounds what the frozen table can
+    # contain — see the file comment for the closure-blindness limit
+    # and declare_code_edge for the app-side compensation.
+    def self.table_proc : Proc(Array(String))
+      ->{ Egui::REDIRECTS_TABLE }
+    end
+
     # The installed copy of the compile-time table (specs read this
     # after driving #tick or the redirects_frame_check macro).
     def self.baked : Set(String)?
@@ -197,13 +235,14 @@ macro redirect_to(target, address)
   {{ target }}.route_to({{ address }})
 end
 
-# The late read of Egui::REDIRECTS_TABLE. Expanded ONCE inside
-# Context#end_frame (see the file comment for why that call site):
-# after every driver has analyzed `app.update`, so by expansion time
-# every redirect_to call site in the app has registered. An empty
-# table still needs a typed literal — a bare `[]` does not infer.
+# The read of Egui::REDIRECTS_TABLE. Expanded ONCE inside
+# Context#end_frame: the read is a plain constant reference through
+# Redirects.table_proc (NOT a `{{ }}` interpolation — that would
+# freeze the literal at THIS macro's expansion moment, which is also
+# end_frame's analysis time). The frozen content still cannot see
+# closure-registered redirect_to sites — nothing is analyzed after
+# the app's action closures — see the file comment: code-opened pages
+# declare their edges with Redirects.declare_code_edge instead.
 macro redirects_frame_check(ctx)
-  Egui::Redirects.tick({{ ctx }}) do
-    {% if Egui::REDIRECTS_TABLE.empty? %} [] of String {% else %} {{ Egui::REDIRECTS_TABLE }} {% end %}
-  end
+  Egui::Redirects.tick({{ ctx }}, Egui::Redirects.table_proc)
 end

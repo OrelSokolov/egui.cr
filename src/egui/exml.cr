@@ -437,6 +437,14 @@ module Egui
       getter panel_id : String            # central/statusbar egui panel id
       # page/modal
       getter title_attr : String?
+      # page: `header="false"` — suppress the router's standard page
+      # header (round back button + title band); the page's own markup
+      # owns the header chrome. Default true.
+      getter? page_header : Bool
+      # page: `scroll="false"` — opt OUT of the page body's CSS
+      # overflow-y auto-scroll (see Page#show); for pages that pin
+      # content to the viewport (a full-window canvas). Default true.
+      getter? page_scroll : Bool
       # page: the LAYOUT name (raw, may hold {slots}) — the wrapper the
       # page's children render inside (see Exml layouts / Document#layouts)
       getter layout_attr : String?
@@ -566,6 +574,8 @@ module Egui
         @ref_name = id.try { |s| s.empty? ? nil : s }
         @panel_id = id || (@kind.central? ? "central_panel" : "bottom_panel")
         @title_attr = @attrs["title"]?
+        @page_header = @attrs["header"]? != "false"
+        @page_scroll = @attrs["scroll"]? != "false"
         @layout_attr = @attrs["layout"]?
         @disabled_attr = @attrs["disabled"]?
         @list_delimiter = @attrs["delimiter"]?.try { |d| d.empty? ? nil : d }
@@ -3535,11 +3545,21 @@ module Egui
     class StateDebug
       class TreeNode
         getter text : String          # row label: "card · class=card-list"
+        # The markup element's PATH — its widget id when the element
+        # carries no explicit id= (the exml renderers use
+        # `id: attrs["id"]? || node.path`): the states panel's row pick
+        # marks THAT id as inspecting (Context#set_inspecting) so the
+        # widget lights up on screen.
+        getter path : String
+        # The explicit id= attr, when present (interpolated at pick
+        # time — it may be a {slot}).
+        getter id_attr : String?
         getter key : String?          # the branch's in= ("devices" / nil)
         getter word : String?         # STATE_WORDS for <state-*> rows
         getter children : Array(TreeNode)
 
-        def initialize(@text, @key = nil, @word = nil)
+        def initialize(@text, @path, @id_attr = nil, @key = nil,
+                       @word = nil)
           @children = Array(TreeNode).new
         end
       end
@@ -3560,6 +3580,14 @@ module Egui
 
       property trees = [] of TreeNode
       property rows = {} of String => Row
+      # The element REGIONS of the frame being rendered (path → the
+      # element's flow band, filled by Renderer#render_body): most
+      # markup elements render as Ui REGIONS with no widget id of
+      # their own (columns, custom containers like card/appbody), so
+      # the inspecting overlay (Context#paint_inspecting_overlays)
+      # reads here for them — Memory#widget_rects only covers
+      # widgets that interact under an explicit id.
+      property element_rects = {} of String => Rect
       # The root runtime of the last fill — the panel writes through it.
       property rt : Runtime?
       # Debug PINS (slot → word): values the user pinned from the
@@ -3577,6 +3605,7 @@ module Egui
       def clear : Nil
         trees.clear
         rows.clear
+        element_rects.clear
       end
     end
 
@@ -3610,6 +3639,7 @@ module Egui
       # extra <svg> children of a <button> (only the first is the
       # icon — Button paints one leading glyph)
       @warned_button_extra_svg = Set(String).new
+      @warned_button_icon = Set(String).new
       @warned_state_values = Set(String).new
       # Tag names registered through `#component` — their handlers
       # manage their own bind= contract (Component#bind_seed), so the
@@ -3817,7 +3847,9 @@ module Egui
                   @page_blocks[p] = b
                   b
                 end)
-                r.page(id, title: interp(page.title_attr, rt), &pblock)
+                r.page(id, title: interp(page.title_attr, rt),
+                  header: page.page_header?, scroll: page.page_scroll?,
+                  &pblock)
               end
             end
           end
@@ -3969,13 +4001,14 @@ module Egui
         if (word = node.state_gate)
           key = node.repeat_in
           tn = StateDebug::TreeNode.new("state-#{word}: #{key || "(page)"}",
-                                        key, word)
+            node.path, nil, key, word)
         else
           hint = node.attrs["id"]? || node.attrs["title"]? ||
                  node.attrs["text"]? || node.attrs["bind"]? ||
                  node.attrs["class"]? || node.attrs["in"]?
           label = hint ? "#{node.name}: #{truncate_label(hint)}" : node.name
-          tn = StateDebug::TreeNode.new(label)
+          tn = StateDebug::TreeNode.new(label, node.path,
+            node.attrs["id"]?)
         end
         node.children.each { |c| tn.children << build_state_tree(c) }
         tn
@@ -4243,18 +4276,39 @@ module Egui
       # state-gate splice above.
       private def flex_child_item(f, node : Node, item : Node,
                                   ctx : Context, rt : Runtime) : Nil
+        min_main = flex_item_min_main(item, node.box_row, ctx, rt)
         if item.kind.flex_item?
           f.child(grow: item.flex_grow, shrink: item.flex_shrink,
             basis: item.flex_basis || :auto, order: item.flex_order,
-            align_self: Flex.parse_cross_align(item.flex_align_self)) do |cell|
+            align_self: Flex.parse_cross_align(item.flex_align_self),
+            min_main: min_main) do |cell|
             item.children.each { |cc| render(cc, cell, ctx, rt) }
           end
         else
           msa, mea = main_margin_autos(item, node.box_row, ctx)
           f.child(margin_main_start_auto: msa,
-            margin_main_end_auto: mea) do |cell|
+            margin_main_end_auto: mea,
+            min_main: min_main) do |cell|
             render(item, cell, ctx, rt)
           end
+        end
+      end
+
+      # CSS §9.9 step 4: the item's EXPLICIT `min-width` (row flex) /
+      # `min-height` (column flex) — the floor the resolved flexible
+      # length never sinks below, read off the item's own ecss class
+      # chain. A plain number only (points): relative lengths (%/vw)
+      # have no containing block to resolve against at declaration
+      # time, so they stay unset here (the widget still floors its own
+      # natural size with them via Widget#styled_size).
+      private def flex_item_min_main(item : Node, row : Bool,
+                                     ctx : Context, rt : Runtime) : Float64?
+        cls = item.attrs["class"]?
+        return nil unless cls && !cls.includes?('{')
+        vars = ctx.stylesheet.resolve_chain(["*", cls])
+        key = row ? "min_width" : "min_height"
+        if (v = vars.f64?(key)) && v > 0.0
+          v
         end
       end
 
@@ -4315,9 +4369,22 @@ module Egui
 
       # class= + data-* → the v2 class-vocabulary string the cascade
       # expands (class tokens + `[attr=value]` tokens; nil when the
-      # element has neither).
-      private def class_with_attrs(node : Node, rt : Runtime) : String?
-        cls = node.box_class
+      # element has neither). PUBLIC: custom `widget` handlers build
+      # their element_class through the same bridge as the built-in
+      # tags — the app's generic button tag feeds its data-variant/
+      # data-size tokens into the cascade without knowing the rule
+      # spellings.
+      #
+      # `class="{slot}"` is store-interpolatable like fill/width/height:
+      # a dynamic class string (selected-tab accents, per-row colors)
+      # re-resolves every frame through #interpolate's cache.
+      def class_with_attrs(node : Node, rt : Runtime) : String?
+        raw = node.box_class
+        cls = if raw && raw.includes?('{')
+                rt.interpolate(raw)
+              else
+                raw
+              end
         attrs = data_attr_tokens(node, rt)
         return cls if attrs.nil? || attrs.empty?
         joined = attrs.join(' ')
@@ -4781,10 +4848,160 @@ module Egui
         end
       end
 
-      def render_body(node : Node, ui : Ui, ctx : Context, rt : Runtime) : Nil
+      # row/column С классом или box-хромом — настоящий бокс? HTML
+      # паритет: в браузере class никогда не игнорируется, а элемент
+      # с классом — стилизованный div. Голые row/column остаются
+      # прозрачными pass-through (группировка вёрстки, нулевой оверхед).
+      private def row_column_is_box?(node : Node) : Bool
+        return true if node.attrs["class"]?
+        {"fill", "border", "rounding", "padding"}.any? { |a| node.attrs[a]? }
+      end
+
+      # Рендер CSS-бокса: путь <box> и «стилизованных» row/column
+      # (см. row_column_is_box?). elem_direction — семантика ЭЛЕМЕНТА
+      # (row/column), когда явного direction-атрибута нет: <row
+      # class="..."> горизонтален, <column class="..."> вертикален.
+      private def render_box_element(node : Node, ui : Ui, ctx : Context,
+                                     rt : Runtime,
+                                     elem_direction : Symbol? = nil) : Nil
+        margin = node.box_padding.try { |p| Vec2.new(p, p) }
+        dir_attr = node.attrs["direction"]?
+        if node.box_flex
+          # Flexbox container (Ui#flex): `direction`/`wrap`/`justify`/
+          # `align`/`gap` are the CSS spellings, `width`/`height` the
+          # definite extents a column flex needs. `<flex-item>`
+          # children carry per-child grow/shrink/basis/order/align;
+          # every other child is a plain flex item.
+          wrap_sym = case (w = node.attrs["wrap"]?)
+                     when "wrap", "true"            then :wrap
+                     when "wrap-reverse"             then :wrap_reverse
+                     else                                 :nowrap
+                     end
+          # `fill`/`width`/`height`/position offsets are store-
+          # interpolatable: a `{placeholder}` value re-resolves every
+          # frame (dynamic gradients from the data — e.g. per-row
+          # covers), a static one keeps the parse-time cache.
+          box_fill = box_attr_fill(node, rt)
+          box_w = box_attr_len(node, rt, "width", node.box_width)
+          box_h = box_attr_len(node, rt, "height", node.box_height)
+          pos = box_positioning_attrs(node, rt)
+          ui.flex(
+            direction: Flex.parse_direction(
+              dir_attr || elem_direction.try(&.to_s)),
+            wrap: wrap_sym,
+            justify: Flex.parse_justify(node.box_justify),
+            align: Flex.parse_cross_align(node.box_align),
+            gap: node.box_gap.try { |g| Vec2.new(g, g) },
+            columns: node.box_grid,
+            fill: box_fill, stroke: node.box_stroke,
+            # rounding only when EXPLICIT: an unpainted flex wrapper
+            # with a rounding must not rounded-clip its subtree (an
+            # SDF mask per flex container per frame — the ring
+            # overflows on flex-heavy trees)
+            rounding: node.attrs["rounding"]? ? node.box_rounding : 0.0,
+            margin: margin,
+            style_class: class_with_attrs(node, rt),
+            width: box_w, height: box_h,
+            position: pos[:position], top: pos[:top],
+            right: pos[:right], bottom: pos[:bottom],
+            left: pos[:left], z: pos[:z]) do |f|
+            node.children.each do |c|
+              if c.kind.flex_item?
+                flex_child_item(f, node, c, ctx, rt)
+              elsif c.state_gate && visible?(c, rt)
+                # A state gate is layout-TRANSPARENT inside a flex
+                # container: its children are the flex items, not
+                # the wrapper (a browser never inserts a node
+                # between a flex container and its items — the
+                # converter's page-level `<state-*>` wrapper must
+                # not break `margin.top: auto` pinning a sticky
+                # footer to the column's bottom). The gate still
+                # gates: an inactive branch (the plain `else` below)
+                # renders nothing inside its cell, like before.
+                c.children.each { |g| flex_child_item(f, node, g, ctx, rt) }
+              else
+                flex_child_item(f, node, c, ctx, rt)
+              end
+            end
+          end
+        else
+          # Flex-only vocabulary on a plain box: Ui#box has no
+          # align/justify/gap — they are silently dropped here. The
+          # linter flags the same markup statically; this warn-once
+          # covers apps that never lint their markup.
+          unless node.box_flex
+            %w(justify align gap).each do |a|
+              key = "#{node.path}:#{a}"
+              if node.attrs[a]? && !@warned_box_flex_only.includes?(key)
+                @warned_box_flex_only << key
+                STDERR.puts "exml: <box> #{a}=\"#{node.attrs[a]}\" ignored" \
+                            " (flex-only — add flex=\"true\") at #{node.path}"
+              end
+            end
+          end
+          pos = box_positioning_attrs(node, rt)
+          # <row> без direction — горизонтален, <column> — вертикален
+          # (elem_direction); явный direction-атрибут сильнее.
+          row = dir_attr == "row" ||
+                (dir_attr.nil? && elem_direction == :row)
+          ui.box(row ? :row : :column,
+            wrap: node.box_wrap, fill: box_attr_fill(node, rt),
+            stroke: node.box_stroke, rounding: node.box_rounding,
+            margin: margin, style_class: class_with_attrs(node, rt),
+            position: pos[:position], top: pos[:top],
+            right: pos[:right], bottom: pos[:bottom],
+            left: pos[:left], z: pos[:z],
+            width: box_attr_len(node, rt, "width", node.box_width),
+            height: box_attr_len(node, rt, "height", node.box_height)) do |b|
+            # CSS structural pseudo-classes: mark the boundary
+            # children before they render (Ui#box folds the
+            # :first-child/:last-child state layer in).
+            total = node.children.size
+            unless flow_children_band2(node.path, node.children, b, ctx, rt,
+                true, b)
+              node.children.each_with_index do |c, i|
+                b.pending_first_child = (i == 0)
+                b.pending_last_child = (i == total - 1)
+                render(c, b, ctx, rt)
+                b.pending_first_child = false
+                b.pending_last_child = false
+              end
+            end
+          end
+        end
+      end
+
+      # render_body's public face: the ELEMENT-REGION bracket around
+      # the dispatch below. The band the element's rendering advanced
+      # the flow cursor (or grew min_rect) over is the element's
+      # on-screen extent — recorded for the states panel's inspecting
+      # overlay: containers (column/card/appbody/…) carry no widget
+      # id, Memory#widget_rects can't see them. Only the real pass
+      # records (a measure pass lays out provisionally); an element
+      # that rendered nothing visible keeps no rect — no ghost box.
+      def render_body(node : Node, ui : Ui, ctx : Context,
+                      rt : Runtime) : Nil
         return unless visible?(node, rt)
         return unless style_visible?(node, ctx, rt)
         bind_hotkey(node, ui, ctx, rt)
+        y0 = ui.cursor.y
+        x0 = ui.max_rect.min.x
+        x1 = ui.max_rect.max.x
+        begin
+          render_body_dispatch(node, ui, ctx, rt)
+        ensure
+          unless ui.measuring?
+            y1 = {ui.cursor.y, ui.min_rect.bottom}.max
+            if y1 > y0 + 0.1
+              ctx.state_debug.element_rects[node.path] =
+                Rect.new(Pos2.new(x0, y0), Pos2.new(x1, y1))
+            end
+          end
+        end
+      end
+
+      def render_body_dispatch(node : Node, ui : Ui, ctx : Context,
+                               rt : Runtime) : Nil
 
         # Custom vocabulary has PRIORITY over builtins: a handler
         # registered for a name runs even when that name is a
@@ -4830,9 +5047,21 @@ module Egui
         in .repeat?
           render_repeat(node, ui, ctx, rt)
         in .row?
-          ui.horizontal { |h| node.children.each { |c| render(c, h, ctx, rt) } }
+          # HTML-паритет: row/column С классом (или box-хромом) —
+          # настоящий CSS-бокс, как div: фон/паддинги/скругление из
+          # class-цепочки ecss работают. Без хрома — исторический
+          # прозрачный pass-through (группировка вёрстки).
+          if row_column_is_box?(node)
+            render_box_element(node, ui, ctx, rt, :row)
+          else
+            ui.horizontal { |h| node.children.each { |c| render(c, h, ctx, rt) } }
+          end
         in .column?
-          node.children.each { |c| render(c, ui, ctx, rt) }
+          if row_column_is_box?(node)
+            render_box_element(node, ui, ctx, rt, :column)
+          else
+            node.children.each { |c| render(c, ui, ctx, rt) }
+          end
         in .state?
           # a passed state branch is a transparent pass-through: the
           # children flow into the parent Ui exactly like a column's.
@@ -4851,105 +5080,7 @@ module Egui
             ctx.pop_form
           end
         in .box?
-          margin = node.box_padding.try { |p| Vec2.new(p, p) }
-          if node.box_flex
-            # Flexbox container (Ui#flex): `direction`/`wrap`/`justify`/
-            # `align`/`gap` are the CSS spellings, `width`/`height` the
-            # definite extents a column flex needs. `<flex-item>`
-            # children carry per-child grow/shrink/basis/order/align;
-            # every other child is a plain flex item.
-            wrap_sym = case (w = node.attrs["wrap"]?)
-                       when "wrap", "true"            then :wrap
-                       when "wrap-reverse"             then :wrap_reverse
-                       else                                 :nowrap
-                       end
-            # `fill`/`width`/`height`/position offsets are store-
-            # interpolatable: a `{placeholder}` value re-resolves every
-            # frame (dynamic gradients from the data — e.g. per-row
-            # covers), a static one keeps the parse-time cache.
-            box_fill = box_attr_fill(node, rt)
-            box_w = box_attr_len(node, rt, "width", node.box_width)
-            box_h = box_attr_len(node, rt, "height", node.box_height)
-            pos = box_positioning_attrs(node, rt)
-            ui.flex(
-              direction: Flex.parse_direction(node.attrs["direction"]?),
-              wrap: wrap_sym,
-              justify: Flex.parse_justify(node.box_justify),
-              align: Flex.parse_cross_align(node.box_align),
-              gap: node.box_gap.try { |g| Vec2.new(g, g) },
-              columns: node.box_grid,
-              fill: box_fill, stroke: node.box_stroke,
-              # rounding only when EXPLICIT: an unpainted flex wrapper
-              # with a rounding must not rounded-clip its subtree (an
-              # SDF mask per flex container per frame — the ring
-              # overflows on flex-heavy trees)
-              rounding: node.attrs["rounding"]? ? node.box_rounding : 0.0,
-              margin: margin,
-              style_class: class_with_attrs(node, rt),
-              width: box_w, height: box_h,
-              position: pos[:position], top: pos[:top],
-              right: pos[:right], bottom: pos[:bottom],
-              left: pos[:left], z: pos[:z]) do |f|
-              node.children.each do |c|
-                if c.kind.flex_item?
-                  flex_child_item(f, node, c, ctx, rt)
-                elsif c.state_gate && visible?(c, rt)
-                  # A state gate is layout-TRANSPARENT inside a flex
-                  # container: its children are the flex items, not
-                  # the wrapper (a browser never inserts a node
-                  # between a flex container and its items — the
-                  # converter's page-level `<state-*>` wrapper must
-                  # not break `margin.top: auto` pinning a sticky
-                  # footer to the column's bottom). The gate still
-                  # gates: an inactive branch (the plain `else` below)
-                  # renders nothing inside its cell, like before.
-                  c.children.each { |g| flex_child_item(f, node, g, ctx, rt) }
-                else
-                  flex_child_item(f, node, c, ctx, rt)
-                end
-              end
-            end
-          else
-            # Flex-only vocabulary on a plain box: Ui#box has no
-            # align/justify/gap — they are silently dropped here. The
-            # linter flags the same markup statically; this warn-once
-            # covers apps that never lint their markup.
-            unless node.box_flex
-              %w(justify align gap).each do |a|
-                key = "#{node.path}:#{a}"
-                if node.attrs[a]? && !@warned_box_flex_only.includes?(key)
-                  @warned_box_flex_only << key
-                  STDERR.puts "exml: <box> #{a}=\"#{node.attrs[a]}\" ignored" \
-                              " (flex-only — add flex=\"true\") at #{node.path}"
-                end
-              end
-            end
-            pos = box_positioning_attrs(node, rt)
-            ui.box(node.box_row ? :row : :column,
-              wrap: node.box_wrap, fill: box_attr_fill(node, rt),
-              stroke: node.box_stroke, rounding: node.box_rounding,
-              margin: margin, style_class: class_with_attrs(node, rt),
-              position: pos[:position], top: pos[:top],
-              right: pos[:right], bottom: pos[:bottom],
-              left: pos[:left], z: pos[:z],
-              width: box_attr_len(node, rt, "width", node.box_width),
-              height: box_attr_len(node, rt, "height", node.box_height)) do |b|
-              # CSS structural pseudo-classes: mark the boundary
-              # children before they render (Ui#box folds the
-              # :first-child/:last-child state layer in).
-              total = node.children.size
-              unless flow_children_band2(node.path, node.children, b, ctx, rt,
-                  true, b)
-                node.children.each_with_index do |c, i|
-                  b.pending_first_child = (i == 0)
-                  b.pending_last_child = (i == total - 1)
-                  render(c, b, ctx, rt)
-                  b.pending_first_child = false
-                  b.pending_last_child = false
-                end
-              end
-            end
-          end
+          render_box_element(node, ui, ctx, rt)
         in .flex_item?
           # Outside a flex box the wrapper is transparent — children
           # render into the plain flow (the linter flags the usage).
@@ -5000,12 +5131,17 @@ module Egui
           # (svg child, no text attr — HTML `<button><svg/></button>`)
           # gets an empty label: the "?" default is the missing-text
           # tripwire for text buttons, noise next to an icon.
-          icon_kids = node.children.any? { |c| c.name == "svg" }
+          # icon_kids — an icon-carrying button (svg child OR icon
+          # attr): an empty label default, not the "?" missing-text
+          # tripwire (an ICON-ONLY button is a legitimate shape).
+          icon_kids = node.children.any? { |c| c.name == "svg" } ||
+                      !node.attrs["icon"]?.to_s.empty?
           button = Egui::Button.new(
             text_of(node, rt, icon_kids ? "" : "?"), id: node.path)
           # HTML class= (+ data-* tokens) на кнопке
           button.element_class = class_with_attrs(node, rt)
           wire_button_icon(node, button)
+          wire_button_icon_attr(node, button, rt)
           if ref_set(node, ui.add(button)).clicked?
             # `type="submit"` inside a `<form>`: the click only fires
             # through a VALID form — a blocked attempt marks the form
@@ -6087,6 +6223,30 @@ module Egui
           @warned_button_extra_svg << node.path
           STDERR.puts "exml: <button> #{svgs.size - 1} extra <svg> " \
                       "children ignored at #{node.path}"
+        end
+      end
+
+      # `icon="provider:name"` — the pack channel: markup icon names
+      # resolved at RUNTIME through the registered packs
+      # (`Egui::Icon.register(Icon.pack(…))` — the app embeds the set;
+      # `Icon.from_file` stays the per-name compile-time path for
+      # code-built widgets). `icon-color` (#rrggbb, interpolatable —
+      # the dim-state idiom) tints the glyph, `icon-size` (points)
+      # scales it; a `<svg>` child wins over the attribute. Warn-once
+      # per spec on a miss (unregistered pack, unknown icon).
+      private def wire_button_icon_attr(node : Node, btn : Egui::Button,
+                                        rt : Runtime) : Nil
+        spec = node.attrs["icon"]?
+        return if spec.nil? || spec.empty? ||
+                  node.children.any? { |c| c.name == "svg" }
+        spec = rt.interpolate(spec)
+        color = node.attrs["icon-color"]?.try { |c| Exml.svg_color(rt.interpolate(c)) }
+        if (svg = Egui::Icon.resolve(spec, color))
+          size = (node.attrs["icon-size"]? || "20").to_f? || 20.0
+          btn.icon(svg).icon_size(size)
+        elsif @warned_button_icon.add?(spec)
+          STDERR.puts "exml: <button icon=\"#{spec}\"> did not resolve " \
+                      "(pack registered via Icon.register?) at #{node.path}"
         end
       end
 

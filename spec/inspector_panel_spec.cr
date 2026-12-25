@@ -130,6 +130,45 @@ describe "inspector panel rendering smoke" do
     ctx.inspector.selected.should be_nil
   end
 
+  it "the panel keeps its own DevTools theme whatever the app's palette is" do
+    ctx = Egui::Context.new
+    ctx.inspector_enabled = true
+    # The soup an app can make of its theme: a light preset with
+    # patched visuals (the voicenotes regression — light fills over a
+    # half-dark palette made the panel's controls unreadable). The
+    # panel must not inherit ANY of it: it always renders DevTools.
+    ctx.theme = Egui::Theme.light
+    ctx.style.visuals.panel_fill = Egui::Color32.rgb(0xF4, 0xF5, 0xF9)
+    ctx.style.visuals.text_color = Egui::Color32.rgb(0x11, 0x18, 0x27)
+
+    smoke_frame(ctx) do |c|
+      c.window("w") { |ui| ui.button("OK") }
+    end
+
+    # The panel's background rect (the right-dock column, PANEL_W wide)
+    # still paints DARK — the DevTools fill, not the app's light one.
+    dark_panel = ctx.painter.commands.select(Egui::RectCmd).find do |r|
+      next false unless (fill = r.fill) && r.rect.width > Egui::Inspector::PANEL_W - 10.0
+      r.rect.width < Egui::Inspector::PANEL_W + 10.0 &&
+        fill.r < 80 && fill.g < 80 && fill.b < 80
+    end
+    dark_panel.should_not be_nil
+    # The panel's labels paint with the DevTools light text, not the
+    # app's dark #111827.
+    panel_left = dark_panel.not_nil!.rect.left
+    light_text = ctx.painter.commands.select(Egui::TextCmd).any? do |t|
+      t.pos.x > panel_left && t.color.r > 200
+    end
+    light_text.should be_true
+
+    # The APP's own window still paints through the app's palette —
+    # the scoped swap must not leak past the panel's render.
+    app_theme = ctx.app_theme
+    app_theme.dark?.should be_false
+    app_theme.style.visuals.text_color.should eq(
+      Egui::Color32.rgb(0x11, 0x18, 0x27))
+  end
+
   it "exports element overrides as set_id_style calls" do
     ctx = Egui::Context.new
     ctx.inspector_enabled = true

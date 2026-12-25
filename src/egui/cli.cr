@@ -83,6 +83,7 @@ module Egui
     # The inspector launch pair gets the same pre-parse survival.
     @@style_inspector = false
     @@page_inspector = false
+    @@review_inspector = false
     # --logfps too (String | Bool | Nil semantics: nil = never seen,
     # false = seen disabled — not used today, true/path = on).
     @@logfps : (Bool | String)? = nil
@@ -123,6 +124,12 @@ module Egui
       @@page_inspector
     end
 
+    # True when --review-inspector was seen by ANY CLI.parse this
+    # process — the review inspector panel launch flag.
+    def self.review_inspector? : Bool
+      @@review_inspector
+    end
+
     # The --logfps choice from ANY CLI.parse (nil = off, true = on with
     # the default report path, a String = on with that report path) —
     # the framework's run reads this in addition to its own parse.
@@ -138,6 +145,7 @@ module Egui
       @@pages = false
       @@style_inspector = false
       @@page_inspector = false
+      @@review_inspector = false
       @@logfps = nil
     end
 
@@ -147,6 +155,7 @@ module Egui
     #  pages: the --pages flag, lock: the --lock flag,
     #  style_inspector: the --style-inspector flag,
     #  page_inspector: the --page-inspector flag,
+    #  review_inspector: the --review-inspector flag,
     #  logfps: the --logfps flag, logfps_path: its =<path> value or nil,
     #  argv: the remaining arguments}. Parses
     # in place — ARGV is left holding only the app's own args (notepad's
@@ -162,6 +171,7 @@ module Egui
     def self.parse(argv : Array(String)) : NamedTuple(route: String?,
       selftest: Bool, headless: Bool, shots: String?, pages: Bool,
       lock: Bool, style_inspector: Bool, page_inspector: Bool,
+      review_inspector: Bool,
       logfps: Bool, logfps_path: String?,
       argv: Array(String))
       route : String? = nil
@@ -178,6 +188,8 @@ module Egui
       style_inspector_seen = false
       page_inspector = false
       page_inspector_seen = false
+      review_inspector = false
+      review_inspector_seen = false
       logfps = false
       logfps_seen = false
       logfps_path : String? = nil
@@ -236,6 +248,12 @@ module Egui
         elsif arg.starts_with?("--page-inspector=")
           page_inspector = arg.split('=', 2)[1] != "0"
           page_inspector_seen = true
+        elsif arg == "--review-inspector"
+          review_inspector = true
+          review_inspector_seen = true
+        elsif arg.starts_with?("--review-inspector=")
+          review_inspector = arg.split('=', 2)[1] != "0"
+          review_inspector_seen = true
         elsif arg == "--logfps"
           logfps = true
           logfps_seen = true
@@ -260,11 +278,12 @@ module Egui
       @@pages = pages if pages_seen
       @@style_inspector = style_inspector if style_inspector_seen
       @@page_inspector = page_inspector if page_inspector_seen
+      @@review_inspector = review_inspector if review_inspector_seen
       @@logfps = (logfps_path || logfps) if logfps_seen
       {route: route, selftest: selftest, headless: headless, shots: shots,
         pages: pages, lock: lock, style_inspector: style_inspector,
-        page_inspector: page_inspector, logfps: logfps,
-        logfps_path: logfps_path, argv: rest}
+        page_inspector: page_inspector, review_inspector: review_inspector,
+        logfps: logfps, logfps_path: logfps_path, argv: rest}
     end
   end
 end

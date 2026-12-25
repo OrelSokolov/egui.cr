@@ -453,7 +453,8 @@ module Egui
     def node(text : String, selected : Bool = false,
              default_open : Bool = false, icon : Svg? = nil,
              icon_open : Svg? = nil, menu : (Ui ->)? = nil,
-             dimmed : Bool = false, &block : self ->) : Nil
+             dimmed : Bool = false, on_click : (->)? = nil,
+             &block : self ->) : Nil
       ui = @ui.not_nil!
       f = @frame.not_nil!
       ctx = ui.ctx
@@ -474,6 +475,10 @@ module Egui
         menu: menu, dimmed: dimmed) do
         ctx.memory.data.set_bool(node_id, !open)
         ctx.request_repaint
+        # The caller's row-activation hook (the states inspector marks
+        # the row's element as inspecting) — same triggers as a leaf's
+        # click block: click and Enter/Space on the cursor row.
+        on_click.try &.call
       end
       # The toggle (click/Enter, or Left/Right inside the row handler)
       # rewrote the cell — re-read before deciding to render children.
@@ -533,8 +538,15 @@ module Egui
       indent = @depth * ui.style.spacing.indent
       rect = ui.allocate_at_least(
         Vec2.new(ui.max_rect.width - indent, line_h))
+      # The row BAND spans to the region's right edge whatever the
+      # depth: indentation insets the CONTENT (arrow/icon/label), not
+      # the selection/hover fill — a Finder/GTK list paints full-width
+      # bands. The old `rect.width - indent` width made the band lose
+      # one indent on the right per nesting level, so deep rows showed
+      # a selection rectangle visibly shorter than the text.
       row = Rect.from_min_size(Pos2.new(rect.left + indent, rect.top),
-        Vec2.new({rect.width - indent, 0.0}.max, line_h))
+        Vec2.new({ui.max_rect.right - (rect.left + indent), 0.0}.max,
+          line_h))
       response = ui.interact(row, node_id, Sense.click)
       # The row's optional context menu: the same one-menu rule every
       # widget's Response#context_menu follows (a secondary press over
@@ -712,7 +724,12 @@ module Egui
         x += isize + 6.0
       end
       ui.painter.text(Pos2.new(x, row.center.y),
-        text, font_size, text_color, family: family)
+        text, font_size, text_color, family: family,
+        # CSS `overflow: hidden` + `text-overflow: ellipsis` for the
+        # row: a label longer than the band's remainder (the states
+        # inspector's raw-markup rows are long) fits with an ellipsis
+        # instead of painting past the selection rectangle.
+        max_width: {row.right - x, 0.0}.max)
     end
 
     private def container_response(ui : Ui) : Response

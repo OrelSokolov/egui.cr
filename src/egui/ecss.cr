@@ -58,7 +58,15 @@
 # width 0 turns the side off (CSS `border-style: solid none none none`
 # is `border-width: 1; border-right-width: 0; border-bottom-width: 0;
 # border-left-width: 0`). Per-side colors ride
-# `border-top/right/bottom/left-color`.
+# `border-top/right/bottom/left-color`. The CSS `border:` shorthand
+# (`border: 1 solid #E8EAF0`, token order free, per-side
+# `border-top: …` too) expands at parse time into the same
+# `stroke_width`/`stroke` keys — `none`/`hidden` spell width 0.
+#
+# `box-shadow` takes the CSS shorthand spelling — `box-shadow: 0 1 2
+# #1118270A` (optional `inset` and spread, the color token may sit
+# anywhere; `none` resets) — expanded at parse time into the flat
+# `shadow.*` keys the cascade merges per key.
 #
 # Values: colors `#rgb`/`#rrggbb`/`#rrggbbaa` and the CSS named-color
 # keywords (`green`, `tomato`, `transparent`, … — case-insensitive),
@@ -646,6 +654,52 @@ explicit id to persist element overrides"
             key = "transition.#{split[0]}"
             vs = split[1]
           end
+          # `box-shadow: 1 2 4 #1118270A` — the CSS shorthand of the
+          # flat `shadow.*` family: expanded into the per-key
+          # declarations `StyleVars#shadow?` already reads, so the
+          # cascade keeps merging per key. Like every CSS shorthand
+          # it resets the WHOLE family — unspecified parts land as
+          # their defaults. Colors follow the ecss grammar (hex or a
+          # CSS keyword — `rgb()/rgba()` functions are not ecss
+          # values); `box-shadow: none` resets the family with a
+          # transparent color (a shadow without visible color is
+          # nothing, the #shadow? contract).
+          if key == "box-shadow"
+            if (spec = box_shadow_spec?(vs))
+              yield "shadow.color", spec.color
+              yield "shadow.blur", spec.blur
+              yield "shadow.spread", spec.spread
+              yield "shadow.x", spec.offset.x
+              yield "shadow.y", spec.offset.y
+              yield "shadow.inset", spec.inset?
+            else
+              warn "bad box-shadow \"#{vs}\" — ignored"
+            end
+            next
+          end
+          # `border: 1 solid #E8EAF0` (and the per-side
+          # `border-top: 2 solid red`) — the CSS shorthand of the
+          # `stroke_width`/`stroke` family, expanded at parse time like
+          # `box-shadow`: the length token lands in `stroke_width`
+          # (`.top`/… for the per-side spelling), the color in `stroke`.
+          # The engine paints solid borders only — `solid` is a no-op,
+          # the fancier style keywords degrade to it (warning);
+          # `none`/`hidden` spell width 0, the ecss off-switch (see the
+          # border-keys comment atop this file). Unlike `box-shadow`
+          # the shorthand resets nothing: omitted slots keep whatever
+          # the cascade already has (the engine keys carry no
+          # currentColor). An invalid token — junk, a repeated slot, a
+          # negative width — drops the whole declaration, like CSS.
+          if (side = border_shorthand_side?(key))
+            if (slots = border_shorthand(vs))
+              width, color = slots
+              yield "stroke_width#{side}", width if width
+              yield "stroke#{side}", color if color
+            else
+              warn "bad border \"#{vs}\" — ignored"
+            end
+            next
+          end
           # `filter: blur(Rpx)` — the CSS spelling of the img `blur`
           # key (the Gaussian blur pipeline, see exml_img). Only blur
           # exists — anything else warns and drops.
@@ -993,6 +1047,113 @@ explicit id to persist element overrides"
         arg.to_f64?
       end
 
+      # The `box-shadow` shorthand value → BoxShadowSpec: an optional
+      # `inset`, 2-4 lengths (`px` optional, like every ecss length)
+      # and a color (hex or CSS keyword — the color token may sit
+      # anywhere among the lengths, like CSS; the color is REQUIRED,
+      # a shadow without a color is nothing). `none` → a transparent
+      # color. Multiple comma-separated shadows warn and keep the
+      # first (the engine renders one). nil when the value is not
+      # that shape (the caller warns).
+      private def self.box_shadow_spec?(s : String) : BoxShadowSpec?
+        return BoxShadowSpec.new(Color32.rgba(0, 0, 0, 0)) \
+          if s.downcase == "none"
+        parts = s.split(',')
+        # `box-shadow:` with an empty value (a half-typed live-edited
+        # line) — not a shadow, the lenient parse warns and drops.
+        return nil if parts.empty?
+        if parts.size > 1
+          warn "multiple box-shadows \"#{s}\" — only the first is kept \
+(the engine renders one)"
+        end
+        inset = false
+        color : Color32? = nil
+        nums = [] of Float64
+        parts.first.split.each do |tok|
+          if tok == "inset"
+            inset = true
+          elsif (c = tok.starts_with?('#') ? parse_color(tok) : named_color?(tok))
+            color = c
+          elsif tok.ends_with?("px") && (n = tok[0...tok.size - 2].to_f64?)
+            nums << n
+          elsif (n = tok.to_f64?)
+            nums << n
+          else
+            return nil
+          end
+        end
+        return nil if color.nil? || nums.size < 2 || nums.size > 4
+        BoxShadowSpec.new(color.not_nil!, nums[2]? || 0.0, nums[3]? || 0.0,
+          Vec2.new(nums[0], nums[1]), inset)
+      end
+
+      # The side suffix of a border-shorthand property key: "" for the
+      # uniform `border:`, ".top"/".right"/".bottom"/".left" for the
+      # per-side spellings; nil when the key is no border shorthand.
+      private def self.border_shorthand_side?(key : String) : String?
+        return "" if key == "border"
+        key.match(/\Aborder-(top|right|bottom|left)\z/).try { |m| ".#{m[1]}" }
+      end
+
+      # The CSS `border-width` keywords (§8.5) → px.
+      BORDER_WIDTH_WORDS = {"thin" => 1.0, "medium" => 3.0, "thick" => 5.0}
+
+      # CSS border-style keywords beyond solid/none/hidden — the ecss
+      # cascade has no stroke-style key, they degrade to solid.
+      BORDER_STYLE_WORDS = {"dashed", "dotted", "double", "groove",
+                             "ridge", "inset", "outset"}
+
+      # The `border: <width> || <style> || <color>` shorthand value →
+      # the two engine slots (nil = the slot was not spelled): token
+      # order is free like CSS, `thin`/`medium`/`thick` map onto their
+      # CSS px, `none`/`hidden` force width 0 even when a length is
+      # also spelled (the style gate wins, CSS `border: 1px none`
+      # paints nothing). The engine paints solid borders only, so
+      # `solid` is a no-op and the other style keywords degrade to it
+      # with a warning. nil when the value is not that shape — a junk
+      # token, a repeated slot or a negative width (the caller warns,
+      # the declaration drops).
+      private def self.border_shorthand(s : String) : {Float64?, Color32?}?
+        width : Float64? = nil
+        color : Color32? = nil
+        off = false
+        s.split.each do |tok|
+          case tok.downcase
+          when "solid"
+            # the engine's only border paint — nothing to record
+          when "none", "hidden"
+            off = true
+          when "thin", "medium", "thick"
+            return nil unless width.nil?
+            width = BORDER_WIDTH_WORDS[tok.downcase]
+          when .in?(BORDER_STYLE_WORDS)
+            warn "border-style #{tok.downcase} is not supported in ecss \
+— the border paints solid"
+          else
+            if (c = tok.starts_with?('#') ? parse_color(tok) : named_color?(tok))
+              return nil unless color.nil?
+              color = c
+            elsif (n = border_width_px(tok))
+              return nil unless width.nil?
+              width = n
+            else
+              return nil
+            end
+          end
+        end
+        width = 0.0 if off
+        {width, color}
+      end
+
+      # One width token of a border shorthand ("1", "2px"; "-1" → nil):
+      # a non-negative plain number or px length (the ecss length
+      # vocabulary — `em`/`%`/… are not ecss border widths).
+      private def self.border_width_px(tok : String) : Float64?
+        n = tok.to_f64? ||
+            (tok.ends_with?("px") ? tok[0...tok.size - 2].to_f64? : nil)
+        n.try { |v| v >= 0 ? v : nil }
+      end
+
       private def self.hex_val(c : Char) : Int32?
         case c
         when '0'..'9' then c - '0'
@@ -1133,6 +1294,10 @@ explicit id to persist element overrides"
       end
 
       # --- recording (the inspector write-through funnel) ------------------
+      # Every sheet touch below goes to Context#app_stylesheet — the
+      # APP's sheet, never the inspector panel's scoped DevTools theme
+      # (the panel renders under Context#with_theme while these run;
+      # session rules belong to the app either way).
 
       # One class-rule edit (selector "button" / "button:hover"):
       # applied to the stylesheet, recorded into the document, file
@@ -1143,7 +1308,7 @@ explicit id to persist element overrides"
         path, state = Doc.split_selector(selector)
         @doc.set_class(path, state, key, value, media)
         journal_class(path, state, key, media)
-        @ctx.stylesheet.rule(selector, StyleVars{key => value}, media)
+        @ctx.app_stylesheet.rule(selector, StyleVars{key => value}, media)
         @dirty = true
       end
 
@@ -1155,7 +1320,7 @@ explicit id to persist element overrides"
         if (i = journal_class_index(path, state, key, media))
           restore_class(@applied_class.delete_at(i))
         else
-          @ctx.stylesheet.unset(selector, key, media)
+          @ctx.app_stylesheet.unset(selector, key, media)
         end
         @dirty = true if @doc.unset_class(path, state, key, media)
       end
@@ -1301,9 +1466,9 @@ explicit id to persist element overrides"
         end
         doc.keyframes.each do |name, track|
           unless @applied_keyframes.any? { |n, _| n == name }
-            @applied_keyframes << {name, @ctx.stylesheet.keyframe_track?(name)}
+            @applied_keyframes << {name, @ctx.app_stylesheet.keyframe_track?(name)}
           end
-          @ctx.stylesheet.keyframes(name, track)
+          @ctx.app_stylesheet.keyframes(name, track)
         end
       end
 
@@ -1313,7 +1478,7 @@ explicit id to persist element overrides"
         selector = state ? "#{path}:#{state}" : path
         vars.each do |key, value|
           journal_class(path, state, key, media)
-          @ctx.stylesheet.rule(selector, StyleVars{key => value}, media)
+          @ctx.app_stylesheet.rule(selector, StyleVars{key => value}, media)
         end
       end
 
@@ -1335,7 +1500,7 @@ explicit id to persist element overrides"
       private def journal_class(path : String, state : String?,
                                 key : String, media : String? = nil) : Nil
         return if journal_class_index(path, state, key, media)
-        prev = media ? nil : @ctx.stylesheet.resolve(path, state)[key]?
+        prev = media ? nil : @ctx.app_stylesheet.resolve(path, state)[key]?
         @applied_class << {path, state, key, media, prev}
       end
 
@@ -1354,9 +1519,9 @@ explicit id to persist element overrides"
         path, state, key, media, prev = entry
         selector = state ? "#{path}:#{state}" : path
         if prev
-          @ctx.stylesheet.rule(selector, StyleVars{key => prev})
+          @ctx.app_stylesheet.rule(selector, StyleVars{key => prev})
         else
-          @ctx.stylesheet.unset(selector, key, media)
+          @ctx.app_stylesheet.unset(selector, key, media)
         end
       end
 
@@ -1367,9 +1532,9 @@ explicit id to persist element overrides"
         end
         @applied_keyframes.each do |name, prev|
           if prev
-            @ctx.stylesheet.keyframes(name, prev)
+            @ctx.app_stylesheet.keyframes(name, prev)
           else
-            @ctx.stylesheet.remove_keyframes(name)
+            @ctx.app_stylesheet.remove_keyframes(name)
           end
         end
         @applied_class.clear

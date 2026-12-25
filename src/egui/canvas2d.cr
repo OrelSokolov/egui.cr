@@ -251,6 +251,9 @@ module Egui
     @tex_h = 0
     @baked_version = 0_u64
     @baked_ppm = 0.0
+    # ops already composited into @buf (incremental bake; ops are
+    # append-only, blend is source-over)
+    @baked_op_count = 0
 
     def initialize(id : String, @width : Int32, @height : Int32)
       @pid = Id.from("canvas2d/#{id}")
@@ -263,12 +266,16 @@ module Egui
     end
 
     # New logical size; the op list replays into the new box on the
-    # next bake and the texture is recreated lazily.
+    # next bake and the texture is recreated lazily. The state clip
+    # becomes the NEW full box: ops already recorded carry their own
+    # clip snapshot, so the persistent value only gates FUTURE ops —
+    # intersecting with the old box would keep a shrunken canvas
+    # clipped to its initial size forever (a canvas that GREW kept
+    # drawing into its first 800×600).
     def resize(width : Int32, height : Int32) : Nil
       @width = width
       @height = height
-      @state.clip = @state.clip.intersect(
-        Box.full(width.to_f64, height.to_f64))
+      @state.clip = Box.full(width.to_f64, height.to_f64)
     end
 
     # Drop the op list and the buffer — the redraw-every-frame pattern
@@ -276,6 +283,56 @@ module Egui
     def clear : Nil
       @ops.clear
       @baked_version = 0_u64 # force the rebake even at the same version
+      auto_repaint!
+    end
+
+    # ── undo support ────────────────────────────────────────────────
+    # The op list is append-only, so an application that keeps
+    # per-stroke op counts can UNDO by truncating back — no
+    # clear + re-record (a re-record + full rebake made undo cost
+    # O(whole drawing) in NanoSVG parse+raster time). With a #snapshot
+    # taken at commit time the truncated state restores in one buffer
+    # blit + texture upload.
+
+    def ops_count : Int32
+      @ops.size
+    end
+
+    # ops, уже влитые в запечённый буфер (снимок консистентен, когда
+    # равен #ops_count) — для undo-снапшотов приложения
+    def baked_op_count : Int32
+      @baked_op_count
+    end
+
+    # Drop the ops from index `n` on. The buffer goes stale (a full
+    # rebake follows) — unless the caller #restore's a snapshot right
+    # after, which re-marks it baked.
+    def truncate(n : Int32) : Nil
+      return if n >= @ops.size
+      n = 0 if n < 0
+      while @ops.size > n
+        @ops.pop
+      end
+      @baked_version = 0_u64 # force the full rebake
+      auto_repaint!
+    end
+
+    # Copy of the baked RGBA buffer (the canvas's undo snapshot).
+    def snapshot : Bytes
+      @buf.dup
+    end
+
+    # Put a #snapshot back: buffer blit + texture upload, the bake
+    # state re-marked consistent with the (already truncated) op
+    # list — no rebake. Nil when the size doesn't match (a texture
+    # resize happened since the snapshot — fall back to a rebake).
+    def restore(ctx : Context, data : Bytes) : Nil
+      return if @texture_id.zero? || @buf.size != data.size
+      @buf.copy_from(data)
+      ctx.textures.update(@texture_id, @tex_w, @tex_h, @buf)
+      @baked_version = @version
+      @baked_op_count = @ops.size
+      @baked_ppm = ctx.pixels_per_point
       auto_repaint!
     end
 
@@ -555,6 +612,47 @@ module Egui
       response
     end
 
+    # Offscreen bake — the video/preview render seam: rasterize the op
+    # list into an RGBA8 buffer (width×height, 1:1 pixels) with no
+    # texture and no #ui pass. Incremental like the widget bake: after
+    # appending ops, a repeated call rasterizes only the new ones;
+    # `clear`/`resize` restart from a blank buffer. Returns a VIEW of
+    # the internal buffer — consume it before the next bake. Text ops
+    # need the widget path's Context font stack and are not supported
+    # here (raises) — an offscreen producer must record shapes only.
+    # Thread-safe as long as THIS canvas is never added to a #ui tree
+    # (the buffer and op list are then owned by one fiber; #record's
+    # auto_repaint! before the first show is a plain flag).
+    def bake_offscreen : Bytes
+      dw = @width
+      dh = @height
+      if @buf.size != dw.to_i64 * dh * 4
+        @buf = Bytes.new(dw.to_i64 * dh * 4)
+        @baked_op_count = 0
+      end
+      @buf_w = dw
+      @buf_h = dh
+      full = @baked_version == 0_u64 || @baked_ppm != 1.0 ||
+             @baked_op_count > @ops.size
+      if full
+        @buf.fill(0_u8)
+        @baked_op_count = 0
+      end
+      i = @baked_op_count
+      @baked_op_count = @ops.size
+      while i < @ops.size
+        case op = @ops[i]
+        in ShapeOp then bake_shape(op, 1.0)
+        in TextOp  then raise "Canvas2D#bake_offscreen: text ops need a Context"
+        in ClearOp then bake_clear(op, 1.0)
+        end
+        i += 1
+      end
+      @baked_version = @version
+      @baked_ppm = 1.0
+      @buf
+    end
+
     # Release the GPU texture (app shutdown / canvas replacement).
     def destroy_texture(ctx : Context) : Nil
       unless @texture_id.zero?
@@ -650,16 +748,33 @@ module Egui
       dh = @tex_h
       if @buf.size != dw.to_i64 * dh * 4
         @buf = Bytes.new(dw.to_i64 * dh * 4)
+        @baked_op_count = 0
       end
       @buf_w = dw
       @buf_h = dh
-      @buf.fill(0_u8)
-      @ops.each do |op|
+      # Incremental bake: the op list is APPEND-ONLY and ops composite
+      # source-over (blend_region!), so a bake only has to rasterize
+      # the ops recorded since the previous one — a live stroke costs
+      # one segment, not the whole drawing (a full rebake each frame
+      # made long drawings lag seconds behind the pointer). Full
+      # rebake: fresh texture/clear (baked_version == 0), a ppm
+      # change, or a shrunken op list.
+      full = @baked_version == 0_u64 || @baked_ppm != ppm ||
+             @baked_op_count > @ops.size
+      if full
+        @buf.fill(0_u8)
+        @baked_op_count = 0
+      end
+      i = @baked_op_count
+      @baked_op_count = @ops.size
+      while i < @ops.size
+        op = @ops[i]
         case op
         in ShapeOp then bake_shape(op, ppm)
         in TextOp  then bake_text(op, ctx, ppm)
         in ClearOp then bake_clear(op, ppm)
         end
+        i += 1
       end
       ctx.textures.update(@texture_id, dw, dh, @buf)
       @baked_version = @version
