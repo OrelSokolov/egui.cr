@@ -2317,6 +2317,16 @@ char* egui_cr_desktop_media_thumbnail(const char* path, int w, int h,
 
 #elif defined(_WIN32)
 
+// COM + the shell item first: the LEAN windows.h from sokol_app.h above
+// keeps IShellItem/SHCreateItemFromParsingName out (mingw ships the
+// pre-split shobjidl.h umbrella, MSVC the _core one — same pair as the
+// file-dialog section below).
+#ifndef __MINGW32__
+#include <shobjidl_core.h>
+#else
+#include <shobjidl.h>
+#endif
+
 // IThumbnailCache / ISharedBitmap (thumbcache.h's Vista layout — the
 // first two / five methods are all a caller needs; Windows 7 appends
 // behind them, never in front).
@@ -2348,6 +2358,10 @@ static const CLSID sh_CLSID_ThumbnailCache =
     {0x50ef4544,0xac9f,0x4a8e,{0xb2,0x1b,0x8a,0x26,0x18,0x0d,0xb1,0x3f}};
 static const IID sh_IID_IThumbnailCache =
     {0xf676c15d,0x596a,0x4ce2,{0x82,0x34,0x33,0x99,0x6f,0x44,0x5d,0xb1}};
+// also used by the file-dialog section below — single definition, the
+// earliest of the two Windows COM sections
+static const IID sh_IID_IShellItem =
+    {0x43826d1e,0xe718,0x42ee,{0xbc,0x55,0xa1,0xe2,0x61,0xc3,0x7b,0xfe}};
 static const CLSID sh_CLSID_WICImagingFactory =
     {0xcacaf262,0x9370,0x4615,{0xa1,0x3b,0x9f,0x55,0x39,0xda,0x4c,0x0a}};
 static const IID sh_IID_IWICImagingFactory =
@@ -2378,9 +2392,11 @@ static char* sh_wic_jpeg_bgra(const BYTE* px, UINT w, UINT h, long long* out_len
     if (FAILED(frame->lpVtbl->SetSize(frame, w, h))) goto done;
     WICPixelFormatGUID fmt = sh_GUID_WICPixelFormat32bppBGRA;
     frame->lpVtbl->SetPixelFormat(frame, &fmt); // may be swapped for one the encoder takes
-    if (IsEqualGUID(fmt, sh_GUID_WICPixelFormat32bppBGRA)) {
+    // IsEqualGUID takes GUID pointers in C mode (the SDK macro is a
+    // plain memcmp(rguid1, rguid2, ...) over REFGUIDs)
+    if (IsEqualGUID(&fmt, &sh_GUID_WICPixelFormat32bppBGRA)) {
         if (FAILED(frame->lpVtbl->WritePixels(frame, h, w * 4, w * h * 4, (BYTE*)px))) goto done;
-    } else if (IsEqualGUID(fmt, sh_GUID_WICPixelFormat24bppBGR)) {
+    } else if (IsEqualGUID(&fmt, &sh_GUID_WICPixelFormat24bppBGR)) {
         BYTE* bgr = (BYTE*)malloc((size_t)w * h * 3);
         if (!bgr) goto done;
         for (UINT i = 0; i < w * h; i++) {
@@ -12252,8 +12268,8 @@ static const IID sh_IID_IFileDialog =
     {0x42f85136,0xdb7e,0x439c,{0x85,0xf1,0xe4,0x07,0x5d,0x13,0x5f,0xc8}};
 static const IID sh_IID_IFileOpenDialog =
     {0xd57c7288,0xd4ad,0x4768,{0xbe,0x02,0x9d,0x96,0x95,0x32,0xd9,0x60}};
-static const IID sh_IID_IShellItem =
-    {0x43826d1e,0xe718,0x42ee,{0xbc,0x55,0xa1,0xe2,0x61,0xc3,0x7b,0xfe}};
+// sh_IID_IShellItem lives in the media-thumbnail section above — the
+// earliest Windows COM section, so the IID is defined once for both
 static const IID sh_IID_IShellItemArray =
     {0xb63ea76d,0x1f85,0x456f,{0xa1,0x9c,0x31,0x04,0xd0,0x10,0xa6,0xf2}};
 
@@ -16862,6 +16878,12 @@ intptr_t egui_cr_start(const char* title, int width, int height, int borderless,
 #endif
     sh_ai_store(&g_app_dead, 0);
     sh_ai_store(&g_detached, 1);
+    // g_pkt_cv must exist BEFORE the render thread can wait on it: the
+    // publish path's lazy init would otherwise InitializeConditionVariable
+    // while R is parked inside the in-flight produce wait (bb5c05b) — on
+    // Win32 that orphans the waiter for good (no signal, no timeout ever
+    // reaches it: the hello startup hang / black window).
+    if (!g_pkt_cv_ready) { sh_cv_init(&g_pkt_cv); g_pkt_cv_ready = 1; }
     if (sh_thread_create(&g_render_thread, sh_render_thread) != 0) {
         sh_ai_store(&g_detached, 0);
         sh_doorbell_close_a(a_end);

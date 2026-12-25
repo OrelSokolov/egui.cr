@@ -1282,14 +1282,30 @@ module Egui
         private GC_CNT = Pointer(Int64).malloc(1) # число сборок
         private GC_MAX = Pointer(Int64).malloc(1) # худшая пауза, ns (all-time)
         private GC_TS  = Pointer(LibC::Timespec).malloc(1)
+        # QPC ticks/сек (win32-ветка now_ns; запрашивается один раз и
+        # кэшируется — колбэк не должен аллоцировать, см. выше)
+        private GC_QPF = Pointer(Int64).malloc(1)
         private GC_ON  = Pointer(Int32).malloc(1)
         private GC_STW = Pointer(Int64).malloc(1) # STOP_WORLD t0 (нс)
         private GC_FULL = Pointer(Int32).malloc(1) # 1 = внутри START..END
         @@gc_prev_event : LibGC::OnCollectionEventProc? = nil
 
         private def self.now_ns : Int64
-          LibC.clock_gettime(LibC::CLOCK_MONOTONIC, GC_TS)
-          GC_TS.value.tv_sec.to_i64 &* 1_000_000_000 &+ GC_TS.value.tv_nsec.to_i64
+          {% if flag?(:win32) %}
+            # В Windows CRT нет clock_gettime — монотонные часы это QPC.
+            # ticks→ns через divmod: произведение ticks·10⁹ переполнило бы
+            # Int64 при большом аптайме, а остаток (rem < qpf) — не может.
+            if GC_QPF.value == 0
+              LibC.QueryPerformanceFrequency(GC_QPF)
+            end
+            LibC.QueryPerformanceCounter(out ticks)
+            qpf = GC_QPF.value
+            ticks.tdiv(qpf) &* 1_000_000_000 &+
+              (ticks.remainder(qpf) &* 1_000_000_000) // qpf
+          {% else %}
+            LibC.clock_gettime(LibC::CLOCK_MONOTONIC, GC_TS)
+            GC_TS.value.tv_sec.to_i64 &* 1_000_000_000 &+ GC_TS.value.tv_nsec.to_i64
+          {% end %}
         end
 
         # Идемпотентная установка колбэка (первый полный кадр).

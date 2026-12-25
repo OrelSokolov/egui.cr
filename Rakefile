@@ -223,7 +223,10 @@ SHIM_HEADERS.each do |shim, headers|
       msvc(
         # /MD: match Crystal's windows-msvc binaries (dynamic CRT) — avoids
         # the LNK4098 LIBCMT clash and two-CRT havoc at runtime.
-        "cl /nologo /O2 /MD /std:c11 /c src\\c_extensions\\#{shim}.c #{includes} " \
+        # /experimental:c11atomics: MSVC's /std:c11 ships <stdatomic.h>
+        # behind this opt-in — without it the shim's atomic_llong sh_rr_hz
+        # watchdog slots die with C1189 "C atomic support is not enabled".
+        "cl /nologo /O2 /MD /std:c11 /experimental:c11atomics /c src\\c_extensions\\#{shim}.c #{includes} " \
         "/Fo#{obj.tr('/', '\\')}"
       )
     else
