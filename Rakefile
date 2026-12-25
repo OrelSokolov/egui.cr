@@ -1198,9 +1198,11 @@ task "download:ffmpeg" do
   FileUtils.mkdir_p(File.dirname(VENDORED_FFMPEG_SDK))
   FileUtils.mv(inner, VENDORED_FFMPEG_SDK)
   FileUtils.rm_rf(stage)
-  # runtime DLLs next to the built video.exe
+  # runtime DLLs next to the built video.exe. postproc: avfilter (the
+  # buffersrc/scale graph) imports it in the gpl build — without it the
+  # loader fails with 0xC0000135 before main.
   dlls = Dir[File.join(VENDORED_FFMPEG_SDK, "bin", "*.dll")].select do |d|
-    File.basename(d) =~ /\A(avcodec|avformat|avutil|avfilter|swscale|swresample)-/
+    File.basename(d) =~ /\A(avcodec|avformat|avutil|avfilter|swscale|swresample|postproc)-/
   end
   FileUtils.mkdir_p("bin/apps")
   FileUtils.cp_r(dlls, "bin/apps")
