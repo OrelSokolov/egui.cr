@@ -55,13 +55,16 @@ module Egui
       # the host crystal reports (its stdlib). `crystal env` prints
       # CRYSTAL_PATH=lib:<stdlib>.
       def crystal_path : String
+        # Windows joins CRYSTAL_PATH entries with ';' (':' lives inside
+        # drive letters) — split/join with the host separator.
+        sep = {{ flag?(:windows) ? ";" : ":" }}
         default = Cmd.capture(Cmd.crystal, "env")
           .each_line.find(&.starts_with?("CRYSTAL_PATH="))
-          .try { |l| l.split('=', 2)[1] } || ""
+          .try { |l| l.split('=', 2)[1].delete('"') } || ""
         entries = [File.join(framework_dir, "src"),
                    File.join(framework_dir, "lib"), "lib"] +
-                  default.split(':').reject { |e| e.empty? || e == "lib" }
-        entries.uniq.join(':')
+                  default.split(sep).reject { |e| e.empty? || e == "lib" }
+        entries.uniq.join(sep)
       end
 
       def output_root : String
@@ -90,7 +93,7 @@ module Egui
       def app_sources : Array(String)
         app = File.join(project_dir, "app")
         return [] of String unless Dir.exists?(app)
-        Dir.glob(File.join(app, "**", "*.cr"))
+        Cmd.glob(File.join(app, "**", "*.cr"))
           .map { |f| f[(project_dir.size + 1)..] }
           .sort_by { |rel| {rel.count('/'), rel} }
       end
@@ -194,14 +197,14 @@ module Egui
         Dir.mkdir_p(File.dirname(stage))
         FileUtils.cp_r(src, stage) if Dir.exists?(src)
         if Dir.exists?(app)
-          Dir.glob(File.join(app, "**", "*.{exml,ecss}")).each do |f|
+          Cmd.glob(File.join(app, "**", "*.{exml,ecss}")).each do |f|
             rel = f[(project_dir.size + 1)..]
             dst = File.join(stage, rel)
             FileUtils.mkdir_p(File.dirname(dst))
             FileUtils.cp(f, dst)
           end
         end
-        files = Dir.glob(File.join(stage, "**", "*"))
+        files = Cmd.glob(File.join(stage, "**", "*"))
           .select { |f| File.file?(f) && File.basename(f) != ASSET_INDEX }
           .map { |f| f[(stage.size + 1)..] }
         write_asset_index(stage, files)
@@ -225,7 +228,7 @@ module Egui
                              gogc ? "#{config.name}_gogc" : config.name)
         Dir.mkdir_p(File.dirname(bin_path))
 
-        native = File.join(framework_dir, "lib", "libegui_cr_sokol.a")
+        native = native_lib
         unless File.file?(native)
           Cmd.log("no #{native} — running rake build:native in the framework")
           Cmd.run("rake", "build:native", cwd: framework_dir)
@@ -308,10 +311,19 @@ module Egui
         {{ flag?(:darwin) }}
       end
 
+      # The native shim archive: MSVC consumes only .lib-style archives
+      # (the Rakefile's NATIVE_LIB naming) — the .a name is a GNU ar
+      # archive link.exe cannot read.
+      private def native_lib : String
+        File.join(framework_dir, "lib", {{ flag?(:windows) ? "egui_cr_sokol.lib" : "libegui_cr_sokol.a" }})
+      end
+
       private def host_link_flags(extra : Array(String) = [] of String,
                                   ossl_libdir : String? = nil) : String
-        flags = [File.join(framework_dir, "lib", "libegui_cr_sokol.a"),
-                 "-L#{File.join(framework_dir, "lib")}"]
+        # MSVC resolves library search dirs from /LIBPATH:, not -L
+        # (the Rakefile's build_examples lesson).
+        path_flag = {{ flag?(:windows) ? "/LIBPATH:" : "-L" }}
+        flags = [native_lib, "#{path_flag}#{File.join(framework_dir, "lib")}"]
         # The provisioned openssl FIRST in the -L order: the stdlib's
         # pkg-config fallback emits plain -lssl/-lcrypto, and the
         # static-only prefix must win the search before /opt/homebrew/

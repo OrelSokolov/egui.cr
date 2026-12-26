@@ -55,7 +55,7 @@ module Egui
         # files (main.cr, app.cr, README.md, main.exml)
         subs = {"__NAME__" => name, "__TITLE__" => config.display_name,
                 "__ID__" => config.id}
-        Dir.glob(File.join(dest, "**", "*.{cr,md,exml}")).each do |path|
+        Cmd.glob(File.join(dest, "**", "*.{cr,md,exml}")).each do |path|
           next if File.directory?(path)
           text = File.read(path)
           subs.each { |k, v| text = text.gsub(k, v) }

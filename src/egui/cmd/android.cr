@@ -82,7 +82,7 @@ module Egui
         Dir.mkdir_p(File.join(stage, "lib", "arm64-v8a"))
         bundle_dir = File.join(project_dir, "bin", "android", "arm64-v8a")
         if Dir.exists?(bundle_dir)
-          Dir.glob(File.join(bundle_dir, "*")).each do |f|
+          Cmd.glob(File.join(bundle_dir, "*")).each do |f|
             next unless File.file?(f)
             FileUtils.cp(f, File.join(stage, "lib", "arm64-v8a", File.basename(f)))
             Cmd.log("android: bundled #{File.basename(f)} into lib/arm64-v8a")
@@ -237,10 +237,10 @@ module Egui
         java_src = File.join(assets_dir, "android", "java")
         java_env = self.java_env
         Cmd.run_args(javac, ["--release", "8", "-nowarn", "-cp", platform_jar,
-                        "-d", classes] + Dir.glob(File.join(java_src, "**", "*.java")),
+                        "-d", classes] + Cmd.glob(File.join(java_src, "**", "*.java")),
                      env: java_env)
         Cmd.run_args(d8, ["--release", "--lib", platform_jar, "--output", stage] +
-                     Dir.glob(File.join(classes, "**", "*.class")), env: java_env)
+                     Cmd.glob(File.join(classes, "**", "*.class")), env: java_env)
 
         # 5) manifest from the template
         manifest = File.join(bdir, "AndroidManifest.xml")
@@ -290,7 +290,7 @@ module Egui
           # chase ghosts; the iOS/host stages keep everything (those
           # delivery paths handle UTF-8 names fine).
           dropped = 0
-          Dir.glob(File.join(astage, "**", "*")).sort.reverse.each do |f|
+          Cmd.glob(File.join(astage, "**", "*")).sort.reverse.each do |f|
             rel = f[(astage.size + 1)..]
             next if rel.each_byte.all? { |b| b < 0x80 }
             FileUtils.rm_rf(f)
@@ -298,7 +298,7 @@ module Egui
           end
           if dropped > 0
             Cmd.log("android assets: dropped #{dropped} non-ASCII path(s) — aapt v1 cannot pack them")
-            files = Dir.glob(File.join(astage, "**", "*"))
+            files = Cmd.glob(File.join(astage, "**", "*"))
               .select { |f| File.file?(f) && File.basename(f) != ASSET_INDEX }
               .map { |f| f[(astage.size + 1)..] }
             write_asset_index(astage, files)
@@ -465,7 +465,7 @@ module Egui
 
       private def find_downloaded_jdk : String?
         dl = File.join(framework_dir, "tmp", "android", "dl")
-        Dir.glob(File.join(dl, "jdk-*")).sort.each do |jdk|
+        Cmd.glob(File.join(dl, "jdk-*")).sort.each do |jdk|
           [File.join(jdk, "Contents", "Home"), jdk].each do |home|
             return home if Cmd.executable(File.join(home, "bin", "javac"))
           end

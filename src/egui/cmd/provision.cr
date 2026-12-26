@@ -251,8 +251,8 @@ module Egui
         dst = File.join(target.src_dir, tree_name)
         FileUtils.rm_rf(dst)
         FileUtils.cp_r(src, dst)
-        FileUtils.rm_f(Dir.glob(File.join(dst, "**", "*.o")))
-        FileUtils.rm_f(Dir.glob(File.join(dst, "**", "*.a")))
+        FileUtils.rm_f(Cmd.glob(File.join(dst, "**", "*.o")))
+        FileUtils.rm_f(Cmd.glob(File.join(dst, "**", "*.a")))
         dst
       end
     end

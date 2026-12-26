@@ -261,7 +261,7 @@ module Egui
         # table — new columns go through a new migration).
         Dir.mkdir_p(File.join("db", "migrate"))
         suffix = "create_#{table}"
-        if Dir.glob(File.join("db", "migrate", "*_#{suffix}.cr")).any?
+        if Cmd.glob(File.join("db", "migrate", "*_#{suffix}.cr")).any?
           Cmd.warning("db/migrate/*_#{suffix}.cr already exists — migration skipped")
         else
           path = File.join("db", "migrate", "#{migration_filename}_#{suffix}.cr")
@@ -320,7 +320,7 @@ module Egui
       # strictly by version).
       private def self.migration_filename : String
         ts = Time.utc.to_s("%Y%m%d%H%M%S").to_i64
-        Dir.glob(File.join("db", "migrate", "*.cr")).each do |path|
+        Cmd.glob(File.join("db", "migrate", "*.cr")).each do |path|
           next unless digits = File.basename(path).match(/\A\d+/)
           next unless n = digits[0].to_i64?
           ts = n + 1 if n >= ts

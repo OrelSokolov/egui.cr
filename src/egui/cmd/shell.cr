@@ -80,17 +80,34 @@ module Egui
       out_io.to_s
     end
 
+    # Dir.glob with a normalized pattern: Crystal's glob matches '/'
+    # separators only, while File.join emits '\' on Windows — the raw
+    # pattern silently matches NOTHING there (the whole cmd tree walks
+    # directories through glob, so every call site goes through this).
+    def self.glob(pattern : String) : Array(String)
+      Dir.glob(pattern.gsub('\\', "/"))
+    end
+
     # Locate an executable on PATH, plus the two brew prefixes (the
     # agent shells often run without the user's PATH; /usr/bin/java on
     # macOS is a stub that only errors at -version, so probe that too
     # where it matters).
     def self.which(bin : String) : String?
-      dirs = (ENV["PATH"]? || "").split(':')
+      # Windows PATH entries are ';'-separated (':' appears inside
+      # drive letters, "C:\…") — splitting on ':' leaves one garbage
+      # "directory" and nothing is ever found.
+      sep = {{ flag?(:windows) ? ";" : ":" }}
+      dirs = (ENV["PATH"]? || "").split(sep)
       dirs << "/opt/homebrew/bin" << "/usr/local/bin"
       dirs.each do |d|
         next if d.empty?
-        candidate = File.join(d, bin)
-        return candidate if executable(candidate)
+        # Windows binaries carry an extension (crystal.exe, rake.bat) —
+        # CreateProcess/PATHEXT resolves them, a bare File.join does not.
+        candidates = {{ flag?(:windows) ? %w[.exe .bat .cmd] + [""] : [""] }}
+        candidates.each do |ext|
+          candidate = File.join(d, bin + ext)
+          return candidate if executable(candidate)
+        end
       end
       nil
     end
