@@ -3,10 +3,20 @@
 # pages inspector). Whatever a panel SHOWS, it APPEARS the same way:
 #
 #   * a DevTools-styled panel riding its own z=98 layer ABOVE app
-#     windows (but under popups z=99 and tooltips z=100), docked to a
-#     screen edge — a right column or a bottom strip — biting
-#     #available_rect BEFORE the app's own panels (drivers call
-#     Context#pump_inspectors right after begin_frame);
+#     windows (but under its own popups z=99 and tooltips z=100),
+#     docked to a screen edge — a right column or a bottom strip —
+#     biting #available_rect BEFORE the app's own panels (drivers call
+#     Context#pump_inspectors right after begin_frame). Like Chrome
+#     DevTools, an app modal never covers or blocks it: the panel rides
+#     the Foreground ORDER (the modal gate in Memory#interact blocks
+#     everything below that order), while the app's screen — the window
+#     minus the panels — is `Context#app_screen_rect` AND
+#     `#visible_screen.rect` (the panels' footprint is carved into the
+#     transform as its chrome, see VisibleScreen): every screen-anchored
+#     thing the app does stays inside it. The panels' OWN popups opt
+#     back into the whole window through `Context#with_chrome_screen`
+#     (the frame pump runs them before the carve, end_frame after it
+#     wraps them);
 #   * the RESIZE arithmetic. A FORCED (device-emulated) window grows
 #     by the panel's footprint (Display#chrome_width / #chrome_height —
 #     the SUM across every open inspector, Context#sync_inspector_chrome)
@@ -30,8 +40,7 @@ module Egui
 
     # The panel rides its own layer ABOVE app windows (z=98 vs
     # Middle/windows z=50) — a debug tool must never be covered — but
-    # under its own popups (Foreground z=99) and tooltips (z=100).
-    # Order::Middle keeps modals able to block it.
+    # under its own popups (z=99) and tooltips (z=100).
     PANEL_Z = 98
 
     # The panel's OWN skin — DevTools dark, whatever theme the app
@@ -118,10 +127,18 @@ module Egui
       end
     end
 
-    # The panel's layer: Middle order, z=98, one Id per panel_key so
-    # two open inspectors never fight over a layer id.
+    # The panel's layer: Foreground ORDER at z=98, one Id per panel_key
+    # so two open inspectors never fight over a layer id. The order is
+    # the modal gate's key (Memory#interact blocks every non-Foreground
+    # layer while a modal is open): on Foreground the panel stays
+    # clickable under an app modal — a review is captured FROM the
+    # modal (ReviewInspector), the element inspector keeps editing.
+    # Paint order is the z alone, so the panel still paints under the
+    # the app's popups; those anchor to the app's screen
+    # (`Context#visible_screen.rect` == #app_screen_rect) and never
+    # reach the panel's column.
     def layer : LayerId
-      LayerId.new(Order::Middle, Id.from("#{panel_key}_panel"), z: PANEL_Z)
+      LayerId.new(Order::Foreground, Id.from("#{panel_key}_panel"), z: PANEL_Z)
     end
 
     # Grow the real window for the panel when the mode is NOT forced

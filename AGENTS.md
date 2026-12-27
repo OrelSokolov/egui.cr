@@ -75,6 +75,26 @@ Do not write verification scripts, do not burn tokens on pixel-diff
 screenshot pipelines. The user can look at the window and tell you in
 seconds whether it works.
 
+## Screenshot checkpoints: rake checkpoint (twinshot ≥ 1.4)
+
+Демо-приложения снимаются только по whitelist `CHECKPOINT_APPS` в Rakefile
+(новый пример попадает в прогон, когда его туда добавят; живой контент —
+FPS/тайминги в дефолтном UI, анимации, ленты — и `stress_scroll` (segfault
+под `--screenshot`) вне списка, причины — в комментарии у константы)
+встроенным `--screenshot` (PAUSE=1 замораживает время кадра, EGUI_SDF=0 —
+снимок не зависит от env оболочки) и сверяются попиксельно гемом twinshot с
+именованным чекпоинтом. Конфиг `oracle/screenshots/twinshot.yml`: oracle —
+симлинк `checkpoints/current → <name>` (команда `twinshot checkpoint`), current —
+свежий снимок (`rake checkpoint:capture`, generate-нога в yml).
+`rake checkpoint:create[name]` — заморозить baseline (имя по умолчанию —
+таймстамп), `rake checkpoint` — capture + compare, падает списком
+расхождений (отчёт `oracle/screenshots/twinshot-report/default/`),
+`checkpoint:use|list|drop`; `APPS=hello,notepad` — подмножество. Снимают
+только свежие бинарники: старше последнего коммита (или новейшей
+незакоммиченной правки исходников) пересобираются флагами build:dev. Чекпоинты
+коммитим (это baseline), `current/` и `tmp/` — gitignore. Расхождение =
+регресс либо осознанное изменение → новый checkpoint.
+
 
 Производительности дебаг сборок всегда хватает, не нужно собирать релиз при разработке и изменениях в репозитории,
 только для delivery клиенту затем, то есть в агентской работе почти НИКОГДА
@@ -86,6 +106,58 @@ seconds whether it works.
 следит за этим стампом `bin/.wpt_runner_release` — ручная сборка без
 релизного флага перекрывается им навсегда (mtime свежее исходника, но
 режим сборки rake по mtime не видит).
+
+## Overflow-клип vs absolute: CSS 2.1 §11.1.1
+
+Крашеный бокс с радиусом режет всю ветку своей скобкой
+(`Painter#clip_apply`, включая z-поднятые слои `z < POPUP_LAYER_Z`), НО
+absolute/fixed-бокс уходит из-под клипа всех предков, не лежащих на пути
+root → его containing block: static-контейнер (тулбар, карточка) НИКОГДА не
+режет absolute-ребёнка, чей containing block выше него; containing block
+(relative/absolute-бокс) и боксы над ним — режут как раньше. Механика:
+`Ui#pos_own_id`/`pos_ancestor` (цепочка позиционированных предков, ссылки
+на пуловые Ui, без аллокаций), `Painter#clip_mark(owner)` /
+`#clip_mark_owner` (владелец скобки: 0 = static, id = positioned,
+CLIP_OWNER_UNKNOWN = окна/картинки — их absolute-дети не покидают),
+`#abspos_exempt` в `Ui#placed_box`. Спеки — spec/rounded_clip_spec.cr
+(«an absolute panel escapes a static rounded ancestor's clip» и соседние).
+Симптом регрессии: у панели видна только тень (ShadowCmd скобка не режет).
+Диагностика — дамп команд с clip (Capybara `t.commands`).
+
+## Две зоны окна: панель инспектора и экран приложения
+
+Открытая панель runtime-инспектора (`BaseInspector`: правая колонка /
+нижняя полоса) — НЕ поверх приложения, а рядом с ним, как Chrome
+DevTools. Окно делится на две зоны, обе в `VisibleScreen`:
+`#window_rect` (окно минус системные инсеты — зона, из которой панели
+кусают своё место и в которой ограничиваются ИХ собственные попапы:
+`Context#with_chrome_screen`, end_frame оборачивает в него
+`after_update`) и `#rect` (виртуальный экран ПРИЛОЖЕНИЯ — окно минус
+инсеты минус `#chrome`, след панелей). Хром выкусывает
+`Context#pump_inspectors` по факту (`#carve_inspector_chrome`: окно
+минус оставшийся `available_rect`), в стационарном кадре объект
+трансформации переиспользуется (m2-gc). ВСЁ, что приложение привязывает
+к «экрану», идёт через `visible_screen.rect` и потому следует за
+зоной: `constrain_floating` (popup/window/area), `dropdown_anchor`,
+тултипы, база `position:fixed/absolute` (`Ui#box_positioning`), vw/vh,
+жесты по кромкам (router), `app_screen_rect` ≡ `visible_screen.rect`.
+БЫЛО: хром знал только `app_screen_rect` (модалы/BottomSheet), а
+absolute-dropdown с `right="10"` якорился к правому краю ОКНА и уезжал
+под панель (z=20 < z=98). Симптом регрессии: попап/меню приложения при
+открытом инспекторе обрезан панелью или сдвинут влево от своей кнопки в
+панели инспектора (обратный случай — хром не в with_chrome_screen).
+Спеки — spec/visible_screen_spec.cr («pump_inspectors carves the open
+panel out as chrome» и соседние).
+
+Инспекторы (элементный/pages/states/review) — dev-инструмент: в `--release`
+подсистема выключена целиком compile-time (gate в `Sokol.run` рядом с
+мобильным branches: `inspector:` приложения и `--*-inspector` флаги
+парсятся, но не действуют, F11/F12 и «Inspect …»-хвост контекстного меню
+нет). Запись метаданных ленивая (`Inspector#recording`): в режиме
+`:hidden` пишут только кадры с открытой панелью, pick-нажатием или
+ОТКРЫТЫМ pick-меню (`pick_menu_open?`) — иначе «Inspect …»-строки живут
+два кадра, пока `@prev_meta` не обнулится (спеки «keeps the «Inspect …»
+tail rows …», inspector_spec.cr).
 
 ## Redirects: таблица переходов и dead-page линт
 

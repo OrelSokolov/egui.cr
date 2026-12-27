@@ -459,12 +459,16 @@ module Egui
 
     # The screen area the APP owns this frame: #available_rect as it
     # stood right after the debug inspectors bit their panels — the
-    # visible screen minus any open inspector column/strip. App-level
-    # modal overlays (BottomSheet, Dialog) anchor here instead of the
-    # raw `#input.screen_rect`, so an open inspector is never dimmed,
+    # window minus any open inspector column/strip. App-level modal
+    # overlays (BottomSheet, Dialog) anchor here instead of the raw
+    # `#input.screen_rect`, so an open inspector is never dimmed,
     # covered or click-blocked by a modal: the sheet spans the app's
-    # screen, not the window. Without #pump_inspectors (no inspector
-    # enabled, or a bare harness) it equals the visible screen.
+    # screen, not the window. The SAME rect is `#visible_screen.rect`
+    # (the inspectors' footprint is carved into the transform as its
+    # chrome), so every screen-anchored thing — popups, tooltips,
+    # position:fixed/absolute, vw/vh — follows it too. Without
+    # #pump_inspectors (no inspector enabled, or a bare harness) it
+    # equals the whole visible window.
     getter app_screen_rect : Rect
 
     # Safe-area insets (see `SafeArea`): backends set them once per
@@ -477,7 +481,9 @@ module Egui
       # reader a stale visible screen. begin_frame rebuilds from the
       # fresh RawInput anyway; pre-frame calls ride the last frame's
       # screen_rect (Rect.zero before the first frame).
-      @visible_screen = VisibleScreen.new(@input.screen_rect, insets)
+      # chrome carved this frame survives the rebuild.
+      @window_screen = VisibleScreen.new(@input.screen_rect, insets)
+      @visible_screen = @window_screen.with_chrome(@visible_screen.chrome)
     end
 
     def safe_area : SafeArea
@@ -502,10 +508,23 @@ module Egui
     end
 
     # The app-facing screen — the raw screen transformed by the
-    # system-bar insets (see VisibleScreen). Everything that lays out
-    # against «the screen» goes through this, not through the raw
-    # `input.screen_rect`.
+    # system-bar insets AND the open inspector panels' footprint (see
+    # VisibleScreen: #rect is the app's virtual screen, #window_rect the
+    # whole window zone). Everything that lays out against «the screen»
+    # goes through this, not through the raw `input.screen_rect`.
     getter visible_screen : VisibleScreen
+
+    # The chrome-less transform (screen minus system bars only) the
+    # frame starts from and the inspector panels bite out of; the debug
+    # chrome's own rendering is scoped back to it
+    # (#with_chrome_screen). Internal.
+    getter window_screen : VisibleScreen
+
+    # The app-screen transform of the LAST frame with chrome (the
+    # object #visible_screen points at while a panel is open) — reused
+    # frame to frame while nothing changes (m2-gc, the stationary-frame
+    # floor: a new VisibleScreen only on a real change).
+    @app_screen : VisibleScreen?
 
     @prev_time : Float64?
     @repaint_outstanding : Int32
@@ -689,8 +708,12 @@ module Egui
       # their visible area and scroll focused inputs against THIS value.
       @keyboard_height = 0.0
       # The transform over the raw screen (rebuilt every frame in
-      # begin_frame; Rect.zero + zero insets until the first frame).
-      @visible_screen = VisibleScreen.new(Rect.zero, SafeArea.zero)
+      # begin_frame; Rect.zero + zero insets until the first frame):
+      # the window zone, and the app's screen the inspectors' pump
+      # carves their footprint out of (see #carve_inspector_chrome).
+      @window_screen = VisibleScreen.new(Rect.zero, SafeArea.zero)
+      @visible_screen = @window_screen
+      @app_screen = nil
     end
 
     # Swap the interact-capture log (nil = not capturing); returns the
@@ -830,23 +853,28 @@ module Egui
       # 44pt (Apple HIG; Material's 48dp is the same idea) scaled by
       # the Этап-5 multiplier, 0 on a fine pointer.
       @memory.hit_floor = pointer_coarse? ? 44.0 * @font_scale : 0.0
-      # The root region every panel bites out of — the VISIBLE screen:
-      # the raw screen transformed by VisibleScreen (the Android
-      # nav-bar/status-bar/cutout strip carved out; the desktop whole
-      # screen). Media conditions keep matching against the FULL
+      # The root region every panel bites out of — the WINDOW zone of
+      # the visible screen: the raw screen transformed by VisibleScreen
+      # (the Android nav-bar/status-bar/cutout strip carved out; the
+      # desktop whole screen). The inspector panels bite their column /
+      # strip out of it FIRST (#pump_inspectors) and only then does the
+      # app's virtual screen exist (#visible_screen = the window minus
+      # that chrome). Media conditions keep matching against the FULL
       # screen_rect below — a device's width class does not change
       # because of a notch.
       # VisibleScreen иммутабелен и зависит только от пары входов:
       # пересоздаём при смене экрана/инсетов, в стационарном кадре —
       # тот же объект (m2-gc, floor пустого кадра: был new каждый кадр).
-      vs = @visible_screen
-      @visible_screen = if vs && vs.screen_rect == raw.screen_rect &&
-                            vs.insets == @safe_area
-        vs
+      # Инспекторский хром сюда не входит — его выкусывает pump.
+      ws = @window_screen
+      @window_screen = if ws && ws.screen_rect == raw.screen_rect &&
+                          ws.insets == @safe_area
+        ws
       else
         VisibleScreen.new(raw.screen_rect, @safe_area)
       end
-      @available_rect = @visible_screen.rect
+      @visible_screen = @window_screen
+      @available_rect = @window_screen.rect
       # The app's screen starts as the whole visible screen;
       # #pump_inspectors re-captures it after the inspector
       # panels bite, so modal overlays never anchor to a raw window
@@ -1050,9 +1078,15 @@ module Egui
       # run AFTER all app content — the deferred central panel included
       # — so a widget's context menu opened there has already claimed
       # the press and the inspector yields to it (its «Inspect …» row
-      # is that menu's last item, not a second popup).
-      @inspector.try &.after_update if @inspector_enabled
-      @review_inspector.try &.after_update if @inspector_enabled
+      # is that menu's last item, not a second popup). Under
+      # #with_chrome_screen: the panels' own popups belong to the
+      # window zone, not to the app's screen the chrome carved.
+      if @inspector_enabled
+        with_chrome_screen do
+          @inspector.try &.after_update
+          @review_inspector.try &.after_update
+        end
+      end
       paint_inspecting_overlays
       @in_frame = false
       # A frame closed — the layout cache's generations age by one (its
@@ -2006,16 +2040,68 @@ module Egui
     # `ctx.inspector.before_update`): every enabled inspector panel
     # bites #available_rect first — before the window chrome and the
     # app's own panels — in registry order (the element inspector's
-    # right column before the pages sidebar).
+    # right column before the pages sidebar). The panels render while
+    # the visible screen is still the whole WINDOW zone (their own
+    # inline popups are constrained by the window, not by the app).
     def pump_inspectors : Nil
       return unless @inspector_enabled
+      # The panels bite from the WINDOW zone: inside a frame begin_frame
+      # already left it there and nothing runs in between; an
+      # out-of-frame pump (a spec's teardown closing a panel) must not
+      # read the stale shrunken #available_rect of the last frame.
+      @available_rect = @window_screen.rect
       @inspector.try &.before_update
       @pages_inspector.try &.before_update
       @state_inspector.try &.before_update
       @review_inspector.try &.before_update
       # Capture the app's screen AFTER the panels bit: the remainder
       # is what the app (and its modal overlays) owns this frame.
-      @app_screen_rect = @available_rect
+      carve_inspector_chrome
+    end
+
+    # The two window zones, settled once the inspector panels have
+    # bitten theirs: what they left of #available_rect is the APP's
+    # screen (#app_screen_rect), and the window minus that is their
+    # footprint — carved into #visible_screen as its chrome. From here
+    # to the end of the frame every screen-anchored thing the app does
+    # (popups, tooltips, position:fixed/absolute, vw/vh, edge
+    # gestures) resolves against the app's screen; the chrome's own
+    # rendering opts back into the window zone through
+    # #with_chrome_screen. Steady state reuses last frame's transform
+    # object (m2-gc): a new one only when a panel opens, closes,
+    # re-docks or the window changes.
+    private def carve_inspector_chrome : Nil
+      win = @window_screen.rect
+      app = @available_rect
+      chrome = SafeArea.new(
+        top: {app.min.y - win.min.y, 0.0}.max,
+        right: {win.max.x - app.max.x, 0.0}.max,
+        bottom: {win.max.y - app.max.y, 0.0}.max,
+        left: {app.min.x - win.min.x, 0.0}.max)
+      @app_screen_rect = app
+      @visible_screen = if (vs = @app_screen) &&
+                           vs.screen_rect == @window_screen.screen_rect &&
+                           vs.insets == @window_screen.insets && vs.chrome == chrome
+        vs
+      else
+        @app_screen = @window_screen.with_chrome(chrome)
+      end
+    end
+
+    # Scope for the DEBUG CHROME's own rendering — the inspectors'
+    # popups, menus and overlays (Context#end_frame runs them after the
+    # whole app, i.e. after the chrome was carved). Inside the block
+    # the visible screen is the whole window zone again: a panel's
+    # dock menu anchors to the panel's corner and is constrained by
+    # the real window, never shoved into the app's column. Internal.
+    def with_chrome_screen(&block : -> Nil) : Nil
+      prev = @visible_screen
+      @visible_screen = @window_screen
+      begin
+        yield
+      ensure
+        @visible_screen = prev
+      end
     end
 
     # The SUM of every open inspector panel's footprint along its dock
@@ -2078,10 +2164,13 @@ module Egui
       # gate, Capybara's blanket enable).
       insp.recording = flag
       # Disabling stops the inspector's frame hooks, so its chrome
-      # footprint would go stale on a forced window — drop it here.
+      # footprint would go stale on a forced window — drop it here, and
+      # give the app the whole window back at once (the next pump would
+      # not run to un-carve it).
       unless flag
         Display.chrome_width = 0.0
         Display.chrome_height = 0.0
+        @visible_screen = @window_screen
       end
       request_repaint
       flag
@@ -2534,7 +2623,11 @@ module Egui
       @memory.mark_modal
       modal_id = Id.from("modal/#{id}")
       layer = LayerId.new(Order::Foreground, modal_id)
-      screen = @visible_screen.rect
+      # The APP's screen — the window minus any open inspector panel
+      # (like Dialog / BottomSheet): the scrim and the card never cover
+      # the debug panels, which stay clickable on their Foreground-order
+      # layer (BaseInspector#layer).
+      screen = @app_screen_rect
       v = style.visuals
       pad = style.spacing.window_padding
       h1_pt = 24.0    # h1 title size
