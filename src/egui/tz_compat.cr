@@ -53,10 +53,20 @@ module Egui
     end
 
     private def self.zone_uncached?(name : String) : Time::Location?
-      path = Time::Location.find_android_tzdata_file(
-        Crystal::System::Time.android_tzdata_sources)
-      return nil unless path
-      zone_from?(name, path)
+      {% if flag?(:android) %}
+        path = Time::Location.find_android_tzdata_file(
+          Crystal::System::Time.android_tzdata_sources)
+        return nil unless path
+        zone_from?(name, path)
+      {% else %}
+        # Packed bionic tzdata существует только на Android (а
+        # android_tzdata_sources в stdlib — только на unix); на остальных
+        # платформах у ленивого ридера нет источника — nil, вызывающие
+        # откатываются на UTC. Ветка обязательна: метод вызывается из
+        # хуков Location.load/load? и потому проверяется на каждом таргете
+        # (win32-сборка падала на android_tzdata_sources).
+        nil
+      {% end %}
     end
 
     # Локальная зона устройства: persist.sys.timezone → ленивое чтение
