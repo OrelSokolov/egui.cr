@@ -311,6 +311,76 @@ describe "widget inspector" do
     ctx.memory.open_popups.size.should eq(0)
   end
 
+  # The production `inspector: :hidden` shape (recording OFF, panel
+  # closed — the sokol driver's setup): the pick's menus read live meta,
+  # so their «Inspect …» rows must stay for as long as the menu is open,
+  # not vanish two frames after the press when the one-frame meta
+  # fallback runs dry.
+  it "keeps the «Inspect …» tail rows while the widget's own menu stays open (recording off)" do
+    ctx = Egui::Context.new
+    ctx.inspector_enabled = true
+    ctx.inspector.open = false
+    ctx.inspector.recording = false
+    menu = Egui::ContextMenu.new.item("Copy") { }
+    center = nil
+
+    frame = ->(events : Array(Egui::Event), time : Float64) do
+      raw = Egui::RawInput.new(INSP_SCREEN, events, time)
+      ctx.begin_frame(raw)
+      ctx.inspector.before_update
+      ctx.central_panel do |ui|
+        resp = ui.button("OK", id: "save")
+        center = resp.rect.center
+        resp.context_menu(menu)
+      end
+      ctx.end_frame
+    end
+
+    frame.call([] of Egui::Event, 0.016)
+    frame.call([Egui::Event.pointer_moved(center.not_nil!),
+                Egui::Event.pointer_pressed(center.not_nil!,
+                  Egui::PointerButton::Secondary)], 0.032)
+    3.times do |i|
+      frame.call([] of Egui::Event, 0.048 + 0.016 * (i + 1))
+      texts = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+      texts.any?(&.starts_with?("Inspect Button")).should be_true
+    end
+    # Recording stops again once the menu is gone: no steady-frame cost.
+    ctx.memory.close_all_popups
+    frame.call([] of Egui::Event, 0.112)
+    ctx.inspector.meta_values.should be_empty
+    ctx.inspector_enabled = false
+  end
+
+  it "keeps the standalone pick menu rows while it stays open (recording off)" do
+    ctx = Egui::Context.new
+    ctx.inspector_enabled = true
+    ctx.inspector.open = false
+    ctx.inspector.recording = false
+    center = nil
+
+    frame = ->(events : Array(Egui::Event), time : Float64) do
+      raw = Egui::RawInput.new(INSP_SCREEN, events, time)
+      ctx.begin_frame(raw)
+      ctx.inspector.before_update
+      ctx.central_panel { |ui| center = ui.button("OK", id: "save").rect.center }
+      ctx.end_frame
+    end
+
+    frame.call([] of Egui::Event, 0.016)
+    frame.call([Egui::Event.pointer_moved(center.not_nil!),
+                Egui::Event.pointer_pressed(center.not_nil!,
+                  Egui::PointerButton::Secondary)], 0.032)
+    ctx.popup_open?("inspector_pick").should be_true
+    3.times do |i|
+      frame.call([] of Egui::Event, 0.048 + 0.016 * (i + 1))
+      texts = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+      texts.any?(&.starts_with?("Inspect Button")).should be_true
+      texts.should contain("Inspect Pages")
+    end
+    ctx.inspector_enabled = false
+  end
+
   it "shows non-stylable widgets honestly (Image has no props)" do
     ctx = Egui::Context.new
     ctx.inspector_enabled = true

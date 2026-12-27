@@ -183,9 +183,10 @@ module Egui
     # Recording switch (see #record_meta): specs and `inspector: :on`
     # keep the default; the sokol driver turns it OFF for production
     # `inspector: :hidden` apps — the "panel on F12" mode must not pay
-    # for metadata nobody reads. F12 and a right-click pick re-enable
-    # the flow per frame (#before_update runs before the frame's
-    # widgets, so both are known when the records would happen).
+    # for metadata nobody reads. F12, a right-click pick and the pick's
+    # menus while they stay open re-enable the flow per frame
+    # (#before_update runs before the frame's widgets, so both are
+    # known when the records would happen).
     property? recording : Bool = true
 
     # nil = this frame recorded nothing (the :hidden steady frame):
@@ -238,13 +239,25 @@ module Egui
     # frame; caught by the alloc log). The data has exactly two
     # consumers, both decided BEFORE the frame's widgets run: the open
     # panel (F12 flips it in #before_update) and the right-click pick
-    # (detected in #before_update). Frames with neither record
-    # nothing; the `recording?` flag keeps the specs' plain
-    # `inspector_enabled = true` contract recording.
+    # (detected in #before_update) — the pick's menus stay a consumer
+    # for as long as they are OPEN (#pick_menu_open?): meta_for looks
+    # one frame back only, so the «Inspect …» rows of a menu that
+    # stopped recording vanished two frames after the press. Frames
+    # with none of the three record nothing; the `recording?` flag
+    # keeps the specs' plain `inspector_enabled = true` contract
+    # recording.
     def record_meta(id : Id, widget : Widget?) : Nil
       return unless widget
-      return unless recording? || open? || @pending_pick
+      return unless recording? || open? || @pending_pick || pick_menu_open?
       (@meta ||= {} of Id => WidgetMeta)[id] = WidgetMeta.new(id, widget, @ctx)
+    end
+
+    # The standalone pick menu, or a widget's own context menu carrying
+    # the «Inspect …» tail (see #render_menu_tail), is showing.
+    private def pick_menu_open? : Bool
+      return true if @ctx.popup_open?(PICK_MENU)
+      tm = @tail_menu
+      tm ? @ctx.popup_open?(tm) : false
     end
 
     # Before app.update: F12 and the right-click pick detect are this

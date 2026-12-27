@@ -3154,6 +3154,8 @@ module Egui
       # the panel closed (invoked via F12 or «Inspect»). Off by
       # default. The launch flags --style-inspector / --page-inspector
       # override this choice from the command line (see egui/cli.cr).
+      # A --release build ignores all of it: the whole inspector
+      # subsystem is compiled off, the flag is only parsed.
       # * *device_type* / *device* — стартовый режим эмуляции устройств
       #   (см. egui/display.cr): приложение объявляет свой дефолтный
       #   device_type ("desktop" / "phone" / "tablet" / "tv" / "car") или
@@ -3273,11 +3275,14 @@ module Egui
         @@chrome_enabled = chrome.nil? ? !decorations && !transparent : chrome.not_nil!
         @@chrome_active = @@chrome_enabled && !decorations
         @@chrome_style = chrome_style
-        {% if flag?(:android) || flag?(:ios) %}
+        {% if flag?(:android) || flag?(:ios) || flag?(:release) %}
           # The inspector is OFF entirely on mobile platforms: there is
           # no F12 and no right-click to ever open the panel, and its
           # frame hooks (metadata, before/after_update) would run as
-          # dead weight in every production frame.
+          # dead weight in every production frame. The same for
+          # --release builds: whatever `inspector:` the app passes (the
+          # octo templates spell `:hidden`), no F11/F12, no right-click
+          # «Inspect …» rows and no launch flags reach a delivery binary.
           app.ctx.inspector_enabled = false
         {% else %}
           if inspector == :on || inspector == :hidden
@@ -3339,21 +3344,25 @@ module Egui
         # with the panel visible — no code change). Enabling the
         # subsystem also turns the right-click «Inspect …» picks on.
         # The flags survive an app's own pre-parse
-        # (CLI.style_inspector? / CLI.page_inspector?).
-        if cli[:style_inspector] || Egui::CLI.style_inspector?
-          app.ctx.inspector_enabled = true
-          app.ctx.inspector.open = true
-        end
-        if cli[:page_inspector] || Egui::CLI.page_inspector?
-          app.ctx.inspector_enabled = true
-          app.ctx.pages_inspector.open = true
-        end
-        # --review-inspector: the review panel (egui/review_inspector.cr)
-        # — the same forced-open contract.
-        if cli[:review_inspector] || Egui::CLI.review_inspector?
-          app.ctx.inspector_enabled = true
-          app.ctx.review_inspector.open = true
-        end
+        # (CLI.style_inspector? / CLI.page_inspector?). Parsed in every
+        # build, but honored in debug ones only — see the release gate
+        # on the `inspector:` switch above.
+        {% unless flag?(:release) %}
+          if cli[:style_inspector] || Egui::CLI.style_inspector?
+            app.ctx.inspector_enabled = true
+            app.ctx.inspector.open = true
+          end
+          if cli[:page_inspector] || Egui::CLI.page_inspector?
+            app.ctx.inspector_enabled = true
+            app.ctx.pages_inspector.open = true
+          end
+          # --review-inspector: the review panel (egui/review_inspector.cr)
+          # — the same forced-open contract.
+          if cli[:review_inspector] || Egui::CLI.review_inspector?
+            app.ctx.inspector_enabled = true
+            app.ctx.review_inspector.open = true
+          end
+        {% end %}
         # --pages: print the app's registered page ids and quit — the
         # windowless listing mode (see egui/driver/headless.cr).
         # Branched before --headless and any window/port setup, like
