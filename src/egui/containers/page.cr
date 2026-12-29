@@ -123,6 +123,15 @@ module Egui
         Vec2.new(rect.width, rect.height - header_h))
       painter.clip = rect
       painter.layer = Order::Background
+      # The page OWNS its header strip: claim the content area as the
+      # remaining #available_rect, so ctx-level panels the block may
+      # declare (menu bar, side/central panels — the "chrome-ful page"
+      # idiom, like an app's home route) lay out BELOW the header
+      # instead of painting over it. A headerless page claims the
+      # identical rect (header_h == 0), so plain content pages are
+      # unaffected. The claim is per-frame state, reset every
+      # begin_frame; Context#page resets it below the page afterwards.
+      ctx.claim_available_rect(content)
       ui = ctx.ui_pool.get
       ui.reset(ctx, pid, content.shrink(pad.x), Layout.top_down)
       ui.clip = content
@@ -168,6 +177,14 @@ module Egui
       @available_rect = Rect.new(
         Pos2.new(@available_rect.min.x, rect.bottom), @available_rect.max)
       rect
+    end
+
+    # Claim *rect* as the remaining #available_rect — Page.show uses it
+    # to reserve the page's header strip, so ctx-level panels declared
+    # inside the page block lay out below the header (see Page.show).
+    # Per-frame state like every panel bite; begin_frame resets it.
+    def claim_available_rect(rect : Rect) : Nil
+      @available_rect = rect
     end
   end
 end

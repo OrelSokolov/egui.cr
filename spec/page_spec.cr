@@ -104,4 +104,37 @@ describe Egui::Page do
     ctx2.end_frame
     cursor_y2.should be < Egui::Page::HEADER_H
   end
+
+  it "claims the content area — ctx-level panels in the block lay out below the header" do
+    ctx = Egui::Context.new
+    claimed = side = central = Egui::Rect.zero
+    page_frame(ctx, [] of Egui::Event, 0.016) do |ui|
+      claimed = ctx.available_rect.dup
+      side = ctx.side_panel(:left, "s", width: 100.0) { |pui| pui.label("side") }
+      central = ctx.central_panel { |cui| cui.label("center") }
+    end
+    # The claim is the content area: below the 44pt header, full width.
+    claimed.top.should eq(Egui::Page::HEADER_H)
+    claimed.width.should eq(PAGE_SCREEN.width)
+    claimed.height.should eq(PAGE_SCREEN.height - Egui::Page::HEADER_H)
+    # Without the claim both panels would start at the page top and
+    # paint over the header — the "chrome-ful page" idiom (a page
+    # declaring its own side/central panels) needs them below it.
+    side.top.should eq(Egui::Page::HEADER_H)
+    side.height.should eq(PAGE_SCREEN.height - Egui::Page::HEADER_H)
+    central.top.should eq(Egui::Page::HEADER_H)
+    central.left.should eq(100.0) # right of the side panel
+    # …and the page still bites the whole remainder afterwards.
+    ctx.available_rect.height.should be <= 0.0
+
+    # A headerless page claims the identical rect — plain content
+    # pages are unaffected.
+    ctx2 = Egui::Context.new
+    bare = Egui::Rect.zero
+    raw = Egui::RawInput.new(PAGE_SCREEN, [] of Egui::Event, 0.032)
+    ctx2.begin_frame(raw)
+    ctx2.page("bare") { |ui| bare = ctx2.available_rect.dup }
+    ctx2.end_frame
+    bare.should eq(PAGE_SCREEN)
+  end
 end
