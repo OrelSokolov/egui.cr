@@ -210,11 +210,17 @@ module Egui
       max_v_prev = {prev_content.y - viewport.height, 0.0}.max
       v_kin = KineticScroller.new(offset.y,
         memory.data.get_f64(kin_id, 0.0), memory.scroll_history(scroll_id))
-      if memory.active_scroll_area? == scroll_id && !input.scroll.y.zero?
+      # RECURSIVE wheel chaining: consume this sink's share (Memory cut
+      # the delta along the containment chain — see #wheel_share); 0
+      # when an inner sink ate the delta or nobody wheeled. The precise
+      # stream is 1:1 here (see below) — scale 1.0.
+      share = memory.wheel_share(scroll_id,
+        input.scroll_precise? ? 1.0 : ui.style.scroll_speed)
+      if !input.scroll.y.zero? && !share.zero?
         if input.scroll_precise?
-          v_kin.direct(input.scroll.y, max_v_prev)
+          v_kin.direct(share, max_v_prev)
         else
-          v_kin.input(input.scroll.y * ui.style.scroll_speed, input.time,
+          v_kin.input(share * ui.style.scroll_speed, input.time,
             max_v_prev, touch: false)
         end
       else
@@ -227,11 +233,15 @@ module Egui
       # overflow the viewport claims the wheel — a fitting one hands it
       # to whatever scrollable sits under it. register_scroll_area also
       # keeps the offset/content cells alive (it use_ids them).
+      # RECURSIVE chaining: rooms to the edges ride along (see
+      # Memory#wheel_share).
       can_v = prev_content.y < 0.0 ||
               prev_content.y - viewport.height > 0.5
       if can_v
         memory.register_scroll_area(scroll_id, viewport, ui.layer,
-          can_v: true, can_h: false)
+          can_v: true, can_h: false, chain: true,
+          room_up: {offset.y, 0.0}.max,
+          room_down: {max_v_prev - offset.y, 0.0}.max)
       else
         memory.use_id(scroll_id)
         memory.use_id(scroll_id.child(0))

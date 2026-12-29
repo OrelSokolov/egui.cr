@@ -5288,8 +5288,15 @@ module Egui
         case type
         when MOUSE_MOVE
           @@dbg_moves += 1 if @@frame_debug
-          @@events << Egui::Event.pointer_moved(Egui::Pos2.new(mx, my),
-            from_touch: from_touch)
+          # A --screenshot capture ignores the real pointer: the window pops
+          # up under the cursor and the widget beneath it gets a hover, so
+          # the shot would depend on where the mouse happened to be (the
+          # checkpoint compare caught a sidebar row lit in one run and not
+          # in the next). The pointer stays at its initial position.
+          unless @@screenshot_path
+            @@events << Egui::Event.pointer_moved(Egui::Pos2.new(mx, my),
+              from_touch: from_touch)
+          end
         when MOUSE_DOWN
           # sapp mouse_button: 0 = left, 1 = right, 2 = middle, 3/4 =
           # X1/X2 side buttons (mouse back/forward — the egui-cr sokol

@@ -52,11 +52,16 @@ describe Egui::Device do
 end
 
 describe Egui::Display do
+  # The mode is a process-wide singleton and the suite runs examples in
+  # random order: restore the fresh-process state after EVERY example
+  # here, or a forced phone/tablet mode leaks into whichever spec
+  # builds the next Context (the coarse-pointer emulation, Display
+  # #touch_first?). The examples below are self-contained.
+  after_each { Egui::Display.reset }
+
   # Fresh process state: no env yet → NOT forced, the app's own run
-  # size passes through untouched and the DPR follows the host. (Load
-  # order matters — the tests below set state and never un-set it;
-  # there is no reset API, the state is a process-wide singleton by
-  # design.)
+  # size passes through untouched and the DPR follows the host. (Each
+  # example starts from Display.reset — see the after_each above.)
   it "passes the app's own run size through while not forced" do
     Egui::Display.forced?.should be_false
     Egui::Display.apply(800, 600).should eq({800, 600})
@@ -149,10 +154,9 @@ describe Egui::Display do
     Egui::SystemPorts::Screen.use(fake_screen)
     Egui::SystemPorts::Window.use(fake_window)
     begin
-      # Reset to a different type first — Display is a process
-      # singleton and the previous test left Tv active (a same-type
-      # pick is a no-change no-resize).
-      Egui::Display.device_type = Egui::DeviceType::Desktop
+      # Fresh state (chrome included): the mode is a process
+      # singleton and the example order is random.
+      Egui::Display.reset
       Egui::Display.orientation = nil # natural: desktop is landscape
       # Landscape mode on a landscape screen (1000×900): fill it.
       Egui::Display.device_type = Egui::DeviceType::Tv
@@ -185,7 +189,10 @@ describe Egui::Display do
     Egui::SystemPorts::Screen.use(fake_screen)
     Egui::SystemPorts::Window.use(fake_window)
     begin
-      Egui::Display.device = nil
+      # Fresh state: the mode AND the chrome are process singletons —
+      # an inspector spec that ran earlier may have left its panel's
+      # footprint behind (random example order).
+      Egui::Display.reset
       Egui::Display.device_type = Egui::DeviceType::Phone # 360×760
       fake_window.sizes.last.should eq({360, 760})
       # The panel opens → the window grows by its width (360 + 430).

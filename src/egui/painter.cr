@@ -1298,6 +1298,17 @@ module Egui
       # span would double-transform the cached commands on replay).
       @xform_epoch = 0
       @scroll_layer_ids = [] of UInt64
+      # Open rounded/overflow brackets of the running frame (see
+      # #abspos_exempt): the command index each #clip_mark started at and
+      # the bracket owner's positioned id — 0 for a static box,
+      # CLIP_OWNER_UNKNOWN for a container that did not say (windows,
+      # images, inspector thumbs: never escaped).
+      @open_marks = [] of Int32
+      @open_owners = [] of UInt64
+      # Out-of-flow command spans exempt from an open bracket: (bracket
+      # start, span from, span to) — see #abspos_exempt.
+      @exempts = [] of Exempt
+      @exempt_scratch = [] of Int32
     end
 
     def clear : Nil
@@ -1311,6 +1322,25 @@ module Egui
       @scroll_layer_ids.clear
       @xforms.clear
       @dirty = nil
+      @open_marks.clear
+      @open_owners.clear
+      @exempts.clear
+    end
+
+    # A bracket owner #clip_mark was not told about (the container is
+    # neither a #box nor a #placed_box — a window, an image): an
+    # out-of-flow descendant never escapes it (the pre-existing contract).
+    CLIP_OWNER_UNKNOWN = UInt64::MAX
+
+    # An out-of-flow span [from, to) exempt from the bracket that
+    # started at `start` (see #abspos_exempt).
+    struct Exempt
+      getter start : Int32
+      getter from : Int32
+      getter to : Int32
+
+      def initialize(@start : Int32, @from : Int32, @to : Int32)
+      end
     end
 
     # Fold `rect` into this frame's damage region (see @dirty). Called
@@ -1420,8 +1450,90 @@ module Egui
     # tooltips (POPUP_LAYER_Z and above) are left alone — a menu
     # opening inside a rounded card must not be cut by the card.
 
-    def clip_mark : Tuple(Int32, Int32)
+    def clip_mark(owner : UInt64 = CLIP_OWNER_UNKNOWN) : Tuple(Int32, Int32)
+      @open_marks << @commands.size
+      @open_owners << owner
       {@commands.size, @layer}
+    end
+
+    # Names the owner of the open bracket that started at `start` (the
+    # #box relative branch mints its id after the mark): 0 for a static
+    # box, its positioned id otherwise — see #abspos_exempt.
+    def clip_mark_owner(start : Int32, owner : UInt64) : Nil
+      if (i = @open_marks.rindex(start))
+        @open_owners[i] = owner
+      end
+    end
+
+    # The bracket that started at `start` is done — applied, or not
+    # needed (no radii, no overflow): it leaves the open list, so an
+    # out-of-flow descendant registers only against the brackets that
+    # are still open — its real ancestors (#abspos_exempt).
+    def clip_release(start : Int32) : Nil
+      if (i = @open_marks.rindex(start))
+        @open_marks.delete_at(i)
+        @open_owners.delete_at(i)
+      end
+    end
+
+    # CSS 2.1 §11.1.1: an out-of-flow box (`position: absolute|fixed`)
+    # escapes the overflow clip of every ancestor that is not on its
+    # root → containing block path — a plain static container never
+    # clips an absolute child whose containing block lies above it,
+    # whatever z-index the child carries (the z lift only orders the
+    # paint; the bracket's "z stays inside" rule is for static/relative
+    # children). The out-of-flow branch (Ui#placed_box) registers its
+    # command span [from, to) here once its content ran; `escapes`
+    # decides per OPEN ancestor bracket owner (a positioned id, 0 for a
+    # static box). Only brackets opened BEFORE the box's own mark are
+    # its ancestors — the box's own bracket (`own_from`) and the ones
+    # opened inside its span are not, they clip as before; an unknown
+    # owner is never escaped and not even asked.
+    def abspos_exempt(from : Int32, to : Int32, own_from : Int32,
+                      &escapes : UInt64 -> Bool) : Nil
+      i = @open_marks.size - 1
+      while i >= 0
+        start = @open_marks[i]
+        if start < own_from
+          owner = @open_owners[i]
+          unless owner == CLIP_OWNER_UNKNOWN
+            @exempts << Exempt.new(start, from, to) if yield owner
+          end
+        end
+        i -= 1
+      end
+    end
+
+    # The exempt spans registered against the bracket that started at
+    # `start` — flat (from, to) pairs, nil when none (the common frame:
+    # zero cost). The scratch buffer is reused across calls.
+    private def exempt_ranges(start : Int32) : Array(Int32)?
+      return nil if @exempts.empty?
+      scratch = @exempt_scratch
+      scratch.clear
+      limit = @commands.size
+      i = 0
+      n = @exempts.size
+      while i < n
+        e = @exempts[i]
+        if e.start == start
+          scratch << e.from
+          # a measure-pass truncate may have cut into the span
+          scratch << {e.to, limit}.min
+        end
+        i += 1
+      end
+      scratch.empty? ? nil : scratch
+    end
+
+    private def exempt_hit(ranges : Array(Int32), i : Int32) : Bool
+      k = 0
+      n = ranges.size
+      while k < n
+        return true if i >= ranges[k] && i < ranges[k + 1]
+        k += 2
+      end
+      false
     end
 
     # `cuts_shadows`: an OUTSET box-shadow bleeds past its own rect by
@@ -1438,6 +1550,7 @@ module Egui
       radii = corners.fit(rect)
       return if radii.max <= 0.0
       start, layer = mark
+      ex = exempt_ranges(start)
       (start...@commands.size).each do |i|
         z = @layers[i]
         # Same layer — always clipped. HIGHER layers split in two: a
@@ -1447,6 +1560,8 @@ module Egui
         # (a menu opened inside a rounded card must not be cut by it).
         next unless z == layer || (z > layer && z < POPUP_LAYER_Z) ||
                     (z > layer && z >= DOC_PAINT_BASE_Z)
+        # an out-of-flow box escaping this ancestor (#abspos_exempt)
+        next if ex && exempt_hit(ex.not_nil!, i)
         cmd = @commands[i]
         next if cmd.is_a?(NoopCmd)
         next if cmd.is_a?(ShadowCmd) && !cmd.inset? && !cuts_shadows
@@ -1475,10 +1590,13 @@ module Egui
     # #clip_apply's, verbatim.
     def clip_apply_rect(mark : Tuple(Int32, Int32), rect : Rect) : Nil
       start, layer = mark
+      ex = exempt_ranges(start)
       (start...@commands.size).each do |i|
         z = @layers[i]
         next unless z == layer || (z > layer && z < POPUP_LAYER_Z) ||
                     (z > layer && z >= DOC_PAINT_BASE_Z)
+        # an out-of-flow box escaping this ancestor (#abspos_exempt)
+        next if ex && exempt_hit(ex.not_nil!, i)
         cmd = @commands[i]
         next if cmd.is_a?(NoopCmd)
         clip = cmd_clip(cmd)
@@ -1556,6 +1674,15 @@ module Egui
     def truncate_to(size : Int32) : Nil
       @commands.truncate(0...size)
       @layers.truncate(0...size)
+      # The pass's own brackets and exempt spans go with its commands:
+      # an open mark at or past the cut refers to nothing, a span that
+      # starts there is gone (one straddling the cut keeps its head —
+      # #exempt_ranges clamps its tail).
+      while @open_marks.size > 0 && @open_marks.last >= size
+        @open_marks.pop
+        @open_owners.pop
+      end
+      @exempts.reject! { |e| e.from >= size }
     end
 
     # Reserve a slot now, fill it later (egui `Painter::set`).

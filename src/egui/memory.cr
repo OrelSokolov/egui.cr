@@ -156,12 +156,30 @@ module Egui
     # carry SCROLL CHAINING (the browser rule): a sink that cannot
     # scroll the wheel's axis (content fits, or the axis is off) is
     # skipped and the sink UNDER it gets the delta instead.
+    #
+    # RECURSIVE chaining (browser overflow chaining): `chain` marks a
+    # true scroll container (ScrollArea/TextArea/TreeView — a stepper
+    # widget is a sink but never propagates). `room_up`/`room_down` —
+    # the sink's headroom to the top/bottom edge in OFFSET points at
+    # registration time (next frame's arbitration state): the wheel
+    # delta is CUT along the containment chain under the pointer,
+    # innermost first — each container consumes up to its room, the
+    # remainder flows outward. See #wheel_share.
     record ScrollSink, rect : Rect, layer : LayerId,
-                      can_v : Bool = true, can_h : Bool = true
+                      can_v : Bool = true, can_h : Bool = true,
+                      chain : Bool = false,
+                      room_up : Float64 = 0.0, room_down : Float64 = 0.0
 
     getter scroll_rects : Hash(Id, ScrollSink)
     @prev_scroll_rects : Hash(Id, ScrollSink)
     @active_scroll : Id?
+
+    # Recursive wheel chaining state (see #wheel_share): the per-frame
+    # delta split across the containment chain, computed lazily on the
+    # FIRST consumer's call (outer ScrollAreas render before inner ones
+    # — the split lands before any kinetic scroller touches the delta).
+    @wheel_shares : Hash(Id, Float64) = {} of Id => Float64
+    @shares_done : Bool = false
 
     # Canvas drag-to-scroll (upstream egui touch semantics, works with
     # the mouse too): a press on empty space — no drag-sensing widget
@@ -431,6 +449,11 @@ module Egui
       @prev_scroll_rects, @scroll_rects = @scroll_rects, @prev_scroll_rects
       @scroll_rects.clear
       @last_input = input
+      # New frame — the recursive wheel split recomputes lazily (the
+      # first #wheel_share call of THIS frame re-reads the rotated
+      # sink map and this frame's input).
+      @wheel_shares.clear
+      @shares_done = false
       # Rotate last frame's geometry/sense/layer into the prev_* slots so
       # pointer events hit-test against stable, complete information.
       # SoA rotation: swap the array pairs and bump the generation —
@@ -825,10 +848,16 @@ module Egui
     # Register a scroll sink. `can_v`/`can_h` say which axes the sink
     # can actually scroll this frame (scroll chaining skips the rest —
     # see ScrollSink). Defaults keep every legacy sink always eligible.
+    # `chain` + `room_up`/`room_down` opt the sink into RECURSIVE wheel
+    # chaining (true scroll containers only — see ScrollSink, #wheel_share).
     def register_scroll_area(id : Id, rect : Rect, layer : LayerId,
                              can_v : Bool = true,
-                             can_h : Bool = true) : Nil
-      @scroll_rects[id] = ScrollSink.new(rect, layer, can_v, can_h)
+                             can_h : Bool = true,
+                             chain : Bool = false,
+                             room_up : Float64 = 0.0,
+                             room_down : Float64 = 0.0) : Nil
+      @scroll_rects[id] = ScrollSink.new(rect, layer, can_v, can_h,
+        chain, room_up, room_down)
       # Via #use_id (slot stamp) — #end_frame rebuilds the used-id set
       # from the slots, so a direct set insert here would be wiped.
       use_id(id)
@@ -859,6 +888,70 @@ module Egui
       wheel_h = !wheel_v &&
         (!inp.scroll.x.zero? || (!inp.scroll.y.zero? && shift))
       topmost_scroll_at(pos, require_v: wheel_v, require_h: wheel_h)
+    end
+
+    # This sink's share of the frame's VERTICAL wheel delta, in the same
+    # units as `input.scroll.y` (0 = consume nothing). RECURSIVE chaining
+    # (the browser overflow rule): the delta is cut along the containment
+    # chain of sinks under the pointer, innermost first — each container
+    # consumes up to its registered headroom, the remainder flows outward.
+    # What nobody can consume dies (everything at an edge — the browser
+    # stops too). `scale` is the multiplier the consumer applies to
+    # scroll units to get points (scroll_speed for notch wheels,
+    # PRECISE_SCALE for trackpads); the split is computed in points and
+    # converted back, so every consumer in the chain sees its exact cut.
+    #
+    # Computed once per frame, lazily on the first call: outer ScrollAreas
+    # render before inner ones, so the split lands before any kinetic
+    # scroller has touched the delta. Steppers (NumberInput, closed
+    # SelectBox/ComboBox, Plot) are sinks but not `chain` — the FIRST
+    # non-chain sink blocks the walk: the wheel spins the stepper, the
+    # page under it stands still (the pre-chaining contract).
+    def wheel_share(id : Id, scale : Float64) : Float64
+      compute_wheel_shares(scale) unless @shares_done
+      @wheel_shares[id]? || 0.0
+    end
+
+    private def compute_wheel_shares(scale : Float64) : Nil
+      @shares_done = true
+      inp = @last_input || return
+      # Vertical unshifted wheels only: shift+wheel rides the horizontal
+      # axis (legacy single-owner semantics there), pure-x wheels never
+      # touch the vertical shares.
+      return if inp.scroll.y.zero? || inp.modifiers.shift
+      pos = inp.pointer_pos || return
+
+      # The chain: sinks under the pointer, INNERMOST first. Nested
+      # scrollables share the layer (child Uis don't bump z), so the
+      # order is containment depth: how many other sinks' rects contain
+      # this one (ties — the smaller viewport wins).
+      sinks = @prev_scroll_rects.to_a.select do |_, s|
+        s.rect.contains?(pos) && s.can_v &&
+          (!@modal_open || s.layer.order.foreground?)
+      end
+      return if sinks.empty?
+      sinks.sort_by! do |(sid, s)|
+        depth = sinks.count { |(_, o)| o.rect.contains?(s.rect.center) }
+        {-depth, s.rect.width * s.rect.height}
+      end
+      chain = [sinks.shift]
+      if chain.first[1].chain
+        sinks.each do |pair|
+          break unless pair[1].chain
+          chain << pair
+        end
+      end
+
+      # Cut the delta (in points) along the chain: inner containers take
+      # up to their headroom, the remainder flows outward.
+      pts = inp.scroll.y * scale
+      chain.each do |sid, s|
+        room = pts > 0.0 ? s.room_down : s.room_up
+        take = room >= pts.abs ? pts : pts.sign * room
+        @wheel_shares[sid] = take / scale
+        pts -= take
+        break if pts.abs < 1e-9
+      end
     end
 
     # Last frame's registered sink for `id` — oracle diagnostics only
@@ -953,7 +1046,9 @@ module Egui
       @cur_clips[i] = clip
       @geo_version += 1
 
-      # A modal blocks interaction with everything below its layer.
+      # A modal blocks interaction with everything below its layer. The
+      # inspector panels ride the Foreground ORDER (BaseInspector#layer)
+      # and pass the gate — a debug tool is never blocked by the app.
       if @modal_open && !layer.order.foreground?
         return InteractionVerdict.new(false, false, 0, false, false,
           false, false, Vec2.zero, false)

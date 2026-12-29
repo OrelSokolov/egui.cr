@@ -114,6 +114,11 @@ describe Egui::BottomSheet do
       body_ran = true
       ui.label("Filters")
       ui.label("Price range")
+      # The trailing nil is load-bearing (see BottomSheet#show): a
+      # struct-returning `->` closure coerced to Proc(Ui, Nil) crashed
+      # here with SIGBUS in the spec binary — the Crystal sret bug
+      # (crystal_bug_reports/). Every body proc below ends the same way.
+      nil
     end
     overlay_frame(ctx) do
       closed = sheet.show(ctx, &body)
@@ -161,7 +166,7 @@ describe Egui::BottomSheet do
   it "re-opens with a fresh slide after a scrim dismissal" do
     ctx = Egui::Context.new
     sheet = Egui::BottomSheet.new(id: "s2")
-    body = ->(ui : Egui::Ui) { ui.label("Sort by") }
+    body = ->(ui : Egui::Ui) { ui.label("Sort by"); nil }
     t = 0.016
     32.times do
       overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
@@ -191,7 +196,7 @@ describe Egui::BottomSheet do
   it "follows the finger down and closes on a drag release" do
     ctx = Egui::Context.new
     sheet = Egui::BottomSheet.new(id: "s4")
-    body = ->(ui : Egui::Ui) { ui.label("Filters") }
+    body = ->(ui : Egui::Ui) { ui.label("Filters"); nil }
     t = 0.016
     32.times do
       overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
@@ -233,7 +238,7 @@ describe Egui::BottomSheet do
   it "springs back when the pull is short and slow" do
     ctx = Egui::Context.new
     sheet = Egui::BottomSheet.new(id: "s5")
-    body = ->(ui : Egui::Ui) { ui.label("Filters") }
+    body = ->(ui : Egui::Ui) { ui.label("Filters"); nil }
     t = 0.016
     32.times do
       overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
@@ -275,7 +280,7 @@ describe Egui::BottomSheet do
       "slide_response" => 0.1,
     })
     sheet = Egui::BottomSheet.new(id: "s3")
-    body = ->(ui : Egui::Ui) { ui.label("x") }
+    body = ->(ui : Egui::Ui) { ui.label("x"); nil }
     t = 0.016
     40.times do
       overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
@@ -300,7 +305,7 @@ describe Egui::BottomSheet do
     sheet.open
     dialog = Egui::Dialog.new(title: "t", body: "b", buttons: ["OK"],
       id: "d_insp")
-    body = ->(ui : Egui::Ui) { ui.label("x") }
+    body = ->(ui : Egui::Ui) { ui.label("x"); nil }
 
     # The inspector footprints live in class-level Display chrome —
     # close the panel and re-pump so later specs (display_spec) see a

@@ -126,6 +126,19 @@ module Egui
     # slide) — the caller then clears its open flag. The body block
     # lays out into a top-down Ui occupying the sheet width minus the
     # window padding; it re-runs every frame.
+    #
+    # A `->` proc literal passed here as `&body` must end with an
+    # explicit `nil` when its last line is a widget call (`ui.label(…)`
+    # returns a Response struct). Crystal coerces the struct-returning
+    # closure into `Proc(Ui, Nil)` but keeps its struct return
+    # convention, while `body.call` assumes no return value: on an
+    # sret struct the caller skips the hidden buffer pointer, the
+    # arguments shift and the call dies with SIGBUS — the compiler bug
+    # documented in crystal_bug_reports/. It bit mobile_sheets_spec
+    # (the first sheet frame crashed at `body.call`) and is codegen-
+    # dependent: the same proc in a one-file binary runs fine. The
+    # trailing `nil` types the closure as Nil-returning outright, so
+    # it is the rule for every stored proc body, whatever the build.
     def show(ctx : Context, &body : Ui ->) : Bool
       closed = false
       ctx.memory.mark_modal

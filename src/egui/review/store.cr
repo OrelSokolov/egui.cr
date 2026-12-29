@@ -66,6 +66,14 @@ module Egui
         @h = rect.height
       end
 
+      # "button #save · Save · .record.btn" — the parts that exist.
+      def display_name : String
+        name = @id ? "#{@kind} ##{@id}" : @kind
+        name += " · #{@label}" if (l = @label) && !l.empty?
+        name += " · .#{@klass}" unless @klass.empty?
+        name
+      end
+
       def region : Rect
         Rect.from_min_size(Pos2.new(@x, @y), Vec2.new(@w, @h))
       end
@@ -138,6 +146,31 @@ module Egui
       def attach_screenshot(digest : String) : Nil
         @screenshot = screenshot_name
         @digest = digest
+      end
+
+      # The agent-facing text (the panel's «Copy»): the review as a
+      # markdown block for a pasting into an AI session — the screenshot
+      # as its ABSOLUTE path, the agent reads the PNG itself.
+      def to_prompt(screenshot_path : String?) : String
+        String.build do |io|
+          io << "## Review of " << framework.page << " (" << framework.program << ")\n"
+          io << (comment.empty? ? "(no comment)" : comment) << '\n'
+          io << "Region: " << w.round.to_i << "×" << h.round.to_i << " at (" \
+            << x.round.to_i << ", " << y.round.to_i << ") · dpr " << dpr \
+            << " · window " << window_w.round.to_i << "×" << window_h.round.to_i << '\n'
+          io << "Stale: the current screen differs from the screenshot\n" if stale
+          io << "Screenshot: " << screenshot_path << '\n' if screenshot_path
+          if widgets.empty?
+            io << "Widgets: none in the region\n"
+          else
+            io << "Widgets (" << widgets.size << "):\n"
+            widgets.each do |w|
+              io << "- " << w.display_name << " — " << w.w.round.to_i << "×" \
+                << w.h.round.to_i << " @ (" << w.x.round.to_i << ", " \
+                << w.y.round.to_i << ")\n"
+            end
+          end
+        end
       end
     end
 

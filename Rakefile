@@ -891,20 +891,25 @@ end
 #   GC=gogc GOGC_CRYSTAL=~/gogc/crystal/bin/crystal \
 #      rake build:dev[hello]   gogc runtime (shard lib/gogc + gcry,
 #                              fork compiler; binary → bin/…/hello_gogc)
-desc "Build example(s) into bin/ without --release (fast iteration; OPT=-O3 for optimized; GC=gogc for the gcry runtime)"
-task "build:dev", [:name] => ["build:native"] do |_, args|
+# Dev build flags ("-O3 -Degui_img_c " with OPT=-O3): shared by build:dev
+# and the checkpoint freshness rebuild, so both hit the same compiler cache
+# units. Dev binaries decode bitmaps through the C provider: -Degui_img_c
+# flips ImageCodec's layer order (stb first, the pure-Crystal images-decode
+# layer as fallback) — an unoptimized Crystal JPEG decode is 10-100x slower
+# and folder_gallery crawls. Release and headless builds keep the
+# images-decode layer first.
+def dev_build_flags
   # Empty for dev, e.g. "-O3 " for the optimized-iteration mode; passed to
   # the cache warm-up too — o3 units live under different cache names
   # (*.o3.o), so a dev-warmed slot does not warm them.
   opt = ENV.fetch("OPT", "").strip
   opt = "#{opt} " unless opt.empty?
-  # Dev binaries decode bitmaps through the C provider: -Degui_img_c
-  # flips ImageCodec's layer order (stb first, the pure-Crystal
-  # images-decode layer as fallback) — an unoptimized Crystal JPEG
-  # decode is 10-100x slower and folder_gallery crawls. Release and
-  # headless builds keep the images-decode layer first. Part of opt so
-  # the cache warm-up compiles the same units the examples will.
-  opt = "#{opt}-Degui_img_c "
+  "#{opt}-Degui_img_c "
+end
+
+desc "Build example(s) into bin/ without --release (fast iteration; OPT=-O3 for optimized; GC=gogc for the gcry runtime)"
+task "build:dev", [:name] => ["build:native"] do |_, args|
+  opt = dev_build_flags
   build_examples(example_names_for(args), opt,
                  "dev#{opt.empty? ? "" : " #{opt.strip}"}")
 end
@@ -1017,6 +1022,188 @@ EXAMPLES.each do |name|
     sdftest_one(name) or raise "sdftest:#{name} failed"
   end
 end
+
+# --- Screenshot checkpoints of the demo apps (twinshot gem ≥ 1.4) ---
+#
+# A named, immutable set of screenshots of every demo app is the baseline;
+# each later capture is compared against it pixel-by-pixel — a diff means
+# the UI moved since the checkpoint: a regression, or a change that
+# deserves a new checkpoint. Layout (oracle/screenshots/twinshot.yml, paths
+# resolve against the yml's folder):
+#
+#   oracle/screenshots/checkpoints/<name>/<app>.png   one frozen baseline
+#   oracle/screenshots/checkpoints/current → <name>   the active one = oracle
+#   oracle/screenshots/current/<app>.png              the fresh capture
+#   oracle/screenshots/twinshot-report/default/       diff images, reports
+#
+#   rake checkpoint:create[name]   capture → freeze as `name` (default: a
+#                                  timestamp) → make it the baseline
+#   rake checkpoint                capture → compare with the baseline; fails
+#                                  listing the apps that drifted (checkpoint:verify)
+#   rake checkpoint:use[name]      another baseline     rake checkpoint:list
+#   rake checkpoint:drop[name]     delete a checkpoint rake checkpoint:capture
+#
+# APPS=hello,notepad limits a run to those apps (the default is the
+# CHECKPOINT_APPS whitelist). Every capture runs fresh binaries only: one
+# older than the last commit (or than an uncommitted source edit) is
+# rebuilt first, with the build:dev flags.
+CHECKPOINT_HOME = "oracle/screenshots"
+CHECKPOINT_YML  = File.join(CHECKPOINT_HOME, "twinshot.yml")
+
+# The sweep is a whitelist: every app here is a deliberate baseline, so a
+# new example joins the checkpoints by being added to this list — and a
+# removed one by being deleted from it. Out of it, and why:
+#   live input / live content — no two captures agree, so no baseline:
+#     camera voice_echo (mic/camera feed), video (a playing file),
+#     browser (a web page), system_monitor (CPU graphs),
+#     gc_and_fps_counter search1m logs_viewer svg_rasterizer (FPS/timing
+#     readouts in their default UI), evil_eye (follows the cursor),
+#     cosmic_planet (rotates), lottie_crystal (Lottie on real time)
+#   network — the shot depends on what the wire delivered in time:
+#     remote_image webfonts
+#   galleries — widgets_gallery gallery_widgets theme_gallery appicon_gallery
+#     html_gallery mobile_gallery mobile_gallery_exml folder_gallery: showcase
+#     walls of every widget (html_gallery's async Canvas2D bakes, a folder's
+#     contents), not app screens — out of the baseline by decision.
+#   stress_scroll: NOT non-determinism — segfaults under --screenshot on
+#   the current tree (Invalid memory access in the `label` case proc,
+#   examples/stress_scroll.cr:26 — the phantom-NaN family); parked out
+#   only until the crash is fixed, then it goes back into the list.
+# (The real pointer is not a factor: --screenshot drops pointer moves, so
+# no hover under the cursor.)
+CHECKPOINT_APPS = %w[
+  hello openfiledialog font_lab logos counter_reactive chat notepad notepad_with_exml
+  borderless borderless_native splash terminal win_properties_demo inspector_demo
+  icons_browser paint markdown formulas crystal3d rounded_window tableview text_input
+  ios_demo multitouch_demo responsive_demo device_api audio tray wizard hello_exml
+  crash_demo ios_settings ios_settings_exml egui_scroll fullscreen_demo android_modal
+  back_forward_demo tv_demo inputs_oracle context_menu download_folder_open file_open
+  scroll_anim style_tag_demo unlock_slider very_long_scroll empty pingpong gpu_scroll
+  webview_compare swipe_tabs_compare html_positions box_shadow box_shadow_showcase
+  box_shadow_wrapper partial_border css_showcase form_validation flex_demo
+  transform_showcase music_gen music_widgets_manual spaces_arena resize_dbg glyph_dbg
+  double_scroll_dbg
+].freeze
+
+def checkpoint_apps
+  apps = ENV["APPS"]&.split(",")&.map(&:strip)&.reject(&:empty?) || CHECKPOINT_APPS
+  unknown = apps - EXAMPLES
+  raise "unknown example(s): #{unknown.sort.join(', ')}" unless unknown.empty?
+  apps
+end
+
+# A demo binary must not be older than this (unix time): the HEAD commit,
+# and — on a dirty tree — the newest of the modified/untracked source files
+# (a binary built before an uncommitted edit is stale even though it is
+# newer than the commit). oracle/ is never a build input (reference trees,
+# twinshot configs) — editing a yml there must not rebuild the world.
+def checkpoint_freshness_floor
+  floor = Integer(`git log -1 --format=%ct`.strip)
+  `git status --porcelain --untracked-files=all`.each_line do |line|
+    path = line[3..].to_s.strip
+    next if path.start_with?("oracle/")
+    next unless path.match?(/\.(cr|ecss|exml|c|h|yml)\z/) && File.file?(path)
+
+    floor = [floor, File.mtime(path).to_i].max
+  end
+  floor
+rescue ArgumentError # no git here (a tarball): binaries are taken as they are
+  0
+end
+
+# Rebuilds (build:dev flags) every app whose binary is missing or older than
+# the freshness floor — all in one build_examples pass, so the compiler
+# cache warms once.
+def checkpoint_ensure_fresh(apps)
+  floor = checkpoint_freshness_floor
+  stale = apps.reject do |name|
+    bin = "bin/#{BIN_DIR.fetch(name)}/#{name}"
+    File.executable?(bin) && File.mtime(bin).to_i >= floor
+  end
+  return if stale.empty?
+
+  puts "--- checkpoint: #{stale.size} of #{apps.size} binaries older than " \
+       "#{Time.at(floor).strftime("%Y-%m-%d %H:%M")} — rebuilding: #{stale.join(' ')}"
+  Rake::Task["build:native"].invoke
+  opt = dev_build_flags
+  build_examples(stale, opt, "dev#{opt.empty? ? "" : " #{opt.strip}"}")
+end
+
+# The capture: each app's first committed frame (the --screenshot readback,
+# ~1 s in) into <tree>/<app>.png. PAUSE=1 freezes frame time and EGUI_SDF=0
+# pins the shipped tessellated path, so no run depends on the shell env.
+# An app that crashes or quits without a shot doesn't stop the sweep — all
+# such apps are reported at the end and the task fails (a baseline with
+# holes would fail every later compare structurally).
+def checkpoint_capture(apps, tree)
+  FileUtils.mkdir_p(tree)
+  # A capture is the whole sweep: a shot left behind by an earlier, wider
+  # run would otherwise ride along into the next checkpoint.
+  wanted = apps.to_h { |name| [File.join(tree, "#{name}.png"), true] }
+  (Dir[File.join(tree, "*.png")] - wanted.keys).each { |stale| FileUtils.rm_f(stale) }
+  failed = apps.reject do |name|
+    shot = File.join(tree, "#{name}.png")
+    FileUtils.rm_f(shot)
+    bin = "bin/#{BIN_DIR.fetch(name)}/#{name}"
+    puts "--- checkpoint: #{name}"
+    ok = system({ "PAUSE" => "1", "EGUI_SDF" => "0" }, bin, "--screenshot", shot)
+    ok &&= File.exist?(shot)
+    puts "checkpoint: #{name} FAILED — no screenshot (#{bin} --screenshot exited #{$?.exitstatus})" unless ok
+    ok
+  end
+  raise "checkpoint: no screenshot from #{failed.size} app(s): #{failed.join(', ')}" unless failed.empty?
+end
+
+# Runs the twinshot CLI (the ruby that has the gem) on oracle/screenshots/
+# twinshot.yml; false from the CLI fails the task with its exit code.
+def checkpoint_twinshot(*args)
+  ok = system(*twinshot_cli, *args.compact, "-c", CHECKPOINT_YML)
+  ok || raise("twinshot #{args.compact.join(' ')} failed (exit #{$?.exitstatus})")
+end
+
+namespace "checkpoint" do
+  # The current.generate leg of twinshot.yml — twinshot runs it (checkpoint
+  # create, review) from the yml's folder, hence the `cd` in the yml.
+  desc "Capture every demo app into #{CHECKPOINT_HOME}/current/ (fresh binaries, PAUSE=1, --screenshot)"
+  task "capture" do
+    apps = checkpoint_apps
+    checkpoint_ensure_fresh(apps)
+    checkpoint_capture(apps, File.join(CHECKPOINT_HOME, "current"))
+  end
+
+  desc "Freeze a new checkpoint NAME (default: timestamp) and make it the baseline"
+  task "create", [:name] do |_, args|
+    name = args[:name].to_s
+    checkpoint_twinshot("checkpoint", "create", name.empty? ? nil : name)
+  end
+
+  desc "Capture and compare with the active checkpoint — fails listing the apps that drifted"
+  task "verify" do
+    link = File.join(CHECKPOINT_HOME, "checkpoints", "current")
+    raise "no active checkpoint — rake checkpoint:create[name] first" unless File.symlink?(link)
+    checkpoint_twinshot("review", "--no-open")
+  end
+
+  desc "Make checkpoint NAME the active baseline (re-points checkpoints/current)"
+  task "use", [:name] do |_, args|
+    raise "usage: rake checkpoint:use[name]" if args[:name].to_s.empty?
+    checkpoint_twinshot("checkpoint", "use", args[:name])
+  end
+
+  desc "Delete checkpoint NAME (never the active one)"
+  task "drop", [:name] do |_, args|
+    raise "usage: rake checkpoint:drop[name]" if args[:name].to_s.empty?
+    checkpoint_twinshot("checkpoint", "drop", args[:name])
+  end
+
+  desc "List the checkpoints (the active one marked *)"
+  task "list" do
+    checkpoint_twinshot("checkpoint", "list")
+  end
+end
+
+desc "Screenshot checkpoints of the demo apps — capture + compare with the active checkpoint (checkpoint:verify)"
+task "checkpoint" => "checkpoint:verify"
 
 # --- Mobile run: examples with dedicated iOS/Android pipelines ---
 #

@@ -178,11 +178,9 @@ describe "media conditions" do
   end
 
   it "pointer_coarse flips (pointer: coarse) rules live" do
-    # Display is a process-wide singleton and display_spec (alphabetical
-    # order) leaves a phone mode behind — this test needs the FINE
-    # start state (the emulated class flips the flag now too).
-    Egui::Display.device = nil
-    Egui::Display.device_type = Egui::DeviceType::Desktop
+    # Display is a process-wide singleton: start from the fresh state
+    # (the emulated device class flips the flag now too).
+    Egui::Display.reset
     ctx = Egui::Context.new
     ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 500.0},
       media: "(pointer: coarse)")
@@ -206,6 +204,7 @@ describe "media conditions" do
 
   it "a phone/tablet device mode emulates the coarse pointer, a
      switch back to desktop restores the fine one" do
+    Egui::Display.reset
     ctx = Egui::Context.new
     ctx.stylesheet.rule("button", Egui::StyleVars{"width" => 500.0},
       media: "(pointer: coarse)")
@@ -232,6 +231,11 @@ describe "media conditions" do
     end
     width.not_nil!.should be < 500.0
     ctx.pointer_coarse?.should be_false
+  ensure
+    # The mode is a process singleton and the suite's example order is
+    # random — a forced phone left behind turns every later spec's
+    # pointer coarse.
+    Egui::Display.reset
   end
 
   it "ecss parses @media blocks with the new conditions" do

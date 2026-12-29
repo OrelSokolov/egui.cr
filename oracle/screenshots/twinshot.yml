@@ -1,0 +1,33 @@
+# Screenshot checkpoints of the demo apps (Rakefile — "Screenshot
+# checkpoints of the demo apps"). The oracle is the active checkpoint —
+# checkpoints/current, a symlink twinshot re-points on `checkpoint use` —
+# and the current tree is captured by `rake checkpoint:capture`: fresh
+# binaries only (anything older than the last commit is rebuilt first),
+# PAUSE=1 frozen frame time, the in-app --screenshot readback, EGUI_SDF=0.
+#
+#   rake checkpoint:create[name]   freeze a new baseline (default name: timestamp)
+#   rake checkpoint                capture + compare with the active baseline
+#   rake checkpoint:use[name]      another baseline    rake checkpoint:list
+#
+# From the repo root, directly:
+#   PATH="/opt/homebrew/bin:$PATH" twinshot checkpoint list -c oracle/screenshots/twinshot.yml
+#   PATH="/opt/homebrew/bin:$PATH" twinshot review --no-open -c oracle/screenshots/twinshot.yml
+# Reports land in oracle/screenshots/twinshot-report/default/.
+
+oracle:
+  path: checkpoints/current
+
+current:
+  path: current
+  # twinshot runs generate commands from this file's folder (oracle/screenshots)
+  generate: sh -c 'cd ../.. && rake checkpoint:capture'
+
+checkpoints:
+  dir: checkpoints
+
+png:
+  # The readback of a frozen frame is byte-identical run-to-run; the small
+  # ratio only absorbs an antialiasing wobble, a real change is far above it.
+  max_diff_ratio: 0.002
+
+soft_check: []

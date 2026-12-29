@@ -39,13 +39,20 @@ module Egui
     PANEL_H = 320.0
     CLOSE_W = 26.0
     CLOSE_H = 26.0
-    # List thumbnail box (logical px); the dialog shows a larger one —
-    # small enough that the card fits the phone-sized app screen even
-    # on its FIRST frame: ctx.modal centers on the PREVIOUS frame's
-    # size (a default guess at first), so an over-tall card pushes its
-    # footer (Save/Cancel) below the screen until a re-center happens.
-    THUMB_W = 120.0
+    # List thumbnail slot (logical px): ONE fixed box for every review
+    # — narrow, so the comment column keeps the rest of the 340 px
+    # dock. The shot is drawn object-fit: cover into it (scaled,
+    # center-cropped in uv — the PNG is untouched), so a wide banner
+    # and a tall strip take the same room and the column of cards
+    # stays even. The dialog shows a larger, whole shot (the constants
+    # below — small enough that the card fits the phone-sized app
+    # screen even on its FIRST frame: ctx.modal centers on the
+    # PREVIOUS frame's size (a default guess at first), so an over-tall
+    # card pushes its footer (Save/Cancel) below the screen until a
+    # re-center happens).
+    THUMB_W = 96.0
     THUMB_H = 72.0
+    THUMB_ROUND = 6.0
     DIALOG_THUMB_W = 200.0
     DIALOG_THUMB_H = 120.0
     # Widget lines shown in the dialog before "… and N more".
@@ -62,6 +69,8 @@ module Egui
     DRAFT_ZONE_BUDGET = 260.0
     # A drag shorter than this is a click — cancel, not a review.
     MIN_DRAG = 4.0
+    # How long «Copy» reads «Copied» (frames, ~1.5 s at 60 fps).
+    COPIED_FRAMES = 90
     CLEAR_POP = "review_clear"
 
     getter store : Review::Store
@@ -86,6 +95,10 @@ module Egui
     # The row whose details are open (one at a time).
     @expanded : String?
     @confirm_clear : Bool = false
+    # «Copy» feedback: the copied row shows «Copied» for COPIED_FRAMES
+    # frames (after_update keeps the frames coming while it counts).
+    @copied_id : String?
+    @copied_frames : Int32 = 0
     # Recording borrow while open. Tracked by its OWN flag, not by an
     # `@open` transition: the panel is opened by an external
     # `open = true` (menu row, launch flag) BEFORE before_update runs,
@@ -132,6 +145,7 @@ module Egui
         @recording_on = false
         @selecting = false
         @draft = nil
+        @copied_id = nil
       end
     end
 
@@ -185,28 +199,41 @@ module Egui
       end
     end
 
-    # One list row: the thumbnail left, comment + meta right, the
-    # actions under them; a click on the row toggles the details.
+    # One list row: the FIXED thumbnail slot left, comment + meta
+    # right (the meta breaks where it is written — the narrow column
+    # never re-wraps it), the actions under them.
     private def render_row(ui : Ui, review : Review::Review) : Nil
       v = ui.style.visuals
       muted = v.fade_color(v.text_color, 0.7)
       ui.separator
       ui.horizontal(wrap: false) do |row|
-        render_thumb(row, review, THUMB_W, THUMB_H)
+        render_thumb(row, review)
         s = row.style.spacing.item_spacing.x
         row.allocate_space(Vec2.new(s, 0.0))
         row.scope do |col|
+          small = col.style.font_size * 0.9
           col.label(review.comment.empty? ? "(no comment)" : review.comment, wrap: true)
-          meta = "#{review.w.round}×#{review.h.round} @ (#{review.x.round}, #{review.y.round})" \
-                 " · #{review.widgets.size} widgets · #{review.created_at[0, 10]}"
-          col.rich(RichText.new(meta).size(col.style.font_size * 0.9).color(muted))
+          col.rich(RichText.new("#{review.w.round}×#{review.h.round} @ " \
+            "(#{review.x.round}, #{review.y.round})").size(small).color(muted), wrap: false)
+          col.rich(RichText.new("#{review.widgets.size} widgets · #{review.created_at[0, 10]}")
+            .size(small).color(muted), wrap: false)
           if review.stale
-            col.rich(RichText.new("stale — screenshot differs").size(col.style.font_size * 0.9)
-              .color(Color32.rgb(255, 170, 60)))
+            col.rich(RichText.new("stale — screenshot differs").size(small)
+              .color(Color32.rgb(255, 170, 60)), wrap: false)
           end
           col.horizontal do |acts|
             if acts.button("Refresh", id: "review_refresh_#{review.id}").clicked?
               start_capture(review.region, [] of Review::WidgetRef, review)
+            end
+            # The whole review as text for an AI session — the
+            # screenshot goes in as its path (store.cr: Review#to_prompt).
+            copied = @copied_id == review.id
+            if acts.button(copied ? "Copied" : "Copy", id: "review_copy_#{review.id}").clicked?
+              SystemPorts::Clipboard.text =
+                review.to_prompt(@store.screenshot_path(review))
+              @copied_id = review.id
+              @copied_frames = COPIED_FRAMES
+              @ctx.request_repaint
             end
             # Delete unlocks only for a stale review (owner's rule).
             if review.stale &&
@@ -224,21 +251,53 @@ module Egui
       render_details(ui, review) if review.id == @expanded
     end
 
-    # Thumbnail from the stored PNG through the async loader (the
-    # decode never runs on the frame fiber); a missing file or a
-    # headless registry shows the placeholder checker. The row click
-    # (details toggle) rides the thumbnail.
-    private def render_thumb(ui : Ui, review : Review::Review,
-                             max_w : Float64, max_h : Float64) : Nil
-      size = thumb_size(review, max_w, max_h)
-      tex = review.screenshot.try do |_|
-        path = @store.screenshot_path(review)
-        path ? @ctx.load_image_async(path, max_w.round.to_i, max_h.round.to_i) : 0_u64
-      end || 0_u64
-      ui.add(Image.new(tex, size))
+    # The list thumbnail: the FIXED slot (THUMB_W × THUMB_H — the same
+    # box for every review). The stored PNG is only displayed, never
+    # rewritten: the shot scales into the slot and is center-cropped
+    # in uv (CSS object-fit: cover — Exml `<img fit="cover">`'s math),
+    # so a tall strip and a wide banner occupy the same room. The
+    # whole shot is in the dialog. The slot is an inset well (the
+    # dialog's look, scaled down): it stays empty while the async
+    # decode is in flight; a missing file or a headless registry
+    # shows the placeholder.
+    private def render_thumb(ui : Ui, review : Review::Review) : Nil
+      v = ui.style.visuals
+      rect = ui.allocate_space(Vec2.new(THUMB_W, THUMB_H))
+      painter = ui.painter
+      mark = painter.clip_mark
+      painter.rect(rect, THUMB_ROUND,
+        fill: v.fade_color(v.window_fill, 0.55),
+        stroke_color: Color32.rgba(v.window_stroke.r, v.window_stroke.g,
+          v.window_stroke.b, 140),
+        stroke_width: 1.0)
+      placeholder = false
+      if (path = review.screenshot.try { @store.screenshot_path(review) })
+        # Decoded for the slot × ppp, so the crop stays crisp on a
+        # dense display. The loader fits the decode IN the box, so the
+        # decoded size keeps the shot's aspect — the crop's source.
+        dw = (THUMB_W * @ctx.pixels_per_point).ceil.to_i32
+        dh = (THUMB_H * @ctx.pixels_per_point).ceil.to_i32
+        tex = @ctx.load_image_async(path, dw, dh)
+        if tex > 0 && (sz = @ctx.async_image_size(path, dw, dh)) && sz.x > 0 && sz.y > 0
+          scale = {THUMB_W / sz.x, THUMB_H / sz.y}.max
+          vw = THUMB_W / scale
+          vh = THUMB_H / scale
+          uv = Rect.from_min_size(
+            Pos2.new((sz.x - vw) / 2.0 / sz.x, (sz.y - vh) / 2.0 / sz.y),
+            Vec2.new(vw / sz.x, vh / sz.y))
+          painter.image(rect, tex, uv)
+        else
+          placeholder = @ctx.async_image_state(path, dw, dh) == :failed
+        end
+      else
+        placeholder = true
+      end
+      painter.rect(rect.shrink(1.0), THUMB_ROUND - 1.0, v.button_weak) if placeholder
+      painter.clip_apply(mark, rect, CornerRadii.uniform(THUMB_ROUND))
     end
 
-    # Fit the shot's logical size (px / dpr) into the box; small
+    # The DIALOG's shot size (the list slot is fixed — #render_thumb):
+    # fit the shot's logical size (px / dpr) into the box; small
     # regions upscale up to 3× so a button-sized review stays visible.
     private def thumb_size(review : Review::Review, max_w : Float64,
                            max_h : Float64) : Vec2
@@ -268,10 +327,7 @@ module Egui
             col.rich(RichText.new("no widgets in the region").size(small).color(muted))
           end
           review.widgets.each do |w|
-            name = w.id ? "#{w.kind} ##{w.id}" : w.kind
-            name += " · #{w.label}" if (l = w.label) && !l.empty?
-            name += " · .#{w.klass}" unless w.klass.empty?
-            col.rich(RichText.new("#{name} — #{w.w.round}×#{w.h.round} " \
+            col.rich(RichText.new("#{w.display_name} — #{w.w.round}×#{w.h.round} " \
               "@ (#{w.x.round}, #{w.y.round})").size(small).color(muted))
           end
           if (path = @store.screenshot_path(review))
@@ -301,6 +357,12 @@ module Egui
       end
       render_draft_dialog
       render_clear_dialog
+      # The «Copied» label reverts after its frames — keep repainting
+      # while it is shown.
+      if @copied_id
+        @copied_id = nil if (@copied_frames -= 1) <= 0
+        @ctx.request_repaint
+      end
     end
 
     private def handle_selection : Nil
@@ -456,7 +518,9 @@ module Egui
     private def render_draft_card(review : Review::Review, first : Bool) : Nil
       v = @ctx.style.visuals
       muted = v.fade_color(v.text_color, 0.65)
-      screen = @ctx.visible_screen.rect
+      # The app area, not the raw screen: the scrim never dims the
+      # inspector panels (like the selection scrim in #handle_selection).
+      screen = @ctx.app_screen_rect
       pad = Vec2.new(DRAFT_PAD, DRAFT_PAD)
       width = {DRAFT_W, screen.width - 2.0 * DRAFT_PAD}.min
       pop_id = Id.from(DRAFT_POP_ID)
@@ -597,9 +661,7 @@ module Egui
         .size(small).color(muted))
       ui.allocate_space(Vec2.new(0.0, 6.0))
       @draft_widgets.first(DIALOG_WIDGET_LINES).each do |w|
-        name = w.id ? "#{w.kind} ##{w.id}" : w.kind
-        name += " · #{w.label}" if (l = w.label) && !l.empty?
-        name += " · .#{w.klass}" unless w.klass.empty?
+        name = w.display_name
         name = name[0, 60] + "…" if name.size > 60
         ui.horizontal(wrap: false) do |row|
           row.rich(RichText.new("•").size(small).color(accent), wrap: false)

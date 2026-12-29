@@ -228,6 +228,10 @@ module Egui
     # KineticScroller#direct_grid on the driver's fixed-dt clock.
     @@grid : Bool = ENV["EGUI_SCROLL_GRID"]? != "0"
 
+    def self.grid_scroll=(v : Bool) : Nil
+      @@grid = v
+    end
+
     def self.grid_scroll? : Bool
       @@grid
     end
@@ -596,15 +600,25 @@ module Egui
       active = memory.active_scroll_area? == id
       canvas_drag = memory.canvas_drag_active?(id)
       to_h = @hbar && input.modifiers.shift && !input.scroll.y.zero?
+      # RECURSIVE wheel chaining (Memory#wheel_share): this frame's
+      # vertical share — the full delta while the inner sinks under the
+      # pointer have headroom, 0 when they ate it, the cut remainder at
+      # their edges. Notch wheels and trackpad streams use different
+      # point scales — the share is computed with THIS consumer's.
+      wv = !input.scroll.y.zero? && !to_h
+      share = wv ? memory.wheel_share(id,
+        input.scroll_precise? ? PRECISE_SCALE.to_f64 : style.scroll_speed) :
+        0.0
       if ui.ctx.composited_gesture?(id)
         v_kin.takeover
         h_kin.try(&.takeover)
       elsif canvas_drag
         v_kin.input(-memory.canvas_drag_delta(id).y, input.time, max_v_prev,
           touch: input.touch_pointer?)
-      elsif active && !input.scroll.y.zero? && !to_h
-        if momentum_release?(v_kin, input, input.scroll.y * PRECISE_SCALE,
+      elsif wv && (active || !share.zero?) &&
+            momentum_release?(v_kin, input, share * PRECISE_SCALE,
                              max_v_prev)
+        if active
           # MOMENTUM-phase delta (the fingers are already off the glass
           # — the OS tail after lift-off): the release owns the offset,
           # the delta never lands as position. See #momentum_release?
@@ -614,35 +628,44 @@ module Egui
             input.dt, max_v_prev, ui.ctx,
             ges_delta: (input.scroll.y - input.momentum_scroll.y) *
                        PRECISE_SCALE)
-        elsif input.scroll_precise?
-          # Trackpad FINGER stream (the momentum tail routed above):
-          # native points ×PRECISE_SCALE (the trackpad speed knob —
-          # see the constant). scroll_speed is the per-NOTCH mouse-wheel
-          # knob and must not touch this path. While the fingers are
-          # on the glass this also STRETCHES the rubber band past an
-          # edge — the hold the release below respects.
-          if ScrollArea.grid_scroll?
-            # The EMA rate needs the time the delta COVERS: macOS
-            # coalesces a skipped tick's motion into the next delta, so
-            # delta/dt would double-kick the velocity at every hole end.
-            t_prev = memory.data.get_f64(id.child(SMOOTH_T_SALT),
-              Float64::NAN)
-            span = t_prev.nan? ? input.dt :
-                   (input.time - t_prev).clamp(input.dt, 0.25)
-            v_kin.direct_grid(input.scroll.y * PRECISE_SCALE, max_v_prev,
-              input.dt, span)
-            memory.data.set_f64(id.child(SMOOTH_T_SALT), input.time)
-          else
-            v_kin.direct(input.scroll.y * PRECISE_SCALE, max_v_prev)
-          end
         else
-          # The notched MOUSE wheel: mouse input never engages the
-          # rubber band (see KineticScroller#input `touch:` — the
-          # NSScrollView contract: the wheel stops dead at the edge,
-          # the trackpad bounces).
-          v_kin.input(input.scroll.y * style.scroll_speed,
-            input.time, max_v_prev, touch: false)
+          # The tail CHAINED from an exhausted inner container: this
+          # sink gets its cut of the stream (share of input.scroll —
+          # in tail frames momentum rides inside the deltas).
+          r = input.scroll.y.zero? ? 0.0 : share / input.scroll.y
+          v_kin.momentum_release(share * PRECISE_SCALE, input.dt,
+            max_v_prev, ui.ctx,
+            ges_delta: (share - input.momentum_scroll.y * r) *
+                       PRECISE_SCALE)
         end
+      elsif wv && !share.zero? && input.scroll_precise?
+        # Trackpad FINGER stream (the momentum tail routed above):
+        # native points ×PRECISE_SCALE (the trackpad speed knob —
+        # see the constant). scroll_speed is the per-NOTCH mouse-wheel
+        # knob and must not touch this path. While the fingers are
+        # on the glass this also STRETCHES the rubber band past an
+        # edge — the hold the release below respects.
+        if ScrollArea.grid_scroll?
+          # The EMA rate needs the time the delta COVERS: macOS
+          # coalesces a skipped tick's motion into the next delta, so
+          # delta/dt would double-kick the velocity at every hole end.
+          t_prev = memory.data.get_f64(id.child(SMOOTH_T_SALT),
+            Float64::NAN)
+          span = t_prev.nan? ? input.dt :
+                 (input.time - t_prev).clamp(input.dt, 0.25)
+          v_kin.direct_grid(share * PRECISE_SCALE, max_v_prev,
+            input.dt, span)
+          memory.data.set_f64(id.child(SMOOTH_T_SALT), input.time)
+        else
+          v_kin.direct(share * PRECISE_SCALE, max_v_prev)
+        end
+      elsif wv && !share.zero?
+        # The notched MOUSE wheel: mouse input never engages the
+        # rubber band (see KineticScroller#input `touch:` — the
+        # NSScrollView contract: the wheel stops dead at the edge,
+        # the trackpad bounces).
+        v_kin.input(share * style.scroll_speed,
+          input.time, max_v_prev, touch: false)
       elsif input.scroll_gesture? && !input.scroll_end? && active
         # Fingers resting on the glass (gesture phase, zero deltas): a
         # resting finger holds a stretched band in place — the return
@@ -888,12 +911,27 @@ module Egui
       # First frame (sentinel prev_content) counts as scrollable on both
       # axes. The offset/content cells stay marked used either way, so
       # the scroll position survives a temporarily-shrinking content.
+      #
+      # RECURSIVE chaining: true scroll containers register their
+      # vertical headroom to the edges (next frame's arbitration state —
+      # this frame's post-consumption offset) and chain outward; Memory
+      # cuts the wheel delta along the containment chain (see
+      # Memory#wheel_share). First frame = unmeasured = unbounded room.
       first_frame = prev_content.y < 0.0
       can_v = first_frame || max_v_prev > 0.0
       can_h = !@hbar.nil? && (first_frame || max_h_prev > 0.0)
       if can_v || can_h
+        # Rooms to the edges for the recursive wheel split. Unlimited on
+        # the first frame (content unmeasured) and under OVERSCROLL: the
+        # rubber band owns its edge — the wheel past it stretches the
+        # band instead of chaining to the parent (touch-target contract).
+        unbounded = first_frame || v_kin.overscroll?
         memory.register_scroll_area(id, viewport, ui.layer,
-          can_v: can_v, can_h: can_h)
+          can_v: can_v, can_h: can_h, chain: true,
+          room_up: unbounded ? Float64::INFINITY :
+            {v_kin.offset, 0.0}.max,
+          room_down: unbounded ? Float64::INFINITY :
+            {max_v_prev - v_kin.offset, 0.0}.max)
       else
         memory.use_id(id)
         memory.use_id(id.child(0))

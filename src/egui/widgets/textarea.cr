@@ -274,20 +274,34 @@ module Egui
       # scrolls its own content (the browser behavior the gallery code
       # panels rely on), a fitting one chains the wheel to the page.
       if max_offset > 4.0
-        memory.register_scroll_area(scroll_id, rect, ui.layer, can_h: false)
+        # RECURSIVE chaining: rooms to the edges from the previous
+        # frame's offset (this frame's consumption will update them
+        # through the next registration — same arbitration lag as the
+        # sink geometry itself).
+        off_prev = memory.data.get_vec2(scroll_id, Vec2.zero).y
+        memory.register_scroll_area(scroll_id, rect, ui.layer,
+          can_h: false, chain: true,
+          room_up: {off_prev, 0.0}.max,
+          room_down: {max_offset - off_prev, 0.0}.max)
       end
       kin = KineticScroller.new(
         memory.data.get_vec2(scroll_id, Vec2.zero).y,
         memory.data.get_f64(vel_id, 0.0),
         memory.scroll_history(scroll_id))
-      if memory.active_scroll_area? == scroll_id && !input.scroll.y.zero?
+      # RECURSIVE wheel chaining: consume this sink's share (Memory
+      # cut the delta along the containment chain — see #wheel_share);
+      # 0 when an inner sink ate the delta or nobody wheeled.
+      share = memory.wheel_share(scroll_id,
+        input.scroll_precise? ? ScrollArea::PRECISE_SCALE.to_f64 :
+          style.scroll_speed)
+      if !input.scroll.y.zero? && !share.zero?
         if input.scroll_precise?
           # Trackpad precise stream: direct application, no kinetic
           # extrapolation (see KineticScroller#direct) — native points
           # ×PRECISE_SCALE (see ScrollArea::PRECISE_SCALE).
-          kin.direct(input.scroll.y * ScrollArea::PRECISE_SCALE, max_offset)
+          kin.direct(share * ScrollArea::PRECISE_SCALE, max_offset)
         else
-          kin.input(input.scroll.y * style.scroll_speed, input.time,
+          kin.input(share * style.scroll_speed, input.time,
             max_offset)
         end
       elsif input.touch_pointer? && !memory.long_press_active? &&

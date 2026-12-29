@@ -17,6 +17,7 @@ require "../src/egui/capybara/fonts"
 private CLIP_BG = Egui::Color32.rgb(10, 10, 10)
 private GREEN   = Egui::Color32.rgb(0, 255, 0)
 private RED     = Egui::Color32.rgb(255, 0, 0)
+private BLUE    = Egui::Color32.rgb(0, 0, 255)
 
 # App under test: a rounded box whose child paints a SQUARE full-bleed
 # plate — without the engine clip the red floods the rounded corners.
@@ -69,6 +70,47 @@ class RoundedClipApp < Egui::App
             margin: Egui::Vec2.new(0.0, 0.0)) do |b|
           rect = b.allocate_space(Egui::Vec2.new(400.0, 200.0))
           b.painter.rect(rect, 0.0, RED)
+        end
+      when :abspos_static
+        # A STATIC rounded container (a toolbar) hosting an absolute
+        # panel BELOW it: CSS 2.1 §11.1.1 — the panel's containing block
+        # is above the container, so the container never clips it,
+        # whatever z the panel carries.
+        ui.box(rounding: 20.0, fill: GREEN,
+            margin: Egui::Vec2.new(0.0, 0.0)) do |b|
+          b.allocate_space(Egui::Vec2.new(260.0, 40.0))
+          b.box(position: :absolute, top: 150.0, left: 10.0,
+              width: 80.0, z: 60, fill: RED) do |d|
+            d.allocate_space(Egui::Vec2.new(80.0, 30.0))
+          end
+        end
+      when :abspos_nested
+        # An absolute panel inside the static container, itself hosting
+        # an absolute child placed OUTSIDE the panel: the child escapes
+        # the static container with its parent, but the panel is its
+        # containing block — the panel's own bracket clips it.
+        ui.box(rounding: 20.0, fill: GREEN,
+            margin: Egui::Vec2.new(0.0, 0.0)) do |b|
+          b.allocate_space(Egui::Vec2.new(260.0, 40.0))
+          b.box(position: :absolute, top: 100.0, left: 10.0,
+              width: 80.0, z: 60, rounding: 10.0, fill: RED) do |d|
+            d.allocate_space(Egui::Vec2.new(80.0, 30.0))
+            d.box(position: :absolute, top: 150.0, left: 10.0,
+                width: 40.0, z: 60, fill: BLUE) do |e|
+              e.allocate_space(Egui::Vec2.new(40.0, 20.0))
+            end
+          end
+        end
+      when :abspos_relative
+        # The containing block itself (a `relative` rounded box) DOES
+        # clip its absolute child — the child is inside it, CSS-wise.
+        ui.box(position: :relative, rounding: 20.0, fill: GREEN,
+            margin: Egui::Vec2.new(0.0, 0.0)) do |b|
+          b.allocate_space(Egui::Vec2.new(260.0, 40.0))
+          b.box(position: :absolute, top: 150.0, left: 10.0,
+              width: 80.0, z: 60, fill: RED) do |d|
+            d.allocate_space(Egui::Vec2.new(80.0, 30.0))
+          end
         end
       end
     end
@@ -186,6 +228,57 @@ describe "rounded subtree clip" do
     mid.r.should be > 200
     right = px_at(raster, (r.max.x + 5).to_i, cy)
     right.r.should be < 80
+  end
+
+  # ── CSS 2.1 §11.1.1: an absolute box escapes a static ancestor ──────
+
+  it "an absolute panel escapes a static rounded ancestor's clip" do
+    t = clip_session(:abspos_static)
+    t.step
+    chrome = chrome_cmd(t.commands, GREEN).should_not be_nil
+    panel = t.commands.select(Egui::RectCmd)
+      .find { |c| c.fill == RED }.should_not be_nil
+    panel.rect.min.y.should be > chrome.rect.max.y
+    # NOT re-clipped to the container: the panel's clip reaches its own
+    # rect (before the fix the bracket cut it to the container, leaving
+    # an empty clip below its bottom edge — only the shadow showed).
+    panel.clip.max.y.should be >= panel.rect.max.y - 1e-9
+    panel.clip.min.y.should be <= panel.rect.min.y + 1e-9
+    panel.clip_corners.should be_nil
+    # and it really paints there
+    raster = render_commands(t.commands)
+    cx = panel.rect.center.x.to_i
+    px_at(raster, cx, panel.rect.center.y.to_i).r.should be > 200
+  end
+
+  it "an absolute box inside the panel is clipped by the panel, not the static ancestor" do
+    t = clip_session(:abspos_nested)
+    t.step
+    chrome = chrome_cmd(t.commands, GREEN).should_not be_nil
+    panel = t.commands.select(Egui::RectCmd)
+      .find { |c| c.fill == RED }.should_not be_nil
+    inner = t.commands.select(Egui::RectCmd)
+      .find { |c| c.fill == BLUE }.should_not be_nil
+    # the panel itself escaped the static container
+    panel.clip.max.y.should be >= panel.rect.max.y - 1e-9
+    # the inner box hangs below the panel: its containing block is the
+    # panel, so the panel's bracket clips it to the panel's rect (the
+    # container's bracket, which it also escapes, is irrelevant)
+    inner.rect.min.y.should be > panel.rect.max.y
+    inner.clip.max.y.should be <= panel.rect.max.y + 1e-9
+    inner.clip_corners.should_not be_nil
+    inner.clip.min.y.should be >= chrome.rect.max.y - 1e-9
+  end
+
+  it "an absolute child stays clipped by its relative containing block" do
+    t = clip_session(:abspos_relative)
+    t.step
+    chrome = chrome_cmd(t.commands, GREEN).should_not be_nil
+    panel = t.commands.select(Egui::RectCmd)
+      .find { |c| c.fill == RED }.should_not be_nil
+    panel.rect.min.y.should be > chrome.rect.max.y
+    panel.clip.max.y.should be <= chrome.rect.max.y + 1e-9
+    panel.clip_corners.should_not be_nil
   end
 
   it "clips scroll content scrolled under the corners" do

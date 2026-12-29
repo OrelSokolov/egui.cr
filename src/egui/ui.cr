@@ -95,6 +95,17 @@ module Egui
     # nil = none yet, `absolute` then falls back to the viewport
     # (`fixed` always uses the viewport, CSS semantics).
     property pos_context : Rect?
+    # The positioned-ancestor chain of a region (see #pos_chain_includes?):
+    # `pos_own_id` — this Ui is the content of a positioned box (a
+    # containing block: #box's relative/sticky branch, #placed_box) with
+    # that id, nil otherwise; `pos_ancestor` — the content Ui of the
+    # nearest such ancestor. Inherited by child Ui's like `pos_context`,
+    # frame-lived references to pooled Ui's (no allocation). Read by
+    # #placed_box: an absolute box escapes the overflow clip of every
+    # ancestor bracket whose owner is NOT on this chain (CSS 2.1 §11.1.1,
+    # Painter#abspos_exempt).
+    property pos_own_id : Id? = nil
+    property pos_ancestor : Ui? = nil
     # The paint slot of the nearest positioned ancestor's unit (see
     # #box's z lift and #placed_box): the layer a z-auto/0 positioned
     # child of that unit nests past. Inherited by child Ui's like
@@ -415,6 +426,8 @@ module Egui
       @pending_last_child = false
       @pending_first_child = false
       @pos_context = nil
+      @pos_own_id = nil
+      @pos_ancestor = nil
       @unit_slot = DOC_PAINT_BASE_Z
       @unit_explicit = false
       @scroll_port = nil
@@ -933,7 +946,24 @@ module Egui
       child.unit_explicit = @unit_explicit
       child.scroll_port = @scroll_port
       child.flex_capture = @flex_capture
+      child.pos_own_id = @pos_own_id
+      child.pos_ancestor = @pos_ancestor
       child
+    end
+
+    # Is the positioned box `owner` (its id) on this region's
+    # root → containing block path — this region's own box or one of
+    # its positioned ancestors? The out-of-flow branch exempts an
+    # absolute span from exactly the ancestor brackets that fail this
+    # (Painter#abspos_exempt): a static container never clips an
+    # absolute child, the containing block and the boxes above it do.
+    def pos_chain_includes?(owner : UInt64) : Bool
+      n = self
+      while n
+        return true if n.pos_own_id.try(&.value) == owner
+        n = n.pos_ancestor
+      end
+      false
     end
 
     # Пул-выдача дочернего региона (m2-gc): #child_ui рождала новый Ui
@@ -3272,8 +3302,11 @@ module Egui
       # own (`.thumb.sel::before { inset: 0 }` is a square), and CSS
       # `overflow: hidden` + border-radius clips it to the owner's
       # shape — without the bracket the selected thumb's veil paints
-      # square corners over the rounded tile.
-      clip_from = painter.clip_mark
+      # square corners over the rounded tile. The bracket owner: a
+      # static box says so right away (an absolute descendant escapes
+      # it, Painter#abspos_exempt); a relative/sticky one mints its id
+      # later and names itself then (clip_mark_owner below).
+      clip_from = painter.clip_mark(positioning ? Painter::CLIP_OWNER_UNKNOWN : 0_u64)
       pseudo_paths = style_chain_paths(style_class)
       pseudo_before = pseudo_element_vars(pseudo_paths, "before")
       before_index = pseudo_before ? painter.add_noop : nil
@@ -3457,6 +3490,12 @@ module Egui
              Overlay::ESTIMATE.y)
         child.pos_context = Rect.from_min_size(child.max_rect.min - Vec2.new(ml, mt),
           Vec2.new(child.max_rect.width + ml + mr, last_h))
+        # the box joins the positioned-ancestor chain of its subtree and
+        # names itself the owner of the clip bracket opened above — an
+        # absolute child is clipped by it, an absolute grand-child whose
+        # containing block lies above is not (#pos_chain_includes?)
+        child.pos_own_id = box_pos_id
+        painter.clip_mark_owner(clip_from[0], box_pos_id.value)
         @ctx.memory.use_id(box_pos_id)
       end
 
@@ -3923,6 +3962,7 @@ module Egui
       elsif ovf == :hidden
         painter.clip_apply_rect(clip_from, clip_rect)
       end
+      painter.clip_release(clip_from[0])
       painter.layer = prev_layer if lift
       # The subtree's slot top raises this unit's floor (see the same
       # ratchet in #placed_box — #box propagates it up through static
@@ -4620,6 +4660,7 @@ module Egui
                          stretch_y ? y_edge - y - cb_margin.y - cb_border.y
                                    : size.y - cb_border.y)
       child.pos_context = Rect.from_min_size(pc_min, pc_size)
+      child.pos_own_id = placement.id
       child.wrap_x = wrap if direction == :row
 
       # The chrome noop must be recorded INSIDE the box's layer (the
@@ -4664,6 +4705,7 @@ module Egui
       bgi_index = bg_image && bg_image.texture != 0 ? painter.add_noop : nil
       sh_over = sh.try { |s| painter.add_noop if s.inset? }
       clip_from = painter.clip_mark
+      painter.clip_mark_owner(clip_from[0], placement.id.value)
       begin
         if (sc = style_class)
           # m2-gc: без кложуры — см. #push_style_scope (замыкание
@@ -4779,6 +4821,19 @@ module Egui
           cuts_shadows: size_vars.str?("overflow") == "hidden")
       elsif (v = size_vars.str?("overflow")) == "hidden"
         painter.clip_apply_rect(clip_from, outer)
+      end
+      painter.clip_release(clip_from[0])
+      # CSS 2.1 §11.1.1 (Painter#abspos_exempt): the box's whole span
+      # escapes every OPEN ancestor bracket whose owner is not on this
+      # region's positioned-ancestor chain — the static containers
+      # between the box and its containing block never clip it. A
+      # `fixed` box (and an absolute one without a positioned ancestor:
+      # its containing block is the viewport) is on no chain at all: it
+      # escapes every ancestor bracket.
+      icb = placement.containing == ctx.visible_screen.rect
+      painter.abspos_exempt(sh_under || bg_index, painter.snapshot,
+        clip_from[0]) do |owner|
+        icb || !pos_chain_includes?(owner)
       end
       ctx.memory.layer_sizes[placement.id] = outer.size
       # The subtree's slot top raises this unit's floor — the same

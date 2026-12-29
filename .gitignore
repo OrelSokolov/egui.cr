@@ -37,6 +37,11 @@ oracle/android/scroll-oracle/gen/
 oracle/android/scroll-oracle/*.apk
 oracle/android/scroll-oracle/*.idsig
 
+# Screenshot checkpoints (rake checkpoint): the fresh capture and the twinshot
+# lock are scratch — the committed baseline is oracle/screenshots/checkpoints/<name>/
+oracle/screenshots/current/
+oracle/screenshots/tmp/
+
 # Local profiling output
 perf.data*
 

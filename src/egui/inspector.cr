@@ -150,6 +150,17 @@ module Egui
     # the override marker, the property name, then the editor cells.
     MARK_W     = 22.0
     ROW_H      = 20.0
+    # Content inset from a table rule (the TableView idiom,
+    # table_view.cr): the rules ride the cell boundaries' gap and every
+    # cell's content stands PAD_X away from the rule it faces — text
+    # can never touch a border. The old table captured flow-cursor
+    # positions mid-row and painted the rules right ON them: the name
+    # text sat flush on the vertical rule (0 px), the header titles on
+    # their own magic +2 px.
+    PAD_X      = 6.0
+    # The header's "Value" title cell — wide enough for the title, its
+    # x is what matters (it pins the value column's content edge).
+    VALUE_W    = 120.0
     # The device-emulation row between the actions and the tabs: the
     # Type select fits "Desktop", the Device select fits
     # "iphone-15-pro-max" plus the dropdown arrow.
@@ -1069,8 +1080,12 @@ module Egui
         # center once the 20px name cell grows the row, and every taller
         # item (text, editors) would read as hanging below it.
         row.seed_row_height(ROW_H)
-        row.checkbox(set_here, "") do |v|
-          if v
+        # The override marker in a FIXED-size cell — the same cell the
+        # header allocates, so the name/value columns start at the same
+        # x in the header and every row (by construction, not by luck).
+        resp = row.add_sized(Vec2.new(MARK_W, ROW_H), Checkbox.new(set_here, ""))
+        if resp.changed?
+          if !set_here
             # Turning the override on starts from the current display
             # value, so the editor opens on what's already visible.
             case prop.kind
@@ -1099,9 +1114,9 @@ module Egui
             when :gradient
               # Seeding starts from the current display spelling; an
               # unset gradient has nothing to copy — leave inherited.
-              if (g = vars.gradient?(prop.key) ||
-                          theme_gradient(prop, theme_state))
-                setter.call(prop.key, g)
+              seed = vars.gradient?(prop.key) || theme_gradient(prop, theme_state)
+              unless seed.nil?
+                setter.call(prop.key, seed)
               end
             when :box
               b = display_box(prop, vars)
@@ -1114,10 +1129,12 @@ module Egui
             unset_prop(prop, unsetter)
           end
         end
-        # Fixed-width name column — every editor below starts at the
-        # same x, which is what makes the rows read as a table.
+        # The name cell's content x — ONE coordinate both the header
+        # title and every row's label use; paint_table_row derives the
+        # vertical rule from it (PAD_X to the left), so text can never
+        # sit on the border.
         col_x = row.cursor.x
-        row.add_sized(Vec2.new(LABEL_W, ROW_H), Label.new(prop.label))
+        row.add_sized(Vec2.new(LABEL_W - PAD_X, ROW_H), Label.new(prop.label))
 
         case prop.kind
         when :bool
@@ -1256,8 +1273,10 @@ module Egui
       paint_table_row(ui, y0, col_x)
     end
 
-    # The table's header row: "Property | Value" over the same fixed
-    # columns the property rows use, with a stronger rule underneath.
+    # The table's header row: "Property | Value" over the SAME cell
+    # sequence the property rows use (marker cell, name cell, value
+    # cell) — the columns line up by construction, not by parallel
+    # magic numbers.
     private def render_table_header(ui : Ui) : Nil
       v = ui.style.visuals
       muted = v.fade_color(v.text_color, 0.45)
@@ -1268,20 +1287,25 @@ module Egui
         row.seed_row_height(ROW_H)
         row.allocate_space(Vec2.new(MARK_W, ROW_H))
         col_x = row.cursor.x
-        name = row.allocate_space(Vec2.new(LABEL_W, ROW_H))
-        row.painter.text(Pos2.new(name.left + 2.0, name.center.y),
+        name = row.allocate_space(Vec2.new(LABEL_W - PAD_X, ROW_H))
+        row.painter.text(Pos2.new(name.left, name.center.y),
           "Property", font, muted)
-        value = row.allocate_space(Vec2.new(120.0, ROW_H))
-        row.painter.text(Pos2.new(value.left + 2.0, value.center.y),
+        value = row.allocate_space(Vec2.new(VALUE_W, ROW_H))
+        row.painter.text(Pos2.new(value.left, value.center.y),
           "Value", font, muted)
       end
       paint_table_row(ui, y0, col_x, header: true)
     end
 
     # The table grid: a horizontal rule under every row and a vertical
-    # rule between the name and value columns (per row — the segments
+    # rule between the marker and name columns (per row — the segments
     # stack into continuous table borders). Called after the row's
     # `horizontal` block, when the cursor sits just below the row.
+    # `col_x` is the NAME cell's CONTENT x (captured in the row/header);
+    # the vertical rule is derived from it — PAD_X to the left, in the
+    # middle of the inter-cell gap — so neither the name text nor the
+    # marker checkbox ever touches the line (the old code drew the rule
+    # right on the content x: 0 px padding).
     # The horizontal rule rides the MIDDLE of the inter-row gap, not the
     # row's bottom edge: the eye reads the band BETWEEN two rules as the
     # row, and with the rule at the bottom edge the whole item_spacing
@@ -1297,8 +1321,8 @@ module Egui
       row_color = v.fade_color(v.separator_color, 0.5)
       ui.painter.line(Pos2.new(left, bottom), Pos2.new(right, bottom), 1.0,
         header ? v.fade_color(v.text_color, 0.3) : row_color)
-      ui.painter.line(Pos2.new(col_x, y0 - spacing / 2.0),
-        Pos2.new(col_x, bottom), 1.0, row_color)
+      ui.painter.line(Pos2.new(col_x - PAD_X, y0 - spacing / 2.0),
+        Pos2.new(col_x - PAD_X, bottom), 1.0, row_color)
     end
 
     # Remove one property's override at the row's scope. Box props are

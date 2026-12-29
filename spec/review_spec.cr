@@ -70,6 +70,38 @@ describe "review store" do
     end
   end
 
+  it "formats a review as agent text with the screenshot path" do
+      rv_tmpdir do |dir|
+        ctx = Egui::Context.new
+        ctx.inspector_enabled = true
+        ctx.inspector.recording = true
+        rv_frame(ctx) do |c|
+          c.window("w") { |ui| ui.add(Egui::Button.new("Save", id: "save")) }
+        end
+        meta = ctx.inspector.meta_for(Egui::Id.from("save")).not_nil!
+        ctx.inspector_enabled = false
+
+        store = Egui::Review::Store.new(dir)
+        widget = Egui::Review::WidgetRef.new(meta,
+          Egui::Rect.from_min_size(Egui::Pos2.new(10.0, 88.0), Egui::Vec2.new(80.0, 30.0)))
+        fw = Egui::Review::FrameworkInfo.new("spec", "Spec", "main/root")
+        region = Egui::Rect.from_min_size(Egui::Pos2.new(10.0, 88.0), Egui::Vec2.new(200.0, 120.0))
+        r = Egui::Review::Review.new("button overlaps the filter", region, 2.0,
+          Egui::Vec2.new(800.0, 600.0), fw, [widget] of Egui::Review::WidgetRef)
+        r.attach_screenshot("d1")
+        store.add("main/root", r)
+        File.write(store.screenshot_path_for(r), "png") # mkdir_p's the page dir
+
+        prompt = r.to_prompt(store.screenshot_path(r))
+        prompt.should start_with("## Review of main/root (spec)\n")
+        prompt.should contain("button overlaps the filter\n")
+        prompt.should contain("Region: 200×120 at (10, 88) · dpr 2.0 · window 800×600\n")
+        prompt.should contain("Screenshot: #{File.join(dir, r.screenshot_name)}\n")
+        prompt.should contain("- Button #save · Save · .button — 80×30 @ (10, 88)\n")
+        prompt.should_not contain("Stale")
+      end
+    end
+
   it "marks stale only when the refresh digest differs" do
     rv_tmpdir do |dir|
       store = Egui::Review::Store.new(dir)
@@ -198,6 +230,20 @@ describe "review inspector panel" do
       # Wrapped labels split into several text runs — join and squash
       # the whitespace before matching.
       texts.join(' ').gsub(/\s+/, " ").includes?("button overlaps the filter").should be_true
+
+      # «Copy»: the review lands in the clipboard as agent text.
+      copy = ctx.painter.commands.select(Egui::TextCmd).find(&.text.==("Copy")).not_nil!
+      cp = Egui::Pos2.new(copy.pos.x + 10.0, copy.pos.y + 5.0)
+      rv_frame(ctx, events: [Egui::Event.pointer_moved(cp),
+                             Egui::Event.pointer_pressed(cp),
+                             Egui::Event.pointer_released(cp)], time: 0.048) do |c|
+        c.routes { |r| r.page("main/root") { |ui| ui.label("Home") } }
+      end
+      clip = Egui::SystemPorts::Clipboard.text.to_s
+      clip.should start_with("## Review of main/root (")
+      clip.should contain("button overlaps the filter")
+      rv_frame(ctx, time: 0.064) { |c| c.routes { |r| r.page("main/root") { |ui| ui.label("Home") } } }
+      ctx.painter.commands.select(Egui::TextCmd).map(&.text).should contain("Copied")
       ctx.inspector_enabled = false
       ENV.delete("EGUI_REVIEWS")
     end
@@ -279,6 +325,61 @@ describe "review inspector panel" do
       panel.open = false
       rv_frame(ctx, time: 0.224, &app)
       ctx.inspector.recording?.should be_false
+      ctx.inspector_enabled = false
+      ENV.delete("EGUI_REVIEWS")
+    end
+  end
+
+  it "is never covered by an app modal: the scrim skips the panel, a review is captured from the modal" do
+    rv_tmpdir do |dir|
+      ctx = Egui::Context.new
+      ctx.inspector_enabled = true
+      ctx.inspector.open = false
+      ENV["EGUI_REVIEWS"] = dir
+      panel = ctx.review_inspector
+      panel.open = true
+      # The app holds a modal open on every frame.
+      app = ->(c : Egui::Context) do
+        c.window("w") { |ui| ui.label("Home") }
+        c.modal("confirm", title: "Sure?") do |ui|
+          ui.add(Egui::Button.new("Delete", id: "modal_delete"))
+        end
+      end
+      rv_frame(ctx, &app)
+      rv_frame(ctx, time: 0.032, &app)
+      ctx.memory.modal_open?.should be_true
+
+      # The modal's scrim ends at the app area's edge — the panel's
+      # column (the window minus #app_screen_rect) stays untouched.
+      ctx.app_screen_rect.right.should be < RV_SCREEN.width
+      dim = ctx.style.visuals.modal_dim
+      ctx.painter.commands.select(Egui::RectCmd)
+        .select(&.fill.==(dim))
+        .map(&.rect.right)
+        .all? { |r| r <= ctx.app_screen_rect.right + 0.5 }.should be_true
+
+      # The panel is clickable under the modal: «Select area» arms the mode.
+      btn = ctx.painter.commands.select(Egui::TextCmd).find(&.text.==("Select area")).not_nil!
+      click = Egui::Pos2.new(btn.pos.x + 10.0, btn.pos.y + 5.0)
+      rv_frame(ctx, events: [Egui::Event.pointer_moved(click),
+                             Egui::Event.pointer_pressed(click),
+                             Egui::Event.pointer_released(click)], time: 0.048, &app)
+      panel.selecting?.should be_true
+
+      # The drag runs over the modal's card (the app area), the release
+      # opens the draft dialog listing the MODAL's button.
+      p1 = Egui::Pos2.new(10.0, 200.0)
+      p2 = Egui::Pos2.new(300.0, 320.0)
+      rv_frame(ctx, events: [Egui::Event.pointer_moved(p1),
+                             Egui::Event.pointer_pressed(p1)], time: 0.064, &app)
+      rv_frame(ctx, events: [Egui::Event.pointer_moved(p2)], time: 0.080, &app)
+      rv_frame(ctx, events: [Egui::Event.pointer_released(p2)], time: 0.096, &app)
+      panel.selecting?.should be_false
+      rv_frame(ctx, time: 0.112, &app)
+      texts = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
+      texts.should contain("New review")
+      texts.any?(&.includes?("Button")).should be_true
+
       ctx.inspector_enabled = false
       ENV.delete("EGUI_REVIEWS")
     end

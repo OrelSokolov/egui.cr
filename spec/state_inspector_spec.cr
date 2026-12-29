@@ -389,6 +389,15 @@ describe Egui::StateInspector do
       ctx.painter.commands.select(Egui::RectCmd)
         .find { |r| r.fill == Egui::Context::INSPECTING_FILL }
         .should_not be_nil
+
+      # closing the panel drops the pick — the highlight exists only
+      # while the inspector is open
+      ctx.state_inspector.open = false
+      frame.call(0.096)
+      ctx.inspecting_element?(path).should be_false
+      ctx.painter.commands.select(Egui::RectCmd)
+        .find { |r| r.fill == Egui::Context::INSPECTING_FILL }
+        .should be_nil
     ensure
       ctx.clear_inspecting
       ctx.state_inspector.open = false

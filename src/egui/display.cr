@@ -171,6 +171,22 @@ module Egui
     # inspector's «Auto» item reads this.
     class_getter orientation_override : Orientation?
 
+    # Back to the fresh-process state. Specs only: the suite runs its
+    # examples in random order inside ONE process and the mode is a
+    # process-wide singleton — a spec that forces a mode must restore
+    # it on exit, or every later Context inherits it (the coarse-pointer
+    # emulation, #touch_first?). Production code never calls this.
+    def self.reset : Nil
+      @@device_type = DeviceType::Desktop
+      @@device = nil
+      @@orientation = nil
+      @@dpr = nil
+      @@forced = false
+      @@window_applied = false
+      @@chrome_width = 0.0
+      @@chrome_height = 0.0
+    end
+
     # True when the mode was forced through the environment (or changed
     # at runtime) — a forced mode drives the window and the DPR.
     def self.forced? : Bool

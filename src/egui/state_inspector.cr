@@ -55,6 +55,17 @@ module Egui
       super
     end
 
+    # The pick highlight lives exactly as long as the panel does:
+    # closing (✕ / F11 / programmatic) drops the persistent
+    # set_inspecting_element mark — otherwise the overlay would stay
+    # lit over the app forever, with no panel around to explain it.
+    def open=(value : Bool) : Bool
+      was = @open
+      @open = value
+      @ctx.clear_inspecting if was && !value
+      value
+    end
+
     # The header row: the panel title with the stateful-component
     # count, the ✕ pinned to the right edge.
     def render_header(ui : Ui) : Nil
@@ -208,9 +219,11 @@ module Egui
     # end (the panel renders before the app, and the element's REGION
     # is recorded during the app's render — same frame) and stays
     # until another pick replaces it — flip states, navigate, the
-    # element stays lit wherever it renders.
+    # element stays lit wherever it renders; CLOSING the panel drops
+    # it (see #open=).
     private def inspect_element(tn : Exml::StateDebug::TreeNode,
                                 rt : Exml::Runtime) : Nil
+      return unless open? # the pick only exists while the panel is open
       raw = tn.id_attr || tn.path
       id = rt.interpolate(raw)
       return if id.empty?
