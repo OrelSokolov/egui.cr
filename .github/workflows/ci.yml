@@ -1,0 +1,222 @@
+# CI — smoke-test builds of the two heavy demo apps + the spec suite.
+#
+# What runs where:
+#   desktop-linux / desktop-macos — `rake build:dev[music_gen video]`
+#     (music_gen = the exml-rendered Raven Music app, generated from
+#     examples/apps/music/app/pages/music.exml; video = the FFmpeg
+#     player — needs dev headers + libva on Linux). The headless spec
+#     suite runs on both (crosspack.yml's matrix uses it as the gate).
+#   android — builds the music octo project into an APK through the
+#     productized pipeline (bin/octo build android, NDK cross-compile +
+#     aapt/apksigner). No device needed: `build` stops at the artifact,
+#     `run`/`deploy` are the ones that need a phone/emulator.
+#   windows — experimental (continue-on-error): the MSVC path is the
+#     least exercised locally; freetype + the vendored FFmpeg SDK are
+#     fetched by the rake tasks themselves.
+#
+# iOS has no CI job: the pipeline needs the patched iOS Crystal
+# (tmp/crystal-ios, a local build) plus the simulator phase scripts in
+# tmp/ios/ — none of that is committed (see ANDROID_SUPPORT_PLAN.md /
+# plans/IOS_SUPPORT_PLAN.md for what a runner would have to provision).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CRYSTAL_VERSION: "1.22.3"
+
+jobs:
+  desktop-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: ${{ env.CRYSTAL_VERSION }}
+
+      # gl/x11/xcursor/xi — sokol_app link deps; ffmpeg dev headers +
+      # libva — the video example (see Rakefile#build_examples link flags)
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev \
+            libfreetype-dev \
+            libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libavfilter-dev \
+            libva2 libva-dev
+          gem install rake --no-document
+
+      - name: Install shards
+        run: shards install
+
+      - uses: actions/cache@v4
+        with:
+          path: .crystal-cache
+          key: crystal-cache-linux-${{ github.sha }}
+          restore-keys: crystal-cache-linux-
+
+      - name: Build native libs
+        run: rake build:native
+
+      - name: Specs (headless)
+        run: EGUI_EMBEDDED=1 crystal spec
+
+      - name: Build music_gen + video (dev)
+        run: rake build:dev music_gen video
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-bin
+          path: |
+            bin/clones/music_gen
+            bin/apps/video
+          retention-days: 7
+
+  desktop-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: ${{ env.CRYSTAL_VERSION }}
+
+      # freetype — dev accelerator pkg-config lookup; ffmpeg — the video
+      # example's headers + link libs (brew ships a current major)
+      - name: Install system deps
+        run: |
+          brew install pkg-config freetype ffmpeg
+          gem install rake --no-document
+
+      - name: Install shards
+        run: shards install
+
+      - uses: actions/cache@v4
+        with:
+          path: .crystal-cache
+          key: crystal-cache-macos-${{ github.sha }}
+          restore-keys: crystal-cache-macos-
+
+      - name: Build native libs
+        run: rake build:native
+
+      - name: Specs (headless)
+        run: EGUI_EMBEDDED=1 crystal spec
+
+      - name: Build music_gen + video (dev)
+        run: rake build:dev music_gen video
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-bin
+          path: |
+            bin/clones/music_gen
+            bin/apps/video
+          retention-days: 7
+
+  android:
+    runs-on: ubuntu-latest
+    env:
+      # The runner image ships the SDK at this path (ANDROID_HOME);
+      # the octo/rake lookup reads ANDROID_SDK
+      ANDROID_SDK: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: ${{ env.CRYSTAL_VERSION }}
+
+      - run: gem install rake --no-document
+
+      - name: Install shards (framework + music project)
+        run: |
+          shards install
+          cd examples/apps/music && shards install
+
+      # The builder prefers NDK 25.2.9519653 and falls back to the first
+      # installed; pin it (plus the build-tools 34/35 and android-34
+      # platform it requires) for determinism. Licenses are pre-accepted
+      # on the runner image.
+      - name: Provision SDK bits
+        run: |
+          SDK=${ANDROID_HOME:-/usr/local/lib/android/sdk}
+          for p in "ndk/25.2.9519653" "platforms/android-34" \
+                   "build-tools/34.0.0" "build-tools/35.0.0"; do
+            [ -d "$SDK/$p" ] && continue
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+              "$(echo "$p" | tr / ';')" > /dev/null
+          done
+
+      - name: Build octo CLI
+        run: rake build:cli
+
+      - name: Build music APK
+        run: cd examples/apps/music && ../../../bin/octo build android
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: music-android-apk
+          path: examples/apps/music/builds/*.apk
+          retention-days: 7
+
+  windows:
+    # Experimental: the MSVC toolchain path is the least exercised one.
+    # Freetype and the FFmpeg 7.1 win64 SDK are vendored by the rake
+    # tasks (scripts/fetch_freetype.bat / rake download:ffmpeg).
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: ${{ env.CRYSTAL_VERSION }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Install shards
+        run: shards install
+
+      - uses: actions/cache@v4
+        with:
+          path: .crystal-cache
+          key: crystal-cache-windows-${{ github.sha }}
+          restore-keys: crystal-cache-windows-
+
+      - name: Build native libs
+        run: rake build:native
+
+      - name: Vendor FFmpeg SDK
+        run: rake download:ffmpeg
+
+      - name: Build music_gen + video (dev)
+        run: rake build:dev music_gen video
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-bin
+          path: |
+            bin/clones/music_gen.exe
+            bin/apps/video.exe
+          retention-days: 7
