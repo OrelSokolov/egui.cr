@@ -24,7 +24,9 @@ def overlay_frame(ctx : Egui::Context,
   # SHEET_SCREEN width): print the rects once per frame while the
   # platform delta is being hunted; remove when green.
   if ENV["SHEETS_PROBE"]?
-    STDERR.puts "SHEETS_PROBE input=#{ctx.input.screen_rect} app=#{ctx.app_screen_rect} safe=#{ctx.safe_area}"
+    # STDOUT: the spec runner surfaces it in the failure block; STDERR
+    # got swallowed by the CI log.
+    puts "SHEETS_PROBE input=#{ctx.input.screen_rect} app=#{ctx.app_screen_rect} safe=#{ctx.safe_area}"
   end
 end
 
