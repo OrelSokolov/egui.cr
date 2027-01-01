@@ -71,7 +71,10 @@ jobs:
         run: rake build:native
 
       - name: Specs (headless)
-        run: EGUI_EMBEDDED=1 crystal spec
+        # SHEETS_PROBE: the Linux runner sees the mobile overlay specs'
+        # app screen twice the SHEET_SCREEN width — temporary platform
+        # diagnostics, remove when green.
+        run: EGUI_EMBEDDED=1 SHEETS_PROBE=1 crystal spec
 
       - name: Build music_gen + video (dev)
         run: rake build:dev music_gen video

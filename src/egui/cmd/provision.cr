@@ -253,6 +253,17 @@ module Egui
         FileUtils.cp_r(src, dst)
         FileUtils.rm_f(Cmd.glob(File.join(dst, "**", "*.o")))
         FileUtils.rm_f(Cmd.glob(File.join(dst, "**", "*.a")))
+        # Autotools timestamp stamping: cp_r makes configure/Makefile.in
+        # OLDER than the freshly-extracted aclocal.m4, and make then
+        # tries to REGENERATE them (maintainer mode) — `aclocal` is not
+        # installed on a CI runner (Error 127). Freeze the generated
+        # files newer than their sources; make runs the plain build.
+        gen = %w[aclocal.m4 configure config.h.in Makefile.in]
+        now = Time.local
+        gen.each do |f|
+          p = File.join(dst, f)
+          File.utime(now, now, p) if File.file?(p)
+        end
         dst
       end
     end
