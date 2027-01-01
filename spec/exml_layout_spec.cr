@@ -14,7 +14,7 @@ EXML_LAYOUT_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero,
 # One routed frame: the renderer registers the document's pages with
 # the router and renders the current route (render_routes wraps
 # ctx.routes itself, like the production apps).
-def layout_frame(ctx : Egui::Context, doc : Egui::Exml::Document,
+def exmllayout_layout_frame(ctx : Egui::Context, doc : Egui::Exml::Document,
                  rt : Egui::Exml::Runtime, renderer : Egui::Exml::Renderer,
                  time : Float64 = 0.016) : Nil
   ctx.begin_frame(Egui::RawInput.new(EXML_LAYOUT_SCREEN, [] of Egui::Event, time))
@@ -90,7 +90,7 @@ describe "exml layouts" do
     renderer = Egui::Exml::Renderer.new
     ctx = Egui::Context.new
 
-    layout_frame(ctx, doc, rt, renderer)
+    exmllayout_layout_frame(ctx, doc, rt, renderer)
     texts = layout_texts(ctx)
     # the layout's chrome AND the page's content, one frame
     texts.should contain("Chrome")
@@ -98,7 +98,7 @@ describe "exml layouts" do
 
     # a page without layout renders bare — no chrome
     ctx.router.route_to("main/plain")
-    layout_frame(ctx, doc, rt, renderer, time: 0.032)
+    exmllayout_layout_frame(ctx, doc, rt, renderer, time: 0.032)
     texts = layout_texts(ctx)
     texts.should contain("plain content")
     texts.should_not contain("Chrome")
@@ -111,7 +111,7 @@ describe "exml layouts" do
     ctx = Egui::Context.new
     ctx.router.page_controller("main/root", NamedLayoutController.new("sidebar"))
 
-    layout_frame(ctx, doc, rt, renderer)
+    exmllayout_layout_frame(ctx, doc, rt, renderer)
     texts = layout_texts(ctx)
     texts.should contain("Side chrome")
     texts.should contain("root content")
@@ -125,7 +125,7 @@ describe "exml layouts" do
     ctx = Egui::Context.new
     ctx.router.page_controller("main/root", NamedLayoutController.new(nil))
 
-    layout_frame(ctx, doc, rt, renderer)
+    exmllayout_layout_frame(ctx, doc, rt, renderer)
     texts = layout_texts(ctx)
     texts.should contain("Chrome")
     texts.should contain("root content")
@@ -143,7 +143,7 @@ describe "exml layouts" do
     ctx = Egui::Context.new
     ctx.router.page_controller("main/root", MacroStringController.new)
 
-    layout_frame(ctx, doc, rt, renderer)
+    exmllayout_layout_frame(ctx, doc, rt, renderer)
     texts = layout_texts(ctx)
     texts.should contain("Side chrome")
     texts.should_not contain("Chrome")
@@ -162,8 +162,8 @@ describe "exml layouts" do
     renderer = Egui::Exml::Renderer.new
     ctx = Egui::Context.new
 
-    layout_frame(ctx, doc, rt, renderer)
-    layout_frame(ctx, doc, rt, renderer, time: 0.032)
+    exmllayout_layout_frame(ctx, doc, rt, renderer)
+    exmllayout_layout_frame(ctx, doc, rt, renderer, time: 0.032)
     layout_texts(ctx).should contain("survivor")
   end
 
@@ -189,7 +189,7 @@ describe "exml layouts" do
       renderer = Egui::Exml::Renderer.new
       ctx = Egui::Context.new
 
-      layout_frame(ctx, doc, rt, renderer)
+      exmllayout_layout_frame(ctx, doc, rt, renderer)
       texts = layout_texts(ctx)
       texts.should contain("File chrome")
       texts.should contain("page body")
@@ -202,7 +202,7 @@ describe "exml layouts" do
           <yield/>
         </layout>
       ))
-      layout_frame(ctx, doc, rt, renderer, time: 0.048)
+      exmllayout_layout_frame(ctx, doc, rt, renderer, time: 0.048)
       texts = layout_texts(ctx)
       texts.should contain("Edited chrome")
       texts.should contain("page body")
@@ -233,7 +233,7 @@ describe "exml layouts" do
       renderer = Egui::Exml::Renderer.new
       ctx = Egui::Context.new
 
-      layout_frame(ctx, doc, rt, renderer)
+      exmllayout_layout_frame(ctx, doc, rt, renderer)
       texts = layout_texts(ctx)
       texts.should contain("nested chrome")
       texts.should contain("nested page body")
@@ -267,7 +267,7 @@ describe "exml layouts" do
       renderer = Egui::Exml::Renderer.new
       ctx = Egui::Context.new
 
-      layout_frame(ctx, doc, rt, renderer)
+      exmllayout_layout_frame(ctx, doc, rt, renderer)
       texts = layout_texts(ctx)
       texts.should contain("app layout chrome")
       texts.should contain("app pages body")
@@ -322,7 +322,7 @@ describe "exml layouts" do
     renderer = Egui::Exml::Renderer.new
     ctx = Egui::Context.new
 
-    layout_frame(ctx, doc, rt, renderer)
+    exmllayout_layout_frame(ctx, doc, rt, renderer)
     texts = layout_texts(ctx)
     texts.should contain("inside the window")
     texts.should contain("window body")
@@ -344,7 +344,7 @@ describe "exml layouts" do
       renderer = Egui::Exml::Renderer.new
       ctx = Egui::Context.new
 
-      layout_frame(ctx, doc, rt, renderer)
+      exmllayout_layout_frame(ctx, doc, rt, renderer)
       texts = layout_texts(ctx)
       texts.should contain("bare body")
       texts.should_not contain("File")

@@ -15,7 +15,7 @@ def px(buf : Bytes, w : Int32, x : Int32, y : Int32) : UInt8
   buf[(y * w + x) * 4 + 3]
 end
 
-def coverage(buf : Bytes) : Float64
+def nanosvg_coverage(buf : Bytes) : Float64
   covered = buf.each_slice(4).count { |(_, _, _, a)| a > 8 }
   covered.to_f64 / (buf.size / 4)
 end
@@ -25,14 +25,14 @@ fails = 0
 # 1. Lucide-style stroked path (root-inherited paint, currentColor).
 src = %(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2z"/></svg>)
 buf = Egui::Driver::NanoSvg.rasterize(src, Egui::Color32.rgb(200, 30, 30), 48, 48)
-if buf.nil? || coverage(buf.not_nil!) < 0.1 || coverage(buf.not_nil!) > 0.6
-  puts "FAIL: lucide stroke coverage out of band: #{buf && coverage(buf.not_nil!)}"
+if buf.nil? || nanosvg_coverage(buf.not_nil!) < 0.1 || nanosvg_coverage(buf.not_nil!) > 0.6
+  puts "FAIL: lucide stroke nanosvg_coverage out of band: #{buf && nanosvg_coverage(buf.not_nil!)}"
   fails += 1
 else
   # the tint rode through currentColor
   i = (0...buf.not_nil!.size // 4).index { |p| buf.not_nil![p * 4 + 3] == 255 } || 0
   r = buf.not_nil![i * 4]
-  puts "lucide stroke: coverage=#{coverage(buf.not_nil!).round(3)} r@opaque=#{r}"
+  puts "lucide stroke: nanosvg_coverage=#{nanosvg_coverage(buf.not_nil!).round(3)} r@opaque=#{r}"
   if r != 200
     puts "FAIL: currentColor tint not applied (r=#{r}, want 200)"
     fails += 1
@@ -71,7 +71,7 @@ end
 if File.exists?("assets/icon.svg")
   buf = Egui::Driver::NanoSvg.rasterize(File.read("assets/icon.svg"),
     Egui::Color32.rgb(0, 0, 0), 128, 128).not_nil!
-  puts "assets/icon.svg: coverage=#{coverage(buf).round(3)}"
+  puts "assets/icon.svg: nanosvg_coverage=#{nanosvg_coverage(buf).round(3)}"
 end
 
 if fails.zero?

@@ -21,7 +21,7 @@ def content_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui:
   ctx.end_frame
 end
 
-def click_events(at : Egui::Pos2) : Array(Egui::Event)
+def mcontent_click_events(at : Egui::Pos2) : Array(Egui::Event)
   [
     Egui::Event.pointer_moved(at),
     Egui::Event.pointer_pressed(at),
@@ -96,7 +96,7 @@ describe Egui::Chip do
     end
     chip.selected.should eq(false)
     changed = false
-    content_frame(ctx, click_events(center.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(center.not_nil!)) do
       ctx.window("demo") do |ui|
         r = ui.chip(chip)
         changed = r.changed?
@@ -123,7 +123,7 @@ describe Egui::Chip do
         x_center = chip.close_rect.not_nil!.center
       end
     end
-    content_frame(ctx, click_events(x_center.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(x_center.not_nil!)) do
       ctx.window("demo") do |ui|
         r = ui.chip(chip)
         chip.closed?.should be_true
@@ -165,7 +165,7 @@ describe Egui::Chip do
       end
     end
     closed_at = nil.as(Int32?)
-    content_frame(ctx, click_events(x_center.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(x_center.not_nil!)) do
       ctx.window("demo") do |ui|
         ui.chip_row(chips) { |i| closed_at = i }
       end
@@ -233,7 +233,7 @@ describe Egui::Stepper do
         plus = s.plus_rect.not_nil!.center
       end
     end
-    content_frame(ctx, click_events(plus.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(plus.not_nil!)) do
       ctx.window("demo") do |ui|
         r = ui.stepper(5.0, range: (0.0..10.0), step: 1.0, id: "st") { |v| got = v }
         r.changed?.should be_true
@@ -254,7 +254,7 @@ describe Egui::Stepper do
         minus = s.minus_rect.not_nil!.center
       end
     end
-    content_frame(ctx, click_events(minus.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(minus.not_nil!)) do
       ctx.window("demo") do |ui|
         r = ui.stepper(5.0, range: (0.0..10.0), id: "st3") { |v| got = v }
         r.widget_value.should eq(4.0)
@@ -276,12 +276,12 @@ describe Egui::Stepper do
       end
     end
     # At min: minus does nothing, plus moves.
-    content_frame(ctx, click_events(minus.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(minus.not_nil!)) do
       ctx.window("demo") do |ui|
         ui.stepper(0.0, range: (0.0..10.0), id: "st4") { |_v| }.changed?.should be_false
       end
     end
-    content_frame(ctx, click_events(plus.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(plus.not_nil!)) do
       ctx.window("demo") do |ui|
         r = ui.stepper(0.0, range: (0.0..10.0), id: "st4") { |_v| }
         r.changed?.should be_true
@@ -369,7 +369,7 @@ describe Egui::SearchBar do
     end
     # Click focuses the wrapped TextEdit; the next frame carries the
     # typed characters.
-    content_frame(ctx, click_events(field.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(field.not_nil!)) do
       ctx.window("demo") do |ui|
         ui.add(Egui::SearchBar.new("", id: "s3"))
       end
@@ -397,7 +397,7 @@ describe Egui::SearchBar do
       end
     end
     got = nil.as(String?)
-    content_frame(ctx, click_events(x_center.not_nil!)) do
+    content_frame(ctx, mcontent_click_events(x_center.not_nil!)) do
       ctx.window("demo") do |ui|
         r = ui.search_bar("query", id: "s4") { |t| got = t }
         r.changed?.should be_true

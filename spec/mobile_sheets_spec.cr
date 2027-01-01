@@ -14,7 +14,7 @@ require "../src/egui/widgets/pull_to_refresh"
 
 SHEET_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(400.0, 600.0))
 
-def overlay_frame(ctx : Egui::Context,
+def sheets_overlay_frame(ctx : Egui::Context,
                   events : Array(Egui::Event) = [] of Egui::Event,
                   time : Float64 = 0.016, &)
   ctx.begin_frame(Egui::RawInput.new(SHEET_SCREEN, events, time))
@@ -30,7 +30,7 @@ def overlay_frame(ctx : Egui::Context,
   end
 end
 
-def tap_events(at : Egui::Pos2) : Array(Egui::Event)
+def sheets_tap_events(at : Egui::Pos2) : Array(Egui::Event)
   [
     Egui::Event.pointer_moved(at),
     Egui::Event.pointer_pressed(at),
@@ -45,7 +45,7 @@ def sheet_run_exit(ctx : Egui::Context, sheet : Egui::BottomSheet,
                    body : Egui::Ui ->, t : Float64, frames : Int32 = 80)
   frames.times do |i|
     closed = false
-    overlay_frame(ctx, time: t + (i + 1) * 0.016) do
+    sheets_overlay_frame(ctx, time: t + (i + 1) * 0.016) do
       closed = sheet.show(ctx, &body)
     end
     return i + 1 if closed
@@ -60,9 +60,9 @@ describe Egui::Dialog do
       body: "This cannot be undone.",
       buttons: ["Cancel", "Delete"], id: "d1")
     result = nil
-    overlay_frame(ctx) { result = dialog.show(ctx) }
+    sheets_overlay_frame(ctx) { result = dialog.show(ctx) }
     result.should be_nil
-    overlay_frame(ctx, time: 0.032) { result = dialog.show(ctx) }
+    sheets_overlay_frame(ctx, time: 0.032) { result = dialog.show(ctx) }
     result.should be_nil
 
     card = dialog.card_rect.not_nil!
@@ -81,12 +81,12 @@ describe Egui::Dialog do
     card.right.should be > del.right
     del.height.should eq 40.0
 
-    overlay_frame(ctx, tap_events(del.center), 0.048) do
+    sheets_overlay_frame(ctx, sheets_tap_events(del.center), 0.048) do
       result = dialog.show(ctx)
     end
     result.should eq "Delete"
     # Nothing still held: a quiet frame fires nothing.
-    overlay_frame(ctx, time: 0.064) { result = dialog.show(ctx) }
+    sheets_overlay_frame(ctx, time: 0.064) { result = dialog.show(ctx) }
     result.should be_nil
   end
 
@@ -95,11 +95,11 @@ describe Egui::Dialog do
     dialog = Egui::Dialog.new(title: "Sign out?",
       body: "You will need to sign in again.",
       buttons: ["Cancel"], id: "d2")
-    overlay_frame(ctx) { dialog.show(ctx) }
-    overlay_frame(ctx, time: 0.032) { dialog.show(ctx) }
+    sheets_overlay_frame(ctx) { dialog.show(ctx) }
+    sheets_overlay_frame(ctx, time: 0.032) { dialog.show(ctx) }
     result = nil
     # Top-left corner: outside the centered card.
-    overlay_frame(ctx, tap_events(Egui::Pos2.new(5.0, 5.0)), 0.048) do
+    sheets_overlay_frame(ctx, sheets_tap_events(Egui::Pos2.new(5.0, 5.0)), 0.048) do
       result = dialog.show(ctx)
     end
     result.should eq Egui::Dialog::SCRIM
@@ -109,7 +109,7 @@ describe Egui::Dialog do
     ctx = Egui::Context.new
     dialog = Egui::Dialog.new(title: "t", body: "b",
       buttons: ["a", "b", "c", "d"], id: "d3")
-    overlay_frame(ctx) { dialog.show(ctx) }
+    sheets_overlay_frame(ctx) { dialog.show(ctx) }
     dialog.button_rect("c").should_not be_nil
     dialog.button_rect("d").should be_nil
   end
@@ -131,7 +131,7 @@ describe Egui::BottomSheet do
       # (crystal_bug_reports/). Every body proc below ends the same way.
       nil
     end
-    overlay_frame(ctx) do
+    sheets_overlay_frame(ctx) do
       closed = sheet.show(ctx, &body)
     end
     closed.should be_false
@@ -144,7 +144,7 @@ describe Egui::BottomSheet do
 
     t = 0.032
     30.times do
-      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      sheets_overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
       t += 0.016
     end
     r = sheet.sheet_rect.not_nil!
@@ -160,14 +160,14 @@ describe Egui::BottomSheet do
 
     # A quiet frame: no dismissal.
     quiet = false
-    overlay_frame(ctx, time: t) { quiet = sheet.show(ctx, &body) }
+    sheets_overlay_frame(ctx, time: t) { quiet = sheet.show(ctx, &body) }
     quiet.should be_false
 
     # Tap the top-left corner — the scrim, outside the sheet. The
     # exit slide STARTS (not closed yet: the sheet animates down
     # while the caller keeps calling), then `#show` reports true the
     # frame it lands.
-    overlay_frame(ctx, tap_events(Egui::Pos2.new(5.0, 5.0)), t + 0.016) do
+    sheets_overlay_frame(ctx, sheets_tap_events(Egui::Pos2.new(5.0, 5.0)), t + 0.016) do
       quiet = sheet.show(ctx, &body)
     end
     quiet.should be_false
@@ -180,7 +180,7 @@ describe Egui::BottomSheet do
     body = ->(ui : Egui::Ui) { ui.label("Sort by"); nil }
     t = 0.016
     32.times do
-      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      sheets_overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
       t += 0.016
     end
     sheet.sheet_rect.not_nil!.bottom.should be_close(600.0, 1.0)
@@ -188,18 +188,18 @@ describe Egui::BottomSheet do
     # Dismiss (animated), then re-open: the very first frame is
     # mid-slide again (bottom edge below the screen), not a snap at
     # the settled spot.
-    overlay_frame(ctx, tap_events(Egui::Pos2.new(5.0, 5.0)), t) do
+    sheets_overlay_frame(ctx, sheets_tap_events(Egui::Pos2.new(5.0, 5.0)), t) do
       sheet.show(ctx, &body).should be_false
     end
     t += 0.016
     spent = sheet_run_exit(ctx, sheet, body, t).should_not be_nil
     t += spent * 0.016
-    overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+    sheets_overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
     sheet.sheet_rect.not_nil!.bottom.should be > 600.0
     # And it settles again.
     30.times do
       t += 0.016
-      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      sheets_overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
     end
     sheet.sheet_rect.not_nil!.bottom.should be_close(600.0, 1.0)
   end
@@ -210,7 +210,7 @@ describe Egui::BottomSheet do
     body = ->(ui : Egui::Ui) { ui.label("Filters"); nil }
     t = 0.016
     32.times do
-      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      sheets_overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
       t += 0.016
     end
     settled = sheet.sheet_rect.not_nil!
@@ -220,13 +220,13 @@ describe Egui::BottomSheet do
     # the sheet follows the finger: its bottom edge leaves the screen
     # by roughly the pulled distance.
     grab = Egui::Pos2.new(200.0, settled.top + 16.0)
-    overlay_frame(ctx, [Egui::Event.pointer_moved(grab),
+    sheets_overlay_frame(ctx, [Egui::Event.pointer_moved(grab),
       Egui::Event.pointer_pressed(grab)], t) { sheet.show(ctx, &body) }
     t += 0.016
     cur = grab
     5.times do
       cur = Egui::Pos2.new(grab.x, cur.y + 30.0)
-      overlay_frame(ctx, [Egui::Event.pointer_moved(cur)], t) do
+      sheets_overlay_frame(ctx, [Egui::Event.pointer_moved(cur)], t) do
         sheet.show(ctx, &body)
       end
       t += 0.016
@@ -239,7 +239,7 @@ describe Egui::BottomSheet do
 
     # Release: the pull (and the flick) dismisses — the animated exit
     # runs and `#show` reports closed.
-    overlay_frame(ctx, [Egui::Event.pointer_released(cur)], t) do
+    sheets_overlay_frame(ctx, [Egui::Event.pointer_released(cur)], t) do
       sheet.show(ctx, &body).should be_false
     end
     t += 0.016
@@ -252,7 +252,7 @@ describe Egui::BottomSheet do
     body = ->(ui : Egui::Ui) { ui.label("Filters"); nil }
     t = 0.016
     32.times do
-      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      sheets_overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
       t += 0.016
     end
     settled = sheet.sheet_rect.not_nil!
@@ -261,21 +261,21 @@ describe Egui::BottomSheet do
     # threshold with no flick → back to the settled spot, and `#show`
     # never reports closed.
     grab = Egui::Pos2.new(200.0, settled.top + 16.0)
-    overlay_frame(ctx, [Egui::Event.pointer_moved(grab),
+    sheets_overlay_frame(ctx, [Egui::Event.pointer_moved(grab),
       Egui::Event.pointer_pressed(grab)], t) { sheet.show(ctx, &body) }
     t += 0.016
     moved = Egui::Pos2.new(grab.x, grab.y + 10.0)
-    overlay_frame(ctx, [Egui::Event.pointer_moved(moved)], t) do
+    sheets_overlay_frame(ctx, [Egui::Event.pointer_moved(moved)], t) do
       sheet.show(ctx, &body)
     end
     t += 0.016
-    overlay_frame(ctx, [Egui::Event.pointer_released(moved)], t) do
+    sheets_overlay_frame(ctx, [Egui::Event.pointer_released(moved)], t) do
       sheet.show(ctx, &body).should be_false
     end
     t += 0.016
     closed = false
     80.times do
-      overlay_frame(ctx, time: t) { closed = sheet.show(ctx, &body) }
+      sheets_overlay_frame(ctx, time: t) { closed = sheet.show(ctx, &body) }
       t += 0.016
     end
     closed.should be_false
@@ -294,7 +294,7 @@ describe Egui::BottomSheet do
     body = ->(ui : Egui::Ui) { ui.label("x"); nil }
     t = 0.016
     40.times do
-      overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
+      sheets_overlay_frame(ctx, time: t) { sheet.show(ctx, &body) }
       t += 0.016
     end
     hr = sheet.handle_rect.not_nil!
@@ -354,14 +354,14 @@ describe Egui::PullToRefresh do
     ctx = Egui::Context.new
     idle_r = nil
     busy_r = nil
-    overlay_frame(ctx) do
+    sheets_overlay_frame(ctx) do
       ctx.window("demo") do |ui|
         idle_r = ui.pull_to_refresh(false, id: "ptr").rect
       end
     end
     idle_r.not_nil!.height.should eq 0.0
     expected_w = 0.0
-    overlay_frame(ctx) do
+    sheets_overlay_frame(ctx) do
       ctx.window("demo") do |ui|
         expected_w = ui.available_width
         busy_r = ui.pull_to_refresh(true, id: "ptr",
@@ -379,7 +379,7 @@ describe Egui::PullToRefresh do
       "spinner_size" => 32.0,
     })
     r = nil
-    overlay_frame(ctx) do
+    sheets_overlay_frame(ctx) do
       ctx.window("demo") do |ui|
         r = ui.pull_to_refresh(true, id: "ptr2").rect
       end
@@ -390,7 +390,7 @@ describe Egui::PullToRefresh do
   it "keeps the flow: content below the strip advances past it" do
     ctx = Egui::Context.new
     below = nil
-    overlay_frame(ctx) do
+    sheets_overlay_frame(ctx) do
       ctx.window("demo") do |ui|
         ui.pull_to_refresh(true, id: "ptr3")
         below = ui.label("list item").rect

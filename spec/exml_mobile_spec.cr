@@ -11,7 +11,7 @@ include Egui
 # with the other specs' screens.
 EXML_MOB_SCREEN = Rect.from_min_size(Pos2.new(0.0, 0.0), Vec2.new(400.0, 600.0))
 
-def mobile_frame(doc : Exml::Document, rt : Exml::Runtime,
+def exmlmobile_mobile_frame(doc : Exml::Document, rt : Exml::Runtime,
                  events : Array(Event) = [] of Event,
                  ctx : Context = Context.new, time : Float64 = 0.016,
                  renderer : Exml::Renderer = Exml::Renderer.new)
@@ -36,9 +36,9 @@ end
 # same (measured) rect.
 def tap(ctx : Context, renderer : Exml::Renderer,
         doc : Exml::Document, rt : Exml::Runtime, pos : Pos2) : Nil
-  2.times { mobile_frame(doc, rt, [] of Event, ctx, renderer: renderer) }
-  mobile_frame(doc, rt, [Event.pointer_pressed(pos)], ctx, 0.032, renderer)
-  mobile_frame(doc, rt, [Event.pointer_released(pos)], ctx, 0.048, renderer)
+  2.times { exmlmobile_mobile_frame(doc, rt, [] of Event, ctx, renderer: renderer) }
+  exmlmobile_mobile_frame(doc, rt, [Event.pointer_pressed(pos)], ctx, 0.032, renderer)
+  exmlmobile_mobile_frame(doc, rt, [Event.pointer_released(pos)], ctx, 0.048, renderer)
 end
 
 describe "exml_mobile" do
@@ -53,7 +53,7 @@ describe "exml_mobile" do
             <label text="body content"/>
           </screen-body>
           <bottom-nav bind="tab">
-            <nav-item icon="check" label="Controls"/>
+            <nav-item icon="exmlmobile_check" label="Controls"/>
             <nav-item icon="copy" label="Lists"/>
             <nav-item icon="up" label="Sheets"/>
           </bottom-nav>
@@ -65,7 +65,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.floats["tab"] = 0.0
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     texts = ctx.painter.commands.select(TextCmd).map(&.text)
     texts.should contain("Mobile gallery")
     texts.should contain("body content")
@@ -76,7 +76,7 @@ describe "exml_mobile" do
     doc = Exml.parse(%(
       <page id="root/root">
         <bottom-nav bind="tab">
-          <nav-item icon="check" label="Controls"/>
+          <nav-item icon="exmlmobile_check" label="Controls"/>
           <nav-item icon="copy" label="Lists"/>
           <nav-item icon="up" label="Sheets"/>
         </bottom-nav>
@@ -85,7 +85,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.floats["tab"] = 0.0
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     # tap the painted "Lists" label → the second cell
     label = ctx.painter.commands.select(TextCmd)
       .find { |c| c.text == "Lists" }.should_not be_nil
@@ -100,7 +100,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.bools["wifi"] = false
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     # the switch track paints at (30,64)…(82,96) — its center
     tap(ctx, rend, doc, rt, Pos2.new(56.0, 80.0))
     rt.bools["wifi"].should be_true
@@ -114,7 +114,7 @@ describe "exml_mobile" do
     fired = false
     rt.actions["new_item"] = ->{ fired = true }
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     # after settle the FAB circle sits at margin+radius from the
     # region bottom_right corner
     tap(ctx, rend, doc, rt, Pos2.new(EXML_MOB_SCREEN.max.x - 16.0 - 28.0,
@@ -129,7 +129,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.floats["volume"] = 6.0
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     # the stepper paints [−] value [+]: the plus glyph is the cluster
     # of strokes right of the value text — tap its bounding center
     value = ctx.painter.commands.select(TextCmd)
@@ -156,7 +156,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.bools["f_wifi"] = false
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     texts = ctx.painter.commands.select(TextCmd).map(&.text)
     texts.should contain("Wi-Fi 6")
     texts.should contain("Guest net")
@@ -178,7 +178,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.floats["page"] = 0.0
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     texts = ctx.painter.commands.select(TextCmd).map(&.text)
     texts.should contain("page 0 — swipe")
   end
@@ -197,7 +197,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.floats["page"] = 0.0
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     texts = ctx.painter.commands.select(TextCmd).map(&.text)
     texts.should contain("alpha")
     # off-screen pages are not rendered at all
@@ -207,7 +207,7 @@ describe "exml_mobile" do
     # the slot drives the strip: page 2 settled → gamma, not alpha
     rt.floats["page"] = 2.0
     t = 0.032
-    16.times { ctx = mobile_frame(doc, rt, [] of Event, ctx, t += 0.016, renderer: rend) }
+    16.times { ctx = exmlmobile_mobile_frame(doc, rt, [] of Event, ctx, t += 0.016, renderer: rend) }
     texts = ctx.painter.commands.select(TextCmd).map(&.text)
     texts.should contain("gamma")
     texts.should_not contain("alpha")
@@ -225,7 +225,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.floats["tab"] = 0.0
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     label = ctx.painter.commands.select(TextCmd)
       .find { |c| c.text == "Two" }.should_not be_nil
     tap(ctx, rend, doc, rt, Pos2.new(label.pos.x + 2, label.pos.y))
@@ -239,7 +239,7 @@ describe "exml_mobile" do
     rt = Exml::Runtime.new
     rt.strings["query"] = ""
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     texts = ctx.painter.commands.select(TextCmd).map(&.text)
     texts.should contain("Search contacts")
   end
@@ -259,7 +259,7 @@ describe "exml_mobile" do
     rt.bools["spin"] = true
     Exml.validate(doc, known_custom: Exml.widgets.keys).should be_empty
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     texts = ctx.painter.commands.select(TextCmd).map(&.text)
     texts.should contain("42%")
     texts.should contain("padded")
@@ -276,7 +276,7 @@ describe "exml_mobile" do
     Exml.validate(doc, known_custom: Exml.widgets.keys).should be_empty
     rt = Exml::Runtime.new
     ctx, rend = mobile_session
-    ctx = mobile_frame(doc, rt, renderer: rend)
+    ctx = exmlmobile_mobile_frame(doc, rt, renderer: rend)
     arcs = ctx.painter.commands.select(ArcCmd)
     arcs.size.should eq(2)
     # the centered arc sits right of the in-flow one (window padding

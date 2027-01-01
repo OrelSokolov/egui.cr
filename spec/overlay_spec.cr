@@ -8,7 +8,7 @@ require "../src/egui"
 
 OVERLAY_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
 
-def overlay_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event,
+def ovl_overlay_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event,
                   time : Float64 = 0.016, &app : Egui::Context ->)
   ctx.begin_frame(Egui::RawInput.new(OVERLAY_SCREEN, events, time))
   yield ctx
@@ -27,7 +27,7 @@ describe Egui::Overlay do
     ctx = Egui::Context.new
     bx = by = ax = ay = 0.0
     bottom_before = bottom_after = 0.0
-    overlay_frame(ctx) do |c|
+    ovl_overlay_frame(ctx) do |c|
       c.window("w") do |ui|
         ui.label("first")
         bx = ui.cursor.x
@@ -50,7 +50,7 @@ describe Egui::Overlay do
     margin = Egui::StyleBox.new(top: 5.0, right: 10.0)
     rect = nil
     2.times do |i|
-      overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
+      ovl_overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
         c.window("w") do |ui|
           rect = ui.overlay(:top_right, margin: margin, rect: region,
             id: "ov") { |o| o.button("Zoom") }.rect
@@ -67,7 +67,7 @@ describe Egui::Overlay do
     region = overlay_region
     rect = nil
     2.times do |i|
-      overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
+      ovl_overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
         c.window("w") do |ui|
           rect = ui.overlay(:center, rect: region) { |o| o.spinner }.rect
         end
@@ -84,7 +84,7 @@ describe Egui::Overlay do
     ctx.stylesheet.rule("overlay", Egui::StyleVars{"anchor" => "center"})
     rect = nil
     2.times do |i|
-      overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
+      ovl_overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
         c.window("w") do |ui|
           rect = ui.overlay(:top_right, rect: region,
             id: "ov") { |o| o.button("Zoom") }.rect
@@ -102,7 +102,7 @@ describe Egui::Overlay do
     ctx.set_id_style(Egui::Id.from("ov"), "anchor", "bottom_left")
     rect = nil
     2.times do |i|
-      overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
+      ovl_overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
         c.window("w") do |ui|
           rect = ui.overlay(:top_right, rect: region,
             id: "ov") { |o| o.button("Zoom") }.rect
@@ -118,7 +118,7 @@ describe Egui::Overlay do
     ctx = Egui::Context.new
     region = overlay_region
     2.times do |i|
-      overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
+      ovl_overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
         c.window("w") do |ui|
           ui.overlay(:center, rect: region, z: 60) do |o|
             o.button("Zoom", id: "zoom_btn")
@@ -137,7 +137,7 @@ describe Egui::Overlay do
     # Three frames: #widgets_at reads PREV-frame rects, and the button
     # only centers on the frame after the content is first measured.
     3.times do |i|
-      overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
+      ovl_overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
         c.window("w") do |ui|
           # The centered button ends up under `pos`; the background
           # target (when present) covers it too.
@@ -151,7 +151,7 @@ describe Egui::Overlay do
 
     ctx = Egui::Context.new
     3.times do |i|
-      overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
+      ovl_overlay_frame(ctx, time: 0.016 * (i + 1)) do |c|
         c.window("w") do |ui|
           ui.overlay(:center, rect: region, id: "ov",
             pass_through: true) do |o|
@@ -166,7 +166,7 @@ describe Egui::Overlay do
   it "records inspector meta with anchor/margin/z props" do
     ctx = Egui::Context.new
     ctx.inspector_enabled = true
-    overlay_frame(ctx) do |c|
+    ovl_overlay_frame(ctx) do |c|
       c.inspector.before_update
       c.window("w") do |ui|
         ui.overlay(:top_right, id: "ov") { |o| o.button("Zoom") }

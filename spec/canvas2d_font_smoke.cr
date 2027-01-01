@@ -26,7 +26,7 @@ ctx = Egui::Context.new
 ctx.fonts = fonts.not_nil!
 
 FAILED = [] of String
-def check(cond : Bool, what : String) : Nil
+def c2dfont_check(cond : Bool, what : String) : Nil
   puts "#{cond ? "ok  " : "FAIL"} #{what}"
   FAILED << what unless cond
 end
@@ -43,7 +43,7 @@ end
 ctx.end_frame
 
 w = canvas.measure_text("Hello").x
-check(w > 20.0 && w < 80.0, "measure_text(\"Hello\") at 16px ≈ #{w.round(1)}px (20..80)")
+c2dfont_check(w > 20.0 && w < 80.0, "measure_text(\"Hello\") at 16px ≈ #{w.round(1)}px (20..80)")
 
 canvas.text_baseline = :top
 canvas.fill_text("Hello", 4.0, 4.0)
@@ -56,9 +56,9 @@ ctx.end_frame
 px = ctx.textures.pixels(canvas.texture_id)
 raise "no texture" unless px
 wpx, hpx, data = px
-check(wpx == 160 && hpx == 40, "baked at canvas size #{wpx}x#{hpx}")
+c2dfont_check(wpx == 160 && hpx == 40, "baked at canvas size #{wpx}x#{hpx}")
 
-def px_at(data : Bytes, w : Int32, x : Int32, y : Int32) : Egui::Color32
+def c2dfont_px_at(data : Bytes, w : Int32, x : Int32, y : Int32) : Egui::Color32
   i = (y.to_i64 * w + x) * 4
   Egui::Color32.new(data[i], data[i + 1], data[i + 2], data[i + 3])
 end
@@ -68,18 +68,18 @@ found = 0
 red = 0
 (4..22).each do |y|
   (4...4 + w.ceil.to_i + 4).each do |x|
-    p = px_at(data, wpx, x, y)
+    p = c2dfont_px_at(data, wpx, x, y)
     next if p.a == 0
     found += 1
     red += 1 if p.r > 100 && p.g < 100
   end
 end
-check(found > 20, "glyph pixels present (#{found})")
-check(red == found, "glyph pixels are the fill color (#{red}/#{found})")
-above = (0..2).any? { |y| (0...wpx).any? { |x| px_at(data, wpx, x, y).a > 0 } }
-check(!above, "no pixels above the text band")
-below = (30...40).any? { |y| (0...wpx).any? { |x| px_at(data, wpx, x, y).a > 0 } }
-check(!below, "no pixels below the text band")
+c2dfont_check(found > 20, "glyph pixels present (#{found})")
+c2dfont_check(red == found, "glyph pixels are the fill color (#{red}/#{found})")
+above = (0..2).any? { |y| (0...wpx).any? { |x| c2dfont_px_at(data, wpx, x, y).a > 0 } }
+c2dfont_check(!above, "no pixels above the text band")
+below = (30...40).any? { |y| (0...wpx).any? { |x| c2dfont_px_at(data, wpx, x, y).a > 0 } }
+c2dfont_check(!below, "no pixels below the text band")
 
 if FAILED.empty?
   puts "RESULT: PASS"

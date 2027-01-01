@@ -3,7 +3,7 @@ require "../src/egui"
 
 VSCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero, Egui::Vec2.new(800.0, 600.0))
 
-def raw_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event, time : Float64 = 0.016)
+def tavirtual_raw_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event, time : Float64 = 0.016)
   raw = Egui::RawInput.new(VSCREEN, events, time)
   ctx.begin_frame(raw)
 end
@@ -49,7 +49,7 @@ describe Egui::TextArea do
     big = line * 15_000 # ~630 KiB > BIG_TEXT_BYTES
     text_out = nil
     3.times do
-      raw_frame(ctx)
+      tavirtual_raw_frame(ctx)
       ctx.central_panel do |ui|
         resp = ui.textarea(big, rows: 20) { |_t| }
         text_out = resp.widget_text

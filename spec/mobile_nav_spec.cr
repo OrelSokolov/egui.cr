@@ -12,14 +12,14 @@ require "../src/egui/widgets/fab"
 MOBILE_SCREEN = Egui::Rect.from_min_size(Egui::Pos2.zero,
   Egui::Vec2.new(800.0, 600.0))
 
-def mobile_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event,
+def mnav_mobile_frame(ctx : Egui::Context, events : Array(Egui::Event) = [] of Egui::Event,
                  time : Float64 = 0.016, &)
   ctx.begin_frame(Egui::RawInput.new(MOBILE_SCREEN, events, time))
   yield ctx
   ctx.end_frame
 end
 
-def click_events(at : Egui::Pos2) : Array(Egui::Event)
+def mnav_click_events(at : Egui::Pos2) : Array(Egui::Event)
   [
     Egui::Event.pointer_moved(at),
     Egui::Event.pointer_pressed(at),
@@ -33,7 +33,7 @@ describe Egui::BottomNav do
     items = ["Home", "Search", "Profile"].map { |l| Egui::BottomNav::Item.new(:check, l) }
     selected = 0
     rect = nil
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         r = ui.bottom_nav(items, selected) { |i| selected = i }
         r.changed?.should be_false
@@ -42,7 +42,7 @@ describe Egui::BottomNav do
     end
     bar = rect.not_nil!
     at = Egui::Pos2.new(bar.min.x + bar.width / 3.0 * 1.5, bar.center.y)
-    mobile_frame(ctx, click_events(at)) do
+    mnav_mobile_frame(ctx, mnav_click_events(at)) do
       ctx.window("demo") do |ui|
         r = ui.bottom_nav(items, selected) { |i| selected = i }
         r.changed?.should be_true
@@ -50,7 +50,7 @@ describe Egui::BottomNav do
     end
     selected.should eq 1
     # Same state next frame: no re-report.
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         ui.bottom_nav(items, selected) { |i| selected = i }.changed?.should be_false
       end
@@ -62,9 +62,9 @@ describe Egui::BottomNav do
     ctx = Egui::Context.new
     items = ["A", "B", "C"].map { |l| Egui::BottomNav::Item.new(:plus, l) }
     widget = Egui::BottomNav.new(items)
-    mobile_frame(ctx) { ctx.window("demo") { |ui| ui.add(widget) } }
+    mnav_mobile_frame(ctx) { ctx.window("demo") { |ui| ui.add(widget) } }
     ids1 = widget.item_ids.dup
-    mobile_frame(ctx) { ctx.window("demo") { |ui| ui.add(widget) } }
+    mnav_mobile_frame(ctx) { ctx.window("demo") { |ui| ui.add(widget) } }
     widget.item_ids.should eq ids1
   end
 
@@ -93,7 +93,7 @@ describe Egui::BottomNav do
     items = ["Home", "Search", "Profile"].map { |l| Egui::BottomNav::Item.new(:check, l) }
     widget = Egui::BottomNav.new(items)
     bar = nil
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         bar = ui.add(widget).rect
       end
@@ -124,14 +124,14 @@ describe Egui::AppBar do
     ctx = Egui::Context.new
     backed = false
     rect = nil
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         r = ui.app_bar("Inbox", back: true, on_back: ->{ backed = true; nil })
         rect = r.rect
       end
     end
     at = Egui::Pos2.new(rect.not_nil!.min.x + 20.0, rect.not_nil!.center.y)
-    mobile_frame(ctx, click_events(at)) do
+    mnav_mobile_frame(ctx, mnav_click_events(at)) do
       ctx.window("demo") do |ui|
         r = ui.app_bar("Inbox", back: true, on_back: ->{ backed = true; nil })
         r.changed?.should be_true
@@ -145,7 +145,7 @@ describe Egui::AppBar do
     hits = [] of Int32
     rect = nil
     draw = ->do
-      mobile_frame(ctx) do
+      mnav_mobile_frame(ctx) do
         ctx.window("demo") do |ui|
           r = ui.app_bar("List", id: "acts") do |bar|
             bar.action(:monitor) { hits << 0 }
@@ -161,7 +161,7 @@ describe Egui::AppBar do
     # left 40pt square of the pair, action 1 the innermost-right one.
     at0 = Egui::Pos2.new(bar.max.x - 64.0, bar.center.y)
     at1 = Egui::Pos2.new(bar.max.x - 20.0, bar.center.y)
-    mobile_frame(ctx, click_events(at0)) do
+    mnav_mobile_frame(ctx, mnav_click_events(at0)) do
       ctx.window("demo") do |ui|
         ui.app_bar("List", id: "acts") do |bar|
           bar.action(:monitor) { hits << 0 }
@@ -169,7 +169,7 @@ describe Egui::AppBar do
         end
       end
     end
-    mobile_frame(ctx, click_events(at1)) do
+    mnav_mobile_frame(ctx, mnav_click_events(at1)) do
       ctx.window("demo") do |ui|
         ui.app_bar("List", id: "acts") do |bar|
           bar.action(:monitor) { hits << 0 }
@@ -182,7 +182,7 @@ describe Egui::AppBar do
 
   it "lays out at the default 63pt and refuses a fourth action" do
     ctx = Egui::Context.new
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         # DefaultTheme ships the mobile settings skin (the debug page's
         # app_bar rule, height 63) — a bare context picks it up; apps
@@ -201,7 +201,7 @@ describe Egui::Fab do
     ctx = Egui::Context.new
     clicked = false
     rect = nil
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         r = ui.fab(:plus, id: "fab") { clicked = true }
         r.changed?.should be_false
@@ -209,7 +209,7 @@ describe Egui::Fab do
       end
     end
     at = rect.not_nil!.center
-    mobile_frame(ctx, click_events(at)) do
+    mnav_mobile_frame(ctx, mnav_click_events(at)) do
       ctx.window("demo") do |ui|
         r = ui.fab(:plus, id: "fab") { clicked = true }
         r.changed?.should be_true
@@ -229,7 +229,7 @@ describe Egui::Fab do
       "shadow_blur"  => 8.0,
     })
     rect = nil
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         rect = ui.fab(:plus, id: "styled").rect
       end
@@ -249,7 +249,7 @@ describe Egui::Fab do
 
   it "grows into the extended icon+text variant" do
     ctx = Egui::Context.new
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         r = ui.fab(:plus, "New")
         r.rect.height.should eq 56.0
@@ -261,7 +261,7 @@ describe Egui::Fab do
   it "does not catch clicks that land on its shadow" do
     ctx = Egui::Context.new
     rect = nil
-    mobile_frame(ctx) do
+    mnav_mobile_frame(ctx) do
       ctx.window("demo") do |ui|
         rect = ui.fab(:plus, id: "shadow_fab").rect
       end
@@ -269,7 +269,7 @@ describe Egui::Fab do
     # 6pt below the button — inside the default 12pt blur, outside the
     # interact rect.
     at = Egui::Pos2.new(rect.not_nil!.center.x, rect.not_nil!.max.y + 6.0)
-    mobile_frame(ctx, click_events(at)) do
+    mnav_mobile_frame(ctx, mnav_click_events(at)) do
       ctx.window("demo") do |ui|
         ui.fab(:plus, id: "shadow_fab").changed?.should be_false
       end

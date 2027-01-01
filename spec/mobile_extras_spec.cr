@@ -24,7 +24,7 @@ end
 
 # Click helpers: a tap is move+press+release in one frame; a drag is
 # press on the grab point, a move frame, then a release frame.
-def tap_events(at : Egui::Pos2) : Array(Egui::Event)
+def mextras_tap_events(at : Egui::Pos2) : Array(Egui::Event)
   [
     Egui::Event.pointer_moved(at),
     Egui::Event.pointer_pressed(at),
@@ -176,7 +176,7 @@ describe Egui::PinInput do
     first_cell = rect.not_nil!.left + 22.0 # center of cell 0
 
     # Tap the first cell: focus lands on it the NEXT frame.
-    extras_frame(ctx, tap_events(Egui::Pos2.new(first_cell, rect.not_nil!.center.y))) do
+    extras_frame(ctx, mextras_tap_events(Egui::Pos2.new(first_cell, rect.not_nil!.center.y))) do
       ctx.window("demo") do |ui|
         ui.pin_input("", count: 4, id: "pin2")
       end
@@ -221,7 +221,7 @@ describe Egui::PinInput do
       end
     end
     base = Egui::Id.from("pin3")
-    extras_frame(ctx, tap_events(Egui::Pos2.new(rect.not_nil!.left + 22.0,
+    extras_frame(ctx, mextras_tap_events(Egui::Pos2.new(rect.not_nil!.left + 22.0,
       rect.not_nil!.center.y))) do
       ctx.window("demo") do |ui|
         ui.pin_input("", count: 4, id: "pin3")
@@ -271,7 +271,7 @@ describe Egui::PinInput do
       end
     end
     base = Egui::Id.from("pin4")
-    extras_frame(ctx, tap_events(Egui::Pos2.new(rect.not_nil!.left + 22.0,
+    extras_frame(ctx, mextras_tap_events(Egui::Pos2.new(rect.not_nil!.left + 22.0,
       rect.not_nil!.center.y))) do
       ctx.window("demo") do |ui|
         ui.pin_input("", count: 4, id: "pin4")
@@ -315,7 +315,7 @@ describe Egui::PinInput do
         rect = ui.pin_input("", count: 4, id: "pin5").rect
       end
     end
-    extras_frame(ctx, tap_events(Egui::Pos2.new(rect.not_nil!.left + 22.0,
+    extras_frame(ctx, mextras_tap_events(Egui::Pos2.new(rect.not_nil!.left + 22.0,
       rect.not_nil!.center.y))) do
       ctx.window("demo") do |ui|
         ui.pin_input("", count: 4, id: "pin5")
@@ -380,7 +380,7 @@ describe Egui::RatingBar do
     star_w = 28.0 + 4.0
     third = Egui::Pos2.new(r.left + 2 * star_w + 14.0, r.center.y)
     value = 0.0
-    extras_frame(ctx, tap_events(third)) do
+    extras_frame(ctx, mextras_tap_events(third)) do
       ctx.window("demo") do |ui|
         res = ui.rating_bar(0.0, id: "rb2") do |v|
           value = v
@@ -404,7 +404,7 @@ describe Egui::RatingBar do
     star_w = 28.0 + 4.0
     # The left quarter of the second star → 1.5.
     at = Egui::Pos2.new(r.left + 1 * star_w + 7.0, r.center.y)
-    extras_frame(ctx, tap_events(at)) do
+    extras_frame(ctx, mextras_tap_events(at)) do
       ctx.window("demo") do |ui|
         res = ui.rating_bar(0.0, step: 0.5, id: "rb3") { |v| }
         res.widget_value.should eq 1.5

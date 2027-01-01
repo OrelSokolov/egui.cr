@@ -647,24 +647,24 @@ describe "phase 1 widgets" do
 
     # frame 1: learn the rect
     raw_frame(ctx, time: 0.016)
-    widget_ui(ctx).checkbox(value, "check") { |v| value = v }
+    widget_ui(ctx).checkbox(value, "core_check") { |v| value = v }
     ctx.end_frame
     raw_frame(ctx, time: 0.016)
     ui = widget_ui(ctx)
-    resp = ui.checkbox(value, "check") { |v| value = v }
+    resp = ui.checkbox(value, "core_check") { |v| value = v }
     center = resp.rect.center
     ctx.end_frame
 
     # frame 3: press
     raw_frame(ctx, events: [Egui::Event.pointer_moved(center.not_nil!),
       Egui::Event.pointer_pressed(center.not_nil!)], time: 0.032)
-    widget_ui(ctx).checkbox(value, "check") { |v| value = v }
+    widget_ui(ctx).checkbox(value, "core_check") { |v| value = v }
     ctx.end_frame
     value.should be_false
 
     # frame 4: release — the click lands and the block fires
     raw_frame(ctx, events: [Egui::Event.pointer_released(center.not_nil!)], time: 0.048)
-    resp = widget_ui(ctx).checkbox(value, "check") { |v| value = v }
+    resp = widget_ui(ctx).checkbox(value, "core_check") { |v| value = v }
     ctx.end_frame
     resp.changed?.should be_true
     value.should be_true
@@ -1254,7 +1254,7 @@ describe "phase 2 widgets" do
     rect.height.should be > 60.0
     rect.height.should be > rect.width
 
-    # the check icon = 2 line segments; their vertical center must sit
+    # the core_check icon = 2 line segments; their vertical center must sit
     # ABOVE the label's glyph center (painter text pos.y), both inside
     # the button rect
     lines = ctx.painter.commands.select(Egui::LineCmd)
@@ -1546,9 +1546,9 @@ describe "rich text & wrapping (phase 4)" do
       Egui::RichText.new("warn").color(red).underline)
     ctx.end_frame
 
-    text_cmd = ctx.painter.commands.select(Egui::TextCmd).first
-    text_cmd.text.should eq("warn")
-    text_cmd.color.should eq(red)
+    core_text_cmd = ctx.painter.commands.select(Egui::TextCmd).first
+    core_text_cmd.text.should eq("warn")
+    core_text_cmd.color.should eq(red)
     # underline emitted as a LineCmd
     ctx.painter.commands.select(Egui::LineCmd).size.should eq(1)
   end

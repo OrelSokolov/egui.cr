@@ -19,7 +19,7 @@ require "../src/egui/driver/rlottie"
 
 ASSET = File.read("#{__DIR__}/../assets/lottie/spinner.json")
 
-def coverage(buf : Bytes) : Float64
+def lottie_coverage(buf : Bytes) : Float64
   covered = buf.each_slice(4).count { |(_, _, _, a)| a > 8 }
   covered.to_f64 / (buf.size / 4)
 end
@@ -54,7 +54,7 @@ if (anim.duration - 1.0).abs > 1e-9
   fails += 1
 end
 
-# 2. Frame 0 renders: sane coverage, un-premultiplied straight alpha
+# 2. Frame 0 renders: sane lottie_coverage, un-premultiplied straight alpha
 # (a==0 pixels must carry zeroed RGB — the premul contract).
 W = 256
 H = 256
@@ -63,9 +63,9 @@ unless anim.render(0, f0, W, H)
   puts "FAIL: render(0) returned false"
   fails += 1
 end
-cov0 = coverage(f0)
+cov0 = lottie_coverage(f0)
 if cov0 < 0.05 || cov0 > 0.5
-  puts "FAIL: frame 0 coverage #{cov0.round(3)} out of band"
+  puts "FAIL: frame 0 lottie_coverage #{cov0.round(3)} out of band"
   fails += 1
 end
 f0.each_slice(4) do |(r, g, b, a)|

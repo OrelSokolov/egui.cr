@@ -37,7 +37,7 @@ def textcss_frame(ctx : Egui::Context,
   ctx.end_frame
 end
 
-def text_cmd(ctx : Egui::Context, needle : String) : Egui::TextCmd?
+def labelcss_text_cmd(ctx : Egui::Context, needle : String) : Egui::TextCmd?
   ctx.painter.commands.select(Egui::TextCmd)
     .find { |t| t.text.includes?(needle) }
 end
@@ -47,7 +47,7 @@ describe "label CSS text properties" do
     ctx = Egui::Context.new
     ctx.stylesheet.rule("label", Egui::StyleVars{"text_transform" => "uppercase"})
     textcss_frame(ctx) { |c| c.central_panel { |ui| ui.label("Мир Hello") } }
-    cmd = text_cmd(ctx, "МИР HELLO").should_not be_nil
+    cmd = labelcss_text_cmd(ctx, "МИР HELLO").should_not be_nil
     cmd.not_nil!.text.should eq("МИР HELLO")
   end
 
@@ -55,37 +55,37 @@ describe "label CSS text properties" do
     ctx = Egui::Context.new
     ctx.stylesheet.rule("label", Egui::StyleVars{"text_transform" => "lowercase"})
     textcss_frame(ctx) { |c| c.central_panel { |ui| ui.label("AbC") } }
-    text_cmd(ctx, "abc").not_nil!.text.should eq("abc")
+    labelcss_text_cmd(ctx, "abc").not_nil!.text.should eq("abc")
 
     ctx2 = Egui::Context.new
     ctx2.stylesheet.rule("label", Egui::StyleVars{"text_transform" => "capitalize"})
     textcss_frame(ctx2) { |c| c.central_panel { |ui| ui.label("foo bar") } }
-    text_cmd(ctx2, "Foo Bar").not_nil!.text.should eq("Foo Bar")
+    labelcss_text_cmd(ctx2, "Foo Bar").not_nil!.text.should eq("Foo Bar")
   end
 
   it "text_transform: capitalize leaves the rest of each word (CSS rule)" do
     ctx = Egui::Context.new
     ctx.stylesheet.rule("label", Egui::StyleVars{"text_transform" => "capitalize"})
     textcss_frame(ctx) { |c| c.central_panel { |ui| ui.label("fooBar") } }
-    text_cmd(ctx, "FooBar").not_nil!.text.should eq("FooBar")
+    labelcss_text_cmd(ctx, "FooBar").not_nil!.text.should eq("FooBar")
   end
 
   it "font_style: italic routes the runs through the italic face" do
     ctx = Egui::Context.new
     ctx.stylesheet.rule("label", Egui::StyleVars{"font_style" => "italic"})
     textcss_frame(ctx) { |c| c.central_panel { |ui| ui.label("Tilted") } }
-    text_cmd(ctx, "Tilted").not_nil!.italic?.should be_true
+    labelcss_text_cmd(ctx, "Tilted").not_nil!.italic?.should be_true
   end
 
   it "letter_spacing reaches the TextCmd and widens the galley" do
     plain = Egui::Context.new
     textcss_frame(plain) { |c| c.central_panel { |ui| ui.label("spaced text") } }
-    w_plain = text_cmd(plain, "spaced text").not_nil!
+    w_plain = labelcss_text_cmd(plain, "spaced text").not_nil!
 
     ctx = Egui::Context.new
     ctx.stylesheet.rule("label", Egui::StyleVars{"letter_spacing" => 2.0})
     textcss_frame(ctx) { |c| c.central_panel { |ui| ui.label("spaced text") } }
-    cmd = text_cmd(ctx, "spaced text").not_nil!
+    cmd = labelcss_text_cmd(ctx, "spaced text").not_nil!
     cmd.letter_spacing.should eq(2.0)
     # tracking widens the row: 11 gaps × 2px at least — the galley was
     # measured under the same spacing, so the label's rect grows too.
@@ -98,7 +98,7 @@ describe "label CSS text properties" do
     textcss_frame(ctx) do |c|
       c.central_panel { |ui| ui.box(:column, style_class: "ell", width: 60) { |b| b.label("very long truncated text", wrap: false) } }
     end
-    cmd = text_cmd(ctx, "…").should_not be_nil
+    cmd = labelcss_text_cmd(ctx, "…").should_not be_nil
     t = cmd.not_nil!.text
     t.ends_with?("…").should be_true
     t.size.should be < "very long truncated text".size
@@ -109,20 +109,20 @@ describe "label CSS text properties" do
     textcss_frame(ctx) do |c|
       c.central_panel { |ui| ui.box(:column, width: 60) { |b| b.label("very long truncated text", wrap: false) } }
     end
-    text_cmd(ctx, "very long truncated text").not_nil!
+    labelcss_text_cmd(ctx, "very long truncated text").not_nil!
   end
 end
 
 describe "scoped-ancestor hover (.tile:hover .tile-name)" do
   it "a hovered scoped box flips the descendant label's text color" do
     ctx = hover_scope_frames(Egui::Pos2.new(100.0, 200.0))
-    cmd = text_cmd(ctx, "tile name").not_nil!
+    cmd = labelcss_text_cmd(ctx, "tile name").not_nil!
     cmd.color.should eq(Egui::Color32.rgb(79, 70, 229))
   end
 
   it "pointer elsewhere leaves the base color" do
     ctx = hover_scope_frames(Egui::Pos2.new(350.0, 380.0))
-    cmd = text_cmd(ctx, "tile name").not_nil!
+    cmd = labelcss_text_cmd(ctx, "tile name").not_nil!
     cmd.color.should_not eq(Egui::Color32.rgb(79, 70, 229))
   end
 
@@ -137,7 +137,7 @@ describe "scoped-ancestor hover (.tile:hover .tile-name)" do
         end
       }
     } }
-    cmd = text_cmd(ctx, "tile name").not_nil!
+    cmd = labelcss_text_cmd(ctx, "tile name").not_nil!
     cmd.color.should eq(ctx.style.visuals.text_color)
   end
 end

@@ -10,7 +10,7 @@ def weight_frame(ctx : Egui::Context, &app : Egui::Context ->)
   ctx.end_frame
 end
 
-def text_cmd(ctx : Egui::Context, needle : String) : Egui::TextCmd?
+def fontweight_text_cmd(ctx : Egui::Context, needle : String) : Egui::TextCmd?
   ctx.painter.commands.select(Egui::TextCmd)
     .find { |t| t.text.includes?(needle) }
 end
@@ -24,8 +24,8 @@ describe "CSS font_weight" do
         ui.rich(Egui::RichText.new("Bold").bold)
       end
     end
-    text_cmd(ctx, "Plain").not_nil!.bold?.should be_false
-    text_cmd(ctx, "Bold").not_nil!.bold?.should be_true
+    fontweight_text_cmd(ctx, "Plain").not_nil!.bold?.should be_false
+    fontweight_text_cmd(ctx, "Bold").not_nil!.bold?.should be_true
   end
 
   it "a label class rule >= 600 bolds the text" do
@@ -34,21 +34,21 @@ describe "CSS font_weight" do
     weight_frame(ctx) do |c|
       c.central_panel { |ui| ui.label("Heavy") }
     end
-    text_cmd(ctx, "Heavy").not_nil!.bold?.should be_true
+    fontweight_text_cmd(ctx, "Heavy").not_nil!.bold?.should be_true
   end
 
   it "a rule < 600 stays normal (500), and unbolds a .bold label (400)" do
     ctx = Egui::Context.new
     ctx.stylesheet.rule("label", Egui::StyleVars{"font_weight" => 500.0})
     weight_frame(ctx) { |c| c.central_panel { |ui| ui.label("Mid") } }
-    text_cmd(ctx, "Mid").not_nil!.bold?.should be_false
+    fontweight_text_cmd(ctx, "Mid").not_nil!.bold?.should be_false
 
     ctx2 = Egui::Context.new
     ctx2.stylesheet.rule("label", Egui::StyleVars{"font_weight" => 400.0})
     weight_frame(ctx2) do |c|
       c.central_panel { |ui| ui.rich(Egui::RichText.new("Unbold").bold) }
     end
-    text_cmd(ctx2, "Unbold").not_nil!.bold?.should be_false
+    fontweight_text_cmd(ctx2, "Unbold").not_nil!.bold?.should be_false
   end
 
   it "a per-element override bolds one label (>= 600 beats markup too)" do
@@ -57,7 +57,7 @@ describe "CSS font_weight" do
     weight_frame(ctx) { |c| c.central_panel { |ui| id = ui.label("Solo").id } }
     ctx.set_id_style(id.not_nil!, "font_weight", 800.0)
     weight_frame(ctx) { |c| c.central_panel { |ui| ui.label("Solo") } }
-    text_cmd(ctx, "Solo").not_nil!.bold?.should be_true
+    fontweight_text_cmd(ctx, "Solo").not_nil!.bold?.should be_true
   end
 
   it "bolds a RichLabel through a per-element override (markup base too)" do
@@ -70,7 +70,7 @@ describe "CSS font_weight" do
     weight_frame(ctx) do |c|
       c.central_panel { |ui| ui.add(Egui::RichLabel.new("RL text", id: "rlw")) }
     end
-    text_cmd(ctx, "RL text").not_nil!.bold?.should be_true
+    fontweight_text_cmd(ctx, "RL text").not_nil!.bold?.should be_true
   end
 
   it "bolds button/checkbox text via class rules or element overrides" do
@@ -82,7 +82,7 @@ describe "CSS font_weight" do
         ui.checkbox(false, "CbW", id: "cw")
       end
     end
-    text_cmd(ctx, "BtnW").not_nil!.bold?.should be_true
+    fontweight_text_cmd(ctx, "BtnW").not_nil!.bold?.should be_true
 
     ctx2 = Egui::Context.new
     cid = nil
@@ -91,7 +91,7 @@ describe "CSS font_weight" do
     end
     ctx2.set_id_style(cid.not_nil!, "font_weight", 700.0)
     weight_frame(ctx2) { |c| c.central_panel { |ui| ui.checkbox(false, "CbSolo", id: "cs") } }
-    text_cmd(ctx2, "CbSolo").not_nil!.bold?.should be_true
+    fontweight_text_cmd(ctx2, "CbSolo").not_nil!.bold?.should be_true
   end
 
   it "clamps the weight to the 100..900 ladder in apply_over" do
