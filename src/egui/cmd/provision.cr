@@ -241,7 +241,10 @@ module Egui
           conf = ["--host=#{target.yaml_host}"] + conf if target.yaml_host
           Cmd.run_args("./configure", conf, cwd: tree)
           Cmd.run_args("make", ["-j8"], cwd: tree)
-          built = Dir[File.join(tree, "**", "libgc.a")].sort
+          # .libs is a HIDDEN dir — Crystal's ** glob does not descend
+          # into it, so the libtool artifact is probed explicitly
+          built = (Dir[File.join(tree, ".libs", "libgc.a")] +
+                   Dir[File.join(tree, "**", "libgc.a")]).sort
           raise "gc build produced no libgc.a" if built.empty?
           FileUtils.cp(built.last, gc_a)
         end
@@ -257,7 +260,8 @@ module Egui
           conf = ["--host=#{target.yaml_host}"] + conf if target.yaml_host
           Cmd.run_args("./configure", conf, cwd: tree)
           Cmd.run_args("make", ["-j8"], cwd: tree)
-          built = Dir[File.join(tree, "**", "libpcre2-8.a")].sort
+          built = (Dir[File.join(tree, ".libs", "libpcre2-8.a")] +
+                   Dir[File.join(tree, "**", "libpcre2-8.a")]).sort
           raise "pcre2 build produced no libpcre2-8.a" if built.empty?
           FileUtils.cp(built.last, pcre2_a)
         end
