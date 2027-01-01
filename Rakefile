@@ -438,6 +438,9 @@ task "build:native" => ARCHIVES.keys + [MINAUDIO_LIB] +
 # so its build is a plain crystal build of tools/octo.cr.
 desc "Compile bin/octo (from tools/octo.cr)"
 task "build:cli" do
+  # bin/ is gitignored — a fresh checkout (CI) has no bin/ for ld to
+  # write bin/octo into.
+  FileUtils.mkdir_p("bin")
   sh "crystal build tools/octo.cr -o bin/octo"
 end
 
@@ -726,9 +729,13 @@ def build_examples(names, opt_flags, label)
     # CVMetalTextureCache lives there).
     ft_libs = %x{pkg-config --libs-only-L freetype2 2>/dev/null}.strip
     ft_libs = "-L/opt/homebrew/lib" if ft_libs.empty?
+    # FFmpeg is keg-only (brew: /opt/homebrew/opt/ffmpeg/lib — outside
+    # ld's default search); the video example's @[Link]s need the -L.
+    ff_libs = %x{pkg-config --libs-only-L libavutil 2>/dev/null}.strip
+    ff_libs = "-L/opt/homebrew/opt/ffmpeg/lib" if ff_libs.empty?
     gfx_fw = METAL ? "Metal" : "OpenGL"
     cv_fw = METAL ? " -framework CoreVideo" : ""
-    lib_flag = "#{lib_flag} #{ft_libs} -framework Cocoa " \
+    lib_flag = "#{lib_flag} #{ft_libs} #{ff_libs} -framework Cocoa " \
                "-framework #{gfx_fw} -framework QuartzCore " \
                "-framework AVFoundation -framework CoreMedia " \
                "-framework IOKit#{cv_fw}"

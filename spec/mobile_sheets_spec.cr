@@ -20,6 +20,12 @@ def overlay_frame(ctx : Egui::Context,
   ctx.begin_frame(Egui::RawInput.new(SHEET_SCREEN, events, time))
   yield ctx
   ctx.end_frame
+  # CI diagnostics (the Linux runner saw the app screen twice the
+  # SHEET_SCREEN width): print the rects once per frame while the
+  # platform delta is being hunted; remove when green.
+  if ENV["SHEETS_PROBE"]?
+    STDERR.puts "SHEETS_PROBE input=#{ctx.input.screen_rect} app=#{ctx.app_screen_rect} safe=#{ctx.safe_area}"
+  end
 end
 
 def tap_events(at : Egui::Pos2) : Array(Egui::Event)

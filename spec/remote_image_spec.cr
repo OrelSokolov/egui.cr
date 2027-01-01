@@ -60,6 +60,15 @@ def ri_pump : Nil
   8.times { Fiber.yield }
 end
 
+# Straggler fetch fibers of EARLIER specs complete during OUR pump on
+# the Linux scheduler and bump the shared delivered counter (the CI
+# runner saw take_delivered == 7 here) — run the queue dry and drain
+# before the scenario counts its own single fetch.
+def ri_quiesce : Nil
+  64.times { break unless Egui::Http.pending?; Fiber.yield }
+  Egui::Http.take_delivered
+end
+
 def ri_restore : Nil
   # Drain any fetch fiber a failed assertion left un-run, then reset
   # the seams (the fetcher is still the fake at this point — safe).
@@ -71,6 +80,7 @@ end
 
 describe Egui::RemoteImage do
   it "shows a placeholder, then the texture once bytes land — one fetch" do
+    ri_quiesce
     Egui::ImageCodec.use(RICodec.new)
     fetches = [] of String
     Egui::Http.use_fetcher do |url, _headers|
