@@ -170,10 +170,12 @@ jobs:
             yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" \
               "$(echo "$p" | tr / ';')" > /dev/null
           done
-          # the header the miniaudio AAudio backend needs — fail HERE
-          # with a clear message, not three jobs later
-          test -f "$SDK/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/AAudio/AAudio.h" \
-            || { echo "NDK sysroot misses AAudio/AAudio.h"; ls "$SDK/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" | head; exit 1; }
+          # the header the miniaudio AAudio backend needs (the sysroot
+          # spells the DIR lowercase: aaudio/AAudio.h — what macOS
+          # APFS case-insensitivity used to hide) — fail HERE with a
+          # clear message, not three jobs later
+          test -f "$SDK/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aaudio/AAudio.h" \
+            || { echo "NDK sysroot misses aaudio/AAudio.h"; exit 1; }
 
       - name: Build octo CLI
         run: rake build:cli
