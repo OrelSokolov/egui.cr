@@ -37,6 +37,15 @@ module Egui
       SQLITE_URL  = "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip"
       OPENSSL_URL = "https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz"
       YAML_URL    = "https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz"
+      # The Android static runtimes (-lgc -lpcre2-8 -levent): the
+      # historical etc/arm64-v8a caches came from these sources (the
+      # tmp/android/build_deps_mac.sh recipe). Provisioned for the
+      # android target only (fresh checkouts — CI).
+      GC_URL        = "https://github.com/bdwgc/bdwgc/releases/download/v8.2.2/gc-8.2.2.tar.gz"
+      ATOMIC_OPS_URL = "https://github.com/bdwgc/libatomic_ops/releases/download/v7.6.14/libatomic_ops-7.6.14.tar.gz"
+      PCRE2_URL     = "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.42/pcre2-10.42.tar.gz"
+      LIBEVENT_SHA  = "8f47d8de281b877450474734594fdc0a60ee35d1"
+      LIBEVENT_URL  = "https://github.com/libevent/libevent/archive/#{LIBEVENT_SHA}.tar.gz"
 
       # One target's build parameters: where artifacts and build trees
       # live, which compiler/archiver to drive and with which flags,
@@ -53,6 +62,12 @@ module Egui
         getter ossl_flags : Array(String)
         getter ossl_env : Hash(String, String)?
         getter yaml_host : String?
+        # The NDK cross-target extras (gc/pcre2/libevent — the -lgc
+        # -lpcre2-8 -levent runtimes the .so link pulls): android only,
+        # nil elsewhere (the iOS/host stacks don't link them).
+        getter ndk_dir : String?
+        getter api : String?
+        getter abi : String?
 
         def initialize(@id : String, @libs_dir : String, @src_dir : String,
                        @cc : String, @ar : String,
@@ -60,7 +75,9 @@ module Egui
                        @ossl_configure : Array(String),
                        @ossl_flags : Array(String) = [] of String,
                        @ossl_env : Hash(String, String)? = nil,
-                       @yaml_host : String? = nil)
+                       @yaml_host : String? = nil,
+                       @ndk_dir : String? = nil, @api : String? = nil,
+                       @abi : String? = nil)
         end
       end
 
@@ -79,7 +96,7 @@ module Egui
           ["-D__ANDROID_API__=#{api}"],
           {"ANDROID_NDK_ROOT" => ndk_dir,
            "PATH" => "#{File.dirname(cc)}:#{ENV["PATH"]? || ""}"},
-          triple
+          triple, ndk_dir, api.to_s, "arm64-v8a"
         )
       end
 
@@ -200,6 +217,78 @@ module Egui
           Cmd.run_args(target.cc, target.cflags + ["-O2", "-fPIC",
                        "-I#{File.join(ossl_prefix, "include")}",
                        "-c", shim_c, "-o", shim_o])
+        end
+
+        # gc: bdwgc 8.2.2 + the BUNDLED libatomic_ops (a ../ sibling
+        # symlink, exactly the tmp/android/build_deps_mac.sh shape) —
+        # autotools against the target.
+        gc_a = File.join(target.libs_dir, "libgc.a")
+        if want.call("gc") && target.ndk_dir && !File.file?(gc_a)
+          ensure_tree(dl, "libatomic_ops-7.6.14",
+            "libatomic_ops-7.6.14.tar.gz", ATOMIC_OPS_URL)
+          tree = fresh_copy(dl, target, "gc-8.2.2", "gc-8.2.2.tar.gz", GC_URL)
+          link = File.join(tree, "libatomic_ops")
+          File.delete(link) if File.symlink?(link) || File.file?(link)
+          File.symlink("../../libatomic_ops-7.6.14", link)
+          conf = ["--disable-shared", "--enable-static", "--disable-docs",
+                  "--disable-gcj-support", "ac_cv_func_memcpy=yes",
+                  "CC=#{target.cc}",
+                  "CFLAGS=#{(target.cflags + ["-O2", "-fPIC"]).join(' ')}"]
+          conf = ["--host=#{target.yaml_host}"] + conf if target.yaml_host
+          Cmd.run_args("./configure", conf, cwd: tree)
+          Cmd.run_args("make", ["-j8"], cwd: tree)
+          built = Dir[File.join(tree, "**", "libgc.a")].sort
+          raise "gc build produced no libgc.a" if built.empty?
+          FileUtils.cp(built.last, gc_a)
+        end
+
+        # pcre2 10.42: 8-bit + unicode + jit (the -Duse_pcre2 contract).
+        pcre2_a = File.join(target.libs_dir, "libpcre2-8.a")
+        if want.call("pcre2") && target.ndk_dir && !File.file?(pcre2_a)
+          tree = fresh_copy(dl, target, "pcre2-10.42", "pcre2-10.42.tar.gz", PCRE2_URL)
+          conf = ["--disable-shared", "--enable-static", "--enable-jit",
+                  "--enable-unicode", "--disable-pcre2-16", "--disable-pcre2-32",
+                  "CC=#{target.cc}",
+                  "CFLAGS=#{(target.cflags + ["-O2", "-fPIC"]).join(' ')}"]
+          conf = ["--host=#{target.yaml_host}"] + conf if target.yaml_host
+          Cmd.run_args("./configure", conf, cwd: tree)
+          Cmd.run_args("make", ["-j8"], cwd: tree)
+          built = Dir[File.join(tree, "**", "libpcre2-8.a")].sort
+          raise "pcre2 build produced no libpcre2-8.a" if built.empty?
+          FileUtils.cp(built.last, pcre2_a)
+        end
+
+        # libevent @ 8f47d8de (that commit fixes its Android build):
+        # cmake through the NDK toolchain file, static, everything
+        # optional disabled.
+        event_a = File.join(target.libs_dir, "libevent.a")
+        if want.call("event") && target.ndk_dir && !File.file?(event_a)
+          ndk = target.ndk_dir
+          api = target.api
+          abi = target.abi
+          raise "event recipe: not an NDK target" unless ndk && api && abi
+          cmake = Cmd.which("cmake") ||
+                  raise "event recipe: no cmake on PATH (brew install cmake / apt-get install cmake)"
+          tree = fresh_copy(dl, target, "libevent-#{LIBEVENT_SHA}",
+            "#{LIBEVENT_SHA}.tar.gz", LIBEVENT_URL)
+          bdir = File.join(target.src_dir, "b-libevent-#{target.id}")
+          FileUtils.rm_rf(bdir)
+          Dir.mkdir_p(bdir)
+          Cmd.run_args(cmake, ["..", "-G", "Unix Makefiles",
+            "-DCMAKE_TOOLCHAIN_FILE=#{File.join(ndk, "build", "cmake", "android.toolchain.cmake")}",
+            "-DANDROID_ABI=#{abi}", "-DANDROID_PLATFORM=android-#{api}",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_INSTALL_PREFIX=#{File.expand_path(File.join(target.src_dir, "libevent-install"))}",
+            "-DBUILD_SHARED_LIBS=OFF", "-DEVENT__LIBRARY_TYPE=STATIC",
+            "-DEVENT__DISABLE_OPENSSL=ON", "-DEVENT__DISABLE_MBEDTLS=ON",
+            "-DEVENT__DISABLE_TESTS=ON", "-DEVENT__DISABLE_SAMPLES=ON",
+            "-DEVENT__DISABLE_REGRESS=ON", "-DEVENT__DISABLE_BENCHMARK=ON"],
+            cwd: bdir)
+          Cmd.run_args("make", ["-j8", "install"], cwd: bdir)
+          built = Dir[File.join(target.src_dir, "libevent-install",
+                                "**", "libevent.a")].sort
+          raise "libevent build produced no libevent.a" if built.empty?
+          FileUtils.cp(built.last, event_a)
         end
 
         # fixed link order, whatever subset was requested

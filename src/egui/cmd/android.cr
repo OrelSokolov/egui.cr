@@ -220,6 +220,8 @@ module Egui
                 "-o", so, app_o, sokol_o, nanosvg_o] + statics +
                 c_ext + extra_libs + video_inputs + [
                 "-L#{File.join(framework_dir, "etc", "arm64-v8a")}",
+                # the AppLibs-provisioned runtimes (fresh checkouts)
+                "-L#{File.join(framework_dir, "etc", "arm64-v8a", "android-libs")}",
                 "-lgc", "-lpcre2-8", "-levent",
                 "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lz",
                 "-lcamera2ndk", "-lmediandk", "-laaudio", "-lOpenSLES",
