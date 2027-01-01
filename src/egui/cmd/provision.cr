@@ -286,6 +286,9 @@ module Egui
             "-DCMAKE_TOOLCHAIN_FILE=#{File.join(ndk, "build", "cmake", "android.toolchain.cmake")}",
             "-DANDROID_ABI=#{abi}", "-DANDROID_PLATFORM=android-#{api}",
             "-DCMAKE_BUILD_TYPE=Release",
+            # the pinned libevent predates cmake 4: the runner's cmake
+            # removed the <3.5 compatibility (its own suggested opt-in)
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
             "-DCMAKE_INSTALL_PREFIX=#{File.expand_path(File.join(target.src_dir, "libevent-install"))}",
             "-DBUILD_SHARED_LIBS=OFF", "-DEVENT__LIBRARY_TYPE=STATIC",
             "-DEVENT__DISABLE_OPENSSL=ON", "-DEVENT__DISABLE_MBEDTLS=ON",
