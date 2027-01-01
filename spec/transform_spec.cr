@@ -192,11 +192,18 @@ describe "Ui#box transform" do
     tilted_rect = nil
     xf_frame(ctx, 0.0) do |c|
       ui = Egui::Ui.new(c, Egui::Id.from("xf-root"), XF_SCREEN)
-      ui.box(transform: "none") { |b| b.label("plain") }
+      # the SAME text as the tilted frame below — the box hugs its
+      # label, so different labels would compare widths, not the
+      # transform's effect on layout
+      ui.box(transform: "none") { |b| b.label("tilt") }
       plain_rect = ui.min_rect
     end
     xf_frame(ctx, 0.0) do |c|
-      ui = Egui::Ui.new(c, Egui::Id.from("xf-root"), XF_SCREEN)
+      # a DIFFERENT root id from the plain frame above: the same id
+      # would let the second frame hit the paint cache minted by the
+      # first one and the comparison would measure cache replay, not
+      # the transform (Ui#add's replay keeps the cached shape)
+      ui = Egui::Ui.new(c, Egui::Id.from("xf-tilt"), XF_SCREEN)
       ui.box(transform: "rotate(8deg)") { |b| b.label("tilt") }
       tilted_rect = ui.min_rect
     end
@@ -281,9 +288,12 @@ describe "Ui#box transform" do
       ui.label("after")
     end
     _cmds, layers = ctx.painter.take_bucket(0).not_nil!
-    # the lifted box's label rides layer 7, the later sibling stays base
+    # the lifted box's label rides the layer the CSS number maps to —
+    # the document mapping shifts by one (n → n + 1, see Ui#box's
+    # lift comment: negative z goes below the ambient content layer),
+    # the later sibling stays base
     i_up = ctx.painter.commands.index(&.is_a?(Egui::TextCmd))
-    layers[i_up.not_nil!].should eq 7
+    layers[i_up.not_nil!].should eq 8
     ctx.painter.layer = Egui::Order::Background.z
   end
 

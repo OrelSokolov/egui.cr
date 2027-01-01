@@ -1391,6 +1391,7 @@ module Egui
                     "#{selector.inspect} — rule ignored"
         return self
       end
+      vars = expand_box_shorthand(vars)
       compiled.each do |target|
         path, state = target[:path], target[:state]
         if path.nil?
@@ -1415,6 +1416,33 @@ rule ignored"
       end
       drop_resolve_cache!
       self
+    end
+
+    # The CSS box shorthands (`padding`, `margin`) expand into the
+    # per-side keys the cascade merges (`StyleVars#box` reads
+    # `padding.left` etc.), in declaration order — otherwise side keys
+    # of an earlier rule would structurally beat the shorthand of a
+    # later one, regardless of cascade order (CSS: a later declaration
+    # wins, shorthand or longhand alike). The scalar stays in the bag
+    # too: `StyleVars#f64("padding")` readers (and the `tree` dump)
+    # predate the expansion, and `#box` only consults the scalar as a
+    # per-side fallback, so a side key always wins over it — keeping it
+    # cannot flip a box result.
+    private def expand_box_shorthand(
+        vars : Hash(String, StyleValue)) : Hash(String, StyleValue)
+      return vars unless vars.has_key?("padding") || vars.has_key?("margin")
+      out = StyleVars.new
+      vars.each do |k, v|
+        if (k == "padding" || k == "margin") && v.is_a?(Float64)
+          out[k] = v
+          {"top", "right", "bottom", "left"}.each do |sd|
+            out["#{k}.#{sd}"] = v
+          end
+        else
+          out[k] = v
+        end
+      end
+      out
     end
 
     # The class+state vars, merged in two cascade layers and cached:

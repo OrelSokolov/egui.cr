@@ -150,12 +150,14 @@ module Egui
       preset_linked = @preset.try { |p| !p[1].empty? }
       linked = preset_linked || @rich.text.includes?("](")
       return nil if state == "hover" && linked
-      # Inert but linked (touch): there are no hover frames to lean
-      # on, so the press and release frames of a tap must run for
-      # real — clicked? fires on the release and link_at needs the
-      # live galley. The frames BETWEEN them (the scroll drag) stay
-      # cached.
-      return nil if !selectable && linked &&
+      # Linked labels: the press and release frames of a tap must run
+      # for real — clicked? fires on the release and link_at needs the
+      # live galley (open_link_on_click runs on the live path only;
+      # cache_replay has no link dispatch). Selectable desktop labels
+      # need the same exemption as inert touch ones — the selection
+      # gesture paints through the same live path (paint), the frames
+      # BETWEEN press and release (the scroll drag) stay cached.
+      return nil if linked &&
                     (ctx.input.pointer_pressed? ||
                      ctx.input.pointer_released?)
       style = effective_style(ui, id)
@@ -171,13 +173,14 @@ module Egui
     # #ui's non-paint side effects: the text cursor over hovered labels
     # and the cell's re-registration — a paint-cache replay must keep
     # the galley hit-testable for the global selection gesture.
-    def cache_replay(ui : Ui, response : Response) : Nil
-      return unless selectable?(ui.ctx)
+    def cache_replay(ui : Ui, response : Response) : Response
+      return response unless selectable?(ui.ctx)
       ui.ctx.set_cursor_icon(Egui::CursorIcon::Text) if response.hovered?
       # response.id, NOT cache_id(ui) — the replay minted this widget's
       # id span already, so peeking the next id would hand back the
       # SIBLING below (see Label#cache_replay).
       ui.ctx.text_selection.reregister(response.id, response.rect)
+      response
     end
 
     def inspector_label : String?

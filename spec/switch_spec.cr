@@ -49,13 +49,17 @@ describe Egui::Switch do
     checked.should be_true
   end
 
-  it "lays out at the Material 52×32 geometry" do
+  it "lays out at the default 50×30 geometry" do
     ctx = Egui::Context.new
     switch_frame(ctx) do
       ctx.window("demo") do |ui|
+        # DefaultTheme ships the settings switch (track_width 50,
+        # tumbler_size 30) — the Material 52×32 defaults are reachable
+        # again through the `switch` class rule, as the next example
+        # exercises.
         r = ui.switch(false, id: "sw2")
-        r.rect.width.should eq 52.0
-        r.rect.height.should eq 32.0
+        r.rect.width.should eq 50.0
+        r.rect.height.should eq 30.0
       end
     end
   end

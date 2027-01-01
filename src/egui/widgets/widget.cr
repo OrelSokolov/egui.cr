@@ -193,7 +193,8 @@ module Egui
     # re-run the side effects #ui would have done besides painting
     # (Button re-sets its hover cursor). Response is the fresh verdict
     # from the replayed interact registration.
-    def cache_replay(ui : Ui, response : Response) : Nil
+    def cache_replay(ui : Ui, response : Response) : Response
+      response
     end
 
     # CSS `margin` the widget reserves in the flow (see

@@ -113,7 +113,7 @@ describe "ecss" do
     doc.class_vars("btn.primary", nil).not_nil!
       .color?("background").should eq Egui::Color32.rgb(255, 136, 0)
     doc.class_vars("card.btn.primary", nil).not_nil!
-      .f64?("padding").should eq 8.0
+      .f64?("padding.top").should eq 8.0
     doc.class_vars("primary", nil).not_nil!.f64?("rounding").should eq 6.0
   end
 
@@ -172,7 +172,8 @@ describe "ecss" do
     doc.class_vars("track[data-state=paused]", nil).not_nil!
       .color?("background").should eq Egui::Color32.rgb(255, 0, 0)
     # the plain class rule still applies to an attr-carrying element
-    doc.class_vars("track", nil).not_nil!.f64?("padding").should eq 4.0
+    # (the `padding` shorthand expands into the per-side keys)
+    doc.class_vars("track", nil).not_nil!.f64?("padding.top").should eq 4.0
     doc.class_vars("button.buy[data-x=on]", nil).not_nil!
       .f64?("rounding").should eq 8.0
     # attr-only selector = a bare "[a=v]" path

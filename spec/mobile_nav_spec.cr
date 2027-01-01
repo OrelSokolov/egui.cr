@@ -180,11 +180,14 @@ describe Egui::AppBar do
     hits.should eq [0, 1]
   end
 
-  it "lays out at 56pt and refuses a fourth action" do
+  it "lays out at the default 63pt and refuses a fourth action" do
     ctx = Egui::Context.new
     mobile_frame(ctx) do
       ctx.window("demo") do |ui|
-        ui.app_bar("Title").rect.height.should eq 56.0
+        # DefaultTheme ships the mobile settings skin (the debug page's
+        # app_bar rule, height 63) — a bare context picks it up; apps
+        # override through their own .ecss / class rule.
+        ui.app_bar("Title").rect.height.should eq 63.0
       end
     end
     bar = Egui::AppBar.new("Title")

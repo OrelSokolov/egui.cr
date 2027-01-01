@@ -141,7 +141,13 @@ module Egui
           # страницы выдаётся из пула, reset, рендер, возврат.
           sa_pool = ctx.pool_for(ScrollArea) { ScrollArea.new }
           scroller = sa_pool.get
-          scroller.reset
+          # Overlay bar without a reserved gutter: the CSS
+          # `overflow-y: auto` default — content that fits keeps the
+          # full extent (the pre-scroll page layout, byte-for-byte),
+          # the bar pins over the content edge only on overflow.
+          scroller.reset(bar_gutter: false,
+            # transparent wrapper: content ids chain from the page id
+            inner_id: ui.id)
           begin
             scroller.show(ui) { |inner| yield inner }
           ensure

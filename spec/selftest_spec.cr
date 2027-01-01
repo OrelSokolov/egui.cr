@@ -48,9 +48,11 @@ describe Egui::Selftest do
     rendered.should contain("main/settings")
     rendered.should contain("main/confirm")
     # the registry snapshot the walk worked from — exactly the app's
-    # own declared pages
+    # own declared pages plus the built-in debug page (main/settings/
+    # debug — the engine registers it unconditionally, the `--page`
+    # dip-link target)
     ctx.router.page_ids.should eq(
-      ["main/root", "main/settings", "main/confirm"])
+      ["main/root", "main/settings", "main/confirm", "main/settings/debug"])
   end
 
   it "passes when the app declares no pages (boot frames, no crash)" do

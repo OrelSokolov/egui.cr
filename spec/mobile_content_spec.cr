@@ -32,7 +32,16 @@ end
 describe Egui::Card do
   it "hosts a block and reserves its padding" do
     ctx = Egui::Context.new
-    ctx.stylesheet.rule("card", Egui::StyleVars{"padding" => 20.0})
+    # Longhand keys: DefaultTheme ships `card` padding longhands
+    # (16/14), and a longhand beats the scalar shorthand in the merged
+    # bag — the shorthand alone would be shadowed by the theme.
+    ctx.stylesheet.rule("card", Egui::StyleVars{
+      "padding"        => 20.0,
+      "padding.top"    => 20.0,
+      "padding.right"  => 20.0,
+      "padding.bottom" => 20.0,
+      "padding.left"   => 20.0,
+    })
     outer = nil.as(Egui::Rect?)
     label = nil.as(Egui::Rect?)
     content_frame(ctx) do

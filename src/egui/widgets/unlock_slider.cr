@@ -322,6 +322,11 @@ module Egui
             end
           end
           st.progress = 1.0 if st.unlocked
+          # Response is a VALUE type (m2-gc): `r` is a copy of `resp`,
+          # and the mark_changed calls above landed on the copy — write
+          # it back so `#ui` returns the mutated verdict (with a class
+          # Response this was one object, the write-back was free).
+          resp = r
 
           # Painted positions ride the eased value: glued to the finger
           # while dragging, animated on snap-back and at unlock.

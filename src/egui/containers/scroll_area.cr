@@ -298,7 +298,21 @@ module Egui
                    # `scrollbar-width: none`: no reserved strips, no bars —
                    # the viewport takes the full extent (Swiper-style bands).
                    @show_bars : Bool = true,
-                   @texture : Bool = false)
+                   @texture : Bool = false,
+                   # Reserve the bar strip (gutter) so the viewport — and
+                   # with it the content layout — stays stable across the
+                   # overflow threshold. Overlay bars without the gutter
+                   # pin over the content edge and the full extent always
+                   # reaches it (the routed-page contract: content that
+                   # fits renders byte-for-byte as without the scroller).
+                   @bar_gutter : Bool = true,
+                   # Explicit id for the CONTENT Ui — the transparent
+                   # wrapper case (the routed page's scroller): widget
+                   # ids inside chain from the PAGE id, not from the
+                   # scroll wrapper, so `page/x#fragment` deep links and
+                   # `focus_id:` addressing keep their pre-scroll shape
+                   # (Ui#named_id). nil mints id.child(1), as before.
+                   @inner_id : Id? = nil)
     end
 
     # Конфигурация выданного из пула экземпляра — параметры повторяют
@@ -307,7 +321,8 @@ module Egui
               @vbar : Symbol = :right, @hbar : Symbol? = nil,
               @id : Id? = nil, @virtual : Bool = false,
               @composited : Bool = false, @snap_step : Float64? = nil,
-              @show_bars : Bool = true, @texture : Bool = false) : Nil
+              @show_bars : Bool = true, @texture : Bool = false,
+              @bar_gutter : Bool = true, @inner_id : Id? = nil) : Nil
       @content = nil
       @resp_id = nil
     end
@@ -477,8 +492,8 @@ module Egui
       # carved out of its far edge. `show_bars: false` reserves
       # nothing at all (scrollbar-width: none) — the viewport takes
       # the full extent.
-      vbar_w = @show_bars ? bar_w : 0.0
-      hbar_h = (@hbar && @show_bars) ? bar_w : 0.0
+      vbar_w = (@show_bars && @bar_gutter) ? bar_w : 0.0
+      hbar_h = (@hbar && @show_bars && @bar_gutter) ? bar_w : 0.0
       viewport = Rect.from_min_size(
         Pos2.new(ui.cursor.x + (vbar_left? ? bar_w : 0.0),
           ui.cursor.y + (hbar_top? ? bar_w : 0.0)),
@@ -1036,7 +1051,7 @@ module Egui
       inner = ui.pooled_child_ui(
         Rect.from_min_size(viewport.min - draw_offset,
           Vec2.new(@hbar ? 1e6 : viewport.width, viewport.height)),
-        id.child(1))
+        @inner_id || id.child(1))
       inner.v_overflow = true
       inner.layer = ui.layer
       # CSS `position: sticky` context (Ui#scroll_port / #sticky_shift):

@@ -96,6 +96,14 @@ end
 describe Egui::ListTile do
   it "floors at 48 text-only / 56 with subtitle" do
     ctx = Egui::Context.new
+    # DefaultTheme ships the settings `list_tile` rule with height 60 —
+    # the theme floor for every row. The Material floors under test here
+    # (48 text-only / 56 with subtitle or leading icon) are pinned
+    # per-row through the element-style override so this keeps testing
+    # the floor mechanism, not the theme default.
+    ctx.set_id_style(Egui::Id.from("lt1"), "height", 48.0)
+    ctx.set_id_style(Egui::Id.from("lt2"), "height", 56.0)
+    ctx.set_id_style(Egui::Id.from("lt3"), "height", 56.0)
     mob_frame(ctx) do
       ctx.window("demo") do |ui|
         ui.list_tile("Just title", id: "lt1").rect.height.should eq 48.0

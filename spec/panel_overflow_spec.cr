@@ -211,12 +211,19 @@ describe "panel overflow (CSS overflow-y: auto by default)" do
     texts.should contain("text_color")
     texts.should_not contain("bevel_light")
 
-    insp_panel_frame(ctx,
-      events: [Egui::Event.pointer_moved(Egui::Pos2.new(400.0, 550.0)),
-               Egui::Event.scroll(Egui::Vec2.new(0.0, 400.0))],
-      time: 0.048) do |c|
-      c.window("w") { |ui| ui.button("OK", id: "save") }
+    # a real wheel gesture: several ticks over consecutive frames (the
+    # settings-look theme batch — 8d3946f — made the element tab taller,
+    # the clamped end sits well past 400pt of wheel), then let the
+    # kinetic glide settle onto the clamped target
+    {0.048, 0.064, 0.08}.each do |t|
+      insp_panel_frame(ctx,
+        events: [Egui::Event.pointer_moved(Egui::Pos2.new(400.0, 550.0)),
+                 Egui::Event.scroll(Egui::Vec2.new(0.0, 2000.0))],
+        time: t) do |c|
+        c.window("w") { |ui| ui.button("OK", id: "save") }
+      end
     end
+    insp_panel_frame(ctx, time: 0.096) { |c| c.window("w") { |ui| ui.button("OK", id: "save") } }
     scrolled = ctx.painter.commands.select(Egui::TextCmd).map(&.text)
     # scrolled to the (clamped) end: the last rows show, the first are
     # culled away

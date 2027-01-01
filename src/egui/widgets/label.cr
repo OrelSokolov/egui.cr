@@ -315,13 +315,14 @@ module Egui
     # paint-cache replay must keep the galley hit-testable for the
     # global selection gesture (TextSelection#reregister refreshes the
     # geometry from the replayed Response#rect).
-    def cache_replay(ui : Ui, response : Response) : Nil
-      return unless selectable?(ui.ctx)
+    def cache_replay(ui : Ui, response : Response) : Response
+      return response unless selectable?(ui.ctx)
       ui.ctx.set_cursor_icon(Egui::CursorIcon::Text) if response.hovered?
       # response.id, NOT cache_id(ui) — the replay minted this widget's
       # id span already, so peeking the next id would hand back the
       # SIBLING below.
       ui.ctx.text_selection.reregister(response.id, response.rect)
+      response
     end
 
     def style_properties : Array(StyleProp)

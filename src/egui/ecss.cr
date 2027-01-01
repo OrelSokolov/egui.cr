@@ -729,11 +729,49 @@ explicit id to persist element overrides"
             end
             next
           end
+          # `padding` / `margin` — the CSS box shorthands: expanded into
+          # the per-side declarations `StyleVars#box` reads, so the
+          # cascade keeps merging per key and declaration order decides
+          # (a later shorthand resets the sides an earlier longhand set,
+          # a later longhand beats an earlier shorthand). 1–4 numbers,
+          # per the standard. The uniform form also keeps the scalar
+          # twin: `StyleVars#f64("padding")` readers predate the
+          # expansion, and `#box` prefers the side keys anyway.
+          if (key == "padding" || key == "margin") &&
+             (sides = box_shorthand_sides?(vs))
+            yield key, sides[0] if sides.all? { |s| s == sides[0] }
+            {"top", "right", "bottom", "left"}.each_with_index do |sd, i|
+              yield "#{key}.#{sd}", sides[i]
+            end
+            next
+          end
           # nil-check, not truthiness: `false` is a VALID StyleValue
           # (`visible: false`) — the truthy `if value` silently dropped
           # every false declaration from .ecss text.
           value = parse_value(vs)
           yield key, value unless value.nil?
+        end
+      end
+
+      # The 1–4 number slots of the CSS box shorthands (`padding: 8 16`,
+      # `margin: 12px`), expanded per the standard: 1 → all sides,
+      # 2 → vertical | horizontal, 3 → top | horizontal | bottom,
+      # 4 → top right bottom left. nil when any slot is not a plain
+      # number/px length — the declaration then falls through to the
+      # ordinary value parser.
+      private def self.box_shorthand_sides?(s : String) : Array(Float64)?
+        parts = s.split(' ', remove_empty: true)
+        return nil if parts.empty? || parts.size > 4
+        nums = parts.map do |p|
+          n = p.ends_with?("px") ? p[0...-2].to_f64? : p.to_f64?
+          return nil if n.nil?
+          n
+        end
+        case nums.size
+        when 1 then [nums[0]] * 4
+        when 2 then [nums[0], nums[1], nums[0], nums[1]]
+        when 3 then [nums[0], nums[1], nums[2], nums[1]]
+        else        nums
         end
       end
 

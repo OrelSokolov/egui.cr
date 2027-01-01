@@ -3651,7 +3651,12 @@ describe "StyleSheet (CSS-like classes)" do
     theme = Egui::Theme.dark
     sheet = theme.sheet
 
-    sheet.classes.should contain("sidebar")
+    # The bare "sidebar"/"tabs" roots carry NO default rule (commit
+    # 52a80ff: their only key restated the readers' fallback, and a
+    # shipped bare rule trips the style-applicability warning for an
+    # app widget reusing the class name) — the compound classes are
+    # the theme's sidebar defaults.
+    sheet.classes.should contain("sidebar.section")
     sheet.classes.should contain("sidebar.tab")
     sheet.selectors.should contain("sidebar.tab")
     sheet.selectors.should contain("sidebar.tab:hover")
@@ -3660,16 +3665,19 @@ describe "StyleSheet (CSS-like classes)" do
     io = IO::Memory.new
     sheet.dump(io)
     tree = io.to_s
-    # dump carries the canonical CSS spellings (the ecss v2 key table)
-    {"sidebar", "section", "tab", ":hover", ":selected", "padding-top",
+    # dump carries the canonical CSS spellings (the ecss v2 key table).
+    # No bare "sidebar" and no "tab_spacing": the roots carry no rule on
+    # purpose (see default_theme.cr — 52a80ff), the compounds are the
+    # sidebar defaults.
+    {"section", "tab", ":hover", ":selected", "padding-top",
      "padding-left", "padding-bottom", "padding-right",
-     "tab_spacing", "margin-top", "font_size"}.each do |key|
+     "margin-top", "font_size"}.each do |key|
       tree.should contain(key)
     end
     # values render CSS-ish: colors as #rrggbbaa hex
     hex = sprintf("#%02x%02x%02x%02x", 0, 122, 204, 255)
     tree.should contain(hex)
-    sheet.to_s.should contain("sidebar") # to_s goes through dump
+    sheet.to_s.should eq(tree) # to_s goes through dump
   end
 
   it "theme presets ship sidebar defaults that follow the palette" do
@@ -3707,7 +3715,9 @@ describe "DefaultTheme (default_theme.cr — all defaults in one place)" do
 
   it "ships class rules for every styled element" do
     sheet = Egui::Theme.dark.sheet
-    {"sidebar", "sidebar.tab", "sidebar.tab:selected",
+    # the bare "sidebar" root carries no rule on purpose (see
+    # default_theme.cr) — the compounds are the sidebar defaults
+    {"sidebar.section", "sidebar.tab", "sidebar.tab:selected",
      "button"}.each do |sel|
       sheet.selectors.should contain(sel)
     end

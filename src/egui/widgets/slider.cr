@@ -167,8 +167,9 @@ module Egui
     # value (no change on a replay — a change would have missed the
     # key). The focus ring paints inside #ui; the focus flag rides the
     # Ui-level key extension.
-    def cache_replay(ui : Ui, response : Response) : Nil
+    def cache_replay(ui : Ui, response : Response) : Response
       response.widget_value = @value
+      response
     end
 
     def inspector_label : String?

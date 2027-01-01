@@ -8,7 +8,7 @@ require "../src/egui/capybara"
 require "../src/egui/capybara/fonts"
 require "../examples/apps/music/src/music_components/music_app"
 
-def live_session
+def music_live_session
   app = MusicExmlApp.new
   Egui::Capybara::Fonts.install!(app.ctx)
   Egui::Capybara::Session.new(app, width: 1360, height: 860)
@@ -23,7 +23,7 @@ end
 
 describe MusicExmlApp do
   it "первый кадр: синк store из плеера (Tides играет, акцент из обложки)" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     app = t.app.as(MusicExmlApp)
     app.rt.string("np_title").should eq "Glass Waves"
@@ -38,7 +38,7 @@ describe MusicExmlApp do
   end
 
   it "плеер: toggle/next/seek/лайк через действия разметки" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     app = t.app.as(MusicExmlApp)
     act(t, "toggle_play")
@@ -61,7 +61,7 @@ describe MusicExmlApp do
   end
 
   it "repeat/shuffle/mute циклятся с notices" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     app = t.app.as(MusicExmlApp)
     act(t, "cycle_repeat")
@@ -79,7 +79,7 @@ describe MusicExmlApp do
   end
 
   it "поиск: живой фильтр по вводу (top/songs/albums, авто-страница)" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     app = t.app.as(MusicExmlApp)
     app.rt.strings["query"] = "mir"
@@ -102,7 +102,7 @@ describe MusicExmlApp do
   end
 
   it "навигация: сайдбар открывает плейлист, карточки — альбом" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     app = t.app.as(MusicExmlApp)
     app.rt.strings["_i"] = "1" # Late night drive
@@ -131,7 +131,7 @@ describe MusicExmlApp do
   end
 
   it "настройки: переключатели и комбо меняют плеер" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     app = t.app.as(MusicExmlApp)
     act(t, "sw_accent")
@@ -160,7 +160,7 @@ describe MusicExmlApp do
   end
 
   it "клавиши: Space/стрелки через hotkey-действия" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     app = t.app.as(MusicExmlApp)
     t.press_key(:space)
@@ -172,7 +172,7 @@ describe MusicExmlApp do
   end
 
   it "сайдбар: список Your library прокручивается (ScrollBox у Raven)" do
-    t = live_session
+    t = music_live_session
     t.idle(2)
     # верхний вертикальный scroll-синок под точкой (список строк сайдбара)
     list_offset = ->(pos : Egui::Pos2) do

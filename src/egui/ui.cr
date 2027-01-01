@@ -1241,7 +1241,7 @@ module Egui
             Egui::Phase.set "replay.emit"
             PaintCache.replay(entry, rect, painter) unless outside
             Egui::Phase.set "replay.cache_replay"
-            widget.cache_replay(self, r.not_nil!)
+            r = widget.cache_replay(self, r.not_nil!)
           end
           r.not_nil!
         end

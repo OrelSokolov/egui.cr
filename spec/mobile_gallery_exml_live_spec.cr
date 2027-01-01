@@ -7,7 +7,7 @@ require "../src/egui/capybara"
 require "../src/egui/capybara/fonts"
 require "../examples/mobile_gallery_exml"
 
-def live_session
+def gallery_live_session
   app = MobileGalleryExmlApp.new
   Egui::Capybara::Fonts.install!(app.ctx)
   Egui::Capybara::Session.new(app, width: 420, height: 720)
@@ -15,7 +15,7 @@ end
 
 describe MobileGalleryExmlApp do
   it "первый кадр: таб 0, скаффолд засинкен" do
-    t = live_session
+    t = gallery_live_session
     t.idle(2)
     app = t.app.as(MobileGalleryExmlApp)
     app.rt.float("tab").should eq 0.0
@@ -25,7 +25,7 @@ describe MobileGalleryExmlApp do
   end
 
   it "bottom-nav bind переключает таб — булевы слоты следуют" do
-    t = live_session
+    t = gallery_live_session
     t.idle(2)
     app = t.app.as(MobileGalleryExmlApp)
     app.rt.floats["tab"] = 2.0
@@ -38,7 +38,7 @@ describe MobileGalleryExmlApp do
   end
 
   it "switch пишет слот, wifi_sub пересчитывается синком" do
-    t = live_session
+    t = gallery_live_session
     t.idle(2)
     app = t.app.as(MobileGalleryExmlApp)
     app.rt.bools["wifi"] = false
@@ -50,7 +50,7 @@ describe MobileGalleryExmlApp do
   end
 
   it "actions: fab-тост появляется и убирается, таймер гасит его" do
-    t = live_session
+    t = gallery_live_session
     t.idle(2)
     app = t.app.as(MobileGalleryExmlApp)
     app.rt.actions["new_item"].not_nil!.call
@@ -64,7 +64,7 @@ describe MobileGalleryExmlApp do
   end
 
   it "start_refresh крутит спин ~1с и гасит его с тостом" do
-    t = live_session
+    t = gallery_live_session
     t.idle(2)
     app = t.app.as(MobileGalleryExmlApp)
     app.rt.actions["start_refresh"].not_nil!.call
@@ -76,7 +76,7 @@ describe MobileGalleryExmlApp do
   end
 
   it "pager bind: слот страницы читается, page-indicator делит индекс" do
-    t = live_session
+    t = gallery_live_session
     t.idle(2)
     app = t.app.as(MobileGalleryExmlApp)
     app.rt.floats["tab"] = 2.0

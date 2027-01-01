@@ -6,32 +6,26 @@
 # примера (Egui.run) не компилируется в спеку-биндарь.
 require "spec"
 require "../src/egui"
+require "./spec_helper"
 require "../src/egui/capybara"
 require "../src/egui/capybara/fonts"
 require "../examples/download_folder_open"
 
-# Заглушка: реальный FileOpen запускает `open` — Finder из спеки не нужен.
-DFOpened = [] of String
-module Egui
-  module SystemPorts
-    module FileOpen
-      def self.show(path : String) : Bool
-        DFOpened << path
-        true
-      end
-    end
-  end
-end
+# Заглушка FileOpen — общая, живёт в spec_helper.cr (Egui::SpecSpy:
+# два файла с собственным `def self.show` в одном спека-бинарнике
+# оставили бы победителем последний). Читаем общий список.
+DFOpened = Egui::SpecSpy::FILE_OPEN_PATHS
 
-def live_session
+def dl_live_session
   app = DownloadFolderOpenApp.new
   Egui::Capybara::Fonts.install!(app.ctx)
+  DFOpened.clear
   Egui::Capybara::Session.new(app, width: 340, height: 670)
 end
 
 describe DownloadFolderOpenApp do
   it "первый кадр: единственная страница, кнопка на месте" do
-    t = live_session
+    t = dl_live_session
     t.idle(2)
     t.app.ctx.router.current.page_id.should eq "main/root"
     t.expect_text("Открыть папку загрузок")
@@ -40,7 +34,7 @@ describe DownloadFolderOpenApp do
   end
 
   it "клик по «Открыть»: FileOpen на ~/Downloads, статус и тост" do
-    t = live_session
+    t = dl_live_session
     t.idle(2)
     t.click("Открыть")
     t.idle(2)

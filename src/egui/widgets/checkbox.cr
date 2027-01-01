@@ -51,8 +51,9 @@ module Egui
 
     # #ui's non-paint side effects: the changed flag rides the
     # response the caller reads.
-    def cache_replay(ui : Ui, response : Response) : Nil
+    def cache_replay(ui : Ui, response : Response) : Response
       response.mark_changed if response.clicked?
+      response
     end
 
     def ui(ui : Ui) : Response

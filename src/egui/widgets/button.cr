@@ -212,10 +212,11 @@ module Egui
     end
 
     # The one non-paint side effect of #ui: the hover cursor.
-    def cache_replay(ui : Ui, response : Response) : Nil
+    def cache_replay(ui : Ui, response : Response) : Response
       if response.hovered? && (cursor = @cursor)
         ui.ctx.set_cursor_icon(cursor)
       end
+      response
     end
 
     def ui(ui : Ui) : Response

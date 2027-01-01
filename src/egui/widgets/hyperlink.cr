@@ -55,9 +55,10 @@ module Egui
 
     # #ui's non-paint side effects: the pointing hand and the URL
     # open on click.
-    def cache_replay(ui : Ui, response : Response) : Nil
+    def cache_replay(ui : Ui, response : Response) : Response
       ui.ctx.set_cursor_icon(CursorIcon::Pointer) if response.hovered?
       Hyperlink.open_url(@url) if response.clicked?
+      response
     end
 
     def ui(ui : Ui) : Response

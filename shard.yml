@@ -98,7 +98,7 @@ binaries:
       "*": [-Llib]
       linux: [lib/libegui_cr_sokol.a, -Llib, -Llib/minaudio/lib]
       darwin: [-framework Cocoa, -framework OpenGL, -framework Metal, -framework QuartzCore, -framework AVFoundation, -framework CoreMedia, -framework IOKit]
-      windows: [/LIBPATH:lib]
+      windows: ["/LIBPATH:lib"]
 
   apps/hello:               {main: examples/hello.cr}
   apps/openfiledialog:      {main: examples/openfiledialog.cr}

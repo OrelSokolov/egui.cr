@@ -75,8 +75,9 @@ module Egui
     end
 
     # #ui marks the response changed on click — the caller reads it.
-    def cache_replay(ui : Ui, response : Response) : Nil
+    def cache_replay(ui : Ui, response : Response) : Response
       response.mark_changed if response.clicked?
+      response
     end
 
     def ui(ui : Ui) : Response
