@@ -282,7 +282,7 @@ module Egui
           bdir = File.join(target.src_dir, "b-libevent-#{target.id}")
           FileUtils.rm_rf(bdir)
           Dir.mkdir_p(bdir)
-          Cmd.run_args(cmake, ["..", "-G", "Unix Makefiles",
+          Cmd.run_args(cmake, [tree, "-G", "Unix Makefiles",
             "-DCMAKE_TOOLCHAIN_FILE=#{File.join(ndk, "build", "cmake", "android.toolchain.cmake")}",
             "-DANDROID_ABI=#{abi}", "-DANDROID_PLATFORM=android-#{api}",
             "-DCMAKE_BUILD_TYPE=Release",
