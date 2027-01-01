@@ -67,6 +67,9 @@ describe Egui::Dialog do
 
     card = dialog.card_rect.not_nil!
     card.width.should eq 320.0
+    if card.center.x != SHEET_SCREEN.width / 2
+      raise "SHEETS_PROBE input=#{ctx.input.screen_rect} app=#{ctx.app_screen_rect} safe=#{ctx.safe_area} card=#{card}"
+    end
     card.center.x.should eq 200.0
     card.center.y.should be_close(300.0, 0.5)
 

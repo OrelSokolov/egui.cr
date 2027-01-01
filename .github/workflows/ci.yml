@@ -158,12 +158,22 @@ jobs:
       - name: Provision SDK bits
         run: |
           SDK=${ANDROID_HOME:-/usr/local/lib/android/sdk}
-          for p in "ndk/25.2.9519653" "platforms/android-34" \
+          # The NDK is re-installed unconditionally: a partial/leftover
+          # image NDK dir misses sysroot headers (AAudio/AAudio.h went
+          # missing on the runner while the same r25 works locally).
+          rm -rf "$SDK/ndk/25.2.9519653"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;25.2.9519653" > /dev/null
+          for p in "platforms/android-34" \
                    "build-tools/34.0.0" "build-tools/35.0.0"; do
             [ -d "$SDK/$p" ] && continue
             yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" \
               "$(echo "$p" | tr / ';')" > /dev/null
           done
+          # the header the miniaudio AAudio backend needs — fail HERE
+          # with a clear message, not three jobs later
+          test -f "$SDK/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/AAudio/AAudio.h" \
+            || { echo "NDK sysroot misses AAudio/AAudio.h"; ls "$SDK/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include" | head; exit 1; }
 
       - name: Build octo CLI
         run: rake build:cli
