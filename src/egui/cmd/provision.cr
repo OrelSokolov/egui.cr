@@ -226,10 +226,14 @@ module Egui
         if want.call("gc") && target.ndk_dir && !File.file?(gc_a)
           ensure_tree(dl, "libatomic_ops-7.6.14",
             "libatomic_ops-7.6.14.tar.gz", ATOMIC_OPS_URL)
+          ao_tree = ensure_tree(dl, "libatomic_ops-7.6.14",
+            "libatomic_ops-7.6.14.tar.gz", ATOMIC_OPS_URL)
           tree = fresh_copy(dl, target, "gc-8.2.2", "gc-8.2.2.tar.gz", GC_URL)
           link = File.join(tree, "libatomic_ops")
           File.delete(link) if File.symlink?(link) || File.file?(link)
-          File.symlink("../../libatomic_ops-7.6.14", link)
+          # ABSOLUTE: the bundled-ops tree lives in the dl cache, the
+          # build tree in the per-target src dir — different parents.
+          File.symlink(File.expand_path(ao_tree), link)
           conf = ["--disable-shared", "--enable-static", "--disable-docs",
                   "--disable-gcj-support", "ac_cv_func_memcpy=yes",
                   "CC=#{target.cc}",
